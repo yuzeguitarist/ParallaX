@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn aggregate_rotation_sequence_matches() {
-        check_input(&[
+        let script = [
             4, 1, 20, 2, // caps: v6=1, /64 prefix
             0, 3, 0, 0, 0, // admit first /64
             0, 3, 1, 0, 0, // admit rotating /64 in same /48
@@ -208,6 +208,33 @@ mod tests {
             0, 3, 3, 0, 0, // fill the fourth aggregate slot
             7, 0, 0, 0, 0, // drop one permit
             0, 3, 4, 0, 0, // released aggregate capacity admits another /64
-        ]);
+        ];
+        check_input(&script);
+
+        // The differential oracle compares outcomes but does not itself require
+        // the final readmission to succeed. Assert that branch explicitly so this
+        // seed fails if permit drop stops releasing aggregate capacity.
+        let real = SourceLimiter::new(4, 1, 64, 21);
+        let admissions = [
+            [0, 3, 0, 0, 0],
+            [0, 3, 1, 0, 0],
+            [0, 3, 2, 0, 0],
+            [0, 3, 3, 0, 0],
+        ];
+        let mut held = Vec::new();
+        for op in admissions {
+            let ip = generated_ip(&op);
+            held.push(
+                Arc::clone(&real)
+                    .try_admit(ip)
+                    .expect("four distinct /64s fill the aggregate cap"),
+            );
+        }
+        drop(held.swap_remove(0));
+        let ip = generated_ip(&[0, 3, 4, 0, 0]);
+        assert!(
+            Arc::clone(&real).try_admit(ip).is_some(),
+            "released aggregate capacity admits another rotating /64"
+        );
     }
 }
