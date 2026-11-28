@@ -3543,6 +3543,11 @@ def source_limit_machine() -> Machine:
                 'last = "reject_aggregate"',
             ),
             claim(
+                "CapEightRotationHitsAggregate",
+                "the multi-permit cap-eight aggregate regime is reachable and enforced",
+                'aggcap = 8 /\\ last = "reject_aggregate"',
+            ),
+            claim(
                 "DifferentAggregateCanAdmit",
                 "a /64 outside the full /48 can still hold a permit",
                 'aggcap = 4 /\\ b0 /\\ c /\\ d /\\ e /\\ f',
@@ -3870,6 +3875,16 @@ def splice_machine() -> Machine:
                 "ReplaySplices",
                 "a replayed marker is relayed to the origin when the fallback is available",
                 'input = "replay" /\\ decision = "splice"',
+            ),
+            claim(
+                "ConcurrentSpliceConsumesGlobalBudget",
+                "a background relay and a newly admitted relay can coexist inside the global budget",
+                'decision = "splice" /\\ splices = 2',
+            ),
+            claim(
+                "BudgetExhaustionDropsNewSplice",
+                "a configured new fallback is dropped once the bounded admission budget is full",
+                'origin /\\ ~preplanted /\\ decision = "drop" /\\ ~(splices < globalcap /\\ same_source < sourcecap)',
             ),
             claim(
                 "UnauthorizedDropsWithoutOrigin",

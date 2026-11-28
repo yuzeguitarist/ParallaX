@@ -499,9 +499,10 @@ cap.
 | `AggregateDoesNotCountOutsideSource` | An outside-/48 source is counted by the full aggregate |
 
 The positive witnesses cover release-and-readmission, aggregate rejection under
-/64 rotation, admission from a different /48 while one /48 is full, and IPv4/IPv6
-independence. Hash-map representation, idle-log pruning, wall-clock eviction,
-and OS concurrency are not part of the finite proof.
+/64 rotation in both the cap-four and cap-eight regimes, admission from a
+different /48 while one /48 is full, and IPv4/IPv6 independence. Hash-map
+representation, idle-log pruning, wall-clock eviction, and OS concurrency are
+not part of the finite proof.
 
 ## Stable UDP splice (`ParallaXSplice`)
 
@@ -531,7 +532,10 @@ it as a static boolean.
 | `MissingOfferClosesWithoutDelivery` | An expired or absent registration receives the connection |
 | `InvalidOfferDcidNeverWaits` | A malformed offer DCID waits in or bypasses the registry |
 
-The model proves control-order safety in this bounded abstraction. It does not
-prove QUIC cryptography, ClientHello byte parsing, marker HMAC freshness,
-datagram-level forwarding order, socket behavior, timer latency, or liveness of
-the accepting session.
+Positive witnesses require local termination, fallback splicing, concurrent
+splices consuming global budget, capacity-exhaustion drop, pre-planted override,
+offer expiry closure, and registered-offer delivery. The model proves
+control-order safety in this bounded abstraction. It does not prove QUIC
+cryptography, ClientHello byte parsing, marker HMAC freshness, datagram-level
+forwarding order, socket behavior, timer latency, or liveness of the accepting
+session.

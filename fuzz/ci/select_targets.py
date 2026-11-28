@@ -20,10 +20,11 @@ Matrix modes print two lines to STDOUT (for $GITHUB_OUTPUT):
 Diagnostics go to STDERR so STDOUT stays clean.
 
 The selection per changed file (shared by both modes):
-  1. file matches a target's glob   -> select those targets (precise)
+  1. file is a target harness or matches a target glob -> select those targets (precise)
   2. else matches a core_trigger    -> flag the core subset (build/dep churn)
   3. else under a src_prefix         -> flag the core subset (unmapped src: fail-open)
   4. else                            -> ignore (docs, ops/, .github, ...)
+PR ordering puts precise matches before core fill; nightly still anchors core.
 """
 from __future__ import annotations
 
@@ -67,7 +68,8 @@ def select_for_files(files: list[str], data: dict) -> tuple[set[str], bool]:
         matched = [
             name
             for name, t in targets.items()
-            if any(match(f, g) for g in t.get("paths", []))
+            if f == f"fuzz/fuzz_targets/{name}.rs"
+            or any(match(f, g) for g in t.get("paths", []))
         ]
         if matched:
             chosen.update(matched)
@@ -86,11 +88,13 @@ def priority_order(data: dict) -> list[str]:
 
 
 def order_and_cap(chosen: set[str], core_flag: bool, data: dict, cap: int) -> list[str]:
-    picked = set(chosen)
-    if core_flag:
-        picked.update(data["selection"]["core"])
-    ordered = [t for t in priority_order(data) if t in picked]
-    return ordered[:cap]
+    # Precisely touched targets are more relevant to a PR than the fail-open core
+    # floor. The core still fills the remaining budget for shared/build changes.
+    direct = [t for t in priority_order(data) if t in chosen]
+    if not core_flag:
+        return direct[:cap]
+    core_fill = [t for t in data["selection"]["core"] if t not in chosen]
+    return (direct + core_fill)[:cap]
 
 
 def rotation_fill(ordered: list[str], data: dict, cap: int) -> list[str]:

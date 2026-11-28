@@ -43,6 +43,22 @@ class NightlySelectTest(unittest.TestCase):
         missing = set(ALL_TARGETS) - seen
         self.assertEqual(seen, set(ALL_TARGETS), f"targets never fuzzed in the window: {missing}")
 
+    def test_pr_precise_harness_outranks_core_fill(self):
+        files = ["fuzz/Cargo.toml", "fuzz/fuzz_targets/quic_marker_roundtrip.rs"]
+        chosen, core_flag = sel.select_for_files(files, DATA)
+        self.assertIn("quic_marker_roundtrip", chosen)
+        self.assertTrue(core_flag)
+        pick = sel.order_and_cap(chosen, core_flag, DATA, 4)
+        self.assertEqual(pick[0], "quic_marker_roundtrip")
+        self.assertEqual(len(pick), 4)
+
+    def test_pr_core_only_fallback_order_is_unchanged(self):
+        chosen, core_flag = sel.select_for_files(["fuzz/Cargo.toml"], DATA)
+        self.assertEqual(chosen, set())
+        self.assertTrue(core_flag)
+        pick = sel.order_and_cap(chosen, core_flag, DATA, 4)
+        self.assertEqual(pick, CORE[:4])
+
     def test_deterministic_per_day(self):
         chosen = set(ALL_TARGETS)
         a = sel.nightly_select(chosen, False, DATA, CAP, today_ord=42)
