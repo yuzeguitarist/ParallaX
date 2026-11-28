@@ -515,19 +515,19 @@ def _compile_rhs(expr: str, index: dict[str, int]):
     if text in index:
         i = index[text]
         return lambda st, i=i: st[i]
-    parts = text.split("+")
-    if len(parts) == 2 and parts[1].strip().isdigit():
-        field = parts[0].strip()
+    arithmetic = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*([+-])\s*(\d+)", text)
+    if arithmetic:
+        field, op, amount_text = arithmetic.groups()
         i = _field_index(index, field)
-        add = int(parts[1].strip())
+        amount = int(amount_text)
 
-        def ev_add(st, i=i, add=add, field=field):
+        def ev_arithmetic(st, i=i, amount=amount, op=op, field=field):
             current = st[i]
-            if not isinstance(current, int):
+            if type(current) is not int:
                 raise FormalError(f"{field} is not an integer in an assignment")
-            return current + add
+            return current + amount if op == "+" else current - amount
 
-        return ev_add
+        return ev_arithmetic
     raise FormalError(f"cannot evaluate assignment '{expr}'")
 
 
@@ -3404,15 +3404,15 @@ def source_limit_machine() -> Machine:
     """Per-source relay admission, permit release, and IPv6 /48 rotation ceiling.
 
     Slots are bounded concrete permits: ``a*`` is one IPv4 /32, ``b*`` is one
-    IPv6 /64, ``c``/``d``/``e``/``g`` are rotating /64s inside one /48, and ``f``
-    is outside that /48. Cap values one/two cover both strict and multi-permit
-    regimes; the aggregate cap follows the implementation's fanout relation
+    IPv6 /64, ``c``/``d``/``e``/``g``/``h``/``i``/``j`` are rotating /64s inside
+    one /48, and ``f`` is outside that /48. ``aggcount`` is the exact bounded /48
+    concurrency count shared by those rotating slots. Cap values one/two cover
+    both strict and multi-permit regimes; the aggregate cap follows the implementation's fanout relation
     (4x for cap one, 8x for cap two). Timed idle eviction is deliberately not
     modeled: it removes only zero-active entries and cannot change an admission
     decision while permits are active.
     """
-    slots = ("a0", "a1", "b0", "b1", "c", "d", "e", "g", "f")
-    same_agg = ("b0", "b1", "c", "d", "e", "g")
+    slots = ("a0", "a1", "b0", "b1", "c", "d", "e", "g", "h", "i", "j", "f")
     group_of = {
         "a0": ("cap4", ("a0", "a1"), False),
         "a1": ("cap4", ("a0", "a1"), False),
@@ -3422,6 +3422,9 @@ def source_limit_machine() -> Machine:
         "d": ("cap6", ("d",), True),
         "e": ("cap6", ("e",), True),
         "g": ("cap6", ("g",), True),
+        "h": ("cap6", ("h",), True),
+        "i": ("cap6", ("i",), True),
+        "j": ("cap6", ("j",), True),
         "f": ("cap6", ("f",), False),
     }
     defaults: dict[str, Scalar] = {
@@ -3431,6 +3434,7 @@ def source_limit_machine() -> Machine:
         "aggcap": 4,
         "released": False,
         "last": "start",
+        "aggcount": 0,
     }
     defaults.update({slot: False for slot in slots})
     actions = []
@@ -3447,33 +3451,28 @@ def source_limit_machine() -> Machine:
             )
 
     caps = (1, 2)
-    agg_caps = (4, 8)
     for slot in slots:
         cap_field, group, in_agg = group_of[slot]
         guard = f"~{slot} /\\ ({_cap_below(group, cap_field, caps)})"
+        admit_assign = {slot: "TRUE", "last": '"admit"'}
+        drop_assign = {slot: "FALSE", "released": "TRUE", "last": '"drop"'}
         if in_agg:
-            guard += f" /\\ ({_cap_below(same_agg, 'aggcap', agg_caps)})"
-        stepped(f"Admit_{slot}", guard, **{slot: "TRUE"}, last='"admit"')
-        stepped(
-            f"Drop_{slot}",
-            slot,
-            **{slot: "FALSE"},
-            released="TRUE",
-            last='"drop"',
-        )
+            guard += " /\\ aggcount < aggcap"
+            admit_assign["aggcount"] = "aggcount + 1"
+            drop_assign["aggcount"] = "aggcount - 1"
+        stepped(f"Admit_{slot}", guard, **admit_assign)
+        stepped(f"Drop_{slot}", slot, **drop_assign)
 
     a_full = _cap_at_least(("a0", "a1"), "cap4", caps)
     b_full = _cap_at_least(("b0", "b1"), "cap6", caps)
-    agg_full = _cap_at_least(same_agg, "aggcap", agg_caps)
+    agg_full = "aggcount = aggcap"
     if a_full is None or b_full is None or agg_full is None:
         raise FormalError("source-limit rejection guards must be reachable")
     stepped("RejectPerSourceA", a_full, last='"reject_a"')
     stepped("RejectPerSourceB", b_full, last='"reject_b"')
     stepped("RejectAggregateV6", agg_full, last='"reject_aggregate"')
 
-    five_in_aggregate = _bool_at_least(same_agg, 5)
-    if five_in_aggregate is None:
-        raise FormalError("aggregate invariant expansion missing")
+    within_aggregate_cap = '(aggcap = 4 => aggcount < 5) /\\ (aggcap = 8 => aggcount < 9)'
     initials = tuple(
         {"cap4": cap4, "cap6": cap6, "aggcap": aggcap}
         for cap4 in caps
@@ -3489,6 +3488,7 @@ def source_limit_machine() -> Machine:
             "aggcap",
             "released",
             "last",
+            "aggcount",
             *slots,
         ),
         defaults=defaults,
@@ -3508,7 +3508,12 @@ def source_limit_machine() -> Machine:
             claim(
                 "V6AggregateNeverExceedsCeiling",
                 "rotating /64s inside one /48 cannot exceed the aggregate ceiling",
-                f'aggcap = 4 => ~({five_in_aggregate})',
+                within_aggregate_cap,
+            ),
+            claim(
+                "AggregateCountStaysInBounds",
+                "IPv6 aggregate accounting never goes negative or beyond the scaled model domain",
+                'aggcount \\in {0, 1, 2, 3, 4, 5, 6, 7, 8}',
             ),
             claim(
                 "PerSourceRejectRequiresFullSource",
@@ -3523,7 +3528,7 @@ def source_limit_machine() -> Machine:
             claim(
                 "AggregateDoesNotCountOutsideSource",
                 "the rotating-/48 accounting key never includes the outside-/48 source",
-                'aggcap = 4 /\\ f /\\ ~(b0 \\/ b1 \\/ c \\/ d \\/ e \\/ g) => last # "reject_aggregate"',
+                'f /\\ aggcount = 0 => last # "reject_aggregate"',
             ),
         ),
         witnesses=(
@@ -3559,6 +3564,8 @@ def splice_machine() -> Machine:
     ``valid`` means a complete ClientHello whose marker is valid, fresh,
     authorized, and seen for the first time. Forged, replayed, stale,
     unauthorized, incomplete, and non-Initial inputs are separate outcomes.
+    Background same-source and different-source splices open and close inside
+    bounded global/per-source caps, so fallback admission consumes real budget.
     Socket bytes, MACs, clocks, datagram contents, and unbounded flow counts are
     outside the finite control vector.
     """
@@ -3569,7 +3576,10 @@ def splice_machine() -> Machine:
         "route": "none",
         "marker_key": True,
         "origin": True,
-        "splice_budget": True,
+        "globalcap": 2,
+        "sourcecap": 1,
+        "splices": 0,
+        "same_source": 0,
         "registered": True,
         "dcid_valid": True,
         "preplanted": False,
@@ -3598,20 +3608,59 @@ def splice_machine() -> Machine:
         ),
     ]
 
+    capacity = 'splices < globalcap /\\ same_source < sourcecap'
+    concurrent = 'phase \\in {"idle", "held"}'
+    actions.extend(
+        (
+            act(
+                "OtherSameSourceSpliceOpens",
+                f'{concurrent} /\\ ({capacity})',
+                splices="splices + 1",
+                same_source="same_source + 1",
+            ),
+            act(
+                "OtherGlobalSpliceOpens",
+                f'{concurrent} /\\ splices < globalcap',
+                splices="splices + 1",
+            ),
+            act(
+                "OtherSameSourceSpliceCloses",
+                f'{concurrent} /\\ ~preplanted /\\ same_source # 0',
+                splices="splices - 1",
+                same_source="same_source - 1",
+            ),
+            act(
+                "OtherGlobalSpliceCloses",
+                f'{concurrent} /\\ splices # same_source',
+                splices="splices - 1",
+            ),
+        )
+    )
+
     def fallback_actions(cause: str) -> None:
         actions.extend(
             (
                 act(
-                    f"{cause}Splices",
-                    'phase = "held" /\\ origin /\\ splice_budget',
+                    f"{cause}ReusesPreplantedSplice",
+                    'phase = "held" /\\ origin /\\ preplanted',
                     phase='"spliced"',
                     input=f'"{cause.lower()}"',
                     decision='"splice"',
                     splice_active="TRUE",
                 ),
                 act(
+                    f"{cause}Splices",
+                    f'phase = "held" /\\ origin /\\ ~preplanted /\\ ({capacity})',
+                    phase='"spliced"',
+                    input=f'"{cause.lower()}"',
+                    decision='"splice"',
+                    splice_active="TRUE",
+                    splices="splices + 1",
+                    same_source="same_source + 1",
+                ),
+                act(
                     f"{cause}Drops",
-                    'phase = "held" /\\ (~origin \\/ ~splice_budget)',
+                    f'phase = "held" /\\ (~origin \\/ (~preplanted /\\ ~({capacity})))',
                     phase='"dropped"',
                     input=f'"{cause.lower()}"',
                     decision='"drop"',
@@ -3619,14 +3668,26 @@ def splice_machine() -> Machine:
             )
         )
 
-    actions.append(
-        act(
-            "ValidFirstMarkerTerminates",
-            'phase = "held"',
-            phase='"accepted"',
-            input='"valid"',
-            decision='"terminate"',
-            splice_active="FALSE",
+    actions.extend(
+        (
+            act(
+                "ValidFirstMarkerTerminates",
+                'phase = "held" /\\ ~preplanted',
+                phase='"accepted"',
+                input='"valid"',
+                decision='"terminate"',
+                splice_active="FALSE",
+            ),
+            act(
+                "ValidFirstMarkerTerminatesPreplanted",
+                'phase = "held" /\\ preplanted',
+                phase='"accepted"',
+                input='"valid"',
+                decision='"terminate"',
+                splice_active="FALSE",
+                splices="splices - 1",
+                same_source="same_source - 1",
+            ),
         )
     )
     for cause in ("Forged", "Replay", "Stale", "Unauthorized"):
@@ -3636,16 +3697,26 @@ def splice_machine() -> Machine:
     actions.extend(
         (
             act(
-                "NonInitialSplices",
-                'phase = "idle" /\\ input = "none" /\\ origin /\\ splice_budget',
+                "NonInitialReusesPreplantedSplice",
+                'phase = "idle" /\\ input = "none" /\\ origin /\\ preplanted',
                 phase='"spliced"',
                 input='"noninitial"',
                 decision='"splice"',
                 splice_active="TRUE",
             ),
             act(
+                "NonInitialSplices",
+                f'phase = "idle" /\\ input = "none" /\\ origin /\\ ~preplanted /\\ ({capacity})',
+                phase='"spliced"',
+                input='"noninitial"',
+                decision='"splice"',
+                splice_active="TRUE",
+                splices="splices + 1",
+                same_source="same_source + 1",
+            ),
+            act(
                 "NonInitialDrops",
-                'phase = "idle" /\\ input = "none" /\\ (~origin \\/ ~splice_budget)',
+                f'phase = "idle" /\\ input = "none" /\\ (~origin \\/ (~preplanted /\\ ~({capacity})))',
                 phase='"dropped"',
                 input='"noninitial"',
                 decision='"drop"',
@@ -3679,17 +3750,20 @@ def splice_machine() -> Machine:
     initials_list = []
     for marker_key in (True, False):
         for origin in (True, False):
-            for splice_budget in (True, False):
+            for globalcap, sourcecap in ((2, 1), (3, 2)):
                 for registered in (True, False):
                     for dcid_valid in (True, False):
                         for preplanted in (False, True):
-                            if preplanted and not marker_key:
+                            if preplanted and (not marker_key or not origin):
                                 continue
                             initials_list.append(
                                 {
                                     "marker_key": marker_key,
                                     "origin": origin,
-                                    "splice_budget": splice_budget,
+                                    "globalcap": globalcap,
+                                    "sourcecap": sourcecap,
+                                    "splices": int(preplanted),
+                                    "same_source": int(preplanted),
                                     "registered": registered,
                                     "dcid_valid": dcid_valid,
                                     "preplanted": preplanted,
@@ -3706,7 +3780,10 @@ def splice_machine() -> Machine:
             "route",
             "marker_key",
             "origin",
-            "splice_budget",
+            "globalcap",
+            "sourcecap",
+            "splices",
+            "same_source",
             "registered",
             "dcid_valid",
             "preplanted",
@@ -3729,13 +3806,33 @@ def splice_machine() -> Machine:
             ),
             claim(
                 "SpliceRequiresOriginAndBudget",
-                "the origin relay is used only when configured and within its admission budget",
-                'decision = "splice" => (origin /\\ splice_budget)',
+                "the origin relay is used only when configured and within its bounded global/per-source admission budget",
+                'decision = "splice" => (origin /\\ ((globalcap = 2 /\\ splices < 3) \\/ (globalcap = 3 /\\ splices < 4)) /\\ ((sourcecap = 1 /\\ same_source < 2) \\/ (sourcecap = 2 /\\ same_source < 3)))',
             ),
             claim(
                 "DropOnlyWhenFallbackUnavailable",
-                "a silent drop is only the dormant-origin or exhausted-budget case",
-                'decision = "drop" => (~origin \\/ ~splice_budget)',
+                "a silent drop is only the dormant-origin case, or a new splice whose bounded global/per-source budget is full",
+                'decision = "drop" => (~origin \\/ (~preplanted /\\ ~(splices < globalcap /\\ same_source < sourcecap)))',
+            ),
+            claim(
+                "GlobalSpliceCapNeverExceeded",
+                "the bounded global splice population never crosses its configured cap",
+                '(globalcap = 2 => splices < 3) /\\ (globalcap = 3 => splices < 4)',
+            ),
+            claim(
+                "SourceSpliceCapNeverExceeded",
+                "the bounded same-source splice population never crosses its configured cap",
+                '(sourcecap = 1 => same_source < 2) /\\ (sourcecap = 2 => same_source < 3)',
+            ),
+            claim(
+                "SpliceCountsStayInBounds",
+                "splice accounting never goes negative or beyond the scaled model domain",
+                'splices \\in {0, 1, 2, 3} /\\ same_source \\in {0, 1, 2}',
+            ),
+            claim(
+                "SameSourceSplicesAreWithinGlobal",
+                "the same-source population is always part of the global splice population",
+                '(splices = 0 => same_source = 0) /\\ (splices = 1 => same_source < 2) /\\ (splices = 2 => same_source < 3)',
             ),
             claim(
                 "HeldFlightHasNoDecision",
@@ -5185,8 +5282,19 @@ def correspond(root: Path = ROOT) -> None:
             "self.splice_sources.get(&source).copied().unwrap_or(0) >= MAX_SOURCE_SPLICES",
             "if let Ok(flow) = SpliceFlow::open",
             "self.splices.insert(peer, (flow, now));",
+            "*self.splice_sources.entry(source).or_default() += 1;",
         ),
         "UDP origin-splice admission budget is enforced before allocating and registering a relay",
+        problems,
+    )
+    remove_splice = _extract_fn(udp_endpoint, "remove_splice")
+    _order(
+        remove_splice,
+        (
+            "if self.splices.remove(&peer).is_some()",
+            "decrement(&mut self.splice_sources, source_key(peer));",
+        ),
+        "removing a UDP origin splice releases its per-source admission budget",
         problems,
     )
     marker_fresh = _extract_fn(udp_endpoint, "marker_fresh")

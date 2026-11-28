@@ -7,6 +7,7 @@
 \*   V4SourceNeverExceedsCap: one IPv4 /32 never owns more active permits than its cap
 \*   V6SourceNeverExceedsCap: one IPv6 source prefix never owns more active permits than its cap
 \*   V6AggregateNeverExceedsCeiling: rotating /64s inside one /48 cannot exceed the aggregate ceiling
+\*   AggregateCountStaysInBounds: IPv6 aggregate accounting never goes negative or beyond the scaled model domain
 \*   PerSourceRejectRequiresFullSource: a per-source rejection happens only at that source's cap
 \*   AggregateRejectRequiresFullAggregate: an aggregate rejection happens only when the /48 ceiling is full
 \*   AggregateDoesNotCountOutsideSource: the rotating-/48 accounting key never includes the outside-/48 source
@@ -14,29 +15,29 @@
 ---- MODULE ParallaXSources ----
 EXTENDS Integers
 
-VARIABLES turn, cap4, cap6, aggcap, released, last, a0, a1, b0, b1, c, d, e, g, f
+VARIABLES turn, cap4, cap6, aggcap, released, last, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j, f
 
-vars == << turn, cap4, cap6, aggcap, released, last, a0, a1, b0, b1, c, d, e, g, f >>
+vars == << turn, cap4, cap6, aggcap, released, last, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 Init ==
-  \/ (turn = 0 /\ cap4 = 1 /\ cap6 = 1 /\ aggcap = 4 /\ released = FALSE /\ last = "start" /\ a0 = FALSE /\ a1 = FALSE /\ b0 = FALSE /\ b1 = FALSE /\ c = FALSE /\ d = FALSE /\ e = FALSE /\ g = FALSE /\ f = FALSE)
-  \/ (turn = 0 /\ cap4 = 1 /\ cap6 = 2 /\ aggcap = 8 /\ released = FALSE /\ last = "start" /\ a0 = FALSE /\ a1 = FALSE /\ b0 = FALSE /\ b1 = FALSE /\ c = FALSE /\ d = FALSE /\ e = FALSE /\ g = FALSE /\ f = FALSE)
-  \/ (turn = 0 /\ cap4 = 2 /\ cap6 = 1 /\ aggcap = 4 /\ released = FALSE /\ last = "start" /\ a0 = FALSE /\ a1 = FALSE /\ b0 = FALSE /\ b1 = FALSE /\ c = FALSE /\ d = FALSE /\ e = FALSE /\ g = FALSE /\ f = FALSE)
-  \/ (turn = 0 /\ cap4 = 2 /\ cap6 = 2 /\ aggcap = 8 /\ released = FALSE /\ last = "start" /\ a0 = FALSE /\ a1 = FALSE /\ b0 = FALSE /\ b1 = FALSE /\ c = FALSE /\ d = FALSE /\ e = FALSE /\ g = FALSE /\ f = FALSE)
+  \/ (turn = 0 /\ cap4 = 1 /\ cap6 = 1 /\ aggcap = 4 /\ released = FALSE /\ last = "start" /\ aggcount = 0 /\ a0 = FALSE /\ a1 = FALSE /\ b0 = FALSE /\ b1 = FALSE /\ c = FALSE /\ d = FALSE /\ e = FALSE /\ g = FALSE /\ h = FALSE /\ i = FALSE /\ j = FALSE /\ f = FALSE)
+  \/ (turn = 0 /\ cap4 = 1 /\ cap6 = 2 /\ aggcap = 8 /\ released = FALSE /\ last = "start" /\ aggcount = 0 /\ a0 = FALSE /\ a1 = FALSE /\ b0 = FALSE /\ b1 = FALSE /\ c = FALSE /\ d = FALSE /\ e = FALSE /\ g = FALSE /\ h = FALSE /\ i = FALSE /\ j = FALSE /\ f = FALSE)
+  \/ (turn = 0 /\ cap4 = 2 /\ cap6 = 1 /\ aggcap = 4 /\ released = FALSE /\ last = "start" /\ aggcount = 0 /\ a0 = FALSE /\ a1 = FALSE /\ b0 = FALSE /\ b1 = FALSE /\ c = FALSE /\ d = FALSE /\ e = FALSE /\ g = FALSE /\ h = FALSE /\ i = FALSE /\ j = FALSE /\ f = FALSE)
+  \/ (turn = 0 /\ cap4 = 2 /\ cap6 = 2 /\ aggcap = 8 /\ released = FALSE /\ last = "start" /\ aggcount = 0 /\ a0 = FALSE /\ a1 = FALSE /\ b0 = FALSE /\ b1 = FALSE /\ c = FALSE /\ d = FALSE /\ e = FALSE /\ g = FALSE /\ h = FALSE /\ i = FALSE /\ j = FALSE /\ f = FALSE)
 
 Admit_a0Turn0 ==
   /\ (turn = 0 /\ (~a0 /\ ((cap4 = 1 /\ ((~a0 /\ ~a1))) \/ (cap4 = 2 /\ ((~a0 /\ ~a1) \/ ((a0 /\ ~a1) \/ (~a0 /\ a1)))))))
   /\ turn' = 1
   /\ last' = "admit"
   /\ a0' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a1, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 Admit_a0Turn1 ==
   /\ (turn = 1 /\ (~a0 /\ ((cap4 = 1 /\ ((~a0 /\ ~a1))) \/ (cap4 = 2 /\ ((~a0 /\ ~a1) \/ ((a0 /\ ~a1) \/ (~a0 /\ a1)))))))
   /\ turn' = 0
   /\ last' = "admit"
   /\ a0' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a1, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 Drop_a0Turn0 ==
   /\ (turn = 0 /\ (a0))
@@ -44,7 +45,7 @@ Drop_a0Turn0 ==
   /\ released' = TRUE
   /\ last' = "drop"
   /\ a0' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a1, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, aggcount, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 Drop_a0Turn1 ==
   /\ (turn = 1 /\ (a0))
@@ -52,21 +53,21 @@ Drop_a0Turn1 ==
   /\ released' = TRUE
   /\ last' = "drop"
   /\ a0' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a1, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, aggcount, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 Admit_a1Turn0 ==
   /\ (turn = 0 /\ (~a1 /\ ((cap4 = 1 /\ ((~a0 /\ ~a1))) \/ (cap4 = 2 /\ ((~a0 /\ ~a1) \/ ((a0 /\ ~a1) \/ (~a0 /\ a1)))))))
   /\ turn' = 1
   /\ last' = "admit"
   /\ a1' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a0, b0, b1, c, d, e, g, h, i, j, f >>
 
 Admit_a1Turn1 ==
   /\ (turn = 1 /\ (~a1 /\ ((cap4 = 1 /\ ((~a0 /\ ~a1))) \/ (cap4 = 2 /\ ((~a0 /\ ~a1) \/ ((a0 /\ ~a1) \/ (~a0 /\ a1)))))))
   /\ turn' = 0
   /\ last' = "admit"
   /\ a1' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a0, b0, b1, c, d, e, g, h, i, j, f >>
 
 Drop_a1Turn0 ==
   /\ (turn = 0 /\ (a1))
@@ -74,7 +75,7 @@ Drop_a1Turn0 ==
   /\ released' = TRUE
   /\ last' = "drop"
   /\ a1' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, aggcount, a0, b0, b1, c, d, e, g, h, i, j, f >>
 
 Drop_a1Turn1 ==
   /\ (turn = 1 /\ (a1))
@@ -82,201 +83,327 @@ Drop_a1Turn1 ==
   /\ released' = TRUE
   /\ last' = "drop"
   /\ a1' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, aggcount, a0, b0, b1, c, d, e, g, h, i, j, f >>
 
 Admit_b0Turn0 ==
-  /\ (turn = 0 /\ (~b0 /\ ((cap6 = 1 /\ ((~b0 /\ ~b1))) \/ (cap6 = 2 /\ ((~b0 /\ ~b1) \/ ((b0 /\ ~b1) \/ (~b0 /\ b1))))) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 0 /\ (~b0 /\ ((cap6 = 1 /\ ((~b0 /\ ~b1))) \/ (cap6 = 2 /\ ((~b0 /\ ~b1) \/ ((b0 /\ ~b1) \/ (~b0 /\ b1))))) /\ aggcount < aggcap))
   /\ turn' = 1
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ b0' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b1, c, d, e, g, h, i, j, f >>
 
 Admit_b0Turn1 ==
-  /\ (turn = 1 /\ (~b0 /\ ((cap6 = 1 /\ ((~b0 /\ ~b1))) \/ (cap6 = 2 /\ ((~b0 /\ ~b1) \/ ((b0 /\ ~b1) \/ (~b0 /\ b1))))) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 1 /\ (~b0 /\ ((cap6 = 1 /\ ((~b0 /\ ~b1))) \/ (cap6 = 2 /\ ((~b0 /\ ~b1) \/ ((b0 /\ ~b1) \/ (~b0 /\ b1))))) /\ aggcount < aggcap))
   /\ turn' = 0
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ b0' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b1, c, d, e, g, h, i, j, f >>
 
 Drop_b0Turn0 ==
   /\ (turn = 0 /\ (b0))
   /\ turn' = 1
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ b0' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b1, c, d, e, g, h, i, j, f >>
 
 Drop_b0Turn1 ==
   /\ (turn = 1 /\ (b0))
   /\ turn' = 0
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ b0' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b1, c, d, e, g, h, i, j, f >>
 
 Admit_b1Turn0 ==
-  /\ (turn = 0 /\ (~b1 /\ ((cap6 = 1 /\ ((~b0 /\ ~b1))) \/ (cap6 = 2 /\ ((~b0 /\ ~b1) \/ ((b0 /\ ~b1) \/ (~b0 /\ b1))))) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 0 /\ (~b1 /\ ((cap6 = 1 /\ ((~b0 /\ ~b1))) \/ (cap6 = 2 /\ ((~b0 /\ ~b1) \/ ((b0 /\ ~b1) \/ (~b0 /\ b1))))) /\ aggcount < aggcap))
   /\ turn' = 1
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ b1' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, c, d, e, g, h, i, j, f >>
 
 Admit_b1Turn1 ==
-  /\ (turn = 1 /\ (~b1 /\ ((cap6 = 1 /\ ((~b0 /\ ~b1))) \/ (cap6 = 2 /\ ((~b0 /\ ~b1) \/ ((b0 /\ ~b1) \/ (~b0 /\ b1))))) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 1 /\ (~b1 /\ ((cap6 = 1 /\ ((~b0 /\ ~b1))) \/ (cap6 = 2 /\ ((~b0 /\ ~b1) \/ ((b0 /\ ~b1) \/ (~b0 /\ b1))))) /\ aggcount < aggcap))
   /\ turn' = 0
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ b1' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, c, d, e, g, h, i, j, f >>
 
 Drop_b1Turn0 ==
   /\ (turn = 0 /\ (b1))
   /\ turn' = 1
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ b1' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, c, d, e, g, h, i, j, f >>
 
 Drop_b1Turn1 ==
   /\ (turn = 1 /\ (b1))
   /\ turn' = 0
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ b1' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, c, d, e, g, h, i, j, f >>
 
 Admit_cTurn0 ==
-  /\ (turn = 0 /\ (~c /\ ((cap6 = 1 /\ ((~c))) \/ cap6 = 2) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 0 /\ (~c /\ ((cap6 = 1 /\ ((~c))) \/ cap6 = 2) /\ aggcount < aggcap))
   /\ turn' = 1
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ c' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, d, e, g, h, i, j, f >>
 
 Admit_cTurn1 ==
-  /\ (turn = 1 /\ (~c /\ ((cap6 = 1 /\ ((~c))) \/ cap6 = 2) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 1 /\ (~c /\ ((cap6 = 1 /\ ((~c))) \/ cap6 = 2) /\ aggcount < aggcap))
   /\ turn' = 0
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ c' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, d, e, g, h, i, j, f >>
 
 Drop_cTurn0 ==
   /\ (turn = 0 /\ (c))
   /\ turn' = 1
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ c' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, d, e, g, h, i, j, f >>
 
 Drop_cTurn1 ==
   /\ (turn = 1 /\ (c))
   /\ turn' = 0
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ c' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, d, e, g, h, i, j, f >>
 
 Admit_dTurn0 ==
-  /\ (turn = 0 /\ (~d /\ ((cap6 = 1 /\ ((~d))) \/ cap6 = 2) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 0 /\ (~d /\ ((cap6 = 1 /\ ((~d))) \/ cap6 = 2) /\ aggcount < aggcap))
   /\ turn' = 1
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ d' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, e, g, h, i, j, f >>
 
 Admit_dTurn1 ==
-  /\ (turn = 1 /\ (~d /\ ((cap6 = 1 /\ ((~d))) \/ cap6 = 2) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 1 /\ (~d /\ ((cap6 = 1 /\ ((~d))) \/ cap6 = 2) /\ aggcount < aggcap))
   /\ turn' = 0
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ d' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, e, g, h, i, j, f >>
 
 Drop_dTurn0 ==
   /\ (turn = 0 /\ (d))
   /\ turn' = 1
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ d' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, e, g, h, i, j, f >>
 
 Drop_dTurn1 ==
   /\ (turn = 1 /\ (d))
   /\ turn' = 0
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ d' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, e, g, h, i, j, f >>
 
 Admit_eTurn0 ==
-  /\ (turn = 0 /\ (~e /\ ((cap6 = 1 /\ ((~e))) \/ cap6 = 2) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 0 /\ (~e /\ ((cap6 = 1 /\ ((~e))) \/ cap6 = 2) /\ aggcount < aggcap))
   /\ turn' = 1
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ e' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, g, h, i, j, f >>
 
 Admit_eTurn1 ==
-  /\ (turn = 1 /\ (~e /\ ((cap6 = 1 /\ ((~e))) \/ cap6 = 2) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 1 /\ (~e /\ ((cap6 = 1 /\ ((~e))) \/ cap6 = 2) /\ aggcount < aggcap))
   /\ turn' = 0
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ e' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, g, h, i, j, f >>
 
 Drop_eTurn0 ==
   /\ (turn = 0 /\ (e))
   /\ turn' = 1
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ e' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, g, h, i, j, f >>
 
 Drop_eTurn1 ==
   /\ (turn = 1 /\ (e))
   /\ turn' = 0
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ e' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, g, h, i, j, f >>
 
 Admit_gTurn0 ==
-  /\ (turn = 0 /\ (~g /\ ((cap6 = 1 /\ ((~g))) \/ cap6 = 2) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 0 /\ (~g /\ ((cap6 = 1 /\ ((~g))) \/ cap6 = 2) /\ aggcount < aggcap))
   /\ turn' = 1
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ g' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, h, i, j, f >>
 
 Admit_gTurn1 ==
-  /\ (turn = 1 /\ (~g /\ ((cap6 = 1 /\ ((~g))) \/ cap6 = 2) /\ ((aggcap = 4 /\ ((~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ ((b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g)) \/ ((b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g)) \/ ((b0 /\ b1 /\ c /\ ~d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ d /\ ~e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ e /\ ~g) \/ (b0 /\ b1 /\ ~c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ c /\ d /\ ~e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ c /\ ~d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ e /\ ~g) \/ (b0 /\ ~b1 /\ ~c /\ d /\ ~e /\ g) \/ (b0 /\ ~b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ b1 /\ c /\ d /\ ~e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ e /\ ~g) \/ (~b0 /\ b1 /\ c /\ ~d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ d /\ e /\ ~g) \/ (~b0 /\ b1 /\ ~c /\ d /\ ~e /\ g) \/ (~b0 /\ b1 /\ ~c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ c /\ d /\ e /\ ~g) \/ (~b0 /\ ~b1 /\ c /\ d /\ ~e /\ g) \/ (~b0 /\ ~b1 /\ c /\ ~d /\ e /\ g) \/ (~b0 /\ ~b1 /\ ~c /\ d /\ e /\ g)))) \/ aggcap = 8)))
+  /\ (turn = 1 /\ (~g /\ ((cap6 = 1 /\ ((~g))) \/ cap6 = 2) /\ aggcount < aggcap))
   /\ turn' = 0
   /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
   /\ g' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, h, i, j, f >>
 
 Drop_gTurn0 ==
   /\ (turn = 0 /\ (g))
   /\ turn' = 1
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ g' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, h, i, j, f >>
 
 Drop_gTurn1 ==
   /\ (turn = 1 /\ (g))
   /\ turn' = 0
   /\ released' = TRUE
   /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
   /\ g' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, h, i, j, f >>
+
+Admit_hTurn0 ==
+  /\ (turn = 0 /\ (~h /\ ((cap6 = 1 /\ ((~h))) \/ cap6 = 2) /\ aggcount < aggcap))
+  /\ turn' = 1
+  /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
+  /\ h' = TRUE
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, i, j, f >>
+
+Admit_hTurn1 ==
+  /\ (turn = 1 /\ (~h /\ ((cap6 = 1 /\ ((~h))) \/ cap6 = 2) /\ aggcount < aggcap))
+  /\ turn' = 0
+  /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
+  /\ h' = TRUE
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, i, j, f >>
+
+Drop_hTurn0 ==
+  /\ (turn = 0 /\ (h))
+  /\ turn' = 1
+  /\ released' = TRUE
+  /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
+  /\ h' = FALSE
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, g, i, j, f >>
+
+Drop_hTurn1 ==
+  /\ (turn = 1 /\ (h))
+  /\ turn' = 0
+  /\ released' = TRUE
+  /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
+  /\ h' = FALSE
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, g, i, j, f >>
+
+Admit_iTurn0 ==
+  /\ (turn = 0 /\ (~i /\ ((cap6 = 1 /\ ((~i))) \/ cap6 = 2) /\ aggcount < aggcap))
+  /\ turn' = 1
+  /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
+  /\ i' = TRUE
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, h, j, f >>
+
+Admit_iTurn1 ==
+  /\ (turn = 1 /\ (~i /\ ((cap6 = 1 /\ ((~i))) \/ cap6 = 2) /\ aggcount < aggcap))
+  /\ turn' = 0
+  /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
+  /\ i' = TRUE
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, h, j, f >>
+
+Drop_iTurn0 ==
+  /\ (turn = 0 /\ (i))
+  /\ turn' = 1
+  /\ released' = TRUE
+  /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
+  /\ i' = FALSE
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, g, h, j, f >>
+
+Drop_iTurn1 ==
+  /\ (turn = 1 /\ (i))
+  /\ turn' = 0
+  /\ released' = TRUE
+  /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
+  /\ i' = FALSE
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, g, h, j, f >>
+
+Admit_jTurn0 ==
+  /\ (turn = 0 /\ (~j /\ ((cap6 = 1 /\ ((~j))) \/ cap6 = 2) /\ aggcount < aggcap))
+  /\ turn' = 1
+  /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
+  /\ j' = TRUE
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, h, i, f >>
+
+Admit_jTurn1 ==
+  /\ (turn = 1 /\ (~j /\ ((cap6 = 1 /\ ((~j))) \/ cap6 = 2) /\ aggcount < aggcap))
+  /\ turn' = 0
+  /\ last' = "admit"
+  /\ aggcount' = aggcount + 1
+  /\ j' = TRUE
+  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, h, i, f >>
+
+Drop_jTurn0 ==
+  /\ (turn = 0 /\ (j))
+  /\ turn' = 1
+  /\ released' = TRUE
+  /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
+  /\ j' = FALSE
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, g, h, i, f >>
+
+Drop_jTurn1 ==
+  /\ (turn = 1 /\ (j))
+  /\ turn' = 0
+  /\ released' = TRUE
+  /\ last' = "drop"
+  /\ aggcount' = aggcount - 1
+  /\ j' = FALSE
+  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, g, h, i, f >>
 
 Admit_fTurn0 ==
   /\ (turn = 0 /\ (~f /\ ((cap6 = 1 /\ ((~f))) \/ cap6 = 2)))
   /\ turn' = 1
   /\ last' = "admit"
   /\ f' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j >>
 
 Admit_fTurn1 ==
   /\ (turn = 1 /\ (~f /\ ((cap6 = 1 /\ ((~f))) \/ cap6 = 2)))
   /\ turn' = 0
   /\ last' = "admit"
   /\ f' = TRUE
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j >>
 
 Drop_fTurn0 ==
   /\ (turn = 0 /\ (f))
@@ -284,7 +411,7 @@ Drop_fTurn0 ==
   /\ released' = TRUE
   /\ last' = "drop"
   /\ f' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, g >>
+  /\ UNCHANGED << cap4, cap6, aggcap, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j >>
 
 Drop_fTurn1 ==
   /\ (turn = 1 /\ (f))
@@ -292,43 +419,43 @@ Drop_fTurn1 ==
   /\ released' = TRUE
   /\ last' = "drop"
   /\ f' = FALSE
-  /\ UNCHANGED << cap4, cap6, aggcap, a0, a1, b0, b1, c, d, e, g >>
+  /\ UNCHANGED << cap4, cap6, aggcap, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j >>
 
 RejectPerSourceATurn0 ==
   /\ (turn = 0 /\ ((cap4 = 1 /\ ((a0) \/ (a1))) \/ (cap4 = 2 /\ ((a0 /\ a1)))))
   /\ turn' = 1
   /\ last' = "reject_a"
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 RejectPerSourceATurn1 ==
   /\ (turn = 1 /\ ((cap4 = 1 /\ ((a0) \/ (a1))) \/ (cap4 = 2 /\ ((a0 /\ a1)))))
   /\ turn' = 0
   /\ last' = "reject_a"
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 RejectPerSourceBTurn0 ==
   /\ (turn = 0 /\ ((cap6 = 1 /\ ((b0) \/ (b1))) \/ (cap6 = 2 /\ ((b0 /\ b1)))))
   /\ turn' = 1
   /\ last' = "reject_b"
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 RejectPerSourceBTurn1 ==
   /\ (turn = 1 /\ ((cap6 = 1 /\ ((b0) \/ (b1))) \/ (cap6 = 2 /\ ((b0 /\ b1)))))
   /\ turn' = 0
   /\ last' = "reject_b"
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 RejectAggregateV6Turn0 ==
-  /\ (turn = 0 /\ ((aggcap = 4 /\ ((b0 /\ b1 /\ c /\ d) \/ (b0 /\ b1 /\ c /\ e) \/ (b0 /\ b1 /\ c /\ g) \/ (b0 /\ b1 /\ d /\ e) \/ (b0 /\ b1 /\ d /\ g) \/ (b0 /\ b1 /\ e /\ g) \/ (b0 /\ c /\ d /\ e) \/ (b0 /\ c /\ d /\ g) \/ (b0 /\ c /\ e /\ g) \/ (b0 /\ d /\ e /\ g) \/ (b1 /\ c /\ d /\ e) \/ (b1 /\ c /\ d /\ g) \/ (b1 /\ c /\ e /\ g) \/ (b1 /\ d /\ e /\ g) \/ (c /\ d /\ e /\ g)))))
+  /\ (turn = 0 /\ (aggcount = aggcap))
   /\ turn' = 1
   /\ last' = "reject_aggregate"
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 RejectAggregateV6Turn1 ==
-  /\ (turn = 1 /\ ((aggcap = 4 /\ ((b0 /\ b1 /\ c /\ d) \/ (b0 /\ b1 /\ c /\ e) \/ (b0 /\ b1 /\ c /\ g) \/ (b0 /\ b1 /\ d /\ e) \/ (b0 /\ b1 /\ d /\ g) \/ (b0 /\ b1 /\ e /\ g) \/ (b0 /\ c /\ d /\ e) \/ (b0 /\ c /\ d /\ g) \/ (b0 /\ c /\ e /\ g) \/ (b0 /\ d /\ e /\ g) \/ (b1 /\ c /\ d /\ e) \/ (b1 /\ c /\ d /\ g) \/ (b1 /\ c /\ e /\ g) \/ (b1 /\ d /\ e /\ g) \/ (c /\ d /\ e /\ g)))))
+  /\ (turn = 1 /\ (aggcount = aggcap))
   /\ turn' = 0
   /\ last' = "reject_aggregate"
-  /\ UNCHANGED << cap4, cap6, aggcap, released, a0, a1, b0, b1, c, d, e, g, f >>
+  /\ UNCHANGED << cap4, cap6, aggcap, released, aggcount, a0, a1, b0, b1, c, d, e, g, h, i, j, f >>
 
 Next ==
   \/ Admit_a0Turn0
@@ -363,6 +490,18 @@ Next ==
   \/ Admit_gTurn1
   \/ Drop_gTurn0
   \/ Drop_gTurn1
+  \/ Admit_hTurn0
+  \/ Admit_hTurn1
+  \/ Drop_hTurn0
+  \/ Drop_hTurn1
+  \/ Admit_iTurn0
+  \/ Admit_iTurn1
+  \/ Drop_iTurn0
+  \/ Drop_iTurn1
+  \/ Admit_jTurn0
+  \/ Admit_jTurn1
+  \/ Drop_jTurn0
+  \/ Drop_jTurn1
   \/ Admit_fTurn0
   \/ Admit_fTurn1
   \/ Drop_fTurn0
@@ -386,7 +525,11 @@ V6SourceNeverExceedsCap ==
 
 \* rotating /64s inside one /48 cannot exceed the aggregate ceiling
 V6AggregateNeverExceedsCeiling ==
-  aggcap = 4 => ~((b0 /\ b1 /\ c /\ d /\ e) \/ (b0 /\ b1 /\ c /\ d /\ g) \/ (b0 /\ b1 /\ c /\ e /\ g) \/ (b0 /\ b1 /\ d /\ e /\ g) \/ (b0 /\ c /\ d /\ e /\ g) \/ (b1 /\ c /\ d /\ e /\ g))
+  (aggcap = 4 => aggcount < 5) /\ (aggcap = 8 => aggcount < 9)
+
+\* IPv6 aggregate accounting never goes negative or beyond the scaled model domain
+AggregateCountStaysInBounds ==
+  aggcount \in {0, 1, 2, 3, 4, 5, 6, 7, 8}
 
 \* a per-source rejection happens only at that source's cap
 PerSourceRejectRequiresFullSource ==
@@ -394,10 +537,10 @@ PerSourceRejectRequiresFullSource ==
 
 \* an aggregate rejection happens only when the /48 ceiling is full
 AggregateRejectRequiresFullAggregate ==
-  last = "reject_aggregate" => ((aggcap = 4 /\ ((b0 /\ b1 /\ c /\ d) \/ (b0 /\ b1 /\ c /\ e) \/ (b0 /\ b1 /\ c /\ g) \/ (b0 /\ b1 /\ d /\ e) \/ (b0 /\ b1 /\ d /\ g) \/ (b0 /\ b1 /\ e /\ g) \/ (b0 /\ c /\ d /\ e) \/ (b0 /\ c /\ d /\ g) \/ (b0 /\ c /\ e /\ g) \/ (b0 /\ d /\ e /\ g) \/ (b1 /\ c /\ d /\ e) \/ (b1 /\ c /\ d /\ g) \/ (b1 /\ c /\ e /\ g) \/ (b1 /\ d /\ e /\ g) \/ (c /\ d /\ e /\ g))))
+  last = "reject_aggregate" => (aggcount = aggcap)
 
 \* the rotating-/48 accounting key never includes the outside-/48 source
 AggregateDoesNotCountOutsideSource ==
-  aggcap = 4 /\ f /\ ~(b0 \/ b1 \/ c \/ d \/ e \/ g) => last # "reject_aggregate"
+  f /\ aggcount = 0 => last # "reject_aggregate"
 
 ====

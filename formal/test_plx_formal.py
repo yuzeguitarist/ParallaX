@@ -39,8 +39,8 @@ class FormalModelTests(unittest.TestCase):
                 "ParallaXFragments": 23,
                 "ParallaXMux": 17762,
                 "ParallaXIdentityChunks": 5464,
-                "ParallaXSources": 14374,
-                "ParallaXSplice": 640,
+                "ParallaXSources": 96022,
+                "ParallaXSplice": 2968,
             },
         )
         for machine in plx_formal.machines():
@@ -328,16 +328,29 @@ class FormalModelTests(unittest.TestCase):
                         "AggregateRotationBypassTurn0",
                         'turn = 0 /\\ aggcap = 4 /\\ b0 /\\ c /\\ d /\\ g /\\ ~e',
                         e="TRUE",
+                        aggcount="aggcount + 1",
                         turn="1",
                     ),
                     plx_formal.act(
                         "AggregateRotationBypassTurn1",
                         'turn = 1 /\\ aggcap = 4 /\\ b0 /\\ c /\\ d /\\ g /\\ ~e',
                         e="TRUE",
+                        aggcount="aggcount + 1",
                         turn="0",
                     ),
                 ),
                 "V6AggregateNeverExceedsCeiling",
+            ),
+            (
+                (
+                    plx_formal.act(
+                        "AggregateCountBelowZero",
+                        'turn = 0 /\\ aggcount = 0',
+                        aggcount="aggcount - 1",
+                        turn="1",
+                    ),
+                ),
+                "AggregateCountStaysInBounds",
             ),
         )
         for bad_actions, invariant in cases:
@@ -372,6 +385,38 @@ class FormalModelTests(unittest.TestCase):
             ),
             (
                 plx_formal.act(
+                    "SpliceBeyondGlobalCap",
+                    'phase = "held" /\\ origin /\\ ~preplanted /\\ splices = globalcap',
+                    phase='"spliced"',
+                    input='"forged"',
+                    decision='"splice"',
+                    splice_active="TRUE",
+                    splices="splices + 1",
+                    same_source="same_source + 1",
+                ),
+                "SpliceRequiresOriginAndBudget",
+            ),
+            (
+                plx_formal.act(
+                    "CloseSpliceBelowZero",
+                    'phase = "held" /\\ same_source = 0',
+                    splices="splices - 1",
+                    same_source="same_source - 1",
+                ),
+                "SpliceCountsStayInBounds",
+            ),
+            (
+                plx_formal.act(
+                    "DropDespiteSpliceCapacity",
+                    'phase = "held" /\\ origin /\\ ~preplanted /\\ splices < globalcap /\\ same_source < sourcecap',
+                    phase='"dropped"',
+                    input='"forged"',
+                    decision='"drop"',
+                ),
+                "DropOnlyWhenFallbackUnavailable",
+            ),
+            (
+                plx_formal.act(
                     "DeliverInvalidOfferDcid",
                     'phase = "accepted" /\\ ~dcid_valid',
                     phase='"delivered"',
@@ -399,6 +444,8 @@ class FormalModelTests(unittest.TestCase):
              "streams.tasks.remove(&frame.stream_id)", "without releasing the task slot early"),
             ("src/client/runtime.rs", "chunk.offset as usize != assembled.len()",
              "false", "PX1I caller authenticates"),
+            ("src/transport/udp/quic/endpoint.rs", "*self.splice_sources.entry(source).or_default() += 1;",
+             "", "UDP origin-splice admission budget"),
         )
         for relative, before, after, message in cases:
             with self.subTest(file=relative), tempfile.TemporaryDirectory() as tmp:
@@ -522,16 +569,21 @@ EXPECTED_INVARIANTS = {
     "ParallaXSources": {
         "V4SourceNeverExceedsCap": 'cap4 = 1 => ~(a0 /\\ a1)',
         "V6SourceNeverExceedsCap": 'cap6 = 1 => ~(b0 /\\ b1)',
-        "V6AggregateNeverExceedsCeiling": 'aggcap = 4 => ~((b0 /\\ b1 /\\ c /\\ d /\\ e) \\/ (b0 /\\ b1 /\\ c /\\ d /\\ g) \\/ (b0 /\\ b1 /\\ c /\\ e /\\ g) \\/ (b0 /\\ b1 /\\ d /\\ e /\\ g) \\/ (b0 /\\ c /\\ d /\\ e /\\ g) \\/ (b1 /\\ c /\\ d /\\ e /\\ g))',
+        "V6AggregateNeverExceedsCeiling": '(aggcap = 4 => aggcount < 5) /\\ (aggcap = 8 => aggcount < 9)',
+        "AggregateCountStaysInBounds": 'aggcount \\in {0, 1, 2, 3, 4, 5, 6, 7, 8}',
         "PerSourceRejectRequiresFullSource": '(last = "reject_a" => ((cap4 = 1 /\\ ((a0) \\/ (a1))) \\/ (cap4 = 2 /\\ ((a0 /\\ a1))))) /\\ (last = "reject_b" => ((cap6 = 1 /\\ ((b0) \\/ (b1))) \\/ (cap6 = 2 /\\ ((b0 /\\ b1)))))',
-        "AggregateRejectRequiresFullAggregate": 'last = "reject_aggregate" => ((aggcap = 4 /\\ ((b0 /\\ b1 /\\ c /\\ d) \\/ (b0 /\\ b1 /\\ c /\\ e) \\/ (b0 /\\ b1 /\\ c /\\ g) \\/ (b0 /\\ b1 /\\ d /\\ e) \\/ (b0 /\\ b1 /\\ d /\\ g) \\/ (b0 /\\ b1 /\\ e /\\ g) \\/ (b0 /\\ c /\\ d /\\ e) \\/ (b0 /\\ c /\\ d /\\ g) \\/ (b0 /\\ c /\\ e /\\ g) \\/ (b0 /\\ d /\\ e /\\ g) \\/ (b1 /\\ c /\\ d /\\ e) \\/ (b1 /\\ c /\\ d /\\ g) \\/ (b1 /\\ c /\\ e /\\ g) \\/ (b1 /\\ d /\\ e /\\ g) \\/ (c /\\ d /\\ e /\\ g))))',
-        "AggregateDoesNotCountOutsideSource": 'aggcap = 4 /\\ f /\\ ~(b0 \\/ b1 \\/ c \\/ d \\/ e \\/ g) => last # "reject_aggregate"',
+        "AggregateRejectRequiresFullAggregate": 'last = "reject_aggregate" => (aggcount = aggcap)',
+        "AggregateDoesNotCountOutsideSource": 'f /\\ aggcount = 0 => last # "reject_aggregate"',
     },
     "ParallaXSplice": {
         "TerminateOnlyColdOrValidFirstMarker": 'decision = "terminate" => ((~marker_key /\\ input = "initial") \\/ (marker_key /\\ input = "valid"))',
         "RejectedMarkerNeverTerminates": 'input \\in {"forged", "replay", "stale", "unauthorized", "incomplete", "noninitial"} => decision # "terminate"',
-        "SpliceRequiresOriginAndBudget": 'decision = "splice" => (origin /\\ splice_budget)',
-        "DropOnlyWhenFallbackUnavailable": 'decision = "drop" => (~origin \\/ ~splice_budget)',
+        "SpliceRequiresOriginAndBudget": 'decision = "splice" => (origin /\\ ((globalcap = 2 /\\ splices < 3) \\/ (globalcap = 3 /\\ splices < 4)) /\\ ((sourcecap = 1 /\\ same_source < 2) \\/ (sourcecap = 2 /\\ same_source < 3)))',
+        "DropOnlyWhenFallbackUnavailable": 'decision = "drop" => (~origin \\/ (~preplanted /\\ ~(splices < globalcap /\\ same_source < sourcecap)))',
+        "GlobalSpliceCapNeverExceeded": '(globalcap = 2 => splices < 3) /\\ (globalcap = 3 => splices < 4)',
+        "SourceSpliceCapNeverExceeded": '(sourcecap = 1 => same_source < 2) /\\ (sourcecap = 2 => same_source < 3)',
+        "SpliceCountsStayInBounds": 'splices \\in {0, 1, 2, 3} /\\ same_source \\in {0, 1, 2}',
+        "SameSourceSplicesAreWithinGlobal": '(splices = 0 => same_source = 0) /\\ (splices = 1 => same_source < 2) /\\ (splices = 2 => same_source < 3)',
         "HeldFlightHasNoDecision": 'phase = "held" => decision = "none"',
         "TerminationLeavesNoOriginRelay": 'decision = "terminate" => ~splice_active',
         "DeliveryRequiresRegisteredValidOffer": 'route = "delivered" => (registered /\\ dcid_valid)',

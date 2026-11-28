@@ -62,6 +62,7 @@ fn build_profile(data: &[u8]) -> Option<(String, bool, Vec<String>)> {
         match data.get(3).unwrap_or(&0) % 4 {
             0 => Some("".to_owned()),
             1 => Some("   ".to_owned()),
+            // TOML decodes these escapes into CR/LF before validation.
             2 => Some("bad\\r\\nvalue".to_owned()),
             _ => Some("zh-中文".to_owned()),
         }
@@ -154,7 +155,8 @@ mod tests {
     #[test]
     fn each_business_rule_rejects() {
         for bit in [1u8, 2, 4, 8, 16, 32, 64, 128] {
-            check_input(&[bit, 4, 0, 0, 0, 1, 2, 3, 0]);
+            let accept_language_case = if bit == 8 { 2 } else { 0 };
+            check_input(&[bit, 4, 0, accept_language_case, 0, 1, 2, 3, 0]);
         }
     }
 }

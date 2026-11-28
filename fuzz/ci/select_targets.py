@@ -210,7 +210,7 @@ def main() -> int:
     ap.add_argument("--mode", choices=["pr", "nightly"])
     ap.add_argument("--base", help="PR base sha (pr mode)")
     ap.add_argument("--pin", help="VPS pin commit (nightly mode)")
-    ap.add_argument("--cap", type=int, help="max targets (default pr=4 nightly=6)")
+    ap.add_argument("--cap", type=int, help="max targets (default pr=4 nightly=10)")
     ap.add_argument("--params", metavar="TARGET", help="print run params for one target")
     ap.add_argument("--check", action="store_true", help="validate the map")
     ap.add_argument("--files-from", help="read changed files from a file/'-' (testing)")

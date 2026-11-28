@@ -26,12 +26,12 @@
 core = [
   "tls_client_hello",
   "server_decide_inbound",
-  "quic_marker_roundtrip",
-  "source_limit_admission",
   "command_codecs",
   "data_record_open",
   "client_hello_auth",
   "replay_dedup",
+  "quic_marker_roundtrip",
+  "source_limit_admission",
 ]
 # Changed files matching these → trigger the core subset (build/dep/toolchain churn
 # can affect any target, but running every target in a PR is noise — core is the floor).

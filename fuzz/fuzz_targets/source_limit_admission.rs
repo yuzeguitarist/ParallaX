@@ -205,8 +205,9 @@ mod tests {
             0, 3, 0, 0, 0, // admit first /64
             0, 3, 1, 0, 0, // admit rotating /64 in same /48
             0, 3, 2, 0, 0, // another rotating /64
+            0, 3, 3, 0, 0, // fill the fourth aggregate slot
             7, 0, 0, 0, 0, // drop one permit
-            0, 3, 3, 0, 0, // admit again
+            0, 3, 4, 0, 0, // released aggregate capacity admits another /64
         ]);
     }
 }

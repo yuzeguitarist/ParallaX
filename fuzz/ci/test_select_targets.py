@@ -30,7 +30,10 @@ class NightlySelectTest(unittest.TestCase):
         within a bounded window (the old bug left 19/25 never fuzzed at HEAD)."""
         chosen = set(ALL_TARGETS)
         seen: set[str] = set()
-        for day in range(0, 14):
+        rotating_slots = CAP - len(CORE)
+        self.assertGreater(rotating_slots, 0, "core must leave room for rotating targets")
+        rotation_nights = -(-(len(ALL_TARGETS) - len(CORE)) // rotating_slots)
+        for day in range(rotation_nights):
             pick = sel.nightly_select(chosen, False, DATA, CAP, today_ord=day)
             self.assertEqual(len(pick), CAP, f"day {day}: expected {CAP} targets, got {pick}")
             self.assertEqual(len(set(pick)), CAP, f"day {day}: duplicate targets {pick}")

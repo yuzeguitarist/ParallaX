@@ -304,24 +304,14 @@ Connection IDs and packet numbers are not in the model.
 Formulas are compiled once per check. TLC still checks every invariant, with
 `-deadlock`, one worker per spec, and one JVM per spec started together.
 `-XX:TieredStopAtLevel=1` and a 256 MB heap cut startup only; they do not
-change the spec. Wall times below are `/usr/bin/time -p` real seconds on this
-worktree (Apple silicon, Temurin 25, Python 3.14). `check` and `correspond`
-were three runs, and each command landed on the same tenth of a second every
-time. The TLC after numbers are two warm runs. They include process startup.
-They are not a claim that a cold JVM finishes in one second.
+change the spec.
 
-| Command | Before | After |
-| --- | --- | --- |
-| `python3 formal/plx_formal.py check` | 0.06s, three machines, three runs | 0.06s, the expanded machine set plus the ledger and byte sweeps |
-| `python3 formal/plx_formal.py correspond` | 0.04s, three runs | 0.05s, three runs with the expanded Rust anchor set |
-| `python3 formal/plx_formal.py tlc --jar /tmp/tla2tools.jar` | 6.90s for the original three specs; the first JVM was cold and TLC timed that spec at 5s | 0.92s then 0.79s for the expanded spec set at once, on a warm machine |
-
-`check` did not get a lower wall time. Process startup is most of the 0.06s,
-and the extra machines fit into that same window. Under cProfile, `check_all`
-went from 0.11s (three machines, every guard re-parsed) to 0.03s (the expanded
-machine set, formulas compiled once). A warm run of the old `ParallaXQuic` spec
-alone was 0.57s; TLC's own timer reports 0 seconds of model checking once the
-JVM is up. The 0.79s figure is not a cold-JVM number.
+The operational admission models are deliberately larger than the small control
+machines: `ParallaXSources` explores 96,022 reachable states and
+`ParallaXSplice` explores 2,968. Wall time is machine-dependent; as a current
+sanity measurement on the two-core cloud VM used for this work (Temurin 17,
+Python 3.10), `check` took about 3.5s, `correspond` about 0.1s, and the full
+parallel TLC run about 10.8s. These are cost measurements, not proof claims.
 
 ## Correspondence
 
@@ -482,10 +472,11 @@ Additional counterexample self-tests remove capacity/offset checks, free slots
 on FIN/abort, cancel a sibling, deliver DATA after FIN, emit partial identity,
 and bypass failed identity/deadline gates. The operational models also gain
 deliberate bypasses: an over-cap IPv4 permit, /64 rotation past the /48 ceiling,
-forged-marker termination, an unfunded splice, and delivery through an invalid
-offer DCID. These checks must fail with a named invariant; source-contract tests
-separately remove the real task-retention and PX1I offset anchors from temporary
-source copies.
+negative aggregate accounting, forged-marker termination, an unfunded or over-cap
+splice, a drop despite splice capacity, negative splice accounting, and delivery
+through an invalid offer DCID. These checks must fail with a named invariant;
+source-contract tests separately remove the real task-retention, PX1I offset,
+and splice-budget anchors from temporary source copies.
 
 ## Per-source admission (`ParallaXSources`)
 
@@ -502,6 +493,7 @@ cap.
 | `V4SourceNeverExceedsCap` | One IPv4 /32 owns more concurrent permits than its cap |
 | `V6SourceNeverExceedsCap` | One IPv6 source prefix owns more concurrent permits than its cap |
 | `V6AggregateNeverExceedsCeiling` | /64 rotation inside one /48 bypasses the aggregate ceiling |
+| `AggregateCountStaysInBounds` | IPv6 aggregate accounting goes negative or outside the scaled model domain |
 | `PerSourceRejectRequiresFullSource` | A source is rejected before its own cap is full |
 | `AggregateRejectRequiresFullAggregate` | An aggregate rejection happens before the /48 ceiling is full |
 | `AggregateDoesNotCountOutsideSource` | An outside-/48 source is counted by the full aggregate |
@@ -518,14 +510,21 @@ carrier's offer handoff. A valid input means the complete ClientHello marker is
 valid, fresh, authorized, and seen for the first time. Forged, replayed, stale,
 unauthorized, incomplete, and non-Initial inputs are distinct rejected classes.
 A pre-planted splice models an attacker racing a genuine marked Initial with a
-spoofed datagram from the same four-tuple.
+spoofed datagram from the same four-tuple. Background same-source and
+different-source splices open and close under scaled-down caps, so fallback
+admission must consume bounded global and per-source budget rather than treating
+it as a static boolean.
 
 | Invariant | Unreachable situation |
 | --- | --- |
 | `TerminateOnlyColdOrValidFirstMarker` | Marker-enforced local termination without a valid first-sighting marker |
 | `RejectedMarkerNeverTerminates` | Forged, replayed, stale, unauthorized, incomplete, or non-Initial traffic terminates locally |
-| `SpliceRequiresOriginAndBudget` | The origin relay is used without a configured origin or splice budget |
-| `DropOnlyWhenFallbackUnavailable` | A silent drop while a funded origin fallback is available |
+| `SpliceRequiresOriginAndBudget` | The origin relay is used without a configured origin or after the bounded global/per-source splice budget is full |
+| `DropOnlyWhenFallbackUnavailable` | A silent drop while a configured origin fallback still has new-splice capacity (pre-planted splices may be reused without a new allocation) |
+| `GlobalSpliceCapNeverExceeded` | Concurrent splices exceed the bounded global cap |
+| `SourceSpliceCapNeverExceeded` | Concurrent same-source splices exceed the bounded per-source cap |
+| `SpliceCountsStayInBounds` | Splice accounting goes negative or outside the scaled model domain |
+| `SameSourceSplicesAreWithinGlobal` | Same-source splice accounting is not contained in global splice accounting |
 | `HeldFlightHasNoDecision` | A still-buffered first flight emits a terminate/splice/drop decision |
 | `TerminationLeavesNoOriginRelay` | A valid marker terminates while its pre-planted origin relay remains active |
 | `DeliveryRequiresRegisteredValidOffer` | A connection reaches a session without a valid registered offer DCID |
