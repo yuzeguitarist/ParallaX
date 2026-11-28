@@ -50,6 +50,7 @@ import sys
 import tempfile
 from collections import deque
 from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 from typing import Iterable, Mapping, Optional, Sequence, Union
 
@@ -69,12 +70,16 @@ CORRESPOND_FILES = (
     "src/crypto/session.rs",
     "src/crypto/pq.rs",
     "src/crypto/replay.rs",
+    "src/crypto/quic_marker.rs",
     "src/transport/udp/probe.rs",
     "src/transport/udp/quic/conn.rs",
     "src/transport/udp/quic/congestion.rs",
     "src/transport/udp/quic/packet.rs",
     "src/protocol/command.rs",
     "src/protocol/data.rs",
+    "src/handshake/source_limit.rs",
+    "src/transport/udp/quic/endpoint.rs",
+    "src/transport/udp/stable.rs",
 )
 
 Scalar = Union[bool, int, str]
@@ -643,6 +648,80 @@ def check_machine(machine: Machine) -> Report:
         tuple(item.name for item in machine.invariants),
         tuple(item.name for item in machine.witnesses),
     )
+
+
+def _bool_exactly(fields: Sequence[str], count: int) -> Optional[str]:
+    """Boolean count formula over flag fields, or None when impossible/vacuous.
+
+    The formula DSL deliberately has no arithmetic over booleans. Admission-control
+    models therefore expand the tiny bounded count explicitly. ``None`` means the
+    count cannot hold (or, for the callers using positive caps, that the case is
+    statically unnecessary and should be omitted).
+    """
+    if count < 0 or count > len(fields):
+        return None
+    if count == 0:
+        return " /\\ ".join(f"~{field}" for field in fields)
+    cases = []
+    for enabled in combinations(fields, count):
+        chosen = set(enabled)
+        cases.append(
+            "("
+            + " /\\ ".join(field if field in chosen else f"~{field}" for field in fields)
+            + ")"
+        )
+    return " \\/ ".join(cases)
+
+
+def _bool_at_least(fields: Sequence[str], count: int) -> Optional[str]:
+    """Positive boolean lower-bound formula; None when statically impossible."""
+    if count > len(fields):
+        return None
+    if count <= 0:
+        return None
+    cases = []
+    for enabled in combinations(fields, count):
+        cases.append("(" + " /\\ ".join(enabled) + ")")
+    return " \\/ ".join(cases)
+
+
+def _bool_at_most(fields: Sequence[str], count: int) -> Optional[str]:
+    """Positive boolean upper-bound formula; None when statically vacuous."""
+    if count >= len(fields):
+        return None
+    if count < 0:
+        return None
+    cases = []
+    for exact in range(count + 1):
+        term = _bool_exactly(fields, exact)
+        if term is not None:
+            cases.append(f"({term})")
+    return " \\/ ".join(cases) if cases else None
+
+
+def _cap_below(fields: Sequence[str], cap_field: str, caps: Sequence[int]) -> str:
+    """Guard fragment: the boolean count is below one of the static cap variants."""
+    cases = []
+    for cap in caps:
+        if cap > len(fields):
+            cases.append(f"{cap_field} = {cap}")
+            continue
+        below = _bool_at_most(fields, cap - 1)
+        if below is not None:
+            cases.append(f"({cap_field} = {cap} /\\ ({below}))")
+    if not cases:
+        raise FormalError(f"cap guard for {cap_field} is statically impossible")
+    return " \\/ ".join(cases)
+
+
+def _cap_at_least(fields: Sequence[str], cap_field: str, caps: Sequence[int]) -> Optional[str]:
+    """Guard fragment: the boolean count reached one of the static cap variants."""
+    cases = []
+    for cap in caps:
+        reached = _bool_at_least(fields, cap)
+        if reached is not None:
+            cases.append(f"({cap_field} = {cap} /\\ ({reached}))")
+    return " \\/ ".join(cases) if cases else None
 
 
 def session_machine() -> Machine:
@@ -3321,6 +3400,410 @@ def identity_chunks_machine() -> Machine:
     )
 
 
+def source_limit_machine() -> Machine:
+    """Per-source relay admission, permit release, and IPv6 /48 rotation ceiling.
+
+    Slots are bounded concrete permits: ``a*`` is one IPv4 /32, ``b*`` is one
+    IPv6 /64, ``c``/``d``/``e``/``g`` are rotating /64s inside one /48, and ``f``
+    is outside that /48. Cap values one/two cover both strict and multi-permit
+    regimes; the aggregate cap follows the implementation's fanout relation
+    (4x for cap one, 8x for cap two). Timed idle eviction is deliberately not
+    modeled: it removes only zero-active entries and cannot change an admission
+    decision while permits are active.
+    """
+    slots = ("a0", "a1", "b0", "b1", "c", "d", "e", "g", "f")
+    same_agg = ("b0", "b1", "c", "d", "e", "g")
+    group_of = {
+        "a0": ("cap4", ("a0", "a1"), False),
+        "a1": ("cap4", ("a0", "a1"), False),
+        "b0": ("cap6", ("b0", "b1"), True),
+        "b1": ("cap6", ("b0", "b1"), True),
+        "c": ("cap6", ("c",), True),
+        "d": ("cap6", ("d",), True),
+        "e": ("cap6", ("e",), True),
+        "g": ("cap6", ("g",), True),
+        "f": ("cap6", ("f",), False),
+    }
+    defaults: dict[str, Scalar] = {
+        "turn": 0,
+        "cap4": 1,
+        "cap6": 1,
+        "aggcap": 4,
+        "released": False,
+        "last": "start",
+    }
+    defaults.update({slot: False for slot in slots})
+    actions = []
+
+    def stepped(name: str, guard: str, **assign: str) -> None:
+        for turn in (0, 1):
+            actions.append(
+                act(
+                    f"{name}Turn{turn}",
+                    f"turn = {turn} /\\ ({guard})",
+                    turn=str(1 - turn),
+                    **assign,
+                )
+            )
+
+    caps = (1, 2)
+    agg_caps = (4, 8)
+    for slot in slots:
+        cap_field, group, in_agg = group_of[slot]
+        guard = f"~{slot} /\\ ({_cap_below(group, cap_field, caps)})"
+        if in_agg:
+            guard += f" /\\ ({_cap_below(same_agg, 'aggcap', agg_caps)})"
+        stepped(f"Admit_{slot}", guard, **{slot: "TRUE"}, last='"admit"')
+        stepped(
+            f"Drop_{slot}",
+            slot,
+            **{slot: "FALSE"},
+            released="TRUE",
+            last='"drop"',
+        )
+
+    a_full = _cap_at_least(("a0", "a1"), "cap4", caps)
+    b_full = _cap_at_least(("b0", "b1"), "cap6", caps)
+    agg_full = _cap_at_least(same_agg, "aggcap", agg_caps)
+    if a_full is None or b_full is None or agg_full is None:
+        raise FormalError("source-limit rejection guards must be reachable")
+    stepped("RejectPerSourceA", a_full, last='"reject_a"')
+    stepped("RejectPerSourceB", b_full, last='"reject_b"')
+    stepped("RejectAggregateV6", agg_full, last='"reject_aggregate"')
+
+    five_in_aggregate = _bool_at_least(same_agg, 5)
+    if five_in_aggregate is None:
+        raise FormalError("aggregate invariant expansion missing")
+    initials = tuple(
+        {"cap4": cap4, "cap6": cap6, "aggcap": aggcap}
+        for cap4 in caps
+        for cap6, aggcap in ((1, 4), (2, 8))
+    )
+    return Machine(
+        name="ParallaXSources",
+        blurb="Per-source admission: independent IPv4/IPv6 caps, permit release, and the IPv6 /48 anti-rotation ceiling.",
+        fields=(
+            "turn",
+            "cap4",
+            "cap6",
+            "aggcap",
+            "released",
+            "last",
+            *slots,
+        ),
+        defaults=defaults,
+        initials=initials,
+        actions=tuple(actions),
+        invariants=(
+            claim(
+                "V4SourceNeverExceedsCap",
+                "one IPv4 /32 never owns more active permits than its cap",
+                'cap4 = 1 => ~(a0 /\\ a1)',
+            ),
+            claim(
+                "V6SourceNeverExceedsCap",
+                "one IPv6 source prefix never owns more active permits than its cap",
+                'cap6 = 1 => ~(b0 /\\ b1)',
+            ),
+            claim(
+                "V6AggregateNeverExceedsCeiling",
+                "rotating /64s inside one /48 cannot exceed the aggregate ceiling",
+                f'aggcap = 4 => ~({five_in_aggregate})',
+            ),
+            claim(
+                "PerSourceRejectRequiresFullSource",
+                "a per-source rejection happens only at that source's cap",
+                f'(last = "reject_a" => ({a_full})) /\\ (last = "reject_b" => ({b_full}))',
+            ),
+            claim(
+                "AggregateRejectRequiresFullAggregate",
+                "an aggregate rejection happens only when the /48 ceiling is full",
+                f'last = "reject_aggregate" => ({agg_full})',
+            ),
+            claim(
+                "AggregateDoesNotCountOutsideSource",
+                "the rotating-/48 accounting key never includes the outside-/48 source",
+                'aggcap = 4 /\\ f /\\ ~(b0 \\/ b1 \\/ c \\/ d \\/ e \\/ g) => last # "reject_aggregate"',
+            ),
+        ),
+        witnesses=(
+            claim(
+                "PermitReleaseAllowsReadmission",
+                "a dropped permit leaves a slot that can be admitted again",
+                'released /\\ b0 /\\ last = "admit"',
+            ),
+            claim(
+                "RotatingV6HitsAggregate",
+                "rotation across /64s in one /48 can be rejected even when each /64 has room",
+                'last = "reject_aggregate"',
+            ),
+            claim(
+                "DifferentAggregateCanAdmit",
+                "a /64 outside the full /48 can still hold a permit",
+                'aggcap = 4 /\\ b0 /\\ c /\\ d /\\ e /\\ f',
+            ),
+            claim(
+                "V4AndV6CanCoexist",
+                "IPv4 admission is independent of IPv6 aggregate pressure",
+                'a0 /\\ b0 /\\ c /\\ d /\\ e',
+            ),
+        ),
+        terminal='turn \\in {0, 1}',
+    )
+
+
+def splice_machine() -> Machine:
+    """Stable-:443 terminate-vs-origin-splice fork and carrier offer handoff.
+
+    The machine abstracts the endpoint's buffer-decide-then-route control flow.
+    ``valid`` means a complete ClientHello whose marker is valid, fresh,
+    authorized, and seen for the first time. Forged, replayed, stale,
+    unauthorized, incomplete, and non-Initial inputs are separate outcomes.
+    Socket bytes, MACs, clocks, datagram contents, and unbounded flow counts are
+    outside the finite control vector.
+    """
+    defaults: dict[str, Scalar] = {
+        "phase": "idle",
+        "input": "none",
+        "decision": "none",
+        "route": "none",
+        "marker_key": True,
+        "origin": True,
+        "splice_budget": True,
+        "registered": True,
+        "dcid_valid": True,
+        "preplanted": False,
+        "splice_active": False,
+        "buffered": 0,
+    }
+    actions = [
+        act(
+            "BeginHeldFlight",
+            'phase = "idle" /\\ input = "none" /\\ marker_key',
+            phase='"held"',
+            input='"incomplete"',
+            buffered="1",
+        ),
+        act(
+            "BufferSecondInitial",
+            'phase = "held" /\\ buffered = 1',
+            buffered="2",
+        ),
+        act(
+            "ColdStartInitialTerminates",
+            'phase = "idle" /\\ input = "none" /\\ ~marker_key /\\ ~splice_active',
+            phase='"accepted"',
+            input='"initial"',
+            decision='"terminate"',
+        ),
+    ]
+
+    def fallback_actions(cause: str) -> None:
+        actions.extend(
+            (
+                act(
+                    f"{cause}Splices",
+                    'phase = "held" /\\ origin /\\ splice_budget',
+                    phase='"spliced"',
+                    input=f'"{cause.lower()}"',
+                    decision='"splice"',
+                    splice_active="TRUE",
+                ),
+                act(
+                    f"{cause}Drops",
+                    'phase = "held" /\\ (~origin \\/ ~splice_budget)',
+                    phase='"dropped"',
+                    input=f'"{cause.lower()}"',
+                    decision='"drop"',
+                ),
+            )
+        )
+
+    actions.append(
+        act(
+            "ValidFirstMarkerTerminates",
+            'phase = "held"',
+            phase='"accepted"',
+            input='"valid"',
+            decision='"terminate"',
+            splice_active="FALSE",
+        )
+    )
+    for cause in ("Forged", "Replay", "Stale", "Unauthorized"):
+        fallback_actions(cause)
+    fallback_actions("Deadline")
+
+    actions.extend(
+        (
+            act(
+                "NonInitialSplices",
+                'phase = "idle" /\\ input = "none" /\\ origin /\\ splice_budget',
+                phase='"spliced"',
+                input='"noninitial"',
+                decision='"splice"',
+                splice_active="TRUE",
+            ),
+            act(
+                "NonInitialDrops",
+                'phase = "idle" /\\ input = "none" /\\ (~origin \\/ ~splice_budget)',
+                phase='"dropped"',
+                input='"noninitial"',
+                decision='"drop"',
+            ),
+            act(
+                "OfferExpiresBeforeHandoff",
+                'phase = "accepted" /\\ registered /\\ dcid_valid',
+                registered="FALSE",
+            ),
+            act(
+                "DeliverRegisteredOffer",
+                'phase = "accepted" /\\ registered /\\ dcid_valid',
+                phase='"delivered"',
+                route='"delivered"',
+            ),
+            act(
+                "CloseMissingOffer",
+                'phase = "accepted" /\\ ~registered /\\ dcid_valid',
+                phase='"closed"',
+                route='"closed_offer"',
+            ),
+            act(
+                "CloseInvalidOfferDcid",
+                'phase = "accepted" /\\ ~dcid_valid',
+                phase='"closed"',
+                route='"closed_invalid"',
+            ),
+        )
+    )
+
+    initials_list = []
+    for marker_key in (True, False):
+        for origin in (True, False):
+            for splice_budget in (True, False):
+                for registered in (True, False):
+                    for dcid_valid in (True, False):
+                        for preplanted in (False, True):
+                            if preplanted and not marker_key:
+                                continue
+                            initials_list.append(
+                                {
+                                    "marker_key": marker_key,
+                                    "origin": origin,
+                                    "splice_budget": splice_budget,
+                                    "registered": registered,
+                                    "dcid_valid": dcid_valid,
+                                    "preplanted": preplanted,
+                                    "splice_active": preplanted,
+                                }
+                            )
+    return Machine(
+        name="ParallaXSplice",
+        blurb="Stable-:443 carrier: buffer the first flight, terminate only a valid first marker, splice or drop everything else, then hand off by offer DCID.",
+        fields=(
+            "phase",
+            "input",
+            "decision",
+            "route",
+            "marker_key",
+            "origin",
+            "splice_budget",
+            "registered",
+            "dcid_valid",
+            "preplanted",
+            "splice_active",
+            "buffered",
+        ),
+        defaults=defaults,
+        initials=tuple(initials_list),
+        actions=tuple(actions),
+        invariants=(
+            claim(
+                "TerminateOnlyColdOrValidFirstMarker",
+                "with marker enforcement enabled, only a valid first-sighting marker terminates locally",
+                'decision = "terminate" => ((~marker_key /\\ input = "initial") \\/ (marker_key /\\ input = "valid"))',
+            ),
+            claim(
+                "RejectedMarkerNeverTerminates",
+                "forged, replayed, stale, unauthorized, incomplete, and non-Initial traffic cannot terminate locally",
+                'input \\in {"forged", "replay", "stale", "unauthorized", "incomplete", "noninitial"} => decision # "terminate"',
+            ),
+            claim(
+                "SpliceRequiresOriginAndBudget",
+                "the origin relay is used only when configured and within its admission budget",
+                'decision = "splice" => (origin /\\ splice_budget)',
+            ),
+            claim(
+                "DropOnlyWhenFallbackUnavailable",
+                "a silent drop is only the dormant-origin or exhausted-budget case",
+                'decision = "drop" => (~origin \\/ ~splice_budget)',
+            ),
+            claim(
+                "HeldFlightHasNoDecision",
+                "an incomplete buffered flight emits neither a local termination nor a routing decision",
+                'phase = "held" => decision = "none"',
+            ),
+            claim(
+                "TerminationLeavesNoOriginRelay",
+                "a valid marker overrides and removes any pre-planted splice for that flow",
+                'decision = "terminate" => ~splice_active',
+            ),
+            claim(
+                "DeliveryRequiresRegisteredValidOffer",
+                "the carrier hands a connection to a session only for a valid registered offer DCID",
+                'route = "delivered" => (registered /\\ dcid_valid)',
+            ),
+            claim(
+                "MissingOfferClosesWithoutDelivery",
+                "an expired or absent offer never reaches the session and is explicitly closed",
+                'route = "closed_offer" => (~registered /\\ dcid_valid)',
+            ),
+            claim(
+                "InvalidOfferDcidNeverWaits",
+                "a malformed offer DCID is closed instead of entering the registry wait",
+                'route = "closed_invalid" => ~dcid_valid',
+            ),
+        ),
+        witnesses=(
+            claim(
+                "ValidMarkerTerminates",
+                "a valid first-sighting marker reaches local termination",
+                'decision = "terminate" /\\ input = "valid"',
+            ),
+            claim(
+                "ReplaySplices",
+                "a replayed marker is relayed to the origin when the fallback is available",
+                'input = "replay" /\\ decision = "splice"',
+            ),
+            claim(
+                "UnauthorizedDropsWithoutOrigin",
+                "an unauthorized marker fails closed when no origin splice is configured",
+                'input = "unauthorized" /\\ decision = "drop"',
+            ),
+            claim(
+                "IncompleteDeadlineSplices",
+                "an incomplete first flight is not held past its decision deadline",
+                'input = "deadline" /\\ decision = "splice"',
+            ),
+            claim(
+                "ValidMarkerOverridesPreplantedSplice",
+                "a genuine marked Initial wins over a spoofed pre-planted relay",
+                'preplanted /\\ decision = "terminate" /\\ input = "valid"',
+            ),
+            claim(
+                "ExpiredOfferIsClosed",
+                "a late connection whose session registration expired is closed",
+                'route = "closed_offer"',
+            ),
+            claim(
+                "RegisteredOfferIsDelivered",
+                "a matching registered offer receives the terminated connection",
+                'route = "delivered"',
+            ),
+        ),
+        terminal='phase \\in {"delivered", "closed", "spliced", "dropped"}',
+    )
+
+
 def machines() -> tuple[Machine, ...]:
     return (
         session_machine(),
@@ -3337,6 +3820,8 @@ def machines() -> tuple[Machine, ...]:
         fragments_machine(),
         mux_machine(),
         identity_chunks_machine(),
+        source_limit_machine(),
+        splice_machine(),
     )
 
 
@@ -3645,6 +4130,35 @@ MACHINE_ANCHORS: dict[str, dict[str, tuple[str, ...]]] = {
             "CLIENT_ESTABLISH_TIMEOUT",
         ),
     },
+    "ParallaXSources": {
+        "src/handshake/source_limit.rs": (
+            "inner.agg_v6.get(&agg_key).copied().unwrap_or(0) >= agg_cap",
+            "inner.map.get(&key).map_or(0, |entry| entry.active) >= cap",
+            "entry.active += 1;",
+            "entry.active = entry.active.saturating_sub(1);",
+        ),
+    },
+    "ParallaXSplice": {
+        "src/crypto/quic_marker.rs": (
+            "Hkdf::<Sha256>::new(Some(psk), ecdh_ss)",
+            "mac.update(TAG_DOMAIN);",
+            "tag.ct_eq(expected.as_ref())",
+            "if tag_ok && fresh {",
+        ),
+        "src/transport/udp/quic/endpoint.rs": (
+            "if oversize || !looks_like_initial(data)",
+            "if cfg.marker_key.is_none()",
+            "matches!(marker, Some(m) if self.marker_fresh(m, now))",
+            "self.remove_splice(peer);",
+            "self.splice_pending(peer, origin, p.datagrams, now);",
+        ),
+        "src/transport/udp/stable.rs": (
+            "conn.peer_initial_dcid()",
+            ".remove(&dcid)",
+            "tx.send(PendingConnection(Some(conn)))",
+            "conn.close(0u32.into(), b\"offer-expired\")",
+        ),
+    },
 }
 
 
@@ -3940,6 +4454,10 @@ def correspond(root: Path = ROOT) -> None:
     packet = text["src/transport/udp/quic/packet.rs"]
     command = text["src/protocol/command.rs"]
     data = text["src/protocol/data.rs"]
+    source_limit = text["src/handshake/source_limit.rs"]
+    quic_marker = text["src/crypto/quic_marker.rs"]
+    udp_endpoint = text["src/transport/udp/quic/endpoint.rs"]
+    stable = text["src/transport/udp/stable.rs"]
 
     reserve = _extract_fn(session, "reserve")
     _order(reserve, ("self.ensure_usable()?", ".checked_add(count)", "self.next = end", "Ok(base)"),
@@ -4558,6 +5076,141 @@ def correspond(root: Path = ROOT) -> None:
             "UdpProbeAckError::InvalidStatus",
         ),
         "probe status decode",
+        problems,
+    )
+
+    marker_derive = _extract_fn(quic_marker, "derive")
+    if "Hkdf::<Sha256>::new(Some(psk), ecdh_ss)" not in marker_derive:
+        problems.append("QUIC marker HKDF must keep the PSK as salt and the ECDH secret as IKM")
+    marker_tag = _extract_fn(quic_marker, "compute_tag")
+    _order(
+        marker_tag,
+        (
+            "mac.update(TAG_DOMAIN);",
+            "mac.update(&(sni.len() as u16).to_be_bytes());",
+            "mac.update(sni);",
+            "mac.update(&(dcid.len() as u16).to_be_bytes());",
+            "mac.update(dcid);",
+            "mac.update(nonce);",
+            "mac.update(&timestamp.to_be_bytes());",
+        ),
+        "QUIC marker tag binds domain, length-prefixed SNI/DCID, nonce, and timestamp in order",
+        problems,
+    )
+    marker_open = _extract_fn(quic_marker, "open")
+    _order(
+        marker_open,
+        (
+            "let expected = Zeroizing::new(compute_tag(&auth_key, sni, dcid, &nonce, timestamp));",
+            "let tag_ok = bool::from(tag.ct_eq(expected.as_ref()));",
+            "let fresh = timestamp <= now_unix.saturating_add(FUTURE_SKEW_SECS)",
+            "if tag_ok && fresh {",
+        ),
+        "QUIC marker verification always computes/compares the tag and admits only fresh valid markers",
+        problems,
+    )
+
+    source_new = _extract_fn(source_limit, "new")
+    _order(
+        source_new,
+        (
+            "let source_share = (connection_limit / 4)",
+            "cap_v4.min(source_share)",
+            "cap_v6.min(source_share)",
+            "aggregate_cap_v6 = cap_v6.saturating_mul(AGG_V6_FANOUT).min(source_share)",
+        ),
+        "source caps are clamped to the global share before deriving the IPv6 aggregate ceiling",
+        problems,
+    )
+    admit = _extract_fn(source_limit, "try_admit")
+    _order(
+        admit,
+        (
+            "self.prune_locked(&mut inner)",
+            "inner.agg_v6.get(&agg_key).copied().unwrap_or(0) >= agg_cap",
+            "inner.map.get(&key).map_or(0, |entry| entry.active) >= cap",
+            "entry.active += 1;",
+            "*inner.agg_v6.entry(agg_key).or_insert(0) += 1;",
+        ),
+        "source admission checks aggregate and per-source caps before mutating either count",
+        problems,
+    )
+    permit_drop = _extract_fn(source_limit, "drop")
+    _order(
+        permit_drop,
+        (
+            "entry.active = entry.active.saturating_sub(1);",
+            "entry.idle_since = Some(now);",
+            "inner.agg_v6.get_mut(&agg_key)",
+            "inner.agg_v6.remove(&agg_key);",
+        ),
+        "permit release decrements the source and aggregate counts before self-cleaning",
+        problems,
+    )
+
+    on_datagram = _extract_fn(udp_endpoint, "on_datagram")
+    _order(
+        on_datagram,
+        (
+            "if oversize || !looks_like_initial(data)",
+            "self.open_splice(peer, origin, data, now);",
+            "if cfg.marker_key.is_none()",
+            "self.pending.insert(",
+            "self.decide_pending(peer, now);",
+        ),
+        "unknown UDP traffic reaches the splice before marker buffering; cold start still terminates before the pending fork",
+        problems,
+    )
+    decide_pending = _extract_fn(udp_endpoint, "decide_pending")
+    _order(
+        decide_pending,
+        (
+            "if !failed && !processed",
+            "let terminate =",
+            "matches!(marker, Some(m) if self.marker_fresh(m, now))",
+            "if terminate {",
+            "self.remove_splice(peer);",
+            "self.conns.insert(peer, p.shared);",
+            "drop(p.shared);",
+            "self.splice_pending(peer, origin, p.datagrams, now);",
+        ),
+        "held UDP first flights terminate only after processed-marker freshness, remove any preplanted splice, otherwise relay verbatim",
+        problems,
+    )
+    open_splice = _extract_fn(udp_endpoint, "open_splice")
+    _order(
+        open_splice,
+        (
+            "self.splices.len() >= MAX_SPLICE_FLOWS",
+            "self.splice_sources.get(&source).copied().unwrap_or(0) >= MAX_SOURCE_SPLICES",
+            "if let Ok(flow) = SpliceFlow::open",
+            "self.splices.insert(peer, (flow, now));",
+        ),
+        "UDP origin-splice admission budget is enforced before allocating and registering a relay",
+        problems,
+    )
+    marker_fresh = _extract_fn(udp_endpoint, "marker_fresh")
+    _order(
+        marker_fresh,
+        (
+            "let Ok(now_unix) = crate::crypto::replay::current_unix_timestamp() else",
+            "return false;",
+            "return guard.first_sighting(&m, now_unix);",
+        ),
+        "persistent marker replay checks fail closed on clock failure and accept only a first sighting",
+        problems,
+    )
+    bind = _extract_fn(stable, "bind")
+    _order(
+        bind,
+        (
+            "while let Some(conn) = accept_ep.accept().await",
+            "conn.peer_initial_dcid()",
+            ".remove(&dcid)",
+            "tx.send(PendingConnection(Some(conn)))",
+            "conn.close(0u32.into(), b\"offer-expired\")",
+        ),
+        "stable carrier handoff parses the offer DCID, atomically removes its waiter, and closes when no offer exists",
         problems,
     )
 

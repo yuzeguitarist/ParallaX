@@ -39,6 +39,8 @@ class FormalModelTests(unittest.TestCase):
                 "ParallaXFragments": 23,
                 "ParallaXMux": 17762,
                 "ParallaXIdentityChunks": 5464,
+                "ParallaXSources": 14374,
+                "ParallaXSplice": 640,
             },
         )
         for machine in plx_formal.machines():
@@ -300,6 +302,90 @@ class FormalModelTests(unittest.TestCase):
             plx_formal.check_machine(replace(machine, actions=actions))
         self.assertIn("MuxTeardownReleasesAllSlots", str(caught.exception))
 
+    def test_source_limit_rejects_per_source_and_rotation_cap_bypasses(self):
+        machine = plx_formal.source_limit_machine()
+        cases = (
+            (
+                (
+                    plx_formal.act(
+                        "V4CapBypassTurn0",
+                        'turn = 0 /\\ cap4 = 1 /\\ a0 /\\ ~a1',
+                        a1="TRUE",
+                        turn="1",
+                    ),
+                    plx_formal.act(
+                        "V4CapBypassTurn1",
+                        'turn = 1 /\\ cap4 = 1 /\\ a0 /\\ ~a1',
+                        a1="TRUE",
+                        turn="0",
+                    ),
+                ),
+                "V4SourceNeverExceedsCap",
+            ),
+            (
+                (
+                    plx_formal.act(
+                        "AggregateRotationBypassTurn0",
+                        'turn = 0 /\\ aggcap = 4 /\\ b0 /\\ c /\\ d /\\ g /\\ ~e',
+                        e="TRUE",
+                        turn="1",
+                    ),
+                    plx_formal.act(
+                        "AggregateRotationBypassTurn1",
+                        'turn = 1 /\\ aggcap = 4 /\\ b0 /\\ c /\\ d /\\ g /\\ ~e',
+                        e="TRUE",
+                        turn="0",
+                    ),
+                ),
+                "V6AggregateNeverExceedsCeiling",
+            ),
+        )
+        for bad_actions, invariant in cases:
+            with self.subTest(invariant=invariant):
+                with self.assertRaises(plx_formal.FormalError) as caught:
+                    plx_formal.check_machine(replace(machine, actions=machine.actions + bad_actions))
+            self.assertIn(invariant, str(caught.exception))
+
+    def test_splice_rejects_marker_fallback_and_offer_handoff_bypasses(self):
+        machine = plx_formal.splice_machine()
+        cases = (
+            (
+                plx_formal.act(
+                    "TerminateForgedMarker",
+                    'phase = "held"',
+                    phase='"accepted"',
+                    input='"forged"',
+                    decision='"terminate"',
+                ),
+                "TerminateOnlyColdOrValidFirstMarker",
+            ),
+            (
+                plx_formal.act(
+                    "SpliceWithoutOrigin",
+                    'phase = "held" /\\ ~origin',
+                    phase='"spliced"',
+                    input='"forged"',
+                    decision='"splice"',
+                    splice_active="TRUE",
+                ),
+                "SpliceRequiresOriginAndBudget",
+            ),
+            (
+                plx_formal.act(
+                    "DeliverInvalidOfferDcid",
+                    'phase = "accepted" /\\ ~dcid_valid',
+                    phase='"delivered"',
+                    route='"delivered"',
+                ),
+                "DeliveryRequiresRegisteredValidOffer",
+            ),
+        )
+        for bad_action, invariant in cases:
+            with self.subTest(invariant=invariant):
+                with self.assertRaises(plx_formal.FormalError) as caught:
+                    plx_formal.check_machine(replace(machine, actions=machine.actions + (bad_action,)))
+            self.assertIn(invariant, str(caught.exception))
+
     def test_snapshot_assignments_read_pre_step_fields(self):
         copy = plx_formal._compile_rhs("source", {"source": 0, "destination": 1})
         self.assertEqual(copy(("relaying", "none")), "relaying")
@@ -432,6 +518,25 @@ EXPECTED_INVARIANTS = {
         "IdentityVerificationNeedsWholeBoundPayload": "verified => (binding /\\ total # 0 /\\ cursor = total)",
         "IdentityFailureBlocksConnect": 'phase = "failed" => ~connect_sent',
         "IdentityConnectWaitsForVerification": 'connect_sent => (phase = "connect" /\\ verified /\\ binding /\\ cursor = total /\\ total # 0)',
+    },
+    "ParallaXSources": {
+        "V4SourceNeverExceedsCap": 'cap4 = 1 => ~(a0 /\\ a1)',
+        "V6SourceNeverExceedsCap": 'cap6 = 1 => ~(b0 /\\ b1)',
+        "V6AggregateNeverExceedsCeiling": 'aggcap = 4 => ~((b0 /\\ b1 /\\ c /\\ d /\\ e) \\/ (b0 /\\ b1 /\\ c /\\ d /\\ g) \\/ (b0 /\\ b1 /\\ c /\\ e /\\ g) \\/ (b0 /\\ b1 /\\ d /\\ e /\\ g) \\/ (b0 /\\ c /\\ d /\\ e /\\ g) \\/ (b1 /\\ c /\\ d /\\ e /\\ g))',
+        "PerSourceRejectRequiresFullSource": '(last = "reject_a" => ((cap4 = 1 /\\ ((a0) \\/ (a1))) \\/ (cap4 = 2 /\\ ((a0 /\\ a1))))) /\\ (last = "reject_b" => ((cap6 = 1 /\\ ((b0) \\/ (b1))) \\/ (cap6 = 2 /\\ ((b0 /\\ b1)))))',
+        "AggregateRejectRequiresFullAggregate": 'last = "reject_aggregate" => ((aggcap = 4 /\\ ((b0 /\\ b1 /\\ c /\\ d) \\/ (b0 /\\ b1 /\\ c /\\ e) \\/ (b0 /\\ b1 /\\ c /\\ g) \\/ (b0 /\\ b1 /\\ d /\\ e) \\/ (b0 /\\ b1 /\\ d /\\ g) \\/ (b0 /\\ b1 /\\ e /\\ g) \\/ (b0 /\\ c /\\ d /\\ e) \\/ (b0 /\\ c /\\ d /\\ g) \\/ (b0 /\\ c /\\ e /\\ g) \\/ (b0 /\\ d /\\ e /\\ g) \\/ (b1 /\\ c /\\ d /\\ e) \\/ (b1 /\\ c /\\ d /\\ g) \\/ (b1 /\\ c /\\ e /\\ g) \\/ (b1 /\\ d /\\ e /\\ g) \\/ (c /\\ d /\\ e /\\ g))))',
+        "AggregateDoesNotCountOutsideSource": 'aggcap = 4 /\\ f /\\ ~(b0 \\/ b1 \\/ c \\/ d \\/ e \\/ g) => last # "reject_aggregate"',
+    },
+    "ParallaXSplice": {
+        "TerminateOnlyColdOrValidFirstMarker": 'decision = "terminate" => ((~marker_key /\\ input = "initial") \\/ (marker_key /\\ input = "valid"))',
+        "RejectedMarkerNeverTerminates": 'input \\in {"forged", "replay", "stale", "unauthorized", "incomplete", "noninitial"} => decision # "terminate"',
+        "SpliceRequiresOriginAndBudget": 'decision = "splice" => (origin /\\ splice_budget)',
+        "DropOnlyWhenFallbackUnavailable": 'decision = "drop" => (~origin \\/ ~splice_budget)',
+        "HeldFlightHasNoDecision": 'phase = "held" => decision = "none"',
+        "TerminationLeavesNoOriginRelay": 'decision = "terminate" => ~splice_active',
+        "DeliveryRequiresRegisteredValidOffer": 'route = "delivered" => (registered /\\ dcid_valid)',
+        "MissingOfferClosesWithoutDelivery": 'route = "closed_offer" => (~registered /\\ dcid_valid)',
+        "InvalidOfferDcidNeverWaits": 'route = "closed_invalid" => ~dcid_valid',
     },
     "ParallaXRecords": {
         "ReservedRangesNeverOverlap": 'phase = "reserved" => (base = prior_end /\\ base < next /\\ next = high)',

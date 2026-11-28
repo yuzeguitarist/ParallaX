@@ -9,7 +9,10 @@ The record-batch and framed-command models add bounded checks of nonce
 reservation/failure and repeated PX1F reassembly.
 The TCP MUX model checks admission and independent substream lifetimes; a
 separate PX1I caller model checks bounded metadata through identity verification
-and the CONNECT barrier, including establishment failures.
+and the CONNECT barrier, including establishment failures. Two operational
+admission models extend the same method outside the handshake core: per-source
+IPv4/IPv6 concurrency accounting, and the stable-:443 UDP terminate-vs-origin
+splice fork with its session handoff.
 
 This is a model of control state, not a byte-level proof of X25519, ML-KEM, or
 AEAD. A step such as `AuthOk` stands in for a check the Rust code already
@@ -309,14 +312,14 @@ They are not a claim that a cold JVM finishes in one second.
 
 | Command | Before | After |
 | --- | --- | --- |
-| `python3 formal/plx_formal.py check` | 0.06s, three machines, three runs | 0.06s, ten machines plus the ledger and the byte sweeps |
-| `python3 formal/plx_formal.py correspond` | 0.04s, three runs | 0.05s, three runs (six more Rust files) |
-| `python3 formal/plx_formal.py tlc --jar /tmp/tla2tools.jar` | 6.90s for the original three specs; the first JVM was cold and TLC timed that spec at 5s | 0.92s then 0.79s for all ten specs at once, on a warm machine |
+| `python3 formal/plx_formal.py check` | 0.06s, three machines, three runs | 0.06s, the expanded machine set plus the ledger and byte sweeps |
+| `python3 formal/plx_formal.py correspond` | 0.04s, three runs | 0.05s, three runs with the expanded Rust anchor set |
+| `python3 formal/plx_formal.py tlc --jar /tmp/tla2tools.jar` | 6.90s for the original three specs; the first JVM was cold and TLC timed that spec at 5s | 0.92s then 0.79s for the expanded spec set at once, on a warm machine |
 
 `check` did not get a lower wall time. Process startup is most of the 0.06s,
 and the extra machines fit into that same window. Under cProfile, `check_all`
-went from 0.11s (three machines, every guard re-parsed) to 0.03s (ten
-machines, formulas compiled once). A warm run of the old `ParallaXQuic` spec
+went from 0.11s (three machines, every guard re-parsed) to 0.03s (the expanded
+machine set, formulas compiled once). A warm run of the old `ParallaXQuic` spec
 alone was 0.57s; TLC's own timer reports 0 seconds of model checking once the
 JVM is up. The 0.79s figure is not a cold-JVM number.
 
@@ -344,6 +347,8 @@ JVM is up. The 0.79s figure is not a cold-JVM number.
 - PX1F reassembly checks total/offset before append and resets the total latch and buffer before emitting a complete frame
 - TCP MUX admission prunes completed tasks, rejects duplicates/capacity before spawn, keeps the supervisor on FIN and cancellation, and joins both relay directions
 - the PX1I caller authenticates, checks capacity/total/offset, then appends and returns only a whole payload; one outer establishment deadline includes reading and verification
+- source admission clamps caps against the global share, checks aggregate/per-source occupancy before mutation, and releases both counts on permit drop
+- the UDP endpoint splices non-Initial/oversize traffic before marker buffering, terminates only a processed first-sighting marker after removing a pre-planted splice, enforces splice budget before allocation, and the stable carrier atomically removes the offer waiter or closes the connection
 
 A reorder that removes one of those anchors fails `correspond` even though the TLA+ model itself still checks.
 
@@ -475,6 +480,59 @@ layers independently.
 
 Additional counterexample self-tests remove capacity/offset checks, free slots
 on FIN/abort, cancel a sibling, deliver DATA after FIN, emit partial identity,
-and bypass failed identity/deadline gates. These checks must fail with a named
-invariant; source-contract tests separately remove the real task-retention and
-PX1I offset anchors from temporary source copies.
+and bypass failed identity/deadline gates. The operational models also gain
+deliberate bypasses: an over-cap IPv4 permit, /64 rotation past the /48 ceiling,
+forged-marker termination, an unfunded splice, and delivery through an invalid
+offer DCID. These checks must fail with a named invariant; source-contract tests
+separately remove the real task-retention and PX1I offset anchors from temporary
+source copies.
+
+## Per-source admission (`ParallaXSources`)
+
+This model follows `SourceLimiter::new`, `try_admit`, and `SourcePermit::drop`.
+It uses bounded concrete permits for one IPv4 /32, one IPv6 /64, rotating /64s
+inside one /48, and a control source outside that /48. Caps one and two cover
+strict and multi-permit configurations; the /48 ceiling follows the fanout in
+the implementation. Timed eviction is outside the model because it can remove
+only zero-active entries and therefore cannot make an active permit exceed a
+cap.
+
+| Invariant | Unreachable situation |
+| --- | --- |
+| `V4SourceNeverExceedsCap` | One IPv4 /32 owns more concurrent permits than its cap |
+| `V6SourceNeverExceedsCap` | One IPv6 source prefix owns more concurrent permits than its cap |
+| `V6AggregateNeverExceedsCeiling` | /64 rotation inside one /48 bypasses the aggregate ceiling |
+| `PerSourceRejectRequiresFullSource` | A source is rejected before its own cap is full |
+| `AggregateRejectRequiresFullAggregate` | An aggregate rejection happens before the /48 ceiling is full |
+| `AggregateDoesNotCountOutsideSource` | An outside-/48 source is counted by the full aggregate |
+
+The positive witnesses cover release-and-readmission, aggregate rejection under
+/64 rotation, admission from a different /48 while one /48 is full, and IPv4/IPv6
+independence. Hash-map representation, idle-log pruning, wall-clock eviction,
+and OS concurrency are not part of the finite proof.
+
+## Stable UDP splice (`ParallaXSplice`)
+
+This model follows the endpoint's buffer-decide-then-route fork and the stable
+carrier's offer handoff. A valid input means the complete ClientHello marker is
+valid, fresh, authorized, and seen for the first time. Forged, replayed, stale,
+unauthorized, incomplete, and non-Initial inputs are distinct rejected classes.
+A pre-planted splice models an attacker racing a genuine marked Initial with a
+spoofed datagram from the same four-tuple.
+
+| Invariant | Unreachable situation |
+| --- | --- |
+| `TerminateOnlyColdOrValidFirstMarker` | Marker-enforced local termination without a valid first-sighting marker |
+| `RejectedMarkerNeverTerminates` | Forged, replayed, stale, unauthorized, incomplete, or non-Initial traffic terminates locally |
+| `SpliceRequiresOriginAndBudget` | The origin relay is used without a configured origin or splice budget |
+| `DropOnlyWhenFallbackUnavailable` | A silent drop while a funded origin fallback is available |
+| `HeldFlightHasNoDecision` | A still-buffered first flight emits a terminate/splice/drop decision |
+| `TerminationLeavesNoOriginRelay` | A valid marker terminates while its pre-planted origin relay remains active |
+| `DeliveryRequiresRegisteredValidOffer` | A connection reaches a session without a valid registered offer DCID |
+| `MissingOfferClosesWithoutDelivery` | An expired or absent registration receives the connection |
+| `InvalidOfferDcidNeverWaits` | A malformed offer DCID waits in or bypasses the registry |
+
+The model proves control-order safety in this bounded abstraction. It does not
+prove QUIC cryptography, ClientHello byte parsing, marker HMAC freshness,
+datagram-level forwarding order, socket behavior, timer latency, or liveness of
+the accepting session.

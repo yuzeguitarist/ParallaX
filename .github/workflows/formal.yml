@@ -3,7 +3,8 @@ name: formal
 # Protocol state-machine check. The Python checker exhausts the models in
 # formal/plx_formal.py (session, QUIC handshake, 0-RTT, replay insert, UDP
 # probe, inbound gates, key install, QUIC close, BBR mode, first byte,
-# record-batch failure, framed/identity reassembly and MUX lifecycle). TLC
+# record-batch failure, framed/identity reassembly, MUX lifecycle, per-source
+# admission, and stable-UDP splice/handoff). TLC
 # then checks the generated TLA+ with an independent engine. Correspondence
 # fails the job if the Rust control flow those models describe has moved.
 #
@@ -21,10 +22,12 @@ on:
       - 'src/transport/udp/zero_rtt.rs'
       - 'src/transport/udp/quic/**'
       - 'src/transport/udp/probe.rs'
+      - 'src/transport/udp/stable.rs'
       - 'src/protocol/data.rs'
       - 'src/protocol/command.rs'
       - 'src/crypto/identity.rs'
       - 'src/crypto/pq.rs'
+      - 'src/crypto/quic_marker.rs'
       - 'src/crypto/session.rs'
       - 'src/crypto/replay.rs'
       - '.github/workflows/formal.yml'
@@ -38,10 +41,12 @@ on:
       - 'src/transport/udp/zero_rtt.rs'
       - 'src/transport/udp/quic/**'
       - 'src/transport/udp/probe.rs'
+      - 'src/transport/udp/stable.rs'
       - 'src/protocol/data.rs'
       - 'src/protocol/command.rs'
       - 'src/crypto/identity.rs'
       - 'src/crypto/pq.rs'
+      - 'src/crypto/quic_marker.rs'
       - 'src/crypto/session.rs'
       - 'src/crypto/replay.rs'
       - '.github/workflows/formal.yml'

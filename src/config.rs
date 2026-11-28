@@ -1879,6 +1879,19 @@ const fn default_fallback_idle_jitter_ms() -> u64 {
     60_000
 }
 
+/// Fuzz-only seam into the embedding profile parser. The function itself stays
+/// `pub(crate)` in production; exposing it here under `--cfg fuzzing` adds no
+/// production API surface while letting the fuzz workspace reach the same code
+/// path Apple embedders use.
+#[cfg(fuzzing)]
+pub mod fuzz {
+    use super::{Config, ConfigError};
+
+    pub fn validate_embedded_client_toml(raw: &str) -> Result<(), ConfigError> {
+        Config::from_embedded_client_toml(raw).map(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
