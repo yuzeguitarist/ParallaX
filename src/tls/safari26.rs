@@ -6448,8 +6448,8 @@ mod tests {
             certificate_verify_seen: true,
             ..ServerFlight::default()
         };
-        // Together with the duplicate case, this pins each `||` with exactly one
-        // rejection condition true: a `&&` mutant accepts both single-condition cases.
+        // This covers the post-CertificateVerify guard term; the duplicate case
+        // above is the single-condition witness for a repeated certificate.
         assert!(reject_out_of_order_certificate(&flight).is_err());
     }
 
@@ -6534,13 +6534,13 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(
-                err,
+                &err,
                 Safari26TlsError::Protocol {
                     description: 10,
-                    ref message
+                    message
                 } if message.contains(needle)
             ),
-            "expected an unexpected-message protocol error containing {needle:?}"
+            "expected an unexpected-message protocol error containing {needle:?}, got {err:?}"
         );
     }
 
@@ -6559,6 +6559,10 @@ mod tests {
                 certificates: vec![vec![0xaa]],
                 ..ServerFlight::default()
             },
+            ServerFlight {
+                certificate_verify_seen: true,
+                ..ServerFlight::default()
+            },
         ] {
             expect_unexpected_server_flight(wire.clone(), flight, "EncryptedExtensions");
         }
@@ -6566,9 +6570,8 @@ mod tests {
 
     #[test]
     fn certificate_verify_order_rejects_each_single_bad_state() {
-        // Isolate the first two CertificateVerify guard terms: missing
-        // EncryptedExtensions with a certificate present, then EncryptedExtensions
-        // with no certificate. A mutant which accepts either state falls into
+        // Each state makes exactly one guard term true, including the defensive
+        // duplicate-CertificateVerify state. A mutant which accepts one falls into
         // verify_certificate_verify and fails differently, so the exact protocol
         // error assertion catches it.
         let wire = handshake_message(HANDSHAKE_CERTIFICATE_VERIFY, &[]);
@@ -6579,6 +6582,12 @@ mod tests {
             },
             ServerFlight {
                 encrypted_extensions_seen: true,
+                ..ServerFlight::default()
+            },
+            ServerFlight {
+                encrypted_extensions_seen: true,
+                certificates: vec![vec![0xaa]],
+                certificate_verify_seen: true,
                 ..ServerFlight::default()
             },
         ] {
@@ -7921,7 +7930,7 @@ mod tests {
         for invalid in [vec![0, 0, 0], nonempty_context, trailing, duplicate] {
             assert!(parse_certificate_request(&invalid).is_err());
         }
-        for mut flight in [
+        for flight in [
             ServerFlight::default(),
             ServerFlight {
                 encrypted_extensions_seen: true,
@@ -7933,16 +7942,15 @@ mod tests {
                 certificates: vec![vec![0xaa]],
                 ..ServerFlight::default()
             },
+            ServerFlight {
+                encrypted_extensions_seen: true,
+                certificate_verify_seen: true,
+                ..ServerFlight::default()
+            },
             authenticated_flight(),
         ] {
-            let mut request = handshake_message(HANDSHAKE_CERTIFICATE_REQUEST, &valid);
-            assert!(process_unverified_server_flight(
-                &mut request,
-                &mut flight,
-                &mut HandshakeTranscript::new(),
-                &mut app_keys()
-            )
-            .is_err());
+            let request = handshake_message(HANDSHAKE_CERTIFICATE_REQUEST, &valid);
+            expect_unexpected_server_flight(request, flight, "CertificateRequest");
         }
     }
 
