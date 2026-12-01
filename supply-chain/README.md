@@ -53,6 +53,11 @@ human process. Acceptance of these exact statements is a source-trust judgment,
 not evidence of a defect-free crate. No publisher trust, exemption, other crate,
 future version or replacement import snapshot is accepted with them.
 
+Root and fuzz also inherit four exact-version statements for the Fortress and
+Absolute dependency graph. The [post-quantum dependency review](reviews/pq-profile-dependencies.md)
+records their provenance and feature coverage, the source and vector checks,
+and the versions still missing the required criteria.
+
 ## Completing the audit backlog
 
 Use cargo-vet's inspect/diff/suggest commands in a review branch. Read the full new crate or the complete delta from an accepted prior version, including build scripts, procedural macros, native code, generated artifacts, dependencies and enabled features. Record the exact version/delta, reviewer identity, criteria, and substantive evidence in `audits.toml`; link a review note where needed. Run the frozen checker after every change. A successful test or vulnerability scan is not a source audit.
