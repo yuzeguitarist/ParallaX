@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305};
 use hkdf::Hkdf;
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -23,7 +23,12 @@ pub struct X25519KeyPair {
 
 impl X25519KeyPair {
     pub fn generate() -> Self {
-        let private = StaticSecret::random_from_rng(OsRng);
+        // x25519-dalek 3 takes a rand_core 0.10 RNG, which our rand 0.8 OsRng
+        // isn't. Fill the 32 secret bytes from OsRng ourselves; this is exactly
+        // what `StaticSecret::random_from_rng` does (clamping happens at use).
+        let mut seed = Zeroizing::new([0u8; KEY_LEN]);
+        OsRng.fill_bytes(seed.as_mut());
+        let private = StaticSecret::from(*seed);
         let public = PublicKey::from(&private);
         Self {
             private: private.to_bytes(),
