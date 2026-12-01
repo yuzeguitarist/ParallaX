@@ -1543,7 +1543,7 @@ fn decode_hex_exact(input: &str, out: &mut [u8]) -> Result<(), ReplayCacheError>
     if input.len() != out.len() * 2 {
         return Err(ReplayCacheError::MalformedHex);
     }
-    for (idx, chunk) in input.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in input.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         out[idx] = (hex_value(chunk[0])? << 4) | hex_value(chunk[1])?;
     }
     Ok(())

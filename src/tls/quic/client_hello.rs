@@ -286,8 +286,11 @@ mod tests {
         let cs_len = read_u16(body, p) as usize;
         p += 2;
         let ciphers: Vec<u16> = body[p..p + cs_len]
-            .chunks_exact(2)
-            .map(|c| read_u16(c, 0))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
             .collect();
         p += cs_len;
         let comp_len = body[p] as usize;
@@ -380,7 +383,13 @@ mod tests {
 
         // supported_versions = GREASE + 0x0304 only (no TLS 1.2).
         let sv = &order.iter().find(|(t, _)| *t == 0x002b).unwrap().1;
-        let sv_versions: Vec<u16> = sv[1..].chunks_exact(2).map(|c| read_u16(c, 0)).collect();
+        let sv_versions: Vec<u16> = sv[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .collect();
         assert_eq!(sv_versions.len(), 2);
         assert!(is_grease(sv_versions[0]));
         assert_eq!(sv_versions[1], 0x0304);
@@ -394,7 +403,13 @@ mod tests {
 
         // signature_algorithms keeps Apple's duplicated 0x0805.
         let sigs = &order.iter().find(|(t, _)| *t == 0x000d).unwrap().1;
-        let schemes: Vec<u16> = sigs[2..].chunks_exact(2).map(|c| read_u16(c, 0)).collect();
+        let schemes: Vec<u16> = sigs[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .collect();
         assert_eq!(schemes.iter().filter(|&&s| s == 0x0805).count(), 2);
     }
 

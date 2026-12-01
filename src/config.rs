@@ -74,6 +74,8 @@ pub enum ConfigError {
     AbsoluteKeyFileRequired,
     #[error("the Absolute key package must contain entropy_source = \"physical-trng\" and an absolute_key entry")]
     InvalidAbsoluteKeyPackage,
+    #[error("the Absolute key package must be a regular file")]
+    AbsoluteKeyNotRegularFile,
     #[error("the Absolute entropy input must be a regular file containing exactly 32 raw bytes")]
     InvalidAbsoluteEntropyFile,
     #[error("crypto.absolute_key cannot share a file with the configuration or its other secrets")]
@@ -1147,6 +1149,8 @@ impl Config {
     }
 
     fn resolve_absolute_key(&mut self, config_path: &Path) -> Result<(), ConfigError> {
+        use std::io::Read;
+
         self.validate_absolute_key_source()?;
         let Some(spec) = self.absolute_key_file() else {
             return Ok(());
@@ -1172,7 +1176,17 @@ impl Config {
         {
             return Err(ConfigError::SharedAbsoluteKeyFile);
         }
-        let raw = read_secret_config_file(&key_path)?;
+        if !fs::symlink_metadata(&key_path)?.is_file() {
+            return Err(ConfigError::AbsoluteKeyNotRegularFile);
+        }
+        // Check the open descriptor too. A concurrent replacement must not
+        // block the open or turn this read into a streaming operation.
+        let mut file = open_secret_file(&key_path, true)?;
+        if !file.metadata()?.is_file() {
+            return Err(ConfigError::AbsoluteKeyNotRegularFile);
+        }
+        let mut raw = Zeroizing::new(String::new());
+        file.read_to_string(&mut raw)?;
         self.crypto.absolute_key = Some(parse_absolute_key_file(raw.as_str())?);
         Ok(())
     }
@@ -4298,6 +4312,16 @@ server_identity_public_key = "{identity}"
             *config.effective_psk().unwrap(),
             *pq::absolute_psk(&psk, &key)
         );
+        fs::remove_file(&key_path).unwrap();
+        fs::create_dir(&key_path).unwrap();
+        assert!(matches!(
+            Config::load(&path),
+            Err(ConfigError::AbsoluteKeyNotRegularFile)
+        ));
+        assert!(matches!(
+            Config::load_for_check(&path),
+            Err(ConfigError::AbsoluteKeyNotRegularFile)
+        ));
     }
 
     #[cfg(unix)]

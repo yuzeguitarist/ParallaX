@@ -507,7 +507,13 @@ mod tests {
         let body = signature_algorithms_extension();
         let list_len = read_u16(&body, 0) as usize;
         assert_eq!(list_len + 2, body.len());
-        let schemes: Vec<u16> = body[2..].chunks_exact(2).map(|c| read_u16(c, 0)).collect();
+        let schemes: Vec<u16> = body[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .collect();
         let dups = schemes.iter().filter(|&&s| s == 0x0805).count();
         assert_eq!(dups, 2, "0x0805 must appear exactly twice (Apple's table)");
         assert_eq!(schemes[0], SIG_ECDSA_SECP256R1_SHA256);
@@ -539,7 +545,11 @@ mod tests {
         assert!(is_grease(read_u16(&versions_h3, 1)));
         assert_eq!(read_u16(&versions_h3, 3), TLS13);
         assert!(
-            !versions_h3.chunks_exact(2).any(|c| read_u16(c, 0) == TLS12),
+            !versions_h3
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|&c| u16::from_be_bytes(c) == TLS12),
             "QUIC supported_versions must NOT offer TLS 1.2"
         );
     }

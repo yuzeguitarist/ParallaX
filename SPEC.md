@@ -90,7 +90,7 @@ A ParallaX session proceeds in four phases:
    derive AEAD traffic keys bound to the full transcript and a shared PSK.
    A configured `fortress` or `absolute` profile also uses ephemeral
    **FrodoKEM-1344-AES**. The `absolute` profile additionally requires an
-   **SLH-DSA-SHA2-256f** server signature (§5.7) and a separately provisioned
+   **SLH-DSA-SHA2-256f** server signature (§5.6) and a separately provisioned
    32-byte physical-entropy key (§5.2.1).
 
 3. **Command (Phase C).** The client sends a `CONNECT` message naming the

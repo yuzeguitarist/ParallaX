@@ -160,8 +160,8 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloSummary, QuicTlsError> {
     let legacy_session_id = r.vec_u8()?.to_vec();
     let cipher_suites = r.vec_u16()?;
     // RFC 8446 §4.1.2: cipher_suites is a vector of 2-byte values, so an odd length
-    // is malformed. chunks_exact(2) would silently drop the trailing odd byte; reject
-    // it instead, matching the client-side parser's strictness (a lenient server is an
+    // is malformed. Reject a trailing odd byte to match the client-side parser's
+    // strictness (a lenient server is an
     // active-probe distinguisher from a real TLS stack).
     if cipher_suites.len() % 2 != 0 {
         return Err(QuicTlsError::alert(
@@ -170,8 +170,10 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloSummary, QuicTlsError> {
         ));
     }
     if !cipher_suites
-        .chunks_exact(2)
-        .any(|c| u16::from_be_bytes([c[0], c[1]]) == TLS_AES_128_GCM_SHA256)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|&c| u16::from_be_bytes(c) == TLS_AES_128_GCM_SHA256)
     {
         return Err(QuicTlsError::alert(
             ALERT_HANDSHAKE_FAILURE,
@@ -246,8 +248,10 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloSummary, QuicTlsError> {
                 let mut vr = Reader::new(ext_data);
                 if vr
                     .vec_u8()?
-                    .chunks_exact(2)
-                    .any(|c| u16::from_be_bytes([c[0], c[1]]) == TLS13_VERSION)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|&c| u16::from_be_bytes(c) == TLS13_VERSION)
                 {
                     offers_tls13 = true;
                 }
