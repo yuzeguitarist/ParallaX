@@ -3253,7 +3253,7 @@ server_identity_public_key = "{server_identity_public_key}"
             "   ",
             "en-US\r\nX-Injected: 1",
             "en\u{0000}US",
-            "日本語",
+            "\u{d55c}\u{ae00}",
         ] {
             let mut cfg = toml::from_str::<Config>(&base).unwrap();
             cfg.client.as_mut().unwrap().accept_language = Some(bad.to_string());
@@ -3948,11 +3948,11 @@ psk = "{STRONG_PSK}"
     /// still be a sanitized `ConfigError::Toml { line, column }`.
     #[test]
     fn toml_error_tolerates_non_char_boundary_span() {
-        // The unterminated string leaves a multi-byte char (é / 中) inside the
-        // span that toml reports, exercising the boundary clamp.
+        // The unterminated string puts a multi-byte character in the reported
+        // span, exercising the boundary clamp.
         for body in [
             "mode = \"server\"\nsni = \"café\n",
-            "mode = \"server\"\nsni = \"中文\n",
+            "mode = \"server\"\nsni = \"\u{d55c}\u{ae00}\n",
         ] {
             let err = toml_error(body, toml::from_str::<Config>(body).unwrap_err());
             assert!(matches!(err, ConfigError::Toml { .. }));

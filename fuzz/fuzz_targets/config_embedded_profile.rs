@@ -64,7 +64,7 @@ fn build_profile(data: &[u8]) -> Option<(String, bool, Vec<String>)> {
             1 => Some("   ".to_owned()),
             // TOML decodes these escapes into CR/LF before validation.
             2 => Some("bad\\r\\nvalue".to_owned()),
-            _ => Some("zh-中文".to_owned()),
+            _ => Some("en-\u{d55c}\u{ae00}".to_owned()),
         }
     } else if data.get(4).unwrap_or(&0).is_multiple_of(2) {
         Some("en-US,en;q=0.9".to_owned())

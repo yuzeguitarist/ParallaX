@@ -82,7 +82,7 @@ require_safe_remote_path --remote-config "$REMOTE_CONFIG"
 write_unit_file "$UNIT_FILE"
 '''
         binary = "/opt/parallax-v1.2_@host:+/plx"
-        config = "/etc/parallax/节点-[v1]+@server:1.toml"
+        config = "/etc/parallax/\ud55c\uae00-[v1]+@server:1.toml"
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 with tempfile.TemporaryDirectory(prefix="parallax-unit-paths-") as folder:
