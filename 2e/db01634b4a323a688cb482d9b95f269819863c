@@ -1,0 +1,21 @@
+.github/semgrep/quic_key_phase.yml
+  s_7a13f801704baa::t_986b3eda2604d6 381,386
+src/config.rs
+  s_7a13f801704baa::t_59689fad376ff9 1358
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2edb01634b4a323a688cb482d9b95f269819863c",
+  "prompts": {},
+  "sessions": {
+    "s_7a13f801704baa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23145-8b97-7113-8c32-4248f1d13558",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
