@@ -6434,6 +6434,7 @@ mod tests {
     #[test]
     fn reject_out_of_order_certificate_rejects_duplicate_certificate() {
         let flight = ServerFlight {
+            encrypted_extensions_seen: true,
             certificates: vec![vec![0xaa]],
             ..ServerFlight::default()
         };
@@ -6443,11 +6444,12 @@ mod tests {
     #[test]
     fn reject_out_of_order_certificate_rejects_after_certificate_verify() {
         let flight = ServerFlight {
+            encrypted_extensions_seen: true,
             certificate_verify_seen: true,
             ..ServerFlight::default()
         };
-        // Together with the duplicate case, this pins the `||` (a `&&` mutant would
-        // accept each single-condition case) and the unconditional `Ok(())` mutant.
+        // This covers the post-CertificateVerify guard term; the duplicate case
+        // above is the single-condition witness for a repeated certificate.
         assert!(reject_out_of_order_certificate(&flight).is_err());
     }
 
@@ -6520,6 +6522,77 @@ mod tests {
         process_unverified_server_flight(&mut buf, &mut flight, &mut transcript, &mut keys)
             .unwrap();
         assert_eq!(buf.len(), 4); // header retained, nothing drained
+    }
+
+    fn expect_unexpected_server_flight(mut wire: Vec<u8>, mut flight: ServerFlight, needle: &str) {
+        let err = process_unverified_server_flight(
+            &mut wire,
+            &mut flight,
+            &mut HandshakeTranscript::new(),
+            &mut app_keys(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Safari26TlsError::Protocol {
+                    description: 10,
+                    message
+                } if message.contains(needle)
+            ),
+            "expected an unexpected-message protocol error containing {needle:?}, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn encrypted_extensions_order_rejects_each_single_bad_state() {
+        // Each state makes exactly one guard term true. A `||`->`&&` mutant then
+        // accepts the duplicate/out-of-order EncryptedExtensions instead of raising
+        // the pinned protocol error.
+        let wire = handshake_message(HANDSHAKE_ENCRYPTED_EXTENSIONS, &[0, 0]);
+        for flight in [
+            ServerFlight {
+                encrypted_extensions_seen: true,
+                ..ServerFlight::default()
+            },
+            ServerFlight {
+                certificates: vec![vec![0xaa]],
+                ..ServerFlight::default()
+            },
+            ServerFlight {
+                certificate_verify_seen: true,
+                ..ServerFlight::default()
+            },
+        ] {
+            expect_unexpected_server_flight(wire.clone(), flight, "EncryptedExtensions");
+        }
+    }
+
+    #[test]
+    fn certificate_verify_order_rejects_each_single_bad_state() {
+        // Each state makes exactly one guard term true, including the defensive
+        // duplicate-CertificateVerify state. A mutant which accepts one falls into
+        // verify_certificate_verify and fails differently, so the exact protocol
+        // error assertion catches it.
+        let wire = handshake_message(HANDSHAKE_CERTIFICATE_VERIFY, &[]);
+        for flight in [
+            ServerFlight {
+                certificates: vec![vec![0xaa]],
+                ..ServerFlight::default()
+            },
+            ServerFlight {
+                encrypted_extensions_seen: true,
+                ..ServerFlight::default()
+            },
+            ServerFlight {
+                encrypted_extensions_seen: true,
+                certificates: vec![vec![0xaa]],
+                certificate_verify_seen: true,
+                ..ServerFlight::default()
+            },
+        ] {
+            expect_unexpected_server_flight(wire.clone(), flight, "CertificateVerify");
+        }
     }
 
     // ---- shard 6/8: EncryptedExtensions / Certificate / verify path ----
@@ -7634,12 +7707,16 @@ mod tests {
         message
     }
 
-    fn certificate_request_body() -> Vec<u8> {
+    fn certificate_request_body_with_signature_algorithms(data: &[u8]) -> Vec<u8> {
         let mut extensions = Vec::new();
-        push_extension(&mut extensions, EXT_SIGNATURE_ALGORITHMS, &[0, 2, 4, 3]).unwrap();
+        push_extension(&mut extensions, EXT_SIGNATURE_ALGORITHMS, data).unwrap();
         let mut request = vec![0];
         push_vec_u16(&mut request, &extensions).unwrap();
         request
+    }
+
+    fn certificate_request_body() -> Vec<u8> {
+        certificate_request_body_with_signature_algorithms(&[0, 2, 4, 3])
     }
 
     #[tokio::test]
@@ -7785,6 +7862,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fatal_alerts_map_protocol_decode_and_internal_failure_classes() {
+        // These are terminal local TLS failures which must be reported to the
+        // peer. Deleting either grouped match arm, or weakening the InvalidData
+        // guard, makes the corresponding case fall through to `None`.
+        for (error, expected) in [
+            (Safari26TlsError::MissingServerHello, Some(10)),
+            (Safari26TlsError::Unsupported("unsupported path"), Some(10)),
+            (Safari26TlsError::Hkdf, Some(80)),
+            (Safari26TlsError::MlKem, Some(80)),
+            (
+                Safari26TlsError::Io(io::Error::from(io::ErrorKind::InvalidData)),
+                Some(50),
+            ),
+        ] {
+            assert_eq!(fatal_alert_description(&error), expected, "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn delayed_http2_record_tail_survives_optional_first_byte_timeout() {
         for split in [2, 8] {
@@ -7834,23 +7930,46 @@ mod tests {
         for invalid in [vec![0, 0, 0], nonempty_context, trailing, duplicate] {
             assert!(parse_certificate_request(&invalid).is_err());
         }
-        for mut flight in [
+        for flight in [
             ServerFlight::default(),
             ServerFlight {
                 encrypted_extensions_seen: true,
                 certificate_request_seen: true,
                 ..ServerFlight::default()
             },
+            ServerFlight {
+                encrypted_extensions_seen: true,
+                certificates: vec![vec![0xaa]],
+                ..ServerFlight::default()
+            },
+            ServerFlight {
+                encrypted_extensions_seen: true,
+                certificate_verify_seen: true,
+                ..ServerFlight::default()
+            },
             authenticated_flight(),
         ] {
-            let mut request = handshake_message(HANDSHAKE_CERTIFICATE_REQUEST, &valid);
-            assert!(process_unverified_server_flight(
-                &mut request,
-                &mut flight,
-                &mut HandshakeTranscript::new(),
-                &mut app_keys()
-            )
-            .is_err());
+            let request = handshake_message(HANDSHAKE_CERTIFICATE_REQUEST, &valid);
+            expect_unexpected_server_flight(request, flight, "CertificateRequest");
+        }
+    }
+
+    #[test]
+    fn certificate_request_rejects_each_malformed_signature_algorithm_shape() {
+        // Empty, odd-length, and trailing-byte algorithm lists each make exactly
+        // one malformed-shape guard term true. This pins both `||` operators:
+        // replacing either with `&&` accepts one of these single-condition cases.
+        for data in [vec![0, 0], vec![0, 1, 4], vec![0, 2, 4, 3, 0]] {
+            let request = certificate_request_body_with_signature_algorithms(&data);
+            let err = parse_certificate_request(&request).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Safari26TlsError::Handshake(ref message)
+                        if message.contains("malformed CertificateRequest signature algorithms")
+                ),
+                "signature algorithms {data:?} must fail as malformed"
+            );
         }
     }
 

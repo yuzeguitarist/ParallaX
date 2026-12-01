@@ -50,7 +50,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/crypto/mod.rs` | not-exhaustive | module wiring |
 | `src/crypto/parallel.rs` | not-exhaustive | thread pool and AEAD fan-out |
 | `src/crypto/pq.rs` | not-exhaustive | KEM encapsulation and hybrid combiner bytes. ParallaXSession anchors the all-zero X25519 reject in hybrid_sandwich_rekey |
-| `src/crypto/quic_marker.rs` | not-exhaustive | HMAC over ClientHello.random |
+| `src/crypto/quic_marker.rs` | not-exhaustive | ParallaXSplice consumes valid/replayed/rejected marker outcomes at the UDP routing fork; the HMAC and ClientHello.random byte encoding are not proved |
 | `src/crypto/pool.rs` | not-exhaustive | production worker queue and lifecycle are exercised under bounded Loom/Shuttle schedules; arbitrary closures, OS threads and all schedules are not proved |
 | `src/crypto/replay.rs` | bounded-elsewhere | Kani checks post-HMAC digest copying and wiping. ParallaXReplay is the in-memory stage_insert order for one slot; ParallaXSession separates early pending admission refusal/splice from the late data-proof commit refusal/close. The journal MAC and disk are not proved |
 | `src/crypto/session.rs` | bounded-elsewhere | Kani proves nonce injectivity in the sequence and substream HKDF-info injectivity in the stream id. AEAD and HKDF bytes are not enumerated. ParallaXSession anchors the degenerate-secret check; ParallaXRecords covers a three-sequence reservation window and permanent poison across fresh-key rekey |
@@ -62,7 +62,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/handshake/client.rs` | not-exhaustive | ParallaXSession rekey order only; records and crypto calls do the rest |
 | `src/handshake/mod.rs` | not-exhaustive | module wiring |
 | `src/handshake/server.rs` | bounded-elsewhere | Kani checks mux receipt claims, bounded tail append and record-planning arithmetic. ParallaXSession, ParallaXInbound, and the ParallaXProbe retention gate cover control slices. ParallaXMux covers two TCP streams under capacity one/two, half-close, asynchronous cancellation, local setup failure, and sibling isolation; sockets, scheduler liveness, and arbitrary stream counts are not proved |
-| `src/handshake/source_limit.rs` | not-exhaustive | admission map keyed by IP addresses, not a finite control vector |
+| `src/handshake/source_limit.rs` | not-exhaustive | ParallaXSources covers bounded permit admission/release, per-source caps, and the IPv6 /48 aggregate ceiling; timed eviction, arbitrary IP maps, and OS scheduling are not proved |
 | `src/handshake/transcript.rs` | not-exhaustive | transcript hash bytes |
 | `src/lib.rs` | not-exhaustive | crate root |
 | `src/main.rs` | not-exhaustive | process entry and async runtime |
@@ -103,7 +103,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/transport/udp/probe.rs` | not-exhaustive | ParallaXProbe classification only; the HMAC and the socket round-trip are not |
 | `src/transport/udp/quic/congestion.rs` | not-exhaustive | ParallaXBbr is the mode graph only; cwnd, bandwidth, and RTT samples are unbounded |
 | `src/transport/udp/quic/conn.rs` | bounded-elsewhere | Kani checks frame admission, ACK arithmetic, key-phase transitions and exhausted-close handling. ParallaXClose is the close and drain control only; packets, timers, and streams are not proved |
-| `src/transport/udp/quic/endpoint.rs` | not-exhaustive | async UDP I/O |
+| `src/transport/udp/quic/endpoint.rs` | not-exhaustive | ParallaXSplice covers the buffer-decide terminate/splice/drop fork, preplanted-splice override, and splice admission budget; async UDP I/O, arbitrary datagrams, and unbounded flow counts are not proved |
 | `src/transport/udp/quic/frame.rs` | not-exhaustive | frame codec over unbounded payloads |
 | `src/transport/udp/quic/mod.rs` | not-exhaustive | module wiring |
 | `src/transport/udp/quic/mux.rs` | not-exhaustive | per-substream key derivation |
@@ -117,7 +117,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/transport/udp/quic/splice.rs` | not-exhaustive | UDP splice to the camouflage origin |
 | `src/transport/udp/quic/transport_params.rs` | bounded-elsewhere | Kani checks selected single-parameter decodes with bounded value bytes; arbitrary parameter streams are not proved |
 | `src/transport/udp/quic/varint.rs` | not-exhaustive | variable-length integers cover 2^62 values |
-| `src/transport/udp/stable.rs` | not-exhaustive | stable QUIC carrier sockets |
+| `src/transport/udp/stable.rs` | not-exhaustive | ParallaXSplice covers registered/expired/invalid offer-DCID handoff outcomes; stable carrier sockets, cancellation timing, and task scheduling are not proved |
 | `src/transport/udp/zero_rtt.rs` | not-exhaustive | ParallaXZeroRtt guard outcomes only; the cache stores ticket bytes on disk |
 | `src/util/hex.rs` | not-exhaustive | hex encoding of arbitrary bytes |
 | `src/util/mod.rs` | not-exhaustive | module wiring |
