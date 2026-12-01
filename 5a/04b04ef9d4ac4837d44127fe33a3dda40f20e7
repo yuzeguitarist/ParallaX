@@ -1,0 +1,29 @@
+fuzz/fuzz_targets/replay_dedup.rs
+  s_7a13f801704baa::t_1e55ec3c5aaa1a 122
+src/config.rs
+  s_7a13f801704baa::t_b61e713a048a29 2181
+tests/gfw_sim/detection/sni_filter.rs
+  s_7a13f801704baa::t_0c204b949a41ce 458-459
+tests/gfw_simulator.rs
+  s_7a13f801704baa::t_ff9895d559d720 1252-1256
+tests/safari_h2_parity_baseline.rs
+  s_7a13f801704baa::t_b64c80d54cd966 76-78
+tests/safari_parity_baseline.rs
+  s_7a13f801704baa::t_43bf8f8b39beee 876-877,886-887
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5a04b04ef9d4ac4837d44127fe33a3dda40f20e7",
+  "prompts": {},
+  "sessions": {
+    "s_7a13f801704baa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23145-8b97-7113-8c32-4248f1d13558",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
