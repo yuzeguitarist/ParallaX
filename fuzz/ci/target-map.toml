@@ -30,9 +30,11 @@ core = [
   "data_record_open",
   "client_hello_auth",
   "replay_dedup",
+  "quic_marker_roundtrip",
+  "source_limit_admission",
 ]
 # Changed files matching these → trigger the core subset (build/dep/toolchain churn
-# can affect any target, but running all 18 in a PR is noise — core is the floor).
+# can affect any target, but running every target in a PR is noise — core is the floor).
 core_triggers = [
   "Cargo.toml",
   "Cargo.lock",
@@ -229,3 +231,28 @@ rss = 1536
 max_len = 65536
 timeout = 20
 paths = ["src/transport/udp/quic/packet.rs"]
+
+# Structured business-logic oracles: these do not merely parse attacker bytes.
+# They compare admission, covert-marker binding, and embedded-config validation
+# against independent expectations derived from the module contracts.
+
+[targets.quic_marker_roundtrip]
+sanitizer = "none"
+rss = 1024
+max_len = 4096
+timeout = 20
+paths = ["src/crypto/quic_marker.rs", "src/transport/udp/quic/endpoint.rs"]
+
+[targets.source_limit_admission]
+sanitizer = "none"
+rss = 1024
+max_len = 4096
+timeout = 20
+paths = ["src/handshake/source_limit.rs"]
+
+[targets.config_embedded_profile]
+sanitizer = "none"
+rss = 1024
+max_len = 2048
+timeout = 20
+paths = ["src/config.rs", "src/embed.rs"]

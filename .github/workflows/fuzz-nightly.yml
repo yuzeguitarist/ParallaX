@@ -4,8 +4,9 @@
 #   - the VPS deep-soaks the PINNED release 24/7;
 #   - this job fuzzes HEAD — the new code the pinned cluster structurally cannot
 #     reach — on a 10-target subset (all core every night + a date-rotated fill
-#     that sweeps every target within ~5 nights). Jobs run in parallel, so the
-#     window stays ~5.5h regardless of the cap.
+#     that sweeps every target within the map-derived rotation window — currently
+#     ten nights with 8 anchored core targets, 20 rotating targets, and cap 10).
+#     Jobs run in parallel, so the window stays ~5.5h regardless of the cap.
 #
 # Timing: cron is UTC and 18:30 + ~5h fuzz + ~0.5h overhead ends ~00:00 UTC =
 # 08:00 Asia/Shanghai (wake time). cron can drift a few/-teen minutes under load;
