@@ -1249,8 +1249,11 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
         "supported_versions inner length prefix must cover the body"
     );
     let sv_versions: Vec<u16> = sv_body[1..]
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_be_bytes)
         .collect();
     assert_eq!(
         sv_versions.len(),

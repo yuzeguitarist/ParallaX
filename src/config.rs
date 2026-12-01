@@ -2178,7 +2178,7 @@ pub mod fuzz {
     use super::{Config, ConfigError};
 
     pub fn validate_embedded_client_toml(raw: &str) -> Result<(), ConfigError> {
-        Config::from_embedded_client_toml(raw).map(|_| ())
+        Config::from_embedded_client_toml(raw, None).map(|_| ())
     }
 }
 

@@ -873,8 +873,8 @@ fn parse_u16_vector(cursor: &mut Cursor<'_>) -> Result<Vec<u16>, String> {
     let len = cursor.u16()? as usize;
     let body = cursor.bytes(len)?;
     let mut out = Vec::with_capacity(len / 2);
-    for chunk in body.chunks_exact(2) {
-        out.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+    for &chunk in body.as_chunks::<2>().0 {
+        out.push(u16::from_be_bytes(chunk));
     }
     Ok(out)
 }
@@ -883,8 +883,8 @@ fn parse_u16_vector_u8_len(cursor: &mut Cursor<'_>) -> Result<Vec<u16>, String> 
     let len = cursor.u8()? as usize;
     let body = cursor.bytes(len)?;
     let mut out = Vec::with_capacity(len / 2);
-    for chunk in body.chunks_exact(2) {
-        out.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+    for &chunk in body.as_chunks::<2>().0 {
+        out.push(u16::from_be_bytes(chunk));
     }
     Ok(out)
 }

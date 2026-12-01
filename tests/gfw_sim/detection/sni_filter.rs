@@ -455,8 +455,8 @@ impl<'a> Cursor<'a> {
             return Err(ClientHelloParseError::MalformedLength);
         }
         let mut out = Vec::with_capacity(len / 2);
-        for chunk in self.data[self.pos..self.pos + len].chunks_exact(2) {
-            out.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+        for &chunk in self.data[self.pos..self.pos + len].as_chunks::<2>().0 {
+            out.push(u16::from_be_bytes(chunk));
         }
         self.pos += len;
         Ok(out)

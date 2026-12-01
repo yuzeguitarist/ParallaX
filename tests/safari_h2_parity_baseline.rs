@@ -73,7 +73,9 @@ fn parse_settings(payload: &[u8]) -> Vec<(u16, u32)> {
         payload.len()
     );
     payload
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .map(|chunk| {
             let id = u16::from_be_bytes([chunk[0], chunk[1]]);
             let value = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
