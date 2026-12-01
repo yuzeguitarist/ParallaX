@@ -1,0 +1,51 @@
+.github/scripts/test_dependency_policy.py
+  s_249267432e1ec9::t_8a66226213e0c3 160-161,163,169-170,176-181,184-232,235-242,245,265-275,279,307-331,356,367,371,373,377-380,400-401
+.github/scripts/test_release_workflow.py
+  s_249267432e1ec9::t_8f931d1b3cc58b 583-592
+.github/workflows/dependency-assurance.yml
+  s_249267432e1ec9::t_80d5caf1039c39 48,74,89,97
+.github/workflows/release.yml
+  s_249267432e1ec9::t_fadb01e1c84dfd 73,87-88
+README.md
+  s_23c0386b2b56d8::t_6bceb199d46afc 492-494
+docs/security/threat-model.md
+  s_23c0386b2b56d8::t_2c34aa6aa7e4d8 115-117
+scripts/security/dependencies.py
+  s_b3bf55c4d2b570::t_e3e293715dc7ca 5,171,181-183,187-188,198-199,210-225,230-231,233-240,244,246,248-251,256,260,264-296,312-315,321,340-341,344-350,360-361,369-371
+supply-chain/README.md
+  s_b3bf55c4d2b570::t_e46645d3a858ff 3,5,7,30,32-36,69
+supply-chain/RELEASE-VERIFICATION.md
+  s_23c0386b2b56d8::t_31c79b176a86e5 7-13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c467771d96e576697e7a8a9fb0b1d161f4c917ae",
+  "prompts": {},
+  "sessions": {
+    "s_23c0386b2b56d8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2305d-e986-7a92-8a12-59e9baa15944",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    },
+    "s_249267432e1ec9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2305e-68d8-7952-86ff-2c2e4bdb4306",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    },
+    "s_b3bf55c4d2b570": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22f48-47c5-7fc3-ae28-a4caeffd8b43",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
