@@ -1,0 +1,27 @@
+Cargo.lock
+  s_b3bf55c4d2b570::t_8a1718d17d1461 397,399,402,482,484,1871,1873,1876
+Cargo.toml
+  s_b3bf55c4d2b570::t_87613c7d78e1ae 92
+fuzz/Cargo.lock
+  s_b3bf55c4d2b570::t_1d8ce084ea4884 403,405,408,479,481,1623,1625,1628
+src/crypto/session.rs
+  s_b3bf55c4d2b570::t_9b83f49b6e0d90 5,26-28,30-31
+supply-chain/reviews/pq-profile-dependencies.md
+  s_b3bf55c4d2b570::t_0d30399e8d0fc8 125-138
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e8485b8de8e6d211958b1070dbf6e872c490de65",
+  "prompts": {},
+  "sessions": {
+    "s_b3bf55c4d2b570": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22f48-47c5-7fc3-ae28-a4caeffd8b43",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
