@@ -1,0 +1,33 @@
+.github/semgrep/crypto.rs
+  s_7a13f801704baa::t_e5106c239d79d4 19
+.github/semgrep/crypto.yml
+  s_7a13f801704baa::t_7d57c32444a063 25
+SPEC.md
+  s_7a13f801704baa::t_365ccb6185477e 93
+src/config.rs
+  s_7a13f801704baa::t_a1d14c887bea19 77-78,1152-1153,1179-1189,4315-4324
+src/crypto/replay.rs
+  s_7a13f801704baa::t_1b9165f9171353 1546
+src/tls/quic/client_hello.rs
+  s_7a13f801704baa::t_984b8cb450dd8a 289-293,386-392,406-412
+src/tls/quic/server.rs
+  s_7a13f801704baa::t_d1834fefd8c78b 163-164,173-176,251-254
+src/tls/safari_shape.rs
+  s_7a13f801704baa::t_7ab24c30952d86 510-516,548-552
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "77da8ccecc946a3535d9c123b19a3ba3bfbe917c",
+  "prompts": {},
+  "sessions": {
+    "s_7a13f801704baa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23145-8b97-7113-8c32-4248f1d13558",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
