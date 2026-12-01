@@ -1,0 +1,33 @@
+README.md
+  s_7a13f801704baa::t_4209346f5f224c 489
+docs/security/README.md
+  s_7a13f801704baa::t_b18f168011d3bf 128-129
+docs/security/baseline.md
+  s_7a13f801704baa::t_eb8b91ba7fd657 17-18
+docs/security/threat-model.md
+  s_7a13f801704baa::t_a4b2533fa3f5ec 117
+src/client/runtime.rs
+  s_7a13f801704baa::t_1770196d605118 3526
+src/config.rs
+  s_7a13f801704baa::t_51d58998d5859d 3520,4215-4216,4219
+tests/test_deploy_unit_paths.py
+  s_7a13f801704baa::t_0394a5f9fd1257 85
+verification/security_catalog.json
+  s_7a13f801704baa::t_be9be471629b49 49
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a296e94d53bfeddb4d0725ef7c41088f81a8c7a3",
+  "prompts": {},
+  "sessions": {
+    "s_7a13f801704baa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23145-8b97-7113-8c32-4248f1d13558",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
