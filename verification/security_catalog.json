@@ -46,7 +46,7 @@
       "tests": [
         {"suite": "crypto_validation", "file": "tests/crypto_validation.rs", "name": "malformed_crypto_parameters_fail_before_producing_session_material"}
       ],
-      "analyses": ["Cargo.toml", "docs/security/README.md", "supply-chain/README.md"],
+      "analyses": ["Cargo.toml", "docs/security/README.md", "supply-chain/config.toml"],
       "limitations": ["A validated dependency or successful algorithm test does not make the complete proxy a CMVP-validated module; module boundary, build mode, platform and security policy remain material."],
       "external_requirements": ["Formal CMVP validation requires a defined module/security policy and accredited laboratory assessment of the exact build and platform: https://csrc.nist.gov/projects/cryptographic-module-validation-program"]
     },

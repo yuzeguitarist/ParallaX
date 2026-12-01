@@ -125,9 +125,8 @@ Security workflows also accept `g2l/security-*` branches for unprivileged pre-PR
 validation. Their presence does not make them required merge checks; configure
 branch rules separately.
 
-Read [dependency policy/debt](../../supply-chain/README.md) and
-[consumer release verification](../../supply-chain/RELEASE-VERIFICATION.md). Uncovered dependencies
-remain review debt and fail strict vet; they are not granted deployment approval.
+Uncovered dependencies remain review debt and fail strict vet; they are not
+granted deployment approval.
 No tag/release is needed for PR checks.
 
 ## Independent assessment

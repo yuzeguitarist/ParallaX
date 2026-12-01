@@ -13,6 +13,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+base64 = "0.22"
 libfuzzer-sys = "0.4"
 rand = "0.8"
 
@@ -195,6 +196,27 @@ bench = false
 [[bin]]
 name = "quic_compressed_cert"
 path = "fuzz_targets/quic_compressed_cert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic_marker_roundtrip"
+path = "fuzz_targets/quic_marker_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "source_limit_admission"
+path = "fuzz_targets/source_limit_admission.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_embedded_profile"
+path = "fuzz_targets/config_embedded_profile.rs"
 test = false
 doc = false
 bench = false

@@ -698,6 +698,7 @@ dependencies = [
 name = "parallax-fuzz"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "libfuzzer-sys",
  "parallax",
  "rand",

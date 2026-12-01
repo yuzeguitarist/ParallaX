@@ -30,7 +30,10 @@ class NightlySelectTest(unittest.TestCase):
         within a bounded window (the old bug left 19/25 never fuzzed at HEAD)."""
         chosen = set(ALL_TARGETS)
         seen: set[str] = set()
-        for day in range(0, 14):
+        rotating_slots = CAP - len(CORE)
+        self.assertGreater(rotating_slots, 0, "core must leave room for rotating targets")
+        rotation_nights = -(-(len(ALL_TARGETS) - len(CORE)) // rotating_slots)
+        for day in range(rotation_nights):
             pick = sel.nightly_select(chosen, False, DATA, CAP, today_ord=day)
             self.assertEqual(len(pick), CAP, f"day {day}: expected {CAP} targets, got {pick}")
             self.assertEqual(len(set(pick)), CAP, f"day {day}: duplicate targets {pick}")
@@ -39,6 +42,22 @@ class NightlySelectTest(unittest.TestCase):
             seen.update(pick)
         missing = set(ALL_TARGETS) - seen
         self.assertEqual(seen, set(ALL_TARGETS), f"targets never fuzzed in the window: {missing}")
+
+    def test_pr_precise_harness_outranks_core_fill(self):
+        files = ["fuzz/Cargo.toml", "fuzz/fuzz_targets/quic_marker_roundtrip.rs"]
+        chosen, core_flag = sel.select_for_files(files, DATA)
+        self.assertIn("quic_marker_roundtrip", chosen)
+        self.assertTrue(core_flag)
+        pick = sel.order_and_cap(chosen, core_flag, DATA, 4)
+        self.assertEqual(pick[0], "quic_marker_roundtrip")
+        self.assertEqual(len(pick), 4)
+
+    def test_pr_core_only_fallback_order_is_unchanged(self):
+        chosen, core_flag = sel.select_for_files(["fuzz/Cargo.toml"], DATA)
+        self.assertEqual(chosen, set())
+        self.assertTrue(core_flag)
+        pick = sel.order_and_cap(chosen, core_flag, DATA, 4)
+        self.assertEqual(pick, CORE[:4])
 
     def test_deterministic_per_day(self):
         chosen = set(ALL_TARGETS)
