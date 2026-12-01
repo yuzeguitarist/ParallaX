@@ -98,7 +98,7 @@ and the `API_VERSION` bump policy.
 
 Single-binary Rust proxy (`parallax` / `plx` alias). No databases or external services to run.
 
-- **Toolchain:** Despite `rust-version = "1.80"` in `Cargo.toml`, the pinned `Cargo.lock` includes crates that need Cargo's `edition2024` feature (e.g. `clap_lex 1.1.0`), so builds require recent **stable** Rust (Cargo ≥ 1.85), matching CI's `dtolnay/rust-toolchain@stable`. The update script runs `rustup default stable`; do not pin to 1.80/1.83.
+- **Toolchain:** Use recent **stable** Rust, matching CI's `dtolnay/rust-toolchain@stable`. The pinned FrodoKEM provider requires Rust 1.89 or newer. The update script runs `rustup default stable`.
 - **Always pass `--locked`** for build/clippy/test, as CI does.
 - **Standard commands** are already documented: build/install in `README.md` "Build"; lint/test in `README.md` "Verification" (`cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked --no-fail-fast`); ignored loopback tests run serially with `-- --ignored --test-threads=1`; `cargo test --test gfw_simulator`. CI jobs are in `.github/workflows/`.
 - **Running the proxy end-to-end needs outbound internet.** For an authenticated session the server splices the camouflage TLS handshake through to the real `fallback_addr` origin (e.g. `cloudflare.com:443`) and the client verifies that origin's cert against `sni`, so a fully local run still requires the fallback host to be reachable.

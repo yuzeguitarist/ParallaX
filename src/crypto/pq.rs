@@ -1,15 +1,146 @@
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_1024};
-use hkdf::Hkdf;
+use hkdf::{Hkdf, HkdfExtract};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use super::{frodo, session::CipherSuite};
 
 const HYBRID_REKEY_IKM_FIXED_LEN: usize = 7 + 32 + 11 + 32 + 5 + 4;
 const HYBRID_REKEY_IKM_STACK_LEN: usize = 128;
+const FRODO_COMBINER_LABEL: &[u8] = b"ParallaX v1 ML-KEM-1024 + FrodoKEM-1344-AES";
+const ABSOLUTE_PSK_LABEL: &[u8] = b"ParallaX v1 Absolute PSK combiner";
+
+/// Required post-camouflage cryptography for a client/server profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
+pub enum PqMode {
+    /// X25519, ML-KEM-1024 and ML-DSA-87.
+    #[default]
+    #[serde(rename = "standard", alias = "Standard", alias = "legacy")]
+    #[value(name = "standard", alias = "legacy")]
+    Legacy,
+    /// Standard with the FrodoKEM-1344-AES hybrid.
+    #[serde(rename = "fortress", alias = "Fortress", alias = "frodo")]
+    #[value(name = "fortress", alias = "frodo")]
+    Frodo,
+    /// Fortress with dual signatures, ChaCha20-Poly1305 and a second offline key.
+    #[serde(rename = "absolute", alias = "Absolute", alias = "high")]
+    #[value(name = "absolute", alias = "high")]
+    High,
+}
+
+pub(crate) fn absolute_psk(psk: &[u8; 32], offline_key: &[u8; 32]) -> Zeroizing<Vec<u8>> {
+    let mut extract = HkdfExtract::<Sha256>::new(Some(ABSOLUTE_PSK_LABEL));
+    extract.input_ikm(psk);
+    extract.input_ikm(offline_key);
+    let (mut prk, _) = extract.finalize();
+    let effective_psk = Zeroizing::new(prk.to_vec());
+    prk.as_mut_slice().zeroize();
+    effective_psk
+}
+
+impl PqMode {
+    pub(crate) fn frodo_tag(self) -> Option<u8> {
+        match self {
+            Self::Legacy => None,
+            Self::Frodo => Some(1),
+            Self::High => Some(2),
+        }
+    }
+
+    pub(crate) fn request_frame_limit(self) -> usize {
+        match self {
+            Self::Legacy => crate::protocol::command::MAX_PQ_HANDSHAKE_FRAME,
+            Self::Frodo | Self::High => 40 + public_key_bytes() + frodo::PUBLIC_KEY_BYTES + 1,
+        }
+    }
+
+    pub(crate) fn exchange_frame_limit(self) -> usize {
+        match self {
+            Self::Legacy => crate::protocol::command::MAX_PQ_HANDSHAKE_FRAME,
+            Self::Frodo | Self::High => 41 + ciphertext_bytes() + frodo::CIPHERTEXT_BYTES,
+        }
+    }
+
+    pub(crate) fn check_data_cipher_suite(self, suite: CipherSuite) -> Result<(), PqError> {
+        if self == Self::High && suite != CipherSuite::ChaCha20Poly1305 {
+            return Err(PqError::ProfileMismatch);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn split_public_keys(self, input: &[u8]) -> Result<(&[u8], Option<&[u8]>), PqError> {
+        let mlkem_len = public_key_bytes();
+        match self.frodo_tag() {
+            None if input.len() == mlkem_len => Ok((input, None)),
+            Some(tag)
+                if input.len() == mlkem_len + frodo::PUBLIC_KEY_BYTES + 1
+                    && input.last() == Some(&tag) =>
+            {
+                Ok((
+                    &input[..mlkem_len],
+                    Some(&input[mlkem_len..input.len() - 1]),
+                ))
+            }
+            _ => Err(PqError::ProfileMismatch),
+        }
+    }
+
+    pub(crate) fn decapsulate(
+        self,
+        ciphertext: &[u8],
+        mlkem_key: &[u8],
+        frodo_key: Option<&frodo::SecretKey>,
+        binding: &[u8; 32],
+    ) -> Result<Zeroizing<[u8; 32]>, PqError> {
+        let mlkem_len = ciphertext_bytes();
+        match (self, frodo_key) {
+            (Self::Legacy, None) => decapsulate(ciphertext, mlkem_key),
+            (Self::Frodo | Self::High, Some(key))
+                if ciphertext.len() == mlkem_len + frodo::CIPHERTEXT_BYTES =>
+            {
+                let (mlkem_ct, frodo_ct) = ciphertext.split_at(mlkem_len);
+                let mlkem = decapsulate(mlkem_ct, mlkem_key)?;
+                let frodo = frodo::decapsulate(frodo_ct, key)?;
+                Ok(self.combine_kem_secrets(mlkem, Some(frodo), binding))
+            }
+            _ => Err(PqError::ProfileMismatch),
+        }
+    }
+
+    pub(crate) fn combine_kem_secrets(
+        self,
+        mlkem: Zeroizing<[u8; 32]>,
+        frodo: Option<Zeroizing<[u8; 32]>>,
+        binding: &[u8; 32],
+    ) -> Zeroizing<[u8; 32]> {
+        match (self, frodo) {
+            (Self::Legacy, None) => mlkem,
+            (Self::Frodo | Self::High, Some(frodo)) => {
+                // The binding covers both public keys and ciphertexts, plus the
+                // request's mode tag and the response's data cipher suite.
+                let mut extract = HkdfExtract::<Sha256>::new(Some(binding));
+                extract.input_ikm(FRODO_COMBINER_LABEL);
+                extract.input_ikm(mlkem.as_slice());
+                extract.input_ikm(frodo.as_slice());
+                let (mut secret, _) = extract.finalize();
+                let mut combined = Zeroizing::new([0; 32]);
+                combined.copy_from_slice(&secret);
+                secret.as_mut_slice().zeroize();
+                combined
+            }
+            _ => unreachable!("KEM secrets must match the validated PQ mode"),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum PqError {
+    #[error("peer key exchange does not match the configured PQ mode")]
+    ProfileMismatch,
+    #[error("{0}")]
+    Frodo(String),
     #[error("invalid ML-KEM public key")]
     InvalidPublicKey,
     #[error("invalid ML-KEM secret key")]
@@ -21,6 +152,12 @@ pub enum PqError {
     Hkdf,
     #[error("degenerate (all-zero) X25519 shared secret")]
     DegenerateSharedSecret,
+}
+
+impl From<frodo::Error> for PqError {
+    fn from(error: frodo::Error) -> Self {
+        Self::Frodo(error.to_string())
+    }
 }
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -245,6 +382,62 @@ fn shared_secret_32(shared_secret: &[u8]) -> Result<zeroize::Zeroizing<[u8; 32]>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_psk_matches_hkdf_extract_and_depends_on_both_factors() {
+        let psk = std::array::from_fn(|index| index as u8);
+        let offline_key = std::array::from_fn(|index| 32 + index as u8);
+        let effective = absolute_psk(&psk, &offline_key);
+        assert_eq!(
+            hex::encode(effective.as_slice()),
+            "2800e77acae6acb313750c8f081bf0e2032857893d9b046ee3c1157cd75c4ff4"
+        );
+        assert_ne!(*effective, *absolute_psk(&psk, &[0; 32]));
+        assert_ne!(*effective, *absolute_psk(&[0; 32], &offline_key));
+        assert_ne!(*effective, *absolute_psk(&offline_key, &psk));
+    }
+
+    #[test]
+    fn frodo_profiles_are_bound_to_the_exact_client_mode() {
+        let mut keys = vec![0; public_key_bytes() + frodo::PUBLIC_KEY_BYTES + 1];
+        let end = keys.len() - 1;
+        keys[end] = PqMode::Frodo.frodo_tag().unwrap();
+        let (mlkem, frodo) = PqMode::Frodo.split_public_keys(&keys).unwrap();
+        assert_eq!(mlkem.len(), public_key_bytes());
+        assert_eq!(frodo.unwrap().len(), end - public_key_bytes());
+        assert!(PqMode::High.split_public_keys(&keys).is_err());
+        assert!(PqMode::Legacy.split_public_keys(&keys).is_err());
+
+        keys[end] = PqMode::High.frodo_tag().unwrap();
+        assert!(PqMode::High.split_public_keys(&keys).is_ok());
+        assert!(PqMode::Frodo.split_public_keys(&keys).is_err());
+        assert!(PqMode::High.split_public_keys(&keys[..end]).is_err());
+        assert!(PqMode::High
+            .check_data_cipher_suite(CipherSuite::Aes256Gcm)
+            .is_err());
+        assert!(PqMode::High
+            .check_data_cipher_suite(CipherSuite::ChaCha20Poly1305)
+            .is_ok());
+    }
+
+    #[test]
+    fn frodo_combiner_depends_on_both_shared_secrets_and_the_exchange() {
+        let derive = |mlkem, frodo, binding| {
+            PqMode::Frodo.combine_kem_secrets(
+                Zeroizing::new([mlkem; 32]),
+                Some(Zeroizing::new([frodo; 32])),
+                &[binding; 32],
+            )
+        };
+        let expected = derive(1, 2, 3);
+        assert_ne!(*expected, *derive(4, 2, 3));
+        assert_ne!(*expected, *derive(1, 4, 3));
+        assert_ne!(*expected, *derive(1, 2, 4));
+        assert_eq!(
+            *PqMode::Legacy.combine_kem_secrets(Zeroizing::new([1; 32]), None, &[3; 32]),
+            [1; 32]
+        );
+    }
 
     #[test]
     fn encapsulation_equality_is_test_only() {

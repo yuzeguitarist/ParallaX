@@ -3511,11 +3511,11 @@ MACHINE_ANCHORS: dict[str, dict[str, tuple[str, ...]]] = {
         "src/client/runtime.rs": (
             "fn verify_server_identity_payload_blocking",
             "pq_identity_binding()",
-            "verify_server_identity(",
+            "identity::verify_server_identity_for(",
         ),
         "src/handshake/client.rs": (
             "MissingPqIdentityBinding",
-            "verify_server_identity(",
+            "identity::verify_server_identity_for(",
         ),
         "src/crypto/session.rs": (
             "ct_eq(&[0u8; KEY_LEN])",
@@ -3640,7 +3640,8 @@ MACHINE_ANCHORS: dict[str, dict[str, tuple[str, ...]]] = {
     "ParallaXIdentityChunks": {
         "src/client/runtime.rs": (
             "read_server_identity_payload(&mut server, &mut data_session).await?",
-            "total_len > MAX_SERVER_IDENTITY_PAYLOAD",
+            "high_proof_len.unwrap_or(MAX_SERVER_IDENTITY_PAYLOAD)",
+            "total_len > max_payload",
             "chunk.offset as usize != assembled.len()",
             "CLIENT_ESTABLISH_TIMEOUT",
         ),
@@ -3991,9 +3992,11 @@ def correspond(root: Path = ROOT) -> None:
     if supervisor.count("downlink.reset().await") < 4:
         problems.append("MUX setup resolve/connect/tune/initial-write failure must reset the affected stream")
     identity_read = _extract_fn(runtime, "read_server_identity_payload")
-    _order(identity_read, ("server_records.read_record_into(&mut record).await?",
+    _order(identity_read, ("let max_payload = high_proof_len.unwrap_or(MAX_SERVER_IDENTITY_PAYLOAD)",
+                           "server_records.read_record_into(&mut record).await?",
                            "data_session.open_server_record_in_place(&mut record)?", "ServerIdentityChunk::decode_ref(&record)",
-                           "total_len > MAX_SERVER_IDENTITY_PAYLOAD", "Some(expected) if expected != total_len",
+                           "total_len > max_payload", "high_proof_len.is_some_and(|len| len != total_len)",
+                           "Some(expected) if expected != total_len",
                            "chunk.offset as usize != assembled.len()", "assembled.extend_from_slice(chunk.bytes)",
                            "assembled.len() == total_len", "return Ok(assembled)"),
            "PX1I caller authenticates and validates capacity/total/offset before completion", problems)
@@ -4032,7 +4035,7 @@ def correspond(root: Path = ROOT) -> None:
         inner,
         (
             "connect_and_establish_data_session(",
-            "build_pq_rekey_record(",
+            "build_pq_rekey_record_for(",
             "apply_server_key_exchange_after_residuals(",
             "read_server_identity_payload(&mut server, &mut data_session).await?",
             "verify_server_identity_payload_blocking(",
@@ -4139,7 +4142,8 @@ def correspond(root: Path = ROOT) -> None:
         (
             "pq_identity_binding",
             "MissingPqIdentityBinding",
-            "verify_server_identity(",
+            "identity::verify_server_identity_for(",
+            "&pq_identity_binding",
         ),
         "identity verify requires the PQ binding",
         problems,
@@ -4149,9 +4153,10 @@ def correspond(root: Path = ROOT) -> None:
         live_verify,
         (
             "pq_identity_binding()",
-            "verify_server_identity(",
+            "identity::verify_server_identity_for(",
+            "&pq_identity_binding",
         ),
-        "live identity check binds pq_identity_binding before verify_server_identity",
+        "live identity verification requires the PQ binding",
         problems,
     )
 

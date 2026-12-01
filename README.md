@@ -43,9 +43,13 @@ enabling it is for experimentation, not censorship-resistant production use.
    unauthenticated, unauthorized for SNI, or only a partial probe prefix, the
    server relays traffic to a configured fallback TLS origin instead of
    exposing a proxy-shaped rejection.
-3. **Hybrid post-quantum rekeying.** After the camouflage TLS handshake,
+3. **Cryptographic agility.** After the camouflage TLS handshake,
    the ParallaX data plane performs a bound ML-KEM-1024 + X25519 + PSK
-   "sandwich" rekey and verifies a ML-DSA-87 server identity proof.
+   "sandwich" rekey and verifies an ML-DSA-87 server identity proof. Paired
+   profiles can add FrodoKEM-1344-AES to key establishment and
+   SLH-DSA-SHA2-256f to server authentication. The inner keys and proof use a
+   256-bit generated PSK and dedicated ParallaX credentials, independently of
+   the outer TLS traffic keys. [Cryptographic resilience](#cryptographic-resilience)
 4. **Operational simplicity.** `plx init`, `plx probe`, `plx check`,
    `plx speed`, and `scripts/deploy-vps.sh` are intended to keep deployment
    reproducible without copying source code onto the VPS.
@@ -64,12 +68,12 @@ enabling it is for experimentation, not censorship-resistant production use.
 | Server runtime | First-record classification, authorized-SNI check, fallback passthrough, authenticated data relay, fixed `server.data_target` support. | `src/handshake/server.rs` |
 | TLS camouflage | Handwritten Safari 26 TLS 1.3 client state machine with Safari cipher/group/extension ordering, GREASE, ALPN, ClientHello authentication fields, certificate verification, and HTTP/2 preface support. | `src/tls/safari26.rs`, `src/tls/client_hello.rs`, `src/fingerprint/http2.rs` |
 | Handshake authentication | PSK + X25519 material embedded into `ClientHello.random` and compatibility `SessionID`; replay cache gates authenticated handshakes. | `src/crypto/auth.rs`, `src/crypto/replay.rs` |
-| PQ and identity | ML-KEM-1024 rekey, transcript-bound server key exchange, ML-DSA-87 identity proof over the rekey binding. | `src/crypto/pq.rs`, `src/crypto/identity.rs`, `src/protocol/command.rs` |
+| PQ and identity | Transcript-bound X25519 + ML-KEM-1024 + PSK rekey, optional FrodoKEM-1344-AES, and ML-DSA-87 server identity with an optional SLH-DSA-SHA2-256f co-signature. | `src/crypto/pq.rs`, `src/crypto/identity.rs`, `src/protocol/command.rs` |
 | Data plane | AEAD records (server-negotiated AES-256-GCM or ChaCha20-Poly1305; 96-bit per-record counter nonce) carried inside TLS `ApplicationData` frames, per-direction nonce ratchets, optional padding/timing/cover traffic; bulk batches seal/open across a shared multi-core crypto pool. | `src/crypto/session.rs`, `src/protocol/data.rs`, `src/crypto/parallel.rs`, `src/traffic.rs` |
 | TCP transport | Default TCP product transport with `TCP_NODELAY`, cross-platform TCP keepalive (SO_KEEPALIVE), fd-limit based relay concurrency, and 256 KiB relay buffers. | `src/transport/tcp.rs` |
 | Process hardening | Best-effort no-core-dump setup, non-dumpable process flag, `mlock`, `MADV_DONTDUMP`, and strict config file ownership/mode checks. | `src/process_hardening.rs`, `src/config.rs` |
 | Operations | Local build, binary-only VPS upload, hardened systemd unit, optional BBR/fq setup, optional Polar Signals / parca-agent profiling. | `scripts/deploy-vps.sh`, `scripts/uninstall-vps.sh` |
-| Validation | Unit/integration tests, Safari parity fixtures, ignored loopback tests, GFW simulator, fixed 59-case benchmark suite, speed evidence report. | `tests/`, `src/bench.rs`, `src/speed.rs` |
+| Validation | Unit/integration tests, Safari parity fixtures, ignored loopback tests, GFW simulator, fixed 65-case benchmark suite, speed evidence report. | `tests/`, `src/bench.rs`, `src/speed.rs` |
 
 ---
 
@@ -77,7 +81,7 @@ enabling it is for experimentation, not censorship-resistant production use.
 
 Requirements:
 
-- A recent stable Rust toolchain (the pinned `Cargo.lock` needs Cargo ≥ 1.85; the `rust-version = 1.80` in `Cargo.toml` is nominal)
+- A recent stable Rust toolchain. The FrodoKEM provider requires Rust 1.89 or newer.
 - `cargo`
 - No `openssl-sys` or system OpenSSL dependency
 
@@ -126,12 +130,17 @@ This writes (by default, with secrets kept **out** of the config files):
   (they are git-ignored) and upload the server pair together.
 
 All files are created with mode `0600` on Unix, and `init` refuses to overwrite
-existing files. Pass `--inline-secrets` to write the legacy all-in-one config
-where secrets live directly in the config file. The generated material includes:
+existing files. Pass `--inline-secrets` to write the generated secrets directly
+into the config file. The generated material includes:
 
 - 32-byte PSK
 - X25519 server key pair
 - ML-DSA-87 server identity key pair
+
+Pass `--pq-mode fortress` to add FrodoKEM-1344-AES or `--pq-mode absolute`
+to also require SLH-DSA-SHA2-256f and a separately provisioned physical-entropy key.
+Both generated configs carry the chosen setting. Keep the client and server
+profiles paired. [Post-quantum modes](#post-quantum-modes) · [Absolute offline key](#absolute-offline-key)
 
 To machine-bind the secrets on the server (encrypt them at rest under a
 host-local key so the config + bundle are useless if copied elsewhere):
@@ -194,6 +203,12 @@ plx check [-c parallax.toml]
 plx keygen
     Print a fresh X25519 key pair.
 
+plx import-absolute-key --entropy-file RAW --output PATH
+    Import exactly 32 raw binary bytes captured from a trusted external
+    physical TRNG. Use an owner-only file and run the import offline. Write
+    a separate 0600 TOML key package on Unix. Existing files are preserved.
+    keygen-absolute is an alias and also requires --entropy-file.
+
 plx crypto-self-test
     Derive ephemeral AEAD keys, seal and open a local test payload.
 
@@ -223,19 +238,21 @@ plx probe [DEST] [-c parallax.toml]
     Probe an explicit fallback destination, or infer one from config.
 
 plx init <DEST> [--server-addr ...] [--server-listen ...]
-                [--client-listen ...] [-o DIR] [--inline-secrets]
-    Generate paired config files with fresh key material. By default secrets go
-    into separate 0600 sidecar files the configs reference; --inline-secrets
-    writes the legacy all-in-one config instead.
+                [--client-listen ...] [--pq-mode standard|fortress|absolute]
+                [-o DIR] [--inline-secrets]
+    Generate paired config files with fresh key material. Generated secrets go
+    into 0600 sidecar files by default or into the config with --inline-secrets.
+    Absolute always leaves an offline-key file reference for you to provision.
 
 plx seal [-c parallax.toml] [--output BUNDLE] [--host-key PATH]
-    Encrypt the config's secrets into a machine-bound sealed bundle (default
+    Encrypt the regular config secrets into a machine-bound sealed bundle (default
     <config-path>.secrets.enc) under a host-local key, then rewrite the
     config to reference it and delete the plaintext sidecar it read them from.
     After sealing, the config and bundle are useless on any other machine.
     Bundle entries are scoped to the config, including when --output shares a
     bundle. Existing sealed references remain readable when re-sealing migrates
     them to config-scoped entries; old entries are retained for other configs.
+    The Absolute key file and its reference stay separate from the bundle.
     With a non-default --host-key, set PARALLAX_HOST_KEY_FILE to that path in the
     runtime environment or loading the sealed config will fail.
 ```
@@ -316,12 +333,122 @@ psk = { env = "PARALLAX_PSK" }               # environment / systemd credential
 psk = { sealed = "parallax.toml.secrets.enc#config-<hash>.psk" } # written by `plx seal`
 ```
 
-All other fields are public parameters. See
+Absolute also requires a file reference for `crypto.absolute_key`. See
 [Secret handling & config threat model](./SECURITY.md#secret-handling--config-threat-model)
-for the full public-vs-secret breakdown.
+for the regular credential fields and [Absolute offline key](#absolute-offline-key)
+for the second key.
 
 See the full configuration reference in
 [`ParallaX-DeepWiki/Configuration-Reference.md`](./ParallaX-DeepWiki/Configuration-Reference.md).
+
+### Post-quantum modes
+
+Set `pq_mode` in `[client]` and `[server]` to the same tier. A mismatch fails
+the handshake. The client never retries with a weaker profile. Use the lowercase
+values below in TOML and on the CLI. The aliases `legacy`, `frodo`, and `high`
+are also accepted for `standard`, `fortress`, and `absolute`, respectively.
+Standard preserves the original handshake bytes. The `high` alias requires the
+same separate offline key as Absolute. Pre-release `high` peers that derive
+their keys from the regular PSK alone are incompatible.
+
+| Tier (`pq_mode`) | Key establishment | Required server signatures | Inner TCP AEAD |
+|---|---|---|---|
+| Standard (`standard`, default) | X25519, ML-KEM-1024, PSK | ML-DSA-87 | AES-256-GCM or ChaCha20-Poly1305 |
+| Fortress (`fortress`) | X25519, ML-KEM-1024, FrodoKEM-1344-AES, PSK | ML-DSA-87 | AES-256-GCM or ChaCha20-Poly1305 |
+| Absolute (`absolute`) | X25519, ML-KEM-1024, FrodoKEM-1344-AES, regular PSK plus independent physical-entropy key | ML-DSA-87 and SLH-DSA-SHA2-256f | ChaCha20-Poly1305 required |
+
+Generate a paired configuration with the correct keys in an empty directory.
+For Absolute, `plx init` also creates the SLH-DSA identity and includes it in the
+existing `server.identity_secret_key` and `client.server_identity_public_key`
+fields. Those values encode the concatenated ML-DSA key bytes followed by the
+SLH-DSA key bytes.
+
+```bash
+plx init cloudflare.com --server-addr YOUR_VPS_IP:443 --pq-mode fortress
+plx init cloudflare.com --server-addr YOUR_VPS_IP:443 --pq-mode absolute
+```
+
+Choose one command per directory. The extra key, ciphertext, and mode byte
+add 43,217 bytes of inner handshake payload across both directions. Absolute
+adds a further 49,856-byte signature. Both modes use the existing handshake
+flights. Initial connection time can still grow with CPU work and transfer
+time, especially on slow links. Multiplexed streams reuse a completed handshake.
+The added payload changes the observable handshake burst sizes. The existing
+Safari traffic parity measurements cover Standard. Fortress and Absolute
+currently have functional loopback coverage.
+On Linux ARM64, the Frodo modes require the CPU to advertise both SHA-3 and
+SHA-512 instructions, or neither.
+
+### Absolute offline key
+
+On a trusted offline machine, save exactly 32 bytes from a trusted external
+physical true random number generator (TRNG) to an owner-only regular file.
+Use the device's validated, conditioned random output without software PRNG
+expansion. Write the binary bytes directly, without hex or base64 encoding.
+Run the importer once for the pair.
+
+```bash
+plx import-absolute-key --entropy-file absolute-trng.bin --output parallax.absolute.secrets.toml
+```
+
+`plx init --pq-mode absolute` writes this reference in each config. Provision
+the same resulting TOML package on both endpoints through a trusted channel
+separate from the one used for the regular PSK.
+
+```toml
+[crypto]
+# Keep the PSK field from the paired profile.
+absolute_key = { file = "parallax.absolute.secrets.toml#absolute_key" }
+```
+
+Relative paths resolve from the config file's directory. To use a separate
+read-only mount, point each config at the mounted file. On Unix, give each
+copy `0600` permissions and ownership by the user running ParallaX. Use the
+file itself at the configured path because the loader rejects final-component
+symlinks. `plx seal` keeps the Absolute package outside the regular credential
+bundle. Run `plx check -c <config>` on each endpoint after provisioning.
+
+The imported package contains `entropy_source = "physical-trng"` and an
+`absolute_key` entry containing the source bytes in standard base64. The
+physical-source requirement applies to the offline factor. The independently
+generated regular PSK uses the system provider and must also decode to 32
+bytes. Other protocol keys use their existing providers. Absolute rejects
+identical inputs and inputs that fail its low-entropy checks. Keep the package
+in a file distinct from the main config and other secret stores.
+
+The `physical-trng` marker records the operator's declaration. ParallaX checks
+that declaration, the format, the byte count, and basic weak-value patterns.
+Trust in the generator and uniformity of its output depend on the source and
+how it was validated. An OS CSPRNG output file cannot substitute for the
+physical capture. The additional factor provides computational protection.
+
+If you provisioned an older unmarked Absolute key, import a fresh physical
+capture. When either PSK input changes, update both peers and set
+`[server].replay_cache_path` to a new journal path with a writable parent
+directory. Close sessions using the previous credentials.
+
+### Cryptographic resilience
+
+If the outer TLS traffic keys are exposed, the tunnel still derives and checks
+its own keys and server identity. An origin certificate failure, TLS protocol
+failure, or complete carrier block can still prevent a connection. QUIC also
+requires the TCP bootstrap. [Failure and recovery boundaries](./SPEC.md#181-cryptographic-agility-and-recovery)
+
+For a staged migration, bring up a second server endpoint with the new profile
+and a fresh 32-byte PSK. Give it a distinct `[server].listen` address, a
+separate `[server].replay_cache_path` with a writable parent directory, and a
+matching `[client].server_addr`. Replay journals are authenticated by the
+profile's effective PSK. Distribute its paired client profile and identity pin
+through a trusted channel. For Absolute, provision its offline key separately.
+Confirm a fresh connection, then retire the old endpoint and drain its active
+sessions. Each connection authenticates the configured
+profile in its handshake. The endpoints do not negotiate a fallback.
+If clients need independent rotation and revocation, issue a separate pair with
+its own PSK per client and run each server profile on its own endpoint. The
+server currently accepts one PSK per configuration.
+
+NIST selected the code-based HQC KEM to complement ML-KEM. ParallaX tracks the
+standardization as a future source of algorithm diversity. [NIST IR 8545](https://csrc.nist.gov/pubs/ir/8545/final)
 
 ---
 
@@ -390,9 +517,10 @@ plx bench --quick
 plx bench --json
 ```
 
-The benchmark suite is intentionally fixed-parameter. Current `main` runs
-59 cases across six groups: `handshake.crypto`, `handshake.protocol`,
-`record.aead`, `record.pipeline`, `traffic`, and `state`.
+The fixed-parameter suite runs 65 cases across `handshake.crypto`,
+`handshake.protocol`, `record.aead`, `record.pipeline`, `traffic`, and `state`.
+The cryptographic cases include FrodoKEM key generation, encapsulation, and
+decapsulation, and SLH-DSA key generation, signing, and verification.
 
 Network speed evidence test:
 

@@ -88,6 +88,10 @@ A ParallaX session proceeds in four phases:
    exchange: the server proves possession of a long-term **ML-DSA-87** identity,
    contributes an ephemeral **X25519 + ML-KEM-1024** key share, and both sides
    derive AEAD traffic keys bound to the full transcript and a shared PSK.
+   A configured `fortress` or `absolute` profile also uses ephemeral
+   **FrodoKEM-1344-AES**. The `absolute` profile additionally requires an
+   **SLH-DSA-SHA2-256f** server signature (§5.7) and a separately provisioned
+   32-byte physical-entropy key (§5.2.1).
 
 3. **Command (Phase C).** The client sends a `CONNECT` message naming the
    destination host/port (optionally with 0-RTT initial payload).
@@ -108,6 +112,9 @@ them defeats the protocol's purpose:
 - **I1 — Indistinguishable bytes.** Every byte a passive observer sees on the
   carrier MUST be a value a real Safari 26 client/server could emit, in the same
   order and with the same record/packet sizing distribution (§11, §12).
+  Existing sizing-parity measurements cover Standard. Fortress and Absolute
+  retain the outer carrier and record framing, with larger inner handshake
+  flights whose aggregate sizes are observable.
 - **I2 — No tells on carrier rejection.** Carrier authentication failure,
   malformed carrier input and pending-admission refusal (including a known
   replay) MUST funnel into the real origin serving a non-ParallaX client.
@@ -119,11 +126,10 @@ them defeats the protocol's purpose:
   transcript mismatch MUST terminate the session; partial or ambiguous state MUST
   NOT be exposed.
 - **I4 — Forward-secret, PQ-bound keys.** Traffic keys MUST be bound to the
-  ephemeral X25519 + ML-KEM-1024 shares, the PSK, and the exact carrier
-  transcript (§5.3–§5.7). The server's ML-DSA-87 identity is verified separately
-  (§5.6) and the signed proof binds the same transcript, epoch, and ephemerals —
-  so a client that completes the handshake has both fresh PQ-bound keys and a
-  proof it talked to the genuine server.
+  ephemeral X25519 and configured KEM shares, the PSK, and the exact carrier
+  transcript (§5.3–§5.7). The client verifies every server signature required by
+  its configured profile (§5.6). Each signature binds the same transcript,
+  epoch, and ephemerals.
 
 ---
 
@@ -133,9 +139,9 @@ them defeats the protocol's purpose:
 |------|------------|
 | **Carrier** | The cover protocol stream (Safari TLS 1.3 record layer over TCP, or QUIC v1/H3 over UDP) that transports ParallaX messages inside its encrypted records. |
 | **Inner protocol** | The ParallaX command/data protocol that runs inside the carrier's encrypted records, invisible to observers. |
-| **PSK** | Pre-shared symmetric secret, identical on both peers, mandatory. Mixed into every key derivation. An empty PSK is rejected. |
+| **PSK** | Effective ParallaX pre-shared symmetric secret, identical on both peers. Standard and Fortress use the configured PSK. Absolute derives its PSK from two independently provisioned secrets (§5.2.1). |
 | **Server static identity (X25519)** | Long-term X25519 keypair. The client knows the server's static public key; used to derive the ClientHello carrier mask and to authenticate the embedded auth tag. |
-| **Server signing identity (ML-DSA-87)** | Long-term post-quantum signature keypair proving server authenticity in Phase B. |
+| **Server signing identity** | Long-term ML-DSA-87 keypair, with an additional SLH-DSA-SHA2-256f keypair in `absolute`, proving server authenticity in Phase B. |
 | **Carrier auth** | The steganographic embedding of `{parallax_x25519_public, timestamp, nonce, tag}` in the ClientHello's `random`+`session_id` (TCP) or `random` (QUIC). |
 | **Transcript hash** | `SHA-256` over a domain-separated concatenation of the carrier ClientHello and ServerHello records; binds all later keys to the exact handshake bytes. |
 | **Chain secret** | The 32-byte master secret derived after Phase B; root of the traffic-key schedule, ratcheted forward on PQ rekey. |
@@ -239,9 +245,16 @@ Carried as the trailing byte of `SERVER_KEY_EXCHANGE` (§5.6).
 | ML-KEM-1024 secret (decapsulation) key | 3168 |
 | ML-KEM-1024 ciphertext | 1568 |
 | ML-KEM-1024 shared secret | 32 |
+| FrodoKEM-1344-AES public key | 21520 |
+| FrodoKEM-1344-AES secret (decapsulation) key | 43088 |
+| FrodoKEM-1344-AES ciphertext | 21696 |
+| FrodoKEM-1344-AES shared secret | 32 |
 | ML-DSA-87 public key | 2592 |
 | ML-DSA-87 secret key | 4896 |
 | ML-DSA-87 signature | 4627 |
+| SLH-DSA-SHA2-256f public key | 64 |
+| SLH-DSA-SHA2-256f secret key | 128 |
+| SLH-DSA-SHA2-256f signature | 49856 |
 | AEAD key (`KEY_LEN`) | 32 |
 | AEAD nonce (`NONCE_LEN`) | 12 |
 | AEAD tag (`AEAD_TAG_LEN`) | 16 |
@@ -261,7 +274,9 @@ Carried as the trailing byte of `SERVER_KEY_EXCHANGE` (§5.6).
 | `MUX_FRAME_FIXED_LEN` | 13 | `4(magic)+4(stream_id)+1(kind)+4(payload_len)` |
 | `DATA_RECORD_WIRE_OVERHEAD` | 18 | `2(pad-len field)+16(AEAD tag)` |
 | `PADDING_LEN_FIELD` | 2 | self-describing pad-length trailer size |
-| `MAX_PQ_HANDSHAKE_FRAME` | 4096 | max reassembled handshake chunk |
+| `MAX_PQ_HANDSHAKE_FRAME` | 4096 | `standard` reassembly limit per PQ key-exchange message |
+| `fortress` / `absolute` PQ reassembly limits | 23129 / 23305 | complete `PX1Q` / `PX1K` bytes |
+| `absolute` identity reassembly limit | 54491 | complete `PX1S` bytes |
 | `PQ_HANDSHAKE_CHUNK_MIN_PLAINTEXT` | 256 | min per-chunk plaintext |
 | `PQ_HANDSHAKE_CHUNK_MAX_PLAINTEXT` | 1024 | max per-chunk plaintext |
 | `PQ_CHUNK_FRAME_HEADER_LEN` | 16 | chunk reassembly header length |
@@ -307,6 +322,7 @@ strings below or it will not interoperate.
 - `b"ParallaX v3 masked stateful rustls ClientHello auth"`
 
 **Traffic-key schedule:**
+- `b"ParallaX v1 Absolute PSK combiner"` (HKDF-Extract salt for Absolute)
 - `b"ParallaX v2 initial psk+x25519 chain secret"`
 - `b"client appdata key"`, `b"server appdata key"`
 - `b"client appdata nonce"`, `b"server appdata nonce"`
@@ -321,8 +337,10 @@ strings below or it will not interoperate.
 
 **Server identity / PQ rekey:**
 - `b"ParallaX v2 ML-DSA-87 server identity"` (ML-DSA signing context)
+- `b"ParallaX v2 SLH-DSA-SHA2-256f server identity"` (SLH-DSA signing context)
 - `b"ParallaX v2 server identity proof"` (signed message label)
 - `b"ParallaX v1 PQ rekey identity binding"`
+- `b"ParallaX v1 ML-KEM-1024 + FrodoKEM-1344-AES"` (KEM combiner prefix)
 - Hybrid-rekey IKM markers: `b"x25519:"`, `b"|mlkem1024:"`, `b"|psk:"`
 
 **Replay cache:**
@@ -441,7 +459,9 @@ Inner messages use a simple cursor model. Helpers referenced below:
 | KDF | HKDF-SHA-256 (Extract + Expand) | RFC 5869 |
 | Classical KEX | X25519 | RFC 7748 |
 | PQ KEM | ML-KEM-1024 | FIPS 203 |
+| Additional PQ KEM (`fortress` and `absolute`) | FrodoKEM-1344-AES | ISO/IEC 18033-2:2006/Amd 2:2026 |
 | PQ Signature | ML-DSA-87 | FIPS 204 |
+| Additional PQ signature (`absolute`) | SLH-DSA-SHA2-256f | FIPS 205 |
 | AEAD (suite 0) | ChaCha20-Poly1305 | RFC 8439 |
 | AEAD (suite 1) | AES-256-GCM | NIST SP 800-38D |
 
@@ -458,13 +478,19 @@ length tag, or compression around them beyond the message framing of §6:
   serialized byte strings: encapsulation key 1568 B, decapsulation key 3168 B,
   ciphertext 1568 B, shared secret 32 B. ParallaX transmits exactly these bytes
   (e.g. in `PX1Q`/`PX1K`, §6.2/§6.3).
+- **FrodoKEM-1344-AES** uses the standard salted variant with a 21520-byte
+  encapsulation key, 21696-byte ciphertext, and 32-byte shared secret.
+  Encapsulation keys and ciphertexts follow the ML-KEM bytes in `PX1Q`
+  and `PX1K` (§6.2/§6.3).
 - **ML-DSA-87** public keys and signatures are the FIPS 204 serialized byte
   strings: public key 2592 B, signature 4627 B (detached). ParallaX transmits
   exactly these bytes (e.g. in `PX1S`, §6.4).
+- **SLH-DSA-SHA2-256f** uses the pure, context-bound FIPS 205 signature
+  interface. The 49856-byte detached signature follows the ML-DSA signature
+  in `PX1S` (§6.4).
 
-A reimplementation can therefore use any FIPS 203 / FIPS 204 / RFC 7748
-conformant library; only the higher-level ParallaX derivations (§5.3–§5.8)
-need bespoke code.
+A reimplementation can use conformant libraries for these primitives and
+implement the ParallaX-specific derivations (§5.3–§5.8) above them.
 
 ### 5.2 X25519 hygiene (MUST)
 
@@ -488,6 +514,35 @@ still leaves the mask key unknowable without the PSK. A zero `mask_ecdh` is
 therefore treated like any other wrong mask — recovery succeeds structurally,
 yields garbage, and the tag fails to verify.
 
+### 5.2.1 Effective ParallaX PSK
+
+Standard and Fortress use the configured `crypto.psk` bytes as `psk`. In
+Absolute, both the regular `crypto.psk` and the separate `crypto.absolute_key`
+MUST be independently generated, distinct 32-byte random inputs. The regular
+PSK can use the standard system provider. `absolute_key` MUST come from a
+trusted external physical TRNG capture, with no software PRNG expansion.
+Use the TRNG's validated, conditioned random output. The peers derive `psk`
+before authenticating the carrier.
+
+```
+psk = HKDF-Extract(salt = b"ParallaX v1 Absolute PSK combiner",
+                   IKM  = regular_psk[32] || absolute_key[32])
+```
+
+HKDF uses SHA-256. Its 32-byte PRK is the effective PSK. Every ParallaX
+operation that takes `psk` MUST use this same value, including carrier auth
+and masking, replay-journal key derivation, epoch 0, the Phase B rekey, and
+the optional QUIC marker and exporter authentication. Provisioning adds no
+wire field or handshake flight. The `entropy_source` declaration is local
+provisioning metadata. The outer TLS resumption PSK is separate.
+
+The reference rejects identical inputs and runs its low-entropy heuristic on
+both inputs. The private key package carries the operator declaration
+`entropy_source = "physical-trng"`. Its validation checks the declaration,
+format, length, and weak-value patterns. These checks cannot authenticate
+physical origin or establish uniformity. The protection remains computational
+and depends on the HKDF/hash assumptions.
+
 ### 5.3 Initial key schedule
 
 The keys below are **ParallaX-internal** and share nothing with the carrier TLS
@@ -496,7 +551,7 @@ The keys below are **ParallaX-internal** and share nothing with the carrier TLS
 transcript material. After the carrier ClientHello/origin-ServerHello are
 exchanged and the client is authenticated (§7.2), both peers hold:
 
-- `psk` — the pre-shared secret (MUST decode to at least 32 bytes),
+- `psk` — the effective ParallaX pre-shared secret (§5.2.1),
 - `x25519_shared` — the **initial** X25519 shared secret. This is **NOT** the
   TLS `key_share` ECDH and **NOT** the carrier mask ECDH; it is computed from the
   client's *ParallaX ephemeral* key (the one carried, masked, inside
@@ -617,9 +672,10 @@ sequence number; the high 4 bytes are unchanged. This map is injective in
 `seq`, guaranteeing nonce uniqueness per (key, direction). If `seq` would exceed
 `u64::MAX` the session MUST abort (`NonceExhausted`); rekeying resets `seq` to 0.
 
-The negotiated AEAD (ChaCha20-Poly1305 or AES-256-GCM) is selected by the server
-and signaled in `SERVER_KEY_EXCHANGE` (§3.3); both peers then use it for all
-records.
+The server selects the post-rekey TCP AEAD and signals it in
+`SERVER_KEY_EXCHANGE` (§3.3). In `standard` and `fortress` the server may choose
+ChaCha20-Poly1305 or AES-256-GCM. In `absolute` the server MUST send the
+ChaCha20-Poly1305 tag (`0x00`) and the client MUST reject any other tag.
 
 The reference sender limits AES-256-GCM to `2^23` encrypted records per key and
 direction, including cover records. Its bounded padded plaintext plus AAD may
@@ -653,16 +709,20 @@ pq_rekey_binding = SHA-256(
 ```
 
 `client_pq_rekey_request` is the encoded `PX1Q` message bytes; `server_key_exchange`
-is the encoded `PX1K` message bytes (see §6). The client verifies the signature
-against the server's known ML-DSA-87 public key (config field
-`server_identity_public_key`); failure aborts indistinguishably. The `epoch` is
+is the encoded `PX1K` message bytes (see §6). The client verifies the ML-DSA-87
+signature against the corresponding bytes in the server's pinned
+`server_identity_public_key`. In `absolute`, the server also signs the same
+`signed_message` using pure, hedged SLH-DSA-SHA2-256f with FIPS 205 context
+`b"ParallaX v2 SLH-DSA-SHA2-256f server identity"`. The client MUST verify
+both signatures against the two pinned keys, and any verification failure
+aborts the session. The `epoch` is
 part of the signed message (`u64_be`, immediately after `L_id`), binding the
 proof to the current epoch — a proof minted for one epoch does not verify at
 another. Concretely: both server (signing) and client (verifying) use the
 **post-rekey epoch** — after the first PQ rekey that is `epoch = 1` — and the
 **initial-handshake `transcript_hash`** (the `CH || origin-SH` value of §5.3,
-which a rekey does NOT change). The client signs/verifies *after* applying the
-rekey (§5.7), so `self.keys.epoch` is already 1 when it verifies. The
+which a rekey does NOT change). The client verifies *after* applying the rekey
+(§5.7), so `self.keys.epoch` is already 1 when it verifies. The
 `server_static_x25519_public` is the server's long-term X25519 public key,
 matching the client's configured `server_public_key`. The fresh server X25519
 public key in `PX1K` (§6.3) is bound through `pq_rekey_binding`, together with
@@ -670,8 +730,8 @@ the complete client request and selected cipher-suite tag.
 
 The proof is encoded as a complete `PX1S` message and transported in `PX1I`
 chunks (§6.4), including the `PX1S` magic and signature-length field. The
-ML-DSA-87 signature is 4627 bytes; the reassembled `PX1S` message is 4635 bytes.
-A standalone `PX1S` record is not accepted by the client identity reader.
+reassembled `PX1S` message is 4635 bytes in `standard` and `fortress`, or 54491
+bytes in `absolute`. The client requires `PX1I` framing for every identity proof.
 
 > **`pq_rekey_binding` precise input order (§5.6).** The SHA-256 covers, in
 > order: the label, then a `u32_be` length followed by the **encoded `PX1Q`
@@ -682,19 +742,37 @@ A standalone `PX1S` record is not accepted by the client identity reader.
 
 ### 5.7 Post-quantum rekey (hybrid ratchet)
 
-ParallaX upgrades the initial X25519-only secret to a PQ-hybrid secret via a
-ratchet that binds X25519 + ML-KEM-1024 + PSK. The client sends `PX1Q`
-(`PqRekeyRequest`: ephemeral X25519 public + ML-KEM-1024 public key). The server
-encapsulates to the ML-KEM public key, replies with `PX1K`
-(`ServerKeyExchange`: its ephemeral X25519 public + ML-KEM ciphertext + cipher
-tag), and both compute:
+ParallaX upgrades the initial X25519 + PSK secret with a PQ-hybrid ratchet.
+The client sends `PX1Q` with its ephemeral X25519 and configured KEM public
+keys (§6.2). The server encapsulates to each KEM key and sends `PX1K` with
+its ephemeral X25519 public key, the KEM ciphertexts, and cipher tag (§6.3).
+The client decapsulates each ciphertext using its corresponding ephemeral
+private key.
+
+Both peers MUST configure the same `pq_mode` (§22.1). Standard (`standard`) is
+the default and preserves the original ML-KEM-1024 handshake. Fortress
+(`fortress`) and Absolute (`absolute`) both use ML-KEM-1024 and
+FrodoKEM-1344-AES. Absolute also requires the additional server signature in
+§5.6 and derives its PSK as in §5.2.1. A profile mismatch MUST fail the
+handshake. An implementation MUST NOT retry a weaker profile on handshake
+failure. The mode tag in `PX1Q` is covered
+by `pq_rekey_binding` and by the server identity proof (§5.6).
 
 ```
 x25519_shared = X25519(own_eph_priv, peer_eph_pub)         // 32 bytes, zero-checked
 mlkem_shared  = ML-KEM-1024 shared secret                  // 32 bytes
 
+// standard
+pq_secret = mlkem_shared
+
+// fortress and absolute
+frodo_shared = FrodoKEM-1344-AES shared secret             // 32 bytes
+pq_secret = HKDF-Extract(salt = pq_rekey_binding,
+                         IKM = b"ParallaX v1 ML-KEM-1024 + FrodoKEM-1344-AES"
+                            || mlkem_shared[32] || frodo_shared[32])
+
 IKM = b"x25519:"      || x25519_shared[32]
-   || b"|mlkem1024:" || mlkem_shared[32]
+   || b"|mlkem1024:" || pq_secret[32]
    || b"|psk:"       || u32_be(len(psk)) || psk
 
 new_chain_secret = HKDF-Extract(salt = old_chain_secret, IKM = IKM)   // 32-byte PRK used directly
@@ -704,6 +782,8 @@ The fixed IKM prefix is 91 bytes (`7 + 32 + 11 + 32 + 5 + 4`). Using the old
 chain secret as **salt** (not IKM) means a leaked old secret alone cannot derive
 the new one without the fresh ephemeral shares. After rekey, `epoch` increments,
 `sequence` resets to 0, and new traffic keys are derived per §5.4.
+When the optional QUIC plane is negotiated, it uses the resulting authenticated
+session keys. The profile does not select the outer TLS or QUIC key share.
 
 ### 5.8 Chunked handshake reassembly (`PX1F` / `PX1I`)
 
@@ -723,17 +803,19 @@ offset  size       field
 The 16-byte header is `PQ_CHUNK_FRAME_HEADER_LEN = 16` (= `4+4+4+4`). The
 receiver reassembles strictly in increasing-offset order (out-of-order →
 `OutOfOrder`); a differing `total_len` across chunks → `InconsistentTotal`;
-`offset + chunk_len > total_len` → `InvalidOffset`. The reassembled artifact MUST
-NOT exceed `MAX_PQ_HANDSHAKE_FRAME = 4096` bytes for `PX1F`. Production handshake
-senders use `encode_all_browser_shaped`: chunk body sizes are selected around
+`offset + chunk_len > total_len` → `InvalidOffset`. The receiver MUST reject
+`total_len` above its configured profile's limit before allocating the
+reassembly buffer. The `PX1F` limit is `MAX_PQ_HANDSHAKE_FRAME = 4096` bytes in
+`standard`. In `fortress` and `absolute` the limits are 23129 for `PX1Q` and
+23305 for `PX1K`. Production handshake senders use `encode_all_browser_shaped`, which
+selects chunk body sizes around
 `PQ_FLIGHT_RECORD_TARGETS` with a bias toward smaller centers and downward jitter
 of up to `SHAPED_RECORD_SIZE_JITTER = 96` bytes (§11.2). A final remainder is
 kept whole; nonfinal chunks and the remaining tail are at least
 `PQ_FLIGHT_RECORD_MIN = 144` bytes. The codec's safe record budget caps the
 chunk size. The older `encode_all_shaped` helper's `[256, 1024]` range is not
 the production handshake distribution. `PX1I` (§6.4) has the identical wire
-layout for the server identity proof; its client caller caps the complete
-identity payload at 16384 bytes.
+layout for the server identity proof, with its own configured reassembly limit.
 
 ---
 
@@ -782,12 +864,15 @@ Client's ephemeral PQ-hybrid offer.
 offset  size   field
 0       4      magic = "PX1Q"
 4       32     client_x25519_public
-36      4      mlkem_pubkey_len  (u32 BE, non-zero; = 1568 for ML-KEM-1024)
-40      L      client_mlkem_public_key  (L bytes)
+36      4      public_keys_len  (u32 BE)
+40      L      public_keys_body  (L bytes)
 ```
 
-The total length MUST equal `40 + mlkem_pubkey_len` exactly. Empty ML-KEM key →
-`EmptyPublicKey`.
+The total length MUST equal `40 + public_keys_len`. In `standard`, the body
+is the 1568-byte ML-KEM-1024 public key. In `fortress` and `absolute`, the body is
+the ML-KEM-1024 public key followed by the 21520-byte FrodoKEM-1344-AES public
+key and a one-byte mode tag. The tag is `0x01` for `fortress` or `0x02` for
+`absolute`. The receiver MUST check the body length and mode against its profile.
 
 ### 6.3 SERVER_KEY_EXCHANGE (`PX1K`) — server → client
 
@@ -795,10 +880,15 @@ The total length MUST equal `40 + mlkem_pubkey_len` exactly. Empty ML-KEM key �
 offset  size   field
 0       4      magic = "PX1K"
 4       32     server_x25519_public
-36      4      mlkem_ct_len  (u32 BE, non-zero; = 1568 for ML-KEM-1024)
-40      C      mlkem_ciphertext  (C bytes)
+36      4      ciphertexts_len  (u32 BE)
+40      C      ciphertexts_body  (C bytes)
 40+C    1      cipher_suite_tag   (0x00 ChaCha20-Poly1305 | 0x01 AES-256-GCM)  [with-suite form]
 ```
+
+The total length MUST equal `41 + ciphertexts_len`. In `standard`, the body is
+the 1568-byte ML-KEM-1024 ciphertext. In `fortress` and `absolute`, the body is
+the ML-KEM-1024 ciphertext followed by the 21696-byte FrodoKEM-1344-AES
+ciphertext. The client's profile determines the expected length.
 
 The encoder supports two forms: a base form ending after the ciphertext, and the
 **with-suite** form that appends the 1-byte negotiated cipher tag. **On the wire,
@@ -810,7 +900,7 @@ expects the with-suite form.) `cipher_suite_tag` is a ParallaX AEAD selector
 
 ### 6.4 SERVER_IDENTITY (`PX1S`) and chunk (`PX1I`) — server → client
 
-Carries the ML-DSA-87 server-identity proof (§5.6). The complete encoded `PX1S`
+Carries the server-identity proof (§5.6). The complete encoded `PX1S`
 message is always carried inside `PX1I` chunks, reassembled in offset order.
 Even a proof carried by a single chunk MUST have the outer `PX1I` header; a
 standalone `PX1S` record is not an alternative transport format.
@@ -820,12 +910,15 @@ standalone `PX1S` record is not an alternative transport format.
 ```
 offset  size      field
 0       4         magic = "PX1S"
-4       4         sig_len    (u32 BE, non-zero; = 4627 for ML-DSA-87)
-8       sig_len   signature  (the ML-DSA-87 detached signature)
+4       4         sig_len     (u32 BE)
+8       sig_len   signatures  (raw detached signature bytes)
 ```
 
-Total length MUST equal `8 + sig_len`. The `signature` is the raw FIPS 204
-signature; the verifier checks it against the signed message of §5.6.
+Total length MUST equal `8 + sig_len`. In `standard` and `fortress`, `sig_len` is
+4627 and the field contains the ML-DSA-87 signature. In `absolute`, `sig_len` is
+54483 and the field contains that signature followed by the 49856-byte
+SLH-DSA-SHA2-256f signature. Each signature uses the message and context
+specified in §5.6.
 
 **`PX1I` (ServerIdentityChunk), 16-byte header — required outer carrier:**
 
@@ -844,11 +937,12 @@ Total record length MUST equal `16 + chunk_len`. Validation: empty chunk →
 `total_len` differing between chunks → `InconsistentTotal`. The receiver
 concatenates chunk `bytes` strictly in increasing-offset order to recover the
 entire `PX1S` message, including its 8-byte header. It then decodes that header,
-checks `len == 8 + sig_len`, and verifies only the extracted signature per §5.6.
-Reassembling raw signature bytes without the `PX1S` header is invalid. The client
-also rejects `total_len > 16384` before allocating the reassembly buffer.
+checks `len == 8 + sig_len`, and verifies the required signatures per §5.6.
+The `PX1S` header is required. Before allocating the reassembly buffer, the
+client rejects `total_len` above 16384 in `standard` or `fortress` and above 54491
+in `absolute`.
 
-For ML-DSA-87, `sig_len = 4627 = 0x1213` and every chunk's
+For `standard` and `fortress`, `sig_len = 4627 = 0x1213` and every chunk's
 `total_len = 4635 = 0x121b`. Thus a first chunk carrying 1024 payload bytes starts
 with the following hex bytes, followed by the first 1016 signature bytes:
 
@@ -1051,9 +1145,9 @@ CLIENT                          PARALLAX SERVER                      FALLBACK OR
   │                                   │ relaying, drops origin ───────────╳ (origin closed)
   │                                   │ and answers as ParallaX itself:   │
   │◄── PX1K ServerKeyExchange (+tag) ─│                                  ───
-  │◄── PX1I chunks of encoded PX1S ──│  (ML-DSA-87 signature)
+  │◄── PX1I chunks of encoded PX1S ──│  (profile's signature proof)
   │== rekey: epoch=1, seq=0, new keys │  (§5.7)                           
-  │ (client verifies ML-DSA sig; FAIL ─► abort)                          
+  │ (client verifies required signatures; FAIL ─► abort)
   │                                   │                                    
   │ Phase C — command (sealed)        │                                    
   │──PX1C CONNECT host:port(+0-RTT)──►│ server dials the real target      
@@ -1154,8 +1248,9 @@ data phase). A reimplemented client needs equivalent draining; the ParallaX
 server, having dropped the origin on `PX1Q`, never sends these.
 
 Once that drain reaches a record boundary, the client sends `PX1Q` (its ephemeral
-X25519 + ML-KEM-1024 public key), chunked into browser-shaped `PX1F` frames,
-sealed under the epoch-0 keys (§5.3) inside the TLS application-data stream. The
+X25519 public key and profile-specific KEM offer). It chunks `PX1Q` into
+browser-shaped `PX1F` frames and seals them under the epoch-0 keys (§5.3)
+inside the TLS application-data stream. The
 **first ParallaX application-data record an authenticated client sends MUST be
 the first `PX1Q` chunk** — not an HTTP/2 preface or any other payload: an
 authenticated server feeds every post-handshake client record straight into the
@@ -1165,12 +1260,12 @@ relaying:** up to this point the ParallaX server has been transparently bridging
 the client to the fallback origin (§7.1); on decrypting a valid `PX1Q` it drops
 the origin connection and answers as the ParallaX server itself. (A client that
 authenticated MUST send `PX1Q` promptly — within ms — or the server tears down at
-the pre-`PX1Q` deadline.) The server replies with `PX1K` (its ephemeral X25519 +
-ML-KEM ciphertext + 1-byte cipher tag), then the `PX1I`-carried `PX1S` ML-DSA-87
-identity proof. Both perform the hybrid ratchet (§5.7):
-`epoch → 1`, `sequence → 0`, fresh traffic keys. The client MUST verify the
-ML-DSA-87 signature before sending any `CONNECT`; verification failure aborts the
-session (no `CONNECT`, connection closed like a normal origin would).
+the pre-`PX1Q` deadline.) The server checks the configured profile before
+encapsulation and sends `PX1K` followed by the `PX1I`-carried `PX1S`. The server
+seals `PX1K` under epoch 0 and the identity proof under epoch 1. Both perform
+the hybrid ratchet (§5.7) and reset the record sequence to 0. The client MUST
+verify every signature required by its profile before sending any data-plane
+command. Verification failure aborts the session.
 
 ### 7.4 Replay / freshness check
 
@@ -1233,7 +1328,7 @@ that phase's absolute deadline.
    PQ_REKEY_SENT ── send PX1Q ──────────────► await PX1K
     │
     ▼
-   IDENTITY_WAIT ── recv PX1K + verify ML-DSA-87 ──► REKEYED   (§5.6,§5.7)
+   IDENTITY_WAIT ── recv PX1K + verify profile proof ──► REKEYED   (§5.6,§5.7)
     │ (signature OK)                                  │ (signature BAD)
     ▼                                                 ▼
    CONNECT_SENT ── send PX1C ──► ESTABLISHED        ABORT (close)
@@ -1508,6 +1603,9 @@ target sizes drawn from fixed bands:
   applied by the seal layer to decorrelate the total flight size. Centers use
   the same smaller-of-two-index weighting; jitter is subtracted downward and
   clamped to preserve the minimum body and remaining tail (§5.8).
+  In `absolute`, the reference batches identity records in one write buffer
+  without applying the optional timing profile between those records. The
+  chunk wire format stays the same.
 - **Control frames.** The fixed-length in-band control frames — UDP negotiation
   (`PX1G`/`PX1O`/`PX1P`/`PX1N`) and the `SPEED_*` diagnostics — are **also** padded
   up to a `CONNECT_RECORD_SIZE_BANDS` target, so a tiny fixed-size control record
@@ -2298,7 +2396,8 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
   does not let an attacker forge carrier auth or recover the masks, and a leaked
   PSK alone does not either. Do not swap the HKDF salt/IKM roles (PSK is always
   the salt for these derivations).
-- **PSK is mandatory.** The PSK MUST decode to at least 32 bytes. The reference
+- **PSK is mandatory.** The regular PSK MUST decode to at least 32 bytes.
+  Absolute requires exactly 32 bytes for each input (§5.2.1). The reference
   also rejects obviously low-entropy PSKs by three independent structural checks,
   chosen so that CSPRNG output essentially never trips them (a false positive would
   lock an operator out of a good key; 10 000 random 32-byte keys are pinned to
@@ -2306,17 +2405,17 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
   period `p ≤ len/2` (a short block tiled to length — `0123456789abcdef` twice has
   16 distinct bytes yet only 16 bytes of material); (3) a constant-stride
   arithmetic progression, wrapping (`0,1,2,…,31`, or descending). Server mode
-  hard-fails (`LowEntropyPsk`); client mode only warns, and `plx check` prints the
-  verdict on stdout for either mode (the client warning alone goes to a log level
-  the default filter drops). This is a heuristic, not an entropy estimator: a
+  hard-fails (`LowEntropyPsk`). Standard and Fortress clients warn, and
+  Absolute rejects a weak input on either endpoint. `plx check` reports the
+  regular PSK verdict. These are structural checks. A
   dictionary passphrase with enough byte diversity and no periodic structure still
   passes — the real defense is generated material (`plx init`,
   `openssl rand -base64 32`). With a zero/all-zero HKDF salt the PSK binding
   silently vanishes.
-- **Forward secrecy + PQ.** Traffic keys derive from ephemeral X25519 and (after
-  rekey) ML-KEM-1024; a "harvest-now-decrypt-later" adversary cannot recover
-  session keys even with a future quantum computer, because the chain secret is
-  bound to the ML-KEM shared secret.
+- **Forward secrecy + PQ.** Traffic keys derive from ephemeral X25519 and
+  ML-KEM-1024, plus ephemeral FrodoKEM-1344-AES in `fortress` and `absolute`.
+  The additional KEM diversifies the assumptions protecting future access to
+  recorded sessions (§18.1).
 - **Replay.** The carrier auth carries a timestamp + nonce; the server enforces
   a freshness window (effective default ≈720 s: `fallback_idle_floor_secs`
   default 600 s plus the base 120 s replay window, with +5 s future skew) and
@@ -2360,6 +2459,82 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
 - **Constant time.** Auth-tag and marker comparisons, and the X25519 zero-check,
   MUST be constant-time.
 
+### 18.1 Cryptographic agility and recovery
+
+ParallaX uses independently provisioned credentials and explicit profiles so
+operators can migrate before a primitive becomes unusable. Staged deployment
+supports the broader objective of preserving security and operations during
+algorithm changes. [NIST CSWP 39 Update 1](https://csrc.nist.gov/pubs/cswp/39/upd1/considerations-for-achieving-crypto-agility/final)
+
+All current profiles retain the 256-bit generated PSK, ML-KEM-1024 and
+ML-DSA-87. Absolute derives its effective PSK using an independent 32-byte
+physical-source secret. The peers keep the PSK inputs and private keys secret
+and authenticate the distribution of public pins.
+The Phase A key schedule uses the carrier transcript defined in §5.3,
+dedicated ParallaX X25519 material, and the PSK. It takes no input from the TLS
+traffic keys or origin certificate keys. Phase B adds the configured KEMs and
+verifies the pinned server proof, then the inner AEAD protects commands and
+application data. The optional QUIC plane still depends on a working TCP
+bootstrap and its own outer QUIC/TLS connection.
+
+The table treats each named failure as practical cryptanalysis of that
+primitive, assuming trusted endpoints, secure remaining primitives, a secret
+high-entropy PSK, and a functioning carrier unless the row says otherwise.
+Ordinary computational progress and smaller asymptotic bounds do not by
+themselves establish these failures. CIRG's initial assessment places known
+attacks on deployed ML-KEM and ML-DSA parameters ahead of the announced method.
+[CIRG initial assessment](https://cirg.org/statements/1/)
+
+| Failure | Effect and recovery |
+|---|---|
+| RSA signature forgery or RSA private-key recovery | Can undermine an RSA-authenticated origin certificate. The ParallaX key schedule and identity proof use no RSA keys. Restore the origin's certificate trust with an unaffected outer signature scheme. |
+| X25519 shared-secret recovery | Removes the X25519 contribution to carrier authentication and traffic-key secrecy. The PSK still binds epoch 0 and the configured KEM secrets still contribute to epoch 1. `fortress` and `absolute` add the independent FrodoKEM contribution. |
+| Outer TLS traffic-key disclosure | Exposes outer camouflage traffic. Inner tunnel keys and signatures have separate inputs and still protect inner traffic under the stated assumptions. Carrier metadata and availability are outside that protection. |
+| Outer TLS unavailable | Phase A cannot complete when no usable TLS carrier remains. Switching to another usable origin can recover from an origin-specific failure. Complete loss of the TLS carrier requires a new bootstrap transport, which the current implementation does not supply. |
+| ML-KEM-1024 shared-secret recovery | `standard` loses its sole post-quantum KEM contribution. `fortress` and `absolute` bind a separate unstructured-LWE KEM secret into the rekey. Migrate new sessions before decommissioning Standard listeners. |
+| ML-DSA-87 signature forgery | `standard` and `fortress` lose their independent server signature assurance. `absolute` also verifies the pinned hash-based SLH-DSA-SHA2-256f signature before allowing commands. A trusted profile update supplies the additional pin. |
+| AES-256 or AES-256-GCM break | Affected sessions that selected AES-256-GCM lose the guarantee of their inner record protection. `absolute` requires ChaCha20-Poly1305 for the inner TCP data, and QUIC substream inner codecs already use ChaCha20-Poly1305. If the origin cannot complete outer TLS with a viable cipher, the separate carrier failure applies. |
+| RSA, X25519, outer TLS confidentiality, ML-KEM-1024, ML-DSA-87, and AES-256 all fail | For a new, usable `absolute` session, the remaining ingredients are the combined PSK, FrodoKEM-1344-AES, SLH-DSA-SHA2-256f, ChaCha20-Poly1305 and the hash/KDF assumptions. Loss of the carrier itself prevents setup. Previously recorded sessions retain their original protection. |
+| PSK disclosure | A party holding the effective PSK can attempt new client authentication using that credential. In Absolute, exposing one independently provisioned input leaves derivation dependent on the other input under the HKDF assumption. Scope the incident by affected profiles, replace the exposed credentials through a trusted channel, and close sessions on the revoked endpoint. |
+| Break in a shared hash or KDF assumption | All profiles share SHA-256 for transcript binding, HMAC, and HKDF. A break that defeats a property these uses require can cut across profiles. Recovery requires a new profile with an unaffected binding and key schedule. |
+
+FrodoKEM-1344-AES expands a **public** matrix seed with AES-128. A break
+specific to AES-256 or GCM is a different hypothesis from a break of AES as a
+family that also undermines FrodoKEM's matrix generation assumptions. The
+combined-failure row assumes the FrodoKEM construction still holds.
+[FrodoKEM algorithm specification](https://frodokem.org/)
+
+NIST's guidance considers known general quantum search compatible with
+continued AES-256 use. [NIST PQC FAQ](https://csrc.nist.gov/projects/post-quantum-cryptography/faqs)
+
+**Authenticated migration.** Deploy the new policy and keys on a parallel
+endpoint with its own listen address, replay journal bound to its effective PSK, and a
+matching client server address. The replay journal needs a writable parent
+directory. Deliver the matched profile, fresh per-pair PSK and signature pins
+out of band over a trusted channel. Provision the Absolute key separately.
+Changing either PSK input requires a new replay journal. Confirm a fresh
+handshake at the new endpoint, then retire the previous endpoint and close its
+remaining sessions.
+An endpoint enforces exactly its configured profile. The encrypted `PX1Q`
+offer and the signed `PX1Q`/`PX1K` binding cover the selected profile, with
+no automatic profile retry. A profile change applies to new sessions. All
+current modes still execute X25519, ML-KEM-1024, and ML-DSA-87. If a provider
+disables one of those APIs or the implementation cannot run, handshake setup
+fails in every current mode. Recovery from that operational failure requires a
+new protocol profile that can omit the unavailable operation.
+
+**Credential isolation and future profiles.** One running server profile uses
+one PSK. To rotate or revoke one client independently today, give it a unique
+PSK and a dedicated endpoint, rotate that pair through the trusted channel,
+and close the revoked endpoint's active sessions. Give each endpoint its own
+replay journal. Independent credential slots
+and revocation on a shared listener are future work. So are a general
+emergency AEAD policy, a bootstrap independent of TLS, and support for the
+code-based HQC KEM following NIST standardization. The table describes the
+design's intended separation of assumptions. The Standard-profile symbolic models do
+not establish compositional security for the new profiles or simultaneous
+cryptanalytic failures. [NIST IR 8545 on HQC](https://csrc.nist.gov/pubs/ir/8545/final)
+
 ---
 
 ## 19. Performance Considerations
@@ -2381,6 +2556,11 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
 - **Warm tunnel.** During active-use windows the client keeps a warm muxed
   tunnel alive (cover frames) so a new SOCKS connection reuses an established
   carrier instead of paying a fresh handshake.
+- **Profile handshake cost.** `fortress` adds 43217 bytes of unframed handshake
+  data across both directions. `absolute` adds a further 49856-byte signature.
+  Both use the same application-level handshake flights. TCP flow control,
+  congestion windows, bandwidth, and additional cryptography can still
+  increase time to the first application byte.
 - **Concurrent session growth and fair scheduling.** A browser opens dozens of
   connections at once; the client grows its mux-session pool by building several
   sessions in parallel, and the server drains substreams round-robin so a bulk
@@ -2429,6 +2609,9 @@ this document; an implementer should reproduce these checks:
 - `PqRekeyRequest` with ML-KEM-1024 public key: `40 + 1568 = 1608` bytes
   (then chunked/shaped across `PQ_FLIGHT_RECORD_TARGETS`).
 - `ServerKeyExchange` (with suite): `40 + 1568 + 1 = 1609` bytes.
+- In `fortress` and `absolute`, the `PX1Q` message is `40 + 1568 + 21520 + 1 = 23129` bytes.
+- In `fortress` and `absolute`, the `PX1K` message is `40 + 1568 + 21696 + 1 = 23305` bytes.
+- In `absolute`, the `PX1S` message is `8 + 4627 + 49856 = 54491` bytes.
 
 ---
 
@@ -2445,8 +2628,10 @@ A second implementation claiming interoperability with the reference SHOULD pass
    rotation start of the transport-parameter list, §12.5).
 3. **Full tunnel.** New client ↔ reference server: complete Phase A–D, fetch a
    known resource through the tunnel, compare bytes.
-4. **PQ rekey.** Epoch advances to 1, both sides derive identical traffic keys;
-   a tampered ML-DSA signature is rejected.
+4. **PQ rekey.** Epoch advances to 1 and both sides derive identical traffic
+   keys. For each implemented profile, a mismatch or tampering with any
+   required signature is rejected before application commands. In `absolute`,
+   an AES-256-GCM selection also aborts the exchange.
 5. **MUX.** Open ≥2 concurrent streams over one carrier; interleaved DATA/FIN
    reassembles correctly; a COVER frame on a non-zero stream id is rejected.
 6. **Origin-splice.** A connection with a wrong PSK is transparently relayed to
@@ -2484,8 +2669,11 @@ A second implementation claiming interoperability with the reference SHOULD pass
   fields are randomized per connection; everything else in the fingerprint is
   fixed. A port MUST randomize exactly those fields and fix the rest.
 - **Config secrets.** Keys are base64 (STANDARD alphabet). Config files MUST be
-  mode `0600` (enforced by `plx check`). Secrets may be supplied inline,
-  via file, via env, or sealed.
+  mode `0600` (enforced by `plx check`). Regular secrets may be supplied inline,
+  via file, via env, or sealed. On disk, `crypto.absolute_key` requires a
+  reference to a separate mode `0600` TOML package. An embedder supplies the
+  same package as in-memory TOML through the
+  [embedding API](./EMBEDDING.md).
 - **Failure discipline.** Treat every parse/crypto error as fatal to the session
   and route to the same teardown/splice path; never emit a distinguishing
   response.
@@ -2496,28 +2684,31 @@ A second implementation claiming interoperability with the reference SHOULD pass
 mode = "client" | "server"
 
 [crypto]
-psk = "<base64>"              # mandatory, >=32 decoded bytes; CSPRNG-generated; mixed into all KDFs
+psk = "<base64>"              # mandatory. Exactly 32 decoded bytes in absolute, at least 32 otherwise.
+# For absolute only, reference a physical-TRNG key package.
+# absolute_key = { file = "parallax.absolute.secrets.toml#absolute_key" }
 
 # Client:
 [client]
 listen = "127.0.0.1:1080"            # local SOCKS5 listener
 server_addr = "host:443"             # ParallaX server public address
 sni = "cloudflare.com"               # camouflage SNI (must match fallback origin)
+pq_mode = "standard"                 # standard (default), fortress, or absolute. Must match server
 server_public_key = "<base64>"        # server static X25519 public
-server_identity_public_key = "<base64>"  # server ML-DSA-87 public
+server_identity_public_key = "<base64>"  # ML-DSA-87 public, followed by SLH-DSA public in absolute
 accept_language = "en-US,en;q=0.9"   # optional; overrides the H2/H3 camouflage request header
 
 # Server:
 [server]
 listen = "0.0.0.0:443"
 fallback_addr = "cloudflare.com:443"  # origin-splice target; MUST be reachable & serve a cert valid for `sni`
+pq_mode = "standard"                 # standard (default), fortress, or absolute. Must match client
 data_target = "host:port"             # OPTIONAL. If set, every authenticated tunnel is relayed to THIS
                                       #   fixed target and the client's CONNECT target is ignored (reverse-
                                       #   proxy mode). If unset, the server dials the client's CONNECT target.
 private_key = "<base64>"              # ParallaX server static X25519 secret — used for auth unmask + ParallaX KEX,
                                       #   NOT a TLS key (pairs with client.server_public_key)
-identity_secret_key = "<base64>"      # ParallaX server ML-DSA-87 secret — signs the Phase B identity proof (PX1S),
-                                      #   NOT a TLS cert key (pairs with client.server_identity_public_key)
+identity_secret_key = "<base64>"      # ML-DSA-87 secret, followed by SLH-DSA secret in absolute
 replay_cache_path = "/var/lib/parallax/parallax-replay.cache"   # default
 replay_cache_capacity = 49152         # default
 authorized_sni = ["..."]              # REQUIRED, non-empty allowlist of SNIs that may authenticate; an empty array fails config validation at startup
@@ -2553,7 +2744,26 @@ recv_buffer_bytes = <bytes>           # OPTIONAL. SO_RCVBUF for the UDP carrier 
 ### 22.2 CLI (reference)
 
 `plx init <domain>` generates a paired client+server config with matching keys
-(0600). `plx check -c <config>` validates a config (default `parallax.toml`) and
+(0600). `--pq-mode fortress` or `--pq-mode absolute` selects the same upgraded
+profile on both sides. The `absolute` public and secret identity fields
+respectively encode 2592 + 64 and 4896 + 128 concatenated raw key bytes in base64.
+The reference CLI and TOML parser accept `legacy`, `frodo`, and `high` as
+aliases for `standard`, `fortress`, and `absolute`, respectively. The generated
+configs use the canonical lowercase values when they write `pq_mode`.
+`plx init` writes the Absolute file reference. On a trusted offline machine,
+`plx import-absolute-key --entropy-file RAW --output PATH` imports exactly
+32 binary bytes captured from a trusted external physical TRNG. `RAW` must
+be an owner-only regular file containing the bytes themselves. The command
+writes a separate TOML package with
+`entropy_source = "physical-trng"` and the standard-base64 `absolute_key`
+entry. The `keygen-absolute` command is an alias for the importer and also
+requires `--entropy-file`. Deploy the same package separately to both peers.
+`plx seal` keeps that package and its reference outside the regular credential
+bundle. Packages without the declaration are rejected. Replace an earlier
+unmarked key with a fresh physical capture on both peers, and use a new server
+replay journal. The `high` alias uses the same provisioning and combiner as
+`absolute`.
+`plx check -c <config>` validates a config (default `parallax.toml`) and
 enforces 0600. A referenced secret sidecar (file/env/sealed) that exists but has
 insecure permissions or a foreign owner makes `plx check` **fail** (it is never
 downgraded to "secret unavailable on this host", which would print `ok` while
@@ -2628,8 +2838,9 @@ A minimal interoperable implementation MUST implement: §4 (carrier records), §
 PQ_REKEY, SERVER_KEY_EXCHANGE, SERVER_IDENTITY, MUX), §7 (handshake, including the
 origin-bridged Phase A model of §7.1), §11 (record framing + shaping), §12.1–12.4
 (TLS/H2 fingerprint), §15 (addressing + SOCKS5). It MAY additionally implement
-§9.2/§12.5–12.7/§14 (QUIC plane) and §6.6 (UDP negotiation). It MUST preserve
-invariants I1–I4 throughout.
+§9.2/§12.5–12.7/§14 (QUIC plane), §6.6 (UDP negotiation), and the `fortress` and
+`absolute` additions to the Phase B handshake (§5.6–§5.8 and §6.2–§6.4). It MUST
+preserve invariants I1–I4 throughout.
 
 Role-specific obligations:
 - A conforming **client** MUST be a real TLS 1.3 client that verifies the

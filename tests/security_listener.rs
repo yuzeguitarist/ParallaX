@@ -486,6 +486,7 @@ async fn local_client(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let config = ClientConfig {
+        pq_mode: Default::default(),
         listen: address,
         server_addr: upstream.to_string(),
         sni: SNI.to_owned(),

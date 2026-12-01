@@ -2,7 +2,7 @@
 name = "parallax"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 description = "ParallaX censorship-resistant proxy protocol core"
 license = "PolyForm-Noncommercial-1.0.0"
 default-run = "parallax"
@@ -50,7 +50,9 @@ aes = "0.8"
 chacha20 = "0.9"
 cipher = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
+fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256f"] }
 flate2 = "1"
+frodo-kem-rs = { version = "=0.10.0", default-features = false, features = ["frodo1344aes"] }
 hkdf = "0.12"
 hmac = "0.12"
 libc = "0.2"
@@ -89,6 +91,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.7", features = ["derive"] }
+
+# SHA-2 hardware dispatch on Apple ARM64 reduces the cost of the SLH-DSA
+# handshake proof while leaving other platforms on their original backends.
+[target.'cfg(all(target_arch = "aarch64", target_vendor = "apple"))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
 
 # Linux-only seccomp-BPF filter compiler (pure Rust, from the Firecracker
 # project; MSRV-friendly, no C toolchain). Backs

@@ -22,14 +22,18 @@
 
 use std::io::Cursor;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use parallax::config::{ServerConfig, TrafficConfig, UdpConfig};
-use parallax::crypto::identity::{self, MlDsaKeyPair};
+use parallax::config::{
+    decode_base64_bytes, decode_base64_secret, Config, ConfigError, ServerConfig, TrafficConfig,
+    UdpConfig,
+};
 use parallax::crypto::session::X25519KeyPair;
+use parallax::crypto::{identity, mldsa, pq::PqMode};
 use parallax::embed::{
     Client, ClientOptions, ClientProfile, EmbedError, MemoryProfile, ServerCertVerifier, Target,
     API_VERSION,
@@ -44,15 +48,30 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::time::timeout;
+use zeroize::Zeroizing;
 
-const PSK: &[u8] = b"embed-contract-psk-0123456789abcdef!";
+const PSK: &[u8; 32] = b"embed-contract-0123456789abcdef!";
+// Synthetic test-only bytes exercise the package syntax and handshake.
+const ABSOLUTE_TEST_KEY: &[u8; 32] = b"offline-test-1Te4+_aZ=69Rs2^V:Fi";
 const SNI: &str = "example.com";
 
 // ---------------------------------------------------------------------------
 // Profiles.
 // ---------------------------------------------------------------------------
 
+fn physical_key_toml(key: &[u8; 32]) -> Zeroizing<String> {
+    Zeroizing::new(format!(
+        "entropy_source = \"physical-trng\"\nabsolute_key = \"{}\"\n",
+        STANDARD.encode(key)
+    ))
+}
+
 fn profile_toml(server_addr: &str, server: &ServerKeys, max_streams: u8) -> String {
+    let pq_mode_line = match server.pq_mode {
+        PqMode::Legacy => "",
+        PqMode::Frodo => "pq_mode = \"fortress\"\n",
+        PqMode::High => "pq_mode = \"absolute\"\n",
+    };
     format!(
         "mode = \"client\"\n\
          [crypto]\n\
@@ -60,34 +79,111 @@ fn profile_toml(server_addr: &str, server: &ServerKeys, max_streams: u8) -> Stri
          [traffic]\n\
          max_concurrent_streams = {max_streams}\n\
          [client]\n\
-         server_addr = \"{server_addr}\"\n\
+         {pq_mode_line}server_addr = \"{server_addr}\"\n\
          sni = \"{SNI}\"\n\
          server_public_key = \"{public}\"\n\
          server_identity_public_key = \"{identity}\"\n",
-        psk = STANDARD.encode(PSK),
+        psk = server.primary_psk.as_str(),
         public = STANDARD.encode(server.x25519.public),
-        identity = STANDARD.encode(&server.identity.public),
+        identity = STANDARD.encode(&server.identity_public),
     )
 }
 
 struct ServerKeys {
     x25519: X25519KeyPair,
-    identity: MlDsaKeyPair,
+    identity_public: Vec<u8>,
+    identity_secret: Zeroizing<Vec<u8>>,
+    primary_psk: Zeroizing<String>,
+    effective_psk: Zeroizing<Vec<u8>>,
+    pq_mode: PqMode,
 }
 
 impl ServerKeys {
     fn generate() -> Self {
+        Self::generate_for(PqMode::Legacy)
+    }
+
+    fn generate_for(pq_mode: PqMode) -> Self {
+        if pq_mode == PqMode::High {
+            return Self::generate_absolute();
+        }
+        let mut keys = identity::keypair();
         Self {
             x25519: X25519KeyPair::generate(),
-            identity: identity::keypair(),
+            identity_public: std::mem::take(&mut keys.public),
+            identity_secret: Zeroizing::new(std::mem::take(&mut keys.secret)),
+            primary_psk: Zeroizing::new(STANDARD.encode(PSK)),
+            effective_psk: Zeroizing::new(PSK.to_vec()),
+            pq_mode,
         }
     }
+
+    fn generate_absolute() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_plx"))
+            .args([
+                "init",
+                SNI,
+                "--pq-mode",
+                "absolute",
+                "--inline-secrets",
+                "--server-addr",
+                "127.0.0.1:443",
+                "--output",
+            ])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "plx init failed");
+        let key_text = physical_key_toml(ABSOLUTE_TEST_KEY);
+        write_private_file(
+            &dir.path().join("parallax.absolute.secrets.toml"),
+            key_text.as_bytes(),
+        );
+        let server_config = Config::load(dir.path().join("parallax.server.toml")).unwrap();
+        let client_config = Config::load(dir.path().join("parallax.client.toml")).unwrap();
+        let effective_psk = server_config.effective_psk().unwrap();
+        assert!(effective_psk == client_config.effective_psk().unwrap());
+        let primary_psk = Zeroizing::new(client_config.crypto.psk.as_b64().to_owned());
+        let server = server_config.server.unwrap();
+        let client = client_config.client.unwrap();
+        assert_eq!(server.pq_mode, PqMode::High);
+        assert_eq!(client.pq_mode, PqMode::High);
+        Self {
+            x25519: X25519KeyPair::generate(),
+            identity_public: decode_base64_bytes(
+                "client.server_identity_public_key",
+                &client.server_identity_public_key,
+            )
+            .unwrap(),
+            identity_secret: decode_base64_secret(
+                "server.identity_secret_key",
+                server.identity_secret_key.as_b64(),
+            )
+            .unwrap(),
+            primary_psk,
+            effective_psk,
+            pq_mode: PqMode::High,
+        }
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).unwrap();
+    std::io::Write::write_all(&mut file, bytes).unwrap();
 }
 
 #[test]
 fn api_version_is_pinned() {
     assert_eq!(
-        API_VERSION, 1,
+        API_VERSION, 4,
         "bump EMBEDDING.md's changelog with this value"
     );
 }
@@ -137,6 +233,187 @@ fn profiles_reject_secret_references_and_non_client_configs() {
     ));
     let bad_key = base.replace(&STANDARD.encode(keys.x25519.public), "AAAA");
     assert!(ClientProfile::from_toml_str(&bad_key).is_err());
+}
+
+#[test]
+fn high_security_profile_requires_both_identity_pins() {
+    let keys = ServerKeys::generate();
+    let profile = profile_toml("198.51.100.7:443", &keys, 4)
+        .replace("[client]\n", "[client]\npq_mode = \"absolute\"\n");
+    assert!(matches!(
+        ClientProfile::from_toml_str_with_absolute_key(
+            &profile,
+            &physical_key_toml(ABSOLUTE_TEST_KEY)
+        ),
+        Err(EmbedError::Profile(ConfigError::InvalidBytesLen {
+            field: "client.server_identity_public_key",
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn absolute_profiles_validate_the_injected_key_without_opening_a_file() {
+    let mut keys = ServerKeys::generate();
+    keys.pq_mode = PqMode::High;
+    keys.identity_public
+        .resize(identity::public_key_bytes_for(PqMode::High), 0);
+    let base = profile_toml("198.51.100.7:443", &keys, 4);
+    let placeholder = base.replace(
+        "[crypto]\n",
+        "[crypto]\nabsolute_key = { file = \"/does-not-exist/absolute.toml#absolute_key\" }\n",
+    );
+    let key_package = physical_key_toml(ABSOLUTE_TEST_KEY);
+    for profile in [&base, &placeholder] {
+        assert!(matches!(
+            ClientProfile::from_toml_str(profile),
+            Err(EmbedError::Profile(
+                ConfigError::EmbeddedAbsoluteKeyRequired
+            ))
+        ));
+        ClientProfile::from_toml_str_with_absolute_key(profile, &key_package).unwrap();
+        assert!(matches!(
+            ClientProfile::from_toml_str_with_absolute_key(profile, &physical_key_toml(PSK)),
+            Err(EmbedError::Profile(ConfigError::IdenticalAbsoluteSecrets))
+        ));
+        assert!(matches!(
+            ClientProfile::from_toml_str_with_absolute_key(profile, &physical_key_toml(&[0; 32])),
+            Err(EmbedError::Profile(
+                ConfigError::LowEntropyAbsoluteSecret { .. }
+            ))
+        ));
+    }
+    for source in [
+        r#""invalid""#,
+        r#"{ env = "ABSOLUTE_KEY" }"#,
+        r#"{ sealed = "vault#key" }"#,
+    ] {
+        let profile = base.replace(
+            "[crypto]\n",
+            &format!("[crypto]\nabsolute_key = {source}\n"),
+        );
+        assert!(matches!(
+            ClientProfile::from_toml_str_with_absolute_key(&profile, &key_package),
+            Err(EmbedError::Profile(ConfigError::AbsoluteKeyFileRequired))
+        ));
+    }
+    let oversized_psk = base.replace(
+        keys.primary_psk.as_str(),
+        &STANDARD.encode([PSK.as_slice(), b"!"].concat()),
+    );
+    assert!(matches!(
+        ClientProfile::from_toml_str_with_absolute_key(&oversized_psk, &key_package),
+        Err(EmbedError::Profile(ConfigError::InvalidKeyLen {
+            field: "crypto.psk"
+        }))
+    ));
+
+    for mode in [PqMode::Legacy, PqMode::Frodo] {
+        let keys = ServerKeys::generate_for(mode);
+        let profile = profile_toml("198.51.100.7:443", &keys, 4);
+        assert!(matches!(
+            ClientProfile::from_toml_str_with_absolute_key(&profile, &key_package),
+            Err(EmbedError::Profile(ConfigError::UnexpectedAbsoluteKey))
+        ));
+    }
+}
+
+#[test]
+fn absolute_profiles_require_the_physical_entropy_key_package() {
+    let mut keys = ServerKeys::generate();
+    keys.pq_mode = PqMode::High;
+    keys.identity_public
+        .resize(identity::public_key_bytes_for(PqMode::High), 0);
+    let profile = profile_toml("198.51.100.7:443", &keys, 4);
+    let raw_key = STANDARD.encode(ABSOLUTE_TEST_KEY);
+    let key_package = physical_key_toml(ABSOLUTE_TEST_KEY);
+    for rejected in [
+        raw_key.clone(),
+        format!("absolute_key = \"{raw_key}\"\n"),
+        key_package.replace("physical-trng", "os-csprng"),
+        format!(
+            "{key_package}extra = true\n",
+            key_package = key_package.as_str()
+        ),
+    ] {
+        let error = ClientProfile::from_toml_str_with_absolute_key(&profile, &rejected)
+            .expect_err("Absolute needs exactly the two hardware-key package fields");
+        assert!(matches!(
+            error,
+            EmbedError::Profile(ConfigError::InvalidAbsoluteKeyPackage)
+        ));
+        assert!(!error.to_string().contains(&raw_key));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_profile_checks_the_key_package_and_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut keys = ServerKeys::generate();
+    keys.pq_mode = PqMode::High;
+    keys.identity_public
+        .resize(identity::public_key_bytes_for(PqMode::High), 0);
+    let profile = profile_toml("198.51.100.7:443", &keys, 4)
+        .replace(
+            "[crypto]\n",
+            "[crypto]\nabsolute_key = { file = \"absolute.toml#absolute_key\" }\n",
+        )
+        .replace("[client]\n", "[client]\nlisten = \"127.0.0.1:0\"\n");
+    let config_file = dir.path().join("client.toml");
+    write_private_file(&config_file, profile.as_bytes());
+    let key_file = dir.path().join("absolute.toml");
+    let legacy_key = format!(
+        "absolute_key = \"{}\"\n",
+        STANDARD.encode(ABSOLUTE_TEST_KEY)
+    );
+    write_private_file(&key_file, legacy_key.as_bytes());
+    assert!(matches!(
+        Config::load(&config_file),
+        Err(ConfigError::InvalidAbsoluteKeyPackage)
+    ));
+
+    std::fs::write(&key_file, physical_key_toml(ABSOLUTE_TEST_KEY).as_bytes()).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        Config::load(&config_file),
+        Err(ConfigError::InsecureConfigPermissions { .. })
+    ));
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    Config::load(&config_file).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_profile_rejects_an_absolute_key_hard_link_to_the_host_wrapping_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let host_key = dir.path().join("host.key");
+    write_private_file(&host_key, STANDARD.encode(ABSOLUTE_TEST_KEY).as_bytes());
+    std::fs::hard_link(&host_key, dir.path().join("absolute.key")).unwrap();
+    let mut keys = ServerKeys::generate();
+    keys.pq_mode = PqMode::High;
+    keys.identity_public
+        .resize(identity::public_key_bytes_for(PqMode::High), 0);
+    let profile = profile_toml("198.51.100.7:443", &keys, 4)
+        .replace(
+            &format!("psk = \"{}\"", keys.primary_psk.as_str()),
+            "psk = { sealed = \"bundle.enc#psk\" }\nabsolute_key = { file = \"absolute.key#absolute_key\" }",
+        )
+        .replace("[client]\n", "[client]\nlisten = \"127.0.0.1:0\"\n");
+    let config_file = dir.path().join("client.toml");
+    write_private_file(&config_file, profile.as_bytes());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_plx"))
+        .args(["check", "--config"])
+        .arg(&config_file)
+        .env("PARALLAX_HOST_KEY_FILE", &host_key)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("crypto.absolute_key cannot share a file")
+    );
 }
 
 /// The numbers EMBEDDING.md promises an iOS packet tunnel.
@@ -264,19 +541,23 @@ struct Fixture {
 
 impl Fixture {
     fn start() -> Self {
+        Self::start_with_pq_mode(PqMode::Legacy)
+    }
+
+    fn start_with_pq_mode(pq_mode: PqMode) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
         let pki = generate_pki();
-        let keys = ServerKeys::generate();
+        let keys = ServerKeys::generate_for(pq_mode);
         let replay_dir = tempfile::tempdir().unwrap();
         let (server_addr, gate_addr, gate_seen, gate_release) = runtime.block_on(async {
             let origin = spawn_origin(rustls_config(&pki)).await;
             let echo = spawn_echo().await;
             let config = server_config(origin, echo, &keys, replay_dir.path().to_path_buf());
-            let server_addr = spawn_parallax_server(config).await;
+            let server_addr = spawn_parallax_server(config, keys.effective_psk.clone()).await;
             let gate_seen = Arc::new(Notify::new());
             let gate_release = Arc::new(Notify::new());
             let gate_addr = spawn_gate(
@@ -300,8 +581,16 @@ impl Fixture {
     }
 
     fn profile(&self, addr: SocketAddr, max_streams: u8) -> ClientProfile {
-        ClientProfile::from_toml_str(&profile_toml(&addr.to_string(), &self.keys, max_streams))
+        let text = profile_toml(&addr.to_string(), &self.keys, max_streams);
+        if self.keys.pq_mode == PqMode::High {
+            ClientProfile::from_toml_str_with_absolute_key(
+                &text,
+                &physical_key_toml(ABSOLUTE_TEST_KEY),
+            )
             .unwrap()
+        } else {
+            ClientProfile::from_toml_str(&text).unwrap()
+        }
     }
 
     fn verifier(&self) -> Arc<TestCaVerifier> {
@@ -384,13 +673,14 @@ fn server_config(
     replay_dir: std::path::PathBuf,
 ) -> ServerConfig {
     ServerConfig {
+        pq_mode: keys.pq_mode,
         listen: "127.0.0.1:0".parse().unwrap(),
         fallback_addr: origin.to_string(),
         // Every stream reaches the loopback echo whatever target it names.
         data_target: Some(echo.to_string()),
         nat64_prefixes: vec![],
         private_key: STANDARD.encode(keys.x25519.private).into(),
-        identity_secret_key: STANDARD.encode(&keys.identity.secret).into(),
+        identity_secret_key: STANDARD.encode(keys.identity_secret.as_slice()).into(),
         replay_cache_path: replay_dir.join("parallax-replay.cache"),
         replay_cache_capacity: 49_152,
         authorized_sni: vec![SNI.to_owned()],
@@ -406,21 +696,28 @@ fn server_config(
     }
 }
 
-async fn spawn_parallax_server(config: ServerConfig) -> SocketAddr {
+async fn spawn_parallax_server(config: ServerConfig, psk: Zeroizing<Vec<u8>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = Arc::new(config);
+    let psk = Arc::new(psk);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let config = Arc::clone(&config);
+            let psk = Arc::clone(&psk);
             tokio::spawn(async move {
                 let traffic = TrafficConfig {
                     max_concurrent_streams: 64,
                     ..TrafficConfig::default()
                 };
-                let _ =
-                    server::handle_connection(stream, &config, traffic, &UdpConfig::default(), PSK)
-                        .await;
+                let _ = server::handle_connection(
+                    stream,
+                    &config,
+                    traffic,
+                    &UdpConfig::default(),
+                    &psk,
+                )
+                .await;
             });
         }
     });
@@ -534,6 +831,95 @@ fn constrained_client_relays_on_a_current_thread_runtime_through_the_injected_ve
             verifier.calls.load(Ordering::Relaxed) >= 1,
             "the origin chain must be judged by the injected verifier"
         );
+        client.shutdown();
+    });
+}
+
+#[test]
+#[ignore = "requires loopback TCP sockets"]
+fn constrained_client_relays_in_both_hardened_pq_modes() {
+    for mode in [PqMode::Frodo, PqMode::High] {
+        let fixture = Fixture::start_with_pq_mode(mode);
+        client_runtime().block_on(async {
+            let client = Client::start(
+                fixture.profile(fixture.server_addr, 4),
+                ClientOptions::default()
+                    .with_memory(MemoryProfile::Constrained)
+                    .with_cert_verifier(fixture.verifier()),
+            )
+            .unwrap();
+            let sent = payload(32 * 1024, 0x54);
+            let (echoed, report) = echo_through(&client, sent.clone()).await;
+            assert_eq!(echoed, sent, "{mode:?}");
+            assert_eq!(report.bytes_down, sent.len() as u64, "{mode:?}");
+            client.shutdown();
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires loopback TCP sockets"]
+fn high_security_server_rejects_a_frodo_client_with_the_same_mldsa_pin() {
+    let fixture = Fixture::start_with_pq_mode(PqMode::High);
+    let high_profile = profile_toml(&fixture.server_addr.to_string(), &fixture.keys, 4);
+    let lower_profile = high_profile
+        .replace("pq_mode = \"absolute\"", "pq_mode = \"fortress\"")
+        // Give the lower-tier client the same effective PSK to exercise the
+        // mode check after carrier authentication, rather than a PSK mismatch.
+        .replace(
+            fixture.keys.primary_psk.as_str(),
+            &STANDARD.encode(fixture.keys.effective_psk.as_slice()),
+        )
+        .replace(
+            &STANDARD.encode(&fixture.keys.identity_public),
+            &STANDARD.encode(&fixture.keys.identity_public[..mldsa::public_key_bytes()]),
+        );
+    let verifier = fixture.verifier();
+    client_runtime().block_on(async {
+        let client = Client::start(
+            ClientProfile::from_toml_str(&lower_profile).unwrap(),
+            ClientOptions::default().with_cert_verifier(verifier.clone()),
+        )
+        .unwrap();
+        let (_app, relay_side) = tokio::io::duplex(1024);
+        let (read, write) = tokio::io::split(relay_side);
+        let result = timeout(
+            Duration::from_secs(30),
+            client.relay_tcp(Target::Domain("echo.invalid".to_owned(), 7), read, write),
+        )
+        .await
+        .expect("a mode mismatch must fail promptly");
+        assert!(matches!(result, Err(EmbedError::Relay(_))), "{result:?}");
+        assert!(verifier.calls.load(Ordering::Relaxed) >= 1);
+        client.shutdown();
+    });
+}
+
+#[test]
+#[ignore = "requires loopback TCP sockets"]
+fn absolute_server_rejects_the_wrong_second_key() {
+    let fixture = Fixture::start_with_pq_mode(PqMode::High);
+    let profile = profile_toml(&fixture.server_addr.to_string(), &fixture.keys, 4);
+    let mut wrong_key = *ABSOLUTE_TEST_KEY;
+    wrong_key[0] ^= 1;
+    let profile =
+        ClientProfile::from_toml_str_with_absolute_key(&profile, &physical_key_toml(&wrong_key))
+            .unwrap();
+    client_runtime().block_on(async {
+        let client = Client::start(
+            profile,
+            ClientOptions::default().with_cert_verifier(fixture.verifier()),
+        )
+        .unwrap();
+        let (_app, relay_side) = tokio::io::duplex(1024);
+        let (read, write) = tokio::io::split(relay_side);
+        let result = timeout(
+            Duration::from_secs(30),
+            client.relay_tcp(Target::Domain("echo.invalid".to_owned(), 7), read, write),
+        )
+        .await
+        .expect("a different second key must fail promptly");
+        assert!(matches!(result, Err(EmbedError::Relay(_))), "{result:?}");
         client.shutdown();
     });
 }

@@ -8,7 +8,7 @@
 //!
 //! Design notes:
 //!
-//! * 59 cases across six groups exercise the asymmetric primitives, KDFs,
+//! * 65 cases across six groups exercise the asymmetric primitives, KDFs,
 //!   handshake composition, application-data AEAD pipeline, traffic shaping,
 //!   and replay-cache bookkeeping that dominate ParallaX's wall-clock cost.
 //! * Each case declares an iteration [`Tier`]. Tiers are static constants so
@@ -41,13 +41,14 @@ use crate::{
             derive_server_auth_key, recover_stateful_auth_material,
             verify_masked_stateful_client_hello_auth_with_material, StatefulAuthMaterial,
         },
-        identity, pq,
+        frodo, identity, pq,
         replay::{ReplayCache, ReplayEntry},
         session::{
             derive_client_keys, derive_client_keys_from_shared, x25519_public_from_private,
             x25519_shared_secret, AeadCodec, CipherSuite, SessionKeys, X25519KeyPair, AEAD_TAG_LEN,
             KEY_LEN, NONCE_LEN,
         },
+        slh,
     },
     handshake::client::ClientDataSession,
     handshake::server::{
@@ -351,9 +352,15 @@ const CASES: &[CaseRunner] = &[
     bench_mlkem_keypair,
     bench_mlkem_encapsulate,
     bench_mlkem_decapsulate,
+    bench_frodo_keypair,
+    bench_frodo_encapsulate,
+    bench_frodo_decapsulate,
     bench_mldsa_keypair,
     bench_mldsa_sign,
     bench_mldsa_verify,
+    bench_slh_keypair,
+    bench_slh_sign,
+    bench_slh_verify,
     bench_hkdf_session_keys,
     bench_hkdf_session_keys_from_shared,
     bench_hkdf_hybrid_rekey,
@@ -502,6 +509,53 @@ fn bench_mlkem_decapsulate(options: BenchmarkOptions) -> Result<BenchmarkCase> {
     )
 }
 
+fn bench_frodo_keypair(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    run_case(
+        BenchGroup::HandshakeCrypto,
+        "frodokem1344aes.keypair",
+        TIER_BULK,
+        options,
+        || {
+            let pair = frodo::keypair()?;
+            Ok(black_box(
+                (pair.public.len() + pair.secret.value().len()) as u64,
+            ))
+        },
+    )
+}
+
+fn bench_frodo_encapsulate(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    let keys = frodo::keypair()?;
+    run_case(
+        BenchGroup::HandshakeCrypto,
+        "frodokem1344aes.encapsulate",
+        TIER_BULK,
+        options,
+        || {
+            let (ciphertext, _) = frodo::encapsulate(&keys.public)?;
+            Ok(black_box(ciphertext.len() as u64))
+        },
+    )
+}
+
+fn bench_frodo_decapsulate(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    let keys = frodo::keypair()?;
+    let (ciphertext, expected) = frodo::encapsulate(&keys.public)?;
+    run_case(
+        BenchGroup::HandshakeCrypto,
+        "frodokem1344aes.decapsulate",
+        TIER_BULK,
+        options,
+        || {
+            let secret = frodo::decapsulate(&ciphertext, &keys.secret)?;
+            if *secret != *expected {
+                bail!("FrodoKEM decapsulation produced an unexpected shared secret");
+            }
+            Ok(black_box(secret.len() as u64))
+        },
+    )
+}
+
 fn bench_mldsa_keypair(options: BenchmarkOptions) -> Result<BenchmarkCase> {
     run_case(
         BenchGroup::HandshakeCrypto,
@@ -559,6 +613,50 @@ fn bench_mldsa_verify(options: BenchmarkOptions) -> Result<BenchmarkCase> {
                 &pq_binding,
                 0,
             )?;
+            Ok(black_box(signature.len() as u64))
+        },
+    )
+}
+
+fn bench_slh_keypair(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    run_case(
+        BenchGroup::HandshakeCrypto,
+        "slhdsa_sha2_256f.keypair",
+        TIER_BULK,
+        options,
+        || {
+            let pair = slh::keypair()?;
+            Ok(black_box((pair.public.len() + pair.secret.len()) as u64))
+        },
+    )
+}
+
+fn bench_slh_sign(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    let keys = slh::keypair()?;
+    let transcript = [0x33_u8; KEY_LEN];
+    run_case(
+        BenchGroup::HandshakeCrypto,
+        "slhdsa_sha2_256f.sign",
+        TIER_BULK,
+        options,
+        || {
+            let signature = slh::sign(&keys.secret[..], &transcript)?;
+            Ok(black_box(signature.len() as u64))
+        },
+    )
+}
+
+fn bench_slh_verify(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    let keys = slh::keypair()?;
+    let transcript = [0x33_u8; KEY_LEN];
+    let signature = slh::sign(&keys.secret[..], &transcript)?;
+    run_case(
+        BenchGroup::HandshakeCrypto,
+        "slhdsa_sha2_256f.verify",
+        TIER_BULK,
+        options,
+        || {
+            slh::verify(&keys.public, &signature, &transcript)?;
             Ok(black_box(signature.len() as u64))
         },
     )

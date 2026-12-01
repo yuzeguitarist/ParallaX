@@ -35,7 +35,8 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/concurrency.rs` | not-exhaustive | std synchronization facade; isolated Loom/Shuttle builds substitute instrumented primitives, not a whole-program OS model |
 | `src/config.rs` | not-exhaustive | config files, secrets, and OS paths |
 | `src/crypto/auth.rs` | not-exhaustive | PSK, HMAC, and X25519 shared-secret bytes |
-| `src/crypto/identity.rs` | not-exhaustive | ML-DSA identity-proof bytes |
+| `src/crypto/frodo.rs` | not-exhaustive | FrodoKEM-1344-AES provider adapter, randomness, and serialized key and ciphertext bytes |
+| `src/crypto/identity.rs` | not-exhaustive | ML-DSA-87 and SLH-DSA-SHA2-256f identity-proof bytes |
 | `src/crypto/mldsa/fips202.rs` | bounded-elsewhere | Kani checks fixed-rate SHAKE buffer reads and wiping; it does not prove the SHAKE cryptographic function |
 | `src/crypto/mldsa/mod.rs` | not-exhaustive | ML-DSA-87 scheme assembly |
 | `src/crypto/mldsa/ntt.rs` | not-exhaustive | NTT over polynomial coefficients |
@@ -48,11 +49,12 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/crypto/mldsa/sign.rs` | not-exhaustive | keygen, sign, and verify, including randomness |
 | `src/crypto/mod.rs` | not-exhaustive | module wiring |
 | `src/crypto/parallel.rs` | not-exhaustive | thread pool and AEAD fan-out |
-| `src/crypto/pq.rs` | not-exhaustive | ML-KEM-1024 encapsulation bytes. ParallaXSession anchors the all-zero X25519 reject in hybrid_sandwich_rekey |
+| `src/crypto/pq.rs` | not-exhaustive | KEM encapsulation and hybrid combiner bytes. ParallaXSession anchors the all-zero X25519 reject in hybrid_sandwich_rekey |
 | `src/crypto/quic_marker.rs` | not-exhaustive | HMAC over ClientHello.random |
 | `src/crypto/pool.rs` | not-exhaustive | production worker queue and lifecycle are exercised under bounded Loom/Shuttle schedules; arbitrary closures, OS threads and all schedules are not proved |
 | `src/crypto/replay.rs` | bounded-elsewhere | Kani checks post-HMAC digest copying and wiping. ParallaXReplay is the in-memory stage_insert order for one slot; ParallaXSession separates early pending admission refusal/splice from the late data-proof commit refusal/close. The journal MAC and disk are not proved |
 | `src/crypto/session.rs` | bounded-elsewhere | Kani proves nonce injectivity in the sequence and substream HKDF-info injectivity in the stream id. AEAD and HKDF bytes are not enumerated. ParallaXSession anchors the degenerate-secret check; ParallaXRecords covers a three-sequence reservation window and permanent poison across fresh-key rekey |
+| `src/crypto/slh.rs` | not-exhaustive | SLH-DSA-SHA2-256f provider adapter, signing randomness, and signature bytes |
 | `src/embed.rs` | not-exhaustive | embedding API over the client runtime: in-memory profiles, byte counting, and sockets the host owns |
 | `src/fingerprint/http2.rs` | not-exhaustive | HTTP/2 frame bytes |
 | `src/fingerprint/http3.rs` | not-exhaustive | HTTP/3 and QPACK bytes |

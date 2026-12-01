@@ -40,6 +40,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 
 use crate::config::{Config, Mode};
+use crate::crypto::pq::PqMode;
 use crate::speed::{self, SpeedReport, TransportRun};
 
 /// One network-impairment profile applied symmetrically to both directions.
@@ -231,11 +232,14 @@ pub async fn run(config: Config, json: bool) -> anyhow::Result<()> {
     if config.mode != Mode::Client {
         anyhow::bail!("netmatrix requires a client-mode config");
     }
-    let upstream = config
+    let client = config
         .client
         .as_ref()
-        .map(|c| c.server_addr.clone())
         .ok_or_else(|| anyhow::anyhow!("netmatrix requires a [client] section"))?;
+    if client.pq_mode == PqMode::High {
+        drop(config.effective_psk()?);
+    }
+    let upstream = client.server_addr.clone();
 
     let mut cells = Vec::with_capacity(MATRIX.len());
     for imp in MATRIX {
@@ -425,6 +429,29 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn absolute_netmatrix_requires_the_offline_key_before_running() {
+        let config = toml::from_str(
+            r#"mode = "client"
+[crypto]
+psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+[client]
+pq_mode = "absolute"
+listen = "127.0.0.1:1080"
+server_addr = "example.invalid:443"
+sni = "example.invalid"
+server_public_key = ""
+server_identity_public_key = ""
+"#,
+        )
+        .unwrap();
+        let err = run(config, false).await.unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<crate::config::ConfigError>(),
+            Some(crate::config::ConfigError::MissingAbsoluteKey)
+        ));
+    }
 
     /// An echo upstream lets us measure what the shaper does to a transfer.
     async fn spawn_echo() -> (SocketAddr, JoinHandle<()>) {

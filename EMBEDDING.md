@@ -14,7 +14,7 @@ This file is the contract between this crate and its embedders. The Apple client
 builds against it; `scripts/check-apple.sh` and `tests/embed_contract.rs` keep
 it true.
 
-## 1. API (version 1)
+## 1. API (version 4)
 
 ```rust
 use parallax::embed::{Client, ClientOptions, ClientProfile, MemoryProfile, Target};
@@ -36,10 +36,18 @@ client.network_changed();   // Wi-Fi <-> cellular, interface lost
 client.shutdown();          // or drop the last clone
 ```
 
+For Absolute, the host loads the independently provisioned TOML package from
+its own secret store and passes it alongside the client TOML.
+
+```rust
+let profile = ClientProfile::from_toml_str_with_absolute_key(&client_toml, &key_toml)?;
+```
+
 | Item | Contract |
 | --- | --- |
-| `API_VERSION: u32` | `1`. See §9. |
-| `ClientProfile::from_toml_str(&str)` | A client-mode TOML profile, the same format `plx init` writes. Every secret must be inline; `file`/`env`/`sealed` references are rejected (`ConfigError::EmbeddedSecretReference`). `client.listen` may be omitted. Validation is `Config::validate`, minus file-permission checks. Accessors: `server_addr()`, `sni()`, `max_concurrent_streams()`. `Debug` never renders secrets. |
+| `API_VERSION: u32` | `4`. See §9. |
+| `ClientProfile::from_toml_str(&str)` | Parses a Standard or Fortress client profile. The regular PSK must be inline. `file`/`env`/`sealed` references for it are rejected (`ConfigError::EmbeddedSecretReference`). `client.listen` may be omitted. `client.pq_mode` defaults to `standard` and accepts `fortress`. The aliases `legacy` and `frodo` map to those tiers. The server must use the same tier. Accessors are `server_addr()`, `sni()`, and `max_concurrent_streams()`. `Debug` never renders secrets. |
+| `ClientProfile::from_toml_str_with_absolute_key(toml: &str, key_toml: &str)` | Parses an Absolute client profile (`absolute` or `high`) and the separately provisioned in-memory package produced by `plx import-absolute-key`. `toml` contains the inline 32-byte regular PSK and may omit `crypto.absolute_key` or keep the file-reference placeholder from `plx init`. `key_toml` contains the `entropy_source = "physical-trng"` declaration and the base64 `absolute_key` entry. The parser reads only the two supplied strings and performs no filesystem I/O. It rejects a package supplied for another tier, an unmarked package, and weak or identical inputs. The declaration records the operator's assertion about the source. |
 | `ClientOptions` | `memory: MemoryProfile` (§4) and `cert_verifier: Option<Arc<dyn ServerCertVerifier>>` (§5). Builders: `with_memory`, `with_cert_verifier`. `#[non_exhaustive]`. |
 | `Client::start(profile, options)` | Synchronous, no I/O. Must run inside a Tokio runtime (`EmbedError::NoRuntime` otherwise); any flavor. Spawns one parked warm-keeper task. |
 | `Client::relay_tcp(target, read, write)` | Relays one stream until both directions end. Returns `RelayReport { bytes_up, bytes_down }`. Cancel-safe (§6). |
@@ -64,7 +72,7 @@ relay is a change to both.
 
 - Call `Client::start` inside a Tokio runtime. A current-thread runtime is fully
   supported and is what the Apple client uses (one data-plane thread).
-- Blocking cryptography (ML-KEM/ML-DSA during session setup) runs on Tokio's
+- Blocking cryptography during session setup runs on Tokio's
   blocking pool. With `MemoryProfile::Constrained` no bulk AEAD work leaves the
   relay's own task: the process-wide AEAD crypto pool is never started.
 - `network_changed` and `shutdown` may be called from any thread, including
@@ -216,6 +224,9 @@ mismatch. The Apple client does this at compile time.
 | Version | Change |
 | --- | --- |
 | 1 | First release: `ClientProfile`, `Client` (`start`, `relay_tcp`, `open_udp`, `network_changed`, `shutdown`), `MemoryProfile`/`MemoryBudget`, `ServerCertVerifier`, `LocalReader`/`LocalWriter`, `UdpAssociation`, `PX1A` UDP associations. |
+| 2 | Added the FrodoKEM-1344-AES hybrid and the optional SLH-DSA-SHA2-256f server identity proof. |
+| 3 | Client profiles use the Standard, Fortress, and Absolute names. `ClientProfile::from_toml_str_with_absolute_key` loads Absolute with the independent offline key supplied in memory. Absolute requires the combined ML-DSA-87 and SLH-DSA pin produced by `plx init --pq-mode absolute --inline-secrets`. |
+| 4 | `ClientProfile::from_toml_str_with_absolute_key` takes the Absolute key package as an in-memory TOML string. Absolute requires a `physical-trng` declaration and a 32-byte key captured from a trusted external physical TRNG. Deploy a freshly imported package to both peers when replacing a version 3 key and use a new server replay journal. |
 
 ## 10. Known limits
 

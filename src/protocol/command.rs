@@ -136,12 +136,8 @@ pub fn pq_flight_max_chunk_size(max_sealed_plaintext: usize) -> usize {
         .saturating_sub(PQ_CHUNK_FRAME_HEADER_LEN + PQ_FLIGHT_AGGREGATE_PAD_MAX)
         .max(PQ_FLIGHT_RECORD_MIN)
 }
-/// Hard cap on a reassembled PQ handshake frame (rekey / key exchange). Both
-/// real frames are ~1608/1609 bytes (40/41-byte header + ML-KEM-1024 1568); this
-/// bounds a malicious peer's reassembly buffer well above the legitimate maximum
-/// while still rejecting absurd totals. The strict length checks in
-/// `PqRekeyRequest` / `ServerKeyExchange` decode then reject anything not exactly
-/// the right size.
+/// Legacy reassembly cap for the 1608/1609-byte rekey and key-exchange frames.
+/// The Frodo profiles select their own caps in `PqMode`.
 pub(crate) const MAX_PQ_HANDSHAKE_FRAME: usize = 4096;
 
 // UDP fast-plane (TUDP) control commands, carried over the TCP control plane
@@ -206,24 +202,30 @@ pub enum ConnectRequestError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqRekeyRequest {
     pub client_x25519_public: [u8; 32],
+    /// Wire KEM field: ML-KEM key, followed by the Frodo key and mode tag
+    /// for the Frodo profiles.
     pub client_mlkem_public_key: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PqRekeyRequestRef<'a> {
     pub client_x25519_public: [u8; 32],
+    /// Borrowed wire KEM field, with the same layout as `PqRekeyRequest`.
     pub client_mlkem_public_key: &'a [u8],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerKeyExchange {
     pub server_x25519_public: [u8; 32],
+    /// Wire KEM field: ML-KEM ciphertext, followed by the Frodo ciphertext
+    /// for the Frodo profiles.
     pub mlkem_ciphertext: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerKeyExchangeRef<'a> {
     pub server_x25519_public: [u8; 32],
+    /// Borrowed wire KEM field, with the same layout as `ServerKeyExchange`.
     pub mlkem_ciphertext: &'a [u8],
 }
 
@@ -917,14 +919,27 @@ impl PqRekeyRequest {
         client_x25519_public: &[u8; 32],
         client_mlkem_public_key: &[u8],
     ) -> Result<Vec<u8>, PqRekeyError> {
+        Self::encode_key_parts(client_x25519_public, client_mlkem_public_key, None)
+    }
+
+    pub(crate) fn encode_key_parts(
+        client_x25519_public: &[u8; 32],
+        client_mlkem_public_key: &[u8],
+        frodo: Option<(&[u8], u8)>,
+    ) -> Result<Vec<u8>, PqRekeyError> {
         if client_mlkem_public_key.is_empty() {
             return Err(PqRekeyError::EmptyPublicKey);
         }
-        let mut out = Vec::with_capacity(40 + client_mlkem_public_key.len());
+        let len = client_mlkem_public_key.len() + frodo.map_or(0, |(key, _)| key.len() + 1);
+        let mut out = Vec::with_capacity(40 + len);
         out.extend_from_slice(PQ_REKEY_MAGIC);
         out.extend_from_slice(client_x25519_public);
-        out.extend_from_slice(&(client_mlkem_public_key.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(len as u32).to_be_bytes());
         out.extend_from_slice(client_mlkem_public_key);
+        if let Some((key, tag)) = frodo {
+            out.extend_from_slice(key);
+            out.push(tag);
+        }
         Ok(out)
     }
 
@@ -1448,15 +1463,12 @@ fn browser_shaped_sizes<R: rand::Rng + ?Sized>(
 /// only reachable when `hi` is below the smallest target, i.e. the penultimate
 /// record of a short tail.
 fn pick_target_size<R: rand::Rng + ?Sized>(rng: &mut R, hi: usize) -> usize {
-    let choices: Vec<usize> = PQ_FLIGHT_RECORD_TARGETS
-        .iter()
-        .copied()
-        .filter(|&t| t <= hi)
-        .collect();
+    let count = PQ_FLIGHT_RECORD_TARGETS.partition_point(|&target| target <= hi);
+    let choices = &PQ_FLIGHT_RECORD_TARGETS[..count];
     if choices.is_empty() {
         return hi.max(PQ_FLIGHT_RECORD_MIN);
     }
-    let center = skewed_pick(&choices, rng);
+    let center = skewed_pick(choices, rng);
     let jitter = bucketed_jitter(
         rng,
         (center - PQ_FLIGHT_RECORD_MIN).min(SHAPED_RECORD_SIZE_JITTER),
