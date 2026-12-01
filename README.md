@@ -489,8 +489,9 @@ coverage limits. All four layers run in pull-request CI.
 See the [threat model](./docs/security/threat-model.md),
 [dependency source-audit policy and open audit debt](./supply-chain/README.md),
 and [release SBOM/provenance verification](./supply-chain/RELEASE-VERIFICATION.md).
-Strict cargo-vet remains failing until missing source audits are completed;
-policy validation does not grant exemptions or imply completed audits.
+Strict cargo-vet fails until missing source audits are completed. PR and
+release CI report missing source audits and can continue when the only audit
+failure is missing review evidence.
 
 Check the protocol state machines (handshake, PQ rekey, identity, 0-RTT,
 reconnect, replay insert, UDP probe, QUIC key install, close, BBR mode, and

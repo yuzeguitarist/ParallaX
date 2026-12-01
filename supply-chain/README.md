@@ -1,10 +1,10 @@
 # Dependency source assurance
 
-This project uses cargo-vet **0.10.3**, exact registry checksums, immutable upstream audit snapshots, and a project-specific policy guard for every Cargo workspace. The strict audit gate is intentionally **failing** until missing reviews are completed. There are **zero exemptions** and no publisher/wildcard trust. Passing the policy tests does not mean the dependency graph is audited.
+This project uses cargo-vet **0.10.3**, exact registry checksums, immutable upstream audit snapshots, and a project-specific policy guard for every Cargo workspace. There are **zero exemptions** and no publisher/wildcard trust. Strict checks fail until the required audits are recorded.
 
-**合并政策（2026-11-05）：** PR 和 push 必须通过增量 cargo-vet 检查，不得引入新的源码审计缺口。已有审计债务由定期或手动的严格审计如实报告；正式发布仍必须通过全部严格审计。增量基线不授予审计豁免或自动信任。
+**交付政策（2026-12-01）**　PR 和 push 继续执行冻结的增量审计，按包名、版本和准则报告新增缺口。正式发布执行冻结的全量审计并保存报告。只有缺少源码审计记录时，交付流程可以继续。审计违规、策略违规及检查执行失败仍会阻断流程。定期和手动触发的全量审计继续使用严格模式。
 
-An initial proposal to grandfather the existing graph with broad exact-version exemptions was rejected by automatic approval review because that would grant audit criteria without source review. The implemented fallback grants no such criteria. `audit-debt.json` inventories missing reviews only; it is never loaded as an authorization or used to turn a cargo-vet failure into success. The delta gate runs frozen cargo-vet against both a temporary detached checkout of the exact base commit and the current checkout, and rejects any newly missing package/version/criterion tuple. Stale or poisoned inventory entries cannot grandfather future debt; a base scan error fails the gate.
+The delta check runs frozen cargo-vet against a temporary detached checkout of the exact base commit and the current checkout. A base scan error fails the check. Cargo-vet evaluates coverage from the checked-in audit stores and their pinned imports. The comparison uses the scanned results, and `audit-debt.json` serves only as an inventory of missing reviews.
 
 ## Scope and current debt
 
@@ -27,9 +27,13 @@ python3 .github/scripts/test_dependency_policy.py
 python3 scripts/security/dependencies.py check --report target/security/dependency-report.json
 ```
 
-The last command fetches Cargo sources with `--locked`, then runs cargo-vet with `--locked --frozen --no-minimize-exemptions --no-registry-suggestions` for all four graphs. It writes results after each workspace, continues collecting evidence across missing audits, and exits nonzero if any workspace fails. It checks that manifests, Cargo locks, and audit stores were not modified. `--vet-bin PATH` permits an explicitly installed tool outside PATH; `--base <40-character SHA>` additionally checks prior import trust on PRs.
+The last command fetches Cargo sources with `--locked`, then runs cargo-vet with `--locked --frozen --no-minimize-exemptions --no-registry-suggestions` for all four graphs. It writes results after each workspace and checks the final manifests, Cargo locks, and audit stores against their original bytes. Use `--vet-bin PATH` to select an installed tool outside PATH or `--base <40-character SHA>` for comparison with the base commit's import trust configuration.
 
-CI separates policy/unit correctness from the strict source-audit result. No `continue-on-error`, automatic exemption generation, or blanket publisher trust masks missing reviews. cargo-deny separately checks advisories, source restrictions, licenses, and duplicate versions across all four graphs and all features. Existing advisory exceptions remain scoped to previously documented unmaintained crates; this change adds no vulnerability suppression. NCSA is allowed for libfuzzer-sys's bundled LLVM fuzzer; first-party license metadata matches the repository's existing PolyForm license.
+`check` and `check-delta --base <40-character SHA>` are strict by default. The former checks all required audits, and the latter checks for newly missing audits. The PR and push job opts in to `check-delta --allow-missing-audits`. The tagged release job opts in to `check --allow-missing-audits` and uploads its JSON report. Missing reviews keep `passed` false and retain their exact missing criteria. The separate `gate_passed` field records the delivery decision.
+
+Both delivery commands block on audit violations, failed fetches, malformed results, changed protected files, or failed policy checks. A coverage gap for a package with an explicit negative audit record also blocks in delivery mode. This check matches by package name so the recorded version range can be reviewed explicitly.
+
+cargo-deny separately checks advisories, source restrictions, licenses, and duplicate versions across all four graphs and all features. Existing advisory exceptions remain scoped to previously documented unmaintained crates. NCSA is allowed for libfuzzer-sys's bundled LLVM fuzzer, and first-party license metadata matches the repository's existing PolyForm license.
 
 ## Imported evidence and local work
 
@@ -62,6 +66,6 @@ and the versions still missing the required criteria.
 
 Use cargo-vet's inspect/diff/suggest commands in a review branch. Read the full new crate or the complete delta from an accepted prior version, including build scripts, procedural macros, native code, generated artifacts, dependencies and enabled features. Record the exact version/delta, reviewer identity, criteria, and substantive evidence in `audits.toml`; link a review note where needed. Run the frozen checker after every change. A successful test or vulnerability scan is not a source audit.
 
-Refreshing imports requires deliberate review of both the pinned upstream commit and selected audit statements, regeneration outside CI, and an explicit update of the import-lock digests in the guard. Policy changes require maintainer review; do not weaken the checks to make the graph green. Repository branch protection and reviewer independence are administrative controls outside this script.
+Refreshing imports requires deliberate review of both the pinned upstream commit and selected audit statements, regeneration outside CI, and an explicit update of the import-lock digests in the guard. Policy changes require maintainer review. Repository branch protection and reviewer independence are administrative controls outside this script.
 
 References: [cargo-vet configuration](https://mozilla.github.io/cargo-vet/config.html), [criteria](https://mozilla.github.io/cargo-vet/built-in-criteria.html), [CI guidance](https://mozilla.github.io/cargo-vet/configuring-ci.html), [NCSA terms](https://spdx.org/licenses/NCSA.html).

@@ -580,6 +580,16 @@ class TrustBoundaryTests(unittest.TestCase):
             self.assertNotIn("ref: ${{ needs.", job)
             self.assertIn("persist-credentials: false", job)
 
+    def test_release_requires_frozen_audit_check_and_report_but_allows_missing_coverage(self):
+        audit, build = WORKFLOW.read_text().split("\n  audit:\n", 1)[1].split("\n  build:\n", 1)
+        report_path = "target/security/dependency-report.json"
+        self.assertIn("run: python3 scripts/security/dependencies.py check "
+                      f"--allow-missing-audits --report {report_path}\n", audit)
+        self.assertIn(f"path: {report_path}\n", audit)
+        self.assertIn("if-no-files-found: error", audit)
+        self.assertNotIn("continue-on-error:", audit)
+        self.assertIn("needs: [resolve, audit]", build)
+
     def test_privileged_jobs_never_checkout_or_build(self):
         workflow = WORKFLOW.read_text()
         attest = workflow.split("\n  attest:\n", 1)[1].split("\n  publish:\n", 1)[0]

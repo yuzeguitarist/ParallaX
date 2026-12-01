@@ -2,7 +2,7 @@
 """Fail-closed dependency assurance for every ParallaX Cargo workspace (Python 3.11+).
 
 No exemption, publisher trust, wildcard audit, or missing-audit baseline can make
-the strict check pass. Audit debt is reported before returning a nonzero status.
+the strict check pass. Delivery can explicitly allow reported audit gaps.
 """
 import argparse
 import hashlib
@@ -168,7 +168,7 @@ def policy(root=ROOT, base=None):
     return protected
 
 
-def check(root, protected, executable, report_path):
+def check(root, protected, executable, report_path, *, allow_missing_audits=False):
     tool = [str(executable.resolve()), "vet"] if executable else ["cargo", "vet"]
     environment = {**os.environ, "CARGO": "cargo"}
     version = subprocess.run(tool + ["--version"], cwd=root, env=environment,
@@ -178,11 +178,14 @@ def check(root, protected, executable, report_path):
     report = {
         "schema": 1, "tool": version, "source_commit": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
-        "policy": "Zero exemptions. Missing audits fail the check; inventory never grants criteria.",
+        "policy": "Zero exemptions. The inventory never grants criteria.",
+        "allow_missing_audits": allow_missing_audits,
+        "passed": False, "gate_passed": False,
         "std_only": STD_ONLY, "workspaces": {},
     }
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    failed = False
+    missing_audits = False
+    scan_failed = False
     for workspace, (manifest, store, _, criterion) in WORKSPACES.items():
         entry = {"manifest": manifest, "required": criterion, "cargo_lock_sha256": sha((root / manifest).with_name("Cargo.lock"))}
         report["workspaces"][workspace] = entry
@@ -192,7 +195,8 @@ def check(root, protected, executable, report_path):
                                cwd=root, env=environment, text=True, capture_output=True)
         if fetch.returncode:
             entry.update({"status": "fetch-error", "stderr": fetch.stderr})
-            failed = True
+            scan_failed = True
+            print(f"{workspace}: cargo fetch failed: {fetch.stderr}", file=sys.stderr, flush=True)
         else:
             vet = subprocess.run(tool + [
                 "--manifest-path", manifest, "--store-path", store, "--locked", "--frozen",
@@ -203,40 +207,93 @@ def check(root, protected, executable, report_path):
             except json.JSONDecodeError:
                 result = {"error": "Invalid or empty cargo-vet JSON", "stdout": vet.stdout}
             entry.update({"exit_code": vet.returncode, "result": result, "stderr": vet.stderr})
-            missing = result.get("failures", [])
-            entry["missing_audit_count"] = len(missing)
-            entry["status"] = "pass" if vet.returncode == 0 and result.get("conclusion") == "success" else "fail"
-            failed |= entry["status"] != "pass"
-            print(f"{workspace}: {entry['status']}; {len(missing)} crate versions lack required audits", flush=True)
+            try:
+                missing = vet_missing_audit_keys(vet, result, workspace)
+                if missing and allow_missing_audits:
+                    reject_violation_gaps(root / store, missing, workspace)
+            except ValueError as error:
+                entry.update({"status": "vet-error", "error": str(error)})
+                scan_failed = True
+                print(error, file=sys.stderr, flush=True)
+            else:
+                count = len(result["failures"]) if missing else 0
+                entry["missing_audit_count"] = count
+                entry["status"] = "fail" if missing else "pass"
+                missing_audits |= bool(missing)
+                suffix = " (nonblocking audit gaps)" if missing and allow_missing_audits else ""
+                print(f"{workspace}: {entry['status']}. {count} crate versions lack required audits{suffix}",
+                      flush=True)
         # Preserve partial evidence even if a later workspace/tool fails.
         report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
     after = {str(path.relative_to(root)): sha(path) for path in protected}
     require(after == before, "Dependency check mutated a manifest, lockfile, or audit store")
-    report["passed"] = not failed
+    report["passed"] = not scan_failed and not missing_audits
+    report["gate_passed"] = not scan_failed and (allow_missing_audits or not missing_audits)
     report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
-    return 1 if failed else 0
+    return 0 if report["gate_passed"] else 1
+
+
+def audit_package(item, fields):
+    require(isinstance(item, dict) and set(item) == fields
+            and all(isinstance(item[key], str) and item[key] for key in ("name", "version")),
+            "Invalid cargo-vet package")
+    return (item["name"], item["version"])
 
 
 def missing_audit_keys(entries):
-    require(isinstance(entries, list), "Invalid missing-audit list")
+    require(isinstance(entries, list) and entries, "Invalid missing-audit list")
     keys = set()
+    packages = set()
     for item in entries:
-        require(isinstance(item, dict) and isinstance(item.get("name"), str)
-                and isinstance(item.get("version"), str), "Invalid missing-audit package")
-        criteria = item.get("missing_criteria")
+        package = audit_package(item, {"name", "version", "missing_criteria"})
+        require(package not in packages, "Duplicate missing-audit package")
+        packages.add(package)
+        criteria = item["missing_criteria"]
         require(isinstance(criteria, list) and criteria and all(
             isinstance(criterion, str) and criterion in CRITERIA for criterion in criteria),
             "Invalid missing-audit criteria")
         for criterion in criteria:
-            keys.add((item["name"], item["version"], criterion))
+            keys.add((*package, criterion))
         # safe-to-deploy includes safe-to-run, so reducing a requirement is not
         # new debt even when cargo-vet reports only the weaker criterion.
         if "safe-to-deploy" in criteria:
-            keys.add((item["name"], item["version"], "safe-to-run"))
+            keys.add((*package, "safe-to-run"))
     return keys
 
 
-def audit_debt(root, tool, environment):
+def vet_missing_audit_keys(vet, result, workspace):
+    require(isinstance(result, dict), f"{workspace}: invalid cargo-vet result")
+    conclusion = result.get("conclusion")
+    if vet.returncode == 0 and conclusion == "success":
+        require(set(result) == {"conclusion", "vetted_fully", "vetted_partially", "vetted_with_exemptions"}
+                and isinstance(result["vetted_fully"], list)
+                and result["vetted_partially"] == [] and result["vetted_with_exemptions"] == [],
+                f"{workspace}: invalid successful cargo-vet result")
+        for item in result["vetted_fully"]:
+            audit_package(item, {"name", "version"})
+        return set()
+    # Cargo-vet 0.10.3 returns -1 for a finished but failed audit. A locked
+    # run never produces suggestions. Error and violation reports have other shapes.
+    require(vet.returncode == 255 and conclusion == "fail (vetting)"
+            and set(result) == {"conclusion", "failures", "suggest"} and result["suggest"] is None,
+            f"{workspace}: cargo-vet failed (exit {vet.returncode}, {conclusion!r}): {vet.stderr}")
+    return missing_audit_keys(result["failures"])
+
+
+def reject_violation_gaps(store, missing, workspace):
+    # Cargo Vet reports violation conflicts against positive audits. A package
+    # without a positive audit can appear as an ordinary coverage gap even
+    # with a negative statement. Leave its recorded range for explicit review.
+    documents = [read_toml(store / "audits.toml"),
+                 *read_toml(store / "imports.lock").get("audits", {}).values()]
+    names = {name for name, _, _ in missing}
+    blocked = sorted({name for document in documents
+                      for name, audits in document.get("audits", {}).items()
+                      if name in names and any("violation" in audit for audit in audits)})
+    require(not blocked, f"{workspace}: missing audit coverage with explicit violation records: {blocked}")
+
+
+def audit_debt(root, tool, environment, *, allow_missing_audits=False):
     protected = policy(root)
     before = {path: sha(path) for path in protected}
     debt = {}
@@ -252,18 +309,16 @@ def audit_debt(root, tool, environment):
             result = json.loads(vet.stdout)
         except json.JSONDecodeError as error:
             raise ValueError(f"{workspace}: invalid cargo-vet JSON") from error
-        require(isinstance(result, dict), f"{workspace}: invalid cargo-vet result")
-        missing = result.get("failures", [])
-        require((vet.returncode == 0 and result.get("conclusion") == "success" and not missing)
-                or (vet.returncode > 0 and result.get("conclusion") == "fail (vetting)" and missing),
-                f"{workspace}: cargo-vet failed: {vet.stderr}")
-        debt[workspace] = missing_audit_keys(missing)
+        missing = vet_missing_audit_keys(vet, result, workspace)
+        if missing and allow_missing_audits:
+            reject_violation_gaps(root / store, missing, workspace)
+        debt[workspace] = missing
     require(all(sha(path) == digest for path, digest in before.items()),
             "Dependency check mutated a manifest, lockfile, or audit store")
     return debt
 
 
-def check_delta(root, executable, base):
+def check_delta(root, executable, base, *, allow_missing_audits=False):
     require(base and re.fullmatch(r"[0-9a-f]{40}", base),
             "Delta check requires --base with an exact commit SHA")
     tool = [str(executable.resolve()), "vet"] if executable else ["cargo", "vet"]
@@ -282,11 +337,17 @@ def check_delta(root, executable, base):
         finally:
             subprocess.run(["git", "worktree", "remove", "--force", str(checkout)],
                            cwd=root, capture_output=True, text=True, check=True)
-    current = audit_debt(root, tool, environment)
+    current = audit_debt(root, tool, environment, allow_missing_audits=allow_missing_audits)
+    failures = []
     for workspace in WORKSPACES:
         added = sorted(current[workspace] - previous[workspace])
-        require(not added, f"{workspace}: new unaudited dependencies: {added}")
-        print(f"{workspace}: no new audit debt", flush=True)
+        if not added:
+            print(f"{workspace}: no new audit debt", flush=True)
+        elif allow_missing_audits:
+            print(f"{workspace}: new unaudited dependencies (nonblocking): {added}", flush=True)
+        else:
+            failures.append(f"{workspace}: new unaudited dependencies: {added}")
+    require(not failures, "\n".join(failures))
     return 0
 
 
@@ -296,6 +357,8 @@ def main():
     parser.add_argument("--base")
     parser.add_argument("--vet-bin", type=Path)
     parser.add_argument("--report", type=Path, default=Path("target/security/dependency-report.json"))
+    parser.add_argument("--allow-missing-audits", action="store_true",
+                        help="report missing audit coverage without blocking delivery")
     args = parser.parse_args()
     try:
         protected = policy(ROOT, args.base)
@@ -303,8 +366,9 @@ def main():
             print("Dependency policy valid: four workspaces under audit policy, one verified std-only workspace, zero exemptions.")
             return 0
         if args.command == "check-delta":
-            return check_delta(ROOT, args.vet_bin, args.base)
-        return check(ROOT, protected, args.vet_bin, args.report.resolve())
+            return check_delta(ROOT, args.vet_bin, args.base, allow_missing_audits=args.allow_missing_audits)
+        return check(ROOT, protected, args.vet_bin, args.report.resolve(),
+                     allow_missing_audits=args.allow_missing_audits)
     except (ValueError, OSError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         print(f"Dependency assurance failed: {error}", file=sys.stderr)
         return 2

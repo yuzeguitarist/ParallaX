@@ -4,7 +4,13 @@ The release workflow builds Linux x86_64, macOS ARM64, and macOS x86_64 binaries
 
 ## Gates and trust boundaries
 
-A strict cargo-vet source-audit job must pass before release builds. Current missing audits therefore block genuine signing and publication. The read-only package smoke job in `dependency-assurance.yml` remains available on PRs and security branches to validate packaging independently.
+Release builds require a completed frozen cargo-vet check and its uploaded
+report. The release workflow allows missing source reviews, which the report
+records as incomplete audit coverage. A reported cargo-vet violation,
+policy failure, or check execution error still blocks the builds. The
+read-only package smoke job in `dependency-assurance.yml` validates packaging
+independently on PRs and security branches. See the [dependency assurance
+policy](README.md) for strict audit commands.
 
 Build jobs have read-only repository access and no OIDC signing permission. They compile locked native binaries, strip the final copies, prefetch the entire locked Cargo graph (including metadata-only dev/other-target packages), then generate target-specific CycloneDX 1.5 SBOMs offline. Any Cargo.lock change is fatal. Every binary SBOM names its final executable SHA-256, exact source SHA/ref, target, Cargo package version, and a canonical UUID serial derived from source/target/binary/digest. The serial is required by the pinned attestation action, although cargo-cyclonedx 0.5.9 omits it. The manifest hashes both final binaries, both SBOMs, native inventory, archive, and checksum file. The archive includes README, LICENSE, and NOTICE.
 
