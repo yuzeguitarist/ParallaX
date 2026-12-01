@@ -1,0 +1,49 @@
+src/crypto/mldsa/fips202.rs
+  s_0483a9f9a37835::t_72ea75762b26e5 321
+src/fingerprint/http3.rs
+  s_0483a9f9a37835::t_3bf7962de4bb78 197
+src/protocol/data.rs
+  s_0483a9f9a37835::t_45890d8dd67660 210
+src/speed.rs
+  s_0483a9f9a37835::t_9e56558f8a6925 771
+src/tls/client_hello.rs
+  s_0483a9f9a37835::t_34d82a02b657ba 148
+src/tls/safari26.rs
+  s_0483a9f9a37835::t_4f71ddeb6926d7 6051
+src/tls/server_hello.rs
+  s_0483a9f9a37835::t_dbb436a8e93e68 359
+src/transport/udp/quic/congestion.rs
+  s_0483a9f9a37835::t_ebd192ce27702e 229,262
+src/transport/udp/quic/conn.rs
+  s_0483a9f9a37835::t_2b115d393ebcb0 120,129,134
+src/transport/udp/quic/pacer.rs
+  s_0483a9f9a37835::t_b09525c501ca64 56
+src/transport/udp/quic/recovery.rs
+  s_0483a9f9a37835::t_aca2d4b693d654 61
+src/transport/udp/quic/spaces.rs
+  s_0483a9f9a37835::t_42121ea1cf6eb5 409
+tests/gfw_sim/detection/quic_initial.rs
+  s_0483a9f9a37835::t_70dbd1cb18824c 572,956
+tests/gfw_sim/detection/sni_filter.rs
+  s_0483a9f9a37835::t_974eec3926ec30 295,314,454
+tests/safari_h2_parity_baseline.rs
+  s_0483a9f9a37835::t_a2d1affa26fbea 71
+tests/safari_parity_baseline.rs
+  s_0483a9f9a37835::t_5205c13511a95e 780
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "072abfd905571d10cd673cdda9dfffed833726d6",
+  "prompts": {},
+  "sessions": {
+    "s_0483a9f9a37835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2305d-cd6b-7061-a96e-45632753e21d",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
