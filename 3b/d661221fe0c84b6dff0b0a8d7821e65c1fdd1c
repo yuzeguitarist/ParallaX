@@ -1,0 +1,57 @@
+.github/workflows/formal.yml
+  s_b1cc29aa3ded78::t_8c24998cf4acaf 6-7,25,30,44,49
+.github/workflows/fuzz-nightly.yml
+  s_b1cc29aa3ded78::t_c714830e55899e 7-9
+formal/ParallaXSources.cfg
+  s_b1cc29aa3ded78::t_157a1048499f7d 1-9
+formal/ParallaXSources.tla
+  s_b1cc29aa3ded78::t_20edd6b66de52b 1-546
+formal/ParallaXSplice.cfg
+  s_b1cc29aa3ded78::t_aef96cfa61e76b 1-15
+formal/ParallaXSplice.tla
+  s_b1cc29aa3ded78::t_0f51efd04a1cd8 1-389
+formal/README.md
+  s_b1cc29aa3ded78::t_5ab982e00d335e 12-15,307-314,340-341,473-541
+formal/plx_formal.py
+  s_b1cc29aa3ded78::t_79cf9232a502a9 53,73,80-82,518-520,522,524,526,528,530,653-726,3403-3918,3935-3936,4246-4274,4570-4573,5199-5344
+formal/test_plx_formal.py
+  s_b1cc29aa3ded78::t_7d46a86d9aba29 42-43,305-433,447-448,569-592
+fuzz/Cargo.lock
+  s_b1cc29aa3ded78::t_f776bd04473a87 842
+fuzz/Cargo.toml
+  s_b1cc29aa3ded78::t_6463bc1fd0b442 16,203-223
+fuzz/ci/select_targets.py
+  s_b1cc29aa3ded78::t_7ae57189f28d03 23,27,71-72,91-97,217
+fuzz/ci/target-map.toml
+  s_b1cc29aa3ded78::t_2c638c1e236104 33-34,37,234-258
+fuzz/ci/test_select_targets.py
+  s_b1cc29aa3ded78::t_29949a662b174c 33-36,46-61
+fuzz/fuzz_targets/config_embedded_profile.rs
+  s_b1cc29aa3ded78::t_bc1057736aca08 1-162
+fuzz/fuzz_targets/quic_marker_roundtrip.rs
+  s_b1cc29aa3ded78::t_e468b7853ece48 1-132
+fuzz/fuzz_targets/source_limit_admission.rs
+  s_b1cc29aa3ded78::t_3497a6a175f91b 1-240
+fuzz/run.sh
+  s_b1cc29aa3ded78::t_dae9538bcc2d04 16
+fuzz/seeds/gen_business_oracle_seeds.py
+  s_b1cc29aa3ded78::t_c33176bb4a456a 1-59
+src/tls/safari26.rs
+  s_b1cc29aa3ded78::t_69c3167b6ee43a 6437,6447,6451-6452,6527-6597,7710,7712,7718-7721,7865-7883,7933,7940-7949,7952-7972
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3bd661221fe0c84b6dff0b0a8d7821e65c1fdd1c",
+  "prompts": {},
+  "sessions": {
+    "s_b1cc29aa3ded78": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ff8a8f54-1a69-40c4-a249-00b7994f248f",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
