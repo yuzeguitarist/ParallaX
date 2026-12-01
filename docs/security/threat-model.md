@@ -114,7 +114,7 @@ not mean every instruction in that archive is instrumented. SBOM Cargo graphs
 need the accompanying native/OS boundary inventory. Missing cargo-vet audits
 remain visible as debt and make the strict vet check fail. Delivery workflows
 report these gaps and continue only if the audit, policy, and tool results
-contain no other failure. See the [dependency assurance policy](../../supply-chain/README.md).
+contain no other failure.
 
 The cargo-vet policy covers the four enumerated Cargo workspaces. Pinned tool
 versions, locked installations, Action commit pins and compiler provenance do

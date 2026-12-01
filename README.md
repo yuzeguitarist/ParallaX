@@ -486,9 +486,7 @@ protocol lifecycle to formal models, binary E2E, generated property tests and
 independent differential oracles, with commands, replay seeds and explicit
 coverage limits. All four layers run in pull-request CI.
 
-See the [threat model](./docs/security/threat-model.md),
-[dependency source-audit policy and open audit debt](./supply-chain/README.md),
-and [release SBOM/provenance verification](./supply-chain/RELEASE-VERIFICATION.md).
+See the [threat model](./docs/security/threat-model.md).
 Strict cargo-vet fails until missing source audits are completed. PR and
 release CI report missing source audits and can continue when the only audit
 failure is missing review evidence.

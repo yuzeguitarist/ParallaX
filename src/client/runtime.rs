@@ -3523,8 +3523,7 @@ where
                     // Fast-fail: do NOT silently keep reading. Surface this as
                     // a hard error with the exact diagnostic an operator needs
                     // (skipped count/bytes, last record length, underlying
-                    // cause) so a future "灵异事件" never has to be
-                    // reverse-engineered from a blank log.
+                    // cause) so operators can diagnose the failure from logs.
                     tracing::error!(
                         skipped,
                         skipped_bytes,
