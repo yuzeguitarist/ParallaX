@@ -194,7 +194,7 @@ const SETTINGS_GREASE_STRIDE: u64 = 0x1f;
 
 /// True iff `id` is a reserved GREASE SETTINGS id of the form `0x1f * N + 0x21`.
 pub fn is_grease_setting_id(id: u64) -> bool {
-    id >= SETTINGS_GREASE_BASE && (id - SETTINGS_GREASE_BASE) % SETTINGS_GREASE_STRIDE == 0
+    id >= SETTINGS_GREASE_BASE && (id - SETTINGS_GREASE_BASE).is_multiple_of(SETTINGS_GREASE_STRIDE)
 }
 
 /// Derive a per-connection GREASE SETTINGS from 8 random bytes: a reserved id

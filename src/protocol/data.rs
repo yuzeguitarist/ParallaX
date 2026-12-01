@@ -207,7 +207,7 @@ fn checked_seal_end(
             .div_ceil(16)
             .checked_add(aad_len.div_ceil(16));
         if end > AES_GCM_RECORD_LIMIT
-            || auth_blocks.map_or(true, |blocks| blocks > AES_GCM_MAX_AUTH_BLOCKS)
+            || auth_blocks.is_none_or(|blocks| blocks > AES_GCM_MAX_AUTH_BLOCKS)
         {
             return Err(DataRecordError::KeyUsageLimit);
         }

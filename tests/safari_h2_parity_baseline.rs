@@ -68,7 +68,7 @@ fn parse_frames(mut input: &[u8]) -> Vec<H2Frame> {
 
 fn parse_settings(payload: &[u8]) -> Vec<(u16, u32)> {
     assert!(
-        payload.len() % 6 == 0,
+        payload.len().is_multiple_of(6),
         "SETTINGS payload must be a multiple of 6 bytes, got {}",
         payload.len()
     );

@@ -356,7 +356,7 @@ pub mod tests {
         message.extend_from_slice(&[0, 43, 0, 2, 3, 4]);
         message.extend_from_slice(&[0xbe, 0xef]);
         message.extend_from_slice(&(u16::MAX - 10).to_be_bytes());
-        message.extend(std::iter::repeat(0).take(usize::from(u16::MAX - 10)));
+        message.extend(std::iter::repeat_n(0, usize::from(u16::MAX - 10)));
         assert_eq!(message.len(), MAX_SERVER_HELLO_MESSAGE);
         let body_len = message.len() - 4;
         message[1..4].copy_from_slice(&[

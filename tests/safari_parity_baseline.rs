@@ -777,7 +777,7 @@ fn normalize_grease_u16s(
     end: usize,
     normalized: u16,
 ) -> Result<(), String> {
-    if end > out.len() || (end - start) % 2 != 0 {
+    if end > out.len() || !(end - start).is_multiple_of(2) {
         return Err("invalid u16 vector range".to_string());
     }
     for pos in (start..end).step_by(2) {

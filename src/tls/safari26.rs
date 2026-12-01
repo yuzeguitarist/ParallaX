@@ -6048,7 +6048,7 @@ mod tests {
         body.extend_from_slice(&legacy_version.to_be_bytes());
         body.extend_from_slice(random);
         body.push(session_id_len as u8);
-        body.extend(std::iter::repeat(0x55).take(session_id_len));
+        body.extend(std::iter::repeat_n(0x55, session_id_len));
         body.extend_from_slice(&cipher.to_be_bytes());
         body.push(compression);
         body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
