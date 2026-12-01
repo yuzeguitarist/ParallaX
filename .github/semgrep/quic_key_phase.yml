@@ -378,12 +378,12 @@ rules:
       - pattern-not: |
           fn valid_receive(...) {
             match generation {
-              ReadGeneration::Current => self.previous_max.map_or(true, |max| pn > max),
+              ReadGeneration::Current => self.previous_max.is_none_or(|max| pn > max),
               ReadGeneration::Previous => self.rx > 0 && self.rx_min.is_some_and(|min| pn < min),
               ReadGeneration::Next => {
                 self.rx.checked_add(1).is_some()
                   && (!self.update_ack_pending || self.rx.checked_add(1) == Some(self.tx))
-                  && self.rx_max.map_or(true, |max| pn > max)
+                  && self.rx_max.is_none_or(|max| pn > max)
               }
               ReadGeneration::Unavailable => false,
             }

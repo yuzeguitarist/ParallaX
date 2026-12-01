@@ -1346,7 +1346,6 @@ impl Config {
     /// so a sealed config can still be structurally validated on a machine that
     /// lacks the key.
     pub fn validate_structure(&self) -> Result<(), ConfigError> {
-        self.validate_absolute_key_source()?;
         self.traffic.validate()?;
         self.udp.validate()?;
         if self.traffic.tcp_mux_record_profile != TcpMuxRecordProfile::Off
@@ -1356,6 +1355,7 @@ impl Config {
                 "experimental profiles require server mode",
             ));
         }
+        self.validate_absolute_key_source()?;
 
         match self.mode {
             Mode::Client => {
