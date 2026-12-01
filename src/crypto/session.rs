@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305};
 use hkdf::Hkdf;
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -23,11 +23,12 @@ pub struct X25519KeyPair {
 
 impl X25519KeyPair {
     pub fn generate() -> Self {
-        let private = StaticSecret::random_from_rng(OsRng);
-        let public = PublicKey::from(&private);
+        let mut private = Zeroizing::new([0; KEY_LEN]);
+        OsRng.fill_bytes(&mut *private);
+        let public = x25519_public_from_private(&private);
         Self {
-            private: private.to_bytes(),
-            public: public.to_bytes(),
+            private: *private,
+            public,
         }
     }
 }

@@ -339,6 +339,7 @@ fn server_config(
     replay_cache_path: std::path::PathBuf,
 ) -> ServerConfig {
     ServerConfig {
+        pq_mode: Default::default(),
         listen: "127.0.0.1:0".parse().unwrap(),
         fallback_addr: fallback_addr.to_string(),
         data_target: Some(target_addr.to_string()),
@@ -395,6 +396,7 @@ async fn spawn_local_client(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let client_config = ClientConfig {
+        pq_mode: Default::default(),
         listen: addr,
         server_addr: parallax_addr.to_string(),
         sni: SNI.to_owned(),

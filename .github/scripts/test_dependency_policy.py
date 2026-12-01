@@ -157,37 +157,92 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unreviewed registry/git"):
             DEP.policy(self.root)
 
-    def test_report_survives_missing_audits_and_exit_stays_nonzero(self):
+    def run_full_check(self, report, *, exit_code=255, allow_missing_audits=False,
+                       fetch_error=False, mutate=False):
         report_path = self.root / "report.json"
-        calls = []
+
         def run(args, **kwargs):
-            calls.append(args)
             if "--version" in args:
                 return subprocess.CompletedProcess(args, 0, "cargo-vet 0.10.3\n", "")
             if args[:2] == ["cargo", "fetch"]:
                 self.assertIn("--locked", args)
+                if fetch_error and args[-1] == "Cargo.toml":
+                    return subprocess.CompletedProcess(args, 1, "", "test cargo fetch error")
                 return subprocess.CompletedProcess(args, 0, "", "")
             self.assertIn("--locked", args)
             self.assertIn("--frozen", args)
             self.assertIn("--no-minimize-exemptions", args)
             self.assertNotIn("init", args)
-            return subprocess.CompletedProcess(args, 255, json.dumps({
-                "conclusion": "fail (vetting)",
-                "failures": [{"name": "missing", "version": "1.2.3", "missing_criteria": ["safe-to-run"]}],
-            }), "")
+            if mutate and args[args.index("--manifest-path") + 1] == "Cargo.toml":
+                with (self.root / "Cargo.toml").open("a") as file:
+                    file.write("\n# test mutation\n")
+            return subprocess.CompletedProcess(args, exit_code, report if isinstance(report, str)
+                                               else json.dumps(report), "")
+
         protected = DEP.policy(self.root)
         with patch.object(DEP.subprocess, "run", side_effect=run), patch.object(
-                DEP.subprocess, "check_output", return_value="a" * 40 + "\n"):
-            result = DEP.check(self.root, protected, None, report_path)
+                DEP.subprocess, "check_output", return_value="a" * 40 + "\n"), patch("builtins.print"):
+            result = DEP.check(self.root, protected, None, report_path, allow_missing_audits=allow_missing_audits)
+        return result, json.loads(report_path.read_text())
+
+    def test_missing_audits_keep_report_incomplete_in_both_modes(self):
+        gap = {"conclusion": "fail (vetting)", "suggest": None,
+               "failures": [{"name": "missing", "version": "1.2.3", "missing_criteria": ["safe-to-run"]}]}
+        for allow in False, True:
+            with self.subTest(allow_missing_audits=allow):
+                result, report = self.run_full_check(gap, allow_missing_audits=allow)
+                self.assertEqual(result, 0 if allow else 1)
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["gate_passed"], allow)
+                self.assertEqual(report["allow_missing_audits"], allow)
+                self.assertEqual(len(report["workspaces"]), 4)
+                for entry in report["workspaces"].values():
+                    self.assertEqual(entry["status"], "fail")
+                    self.assertEqual(entry["missing_audit_count"], 1)
+                    self.assertEqual(entry["exit_code"], 255)
+                    self.assertEqual(entry["result"], gap)
+
+    def test_delivery_still_blocks_invalid_reports_and_violation_conflicts(self):
+        gap = {"conclusion": "fail (vetting)", "suggest": None,
+               "failures": [{"name": "missing", "version": "1.2.3", "missing_criteria": ["safe-to-run"]}]}
+        success = {"conclusion": "success", "vetted_fully": [{"name": "audited", "version": "1.0.0"}],
+                   "vetted_partially": [], "vetted_with_exemptions": []}
+        result, report = self.run_full_check(success, exit_code=0, allow_missing_audits=True)
+        self.assertEqual(result, 0)
+        self.assertTrue(report["passed"])
+        self.assertTrue(report["gate_passed"])
+        for payload, exit_code in (("bad JSON", 255), ([], 255), ({"error": {}}, 255),
+                                   ({"conclusion": "fail (violation)", "violations": {}}, 255),
+                                   (dict(gap, error={}), 255), (dict(gap, failures=[]), 255),
+                                   (dict(gap, failures=[{}]), 255), (dict(gap, suggest={}), 255),
+                                   (gap, 1), (gap, 0), (gap, -9), (dict(success, failures=[]), 0),
+                                   (dict(success, vetted_with_exemptions=success["vetted_fully"]), 0),
+                                   (dict(success, error={}), 0), (success, 255)):
+            with self.subTest(payload=payload, exit_code=exit_code):
+                result, report = self.run_full_check(payload, exit_code=exit_code, allow_missing_audits=True)
+                self.assertEqual(result, 1)
+                self.assertFalse(report["passed"])
+                self.assertFalse(report["gate_passed"])
+                self.assertEqual(len(report["workspaces"]), 4)
+                self.assertTrue(all(entry["status"] == "vet-error" for entry in report["workspaces"].values()))
+
+    def test_delivery_still_blocks_fetch_failures_and_mutations(self):
+        gap = {"conclusion": "fail (vetting)", "suggest": None,
+               "failures": [{"name": "missing", "version": "1.2.3", "missing_criteria": ["safe-to-run"]}]}
+        result, report = self.run_full_check(gap, allow_missing_audits=True, fetch_error=True)
         self.assertEqual(result, 1)
-        report = json.loads(report_path.read_text())
         self.assertFalse(report["passed"])
-        self.assertEqual(len(report["workspaces"]), 4)
-        self.assertTrue(all(value["missing_audit_count"] == 1 for value in report["workspaces"].values()))
-        self.assertTrue(all(value["exit_code"] == 255 for value in report["workspaces"].values()))
+        self.assertFalse(report["gate_passed"])
+        self.assertEqual(report["workspaces"]["main"]["status"], "fetch-error")
+        self.assertEqual(report["workspaces"]["fuzz"]["missing_audit_count"], 1)
+        with self.assertRaisesRegex(ValueError, "Dependency check mutated"):
+            self.run_full_check(gap, allow_missing_audits=True, mutate=True)
+        report = json.loads((self.root / "report.json").read_text())
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["gate_passed"])
 
     def run_delta(self, previous, missing, conclusion="fail (vetting)", returncode=255,
-                  output=None, base_error=False):
+                  output=None, base_error=False, allow_missing_audits=False):
         base = self.commit_base()
         real_run = subprocess.run
         scanned = []
@@ -207,14 +262,21 @@ class PolicyTests(unittest.TestCase):
             if is_base:
                 if base_error:
                     return subprocess.CompletedProcess(args, 1, "invalid base result", "")
-                return subprocess.CompletedProcess(args, 255 if previous else 0, json.dumps({
-                    "conclusion": "fail (vetting)" if previous else "success", "failures": previous,
-                }), "")
-            result = {"conclusion": conclusion, "failures": missing}
+                if previous:
+                    result = {"conclusion": "fail (vetting)", "failures": previous, "suggest": None}
+                else:
+                    result = {"conclusion": "success", "vetted_fully": [],
+                              "vetted_partially": [], "vetted_with_exemptions": []}
+                return subprocess.CompletedProcess(args, 255 if previous else 0, json.dumps(result), "")
+            if conclusion == "success":
+                result = {"conclusion": conclusion, "vetted_fully": [],
+                          "vetted_partially": [], "vetted_with_exemptions": []}
+            else:
+                result = {"conclusion": conclusion, "failures": missing, "suggest": None}
             return subprocess.CompletedProcess(args, returncode,
                                                json.dumps(result) if output is None else output, "")
         with patch.object(DEP.subprocess, "run", side_effect=run):
-            result = DEP.check_delta(self.root, None, base)
+            result = DEP.check_delta(self.root, None, base, allow_missing_audits=allow_missing_audits)
         self.assertEqual(scanned, [(is_base, entry[0]) for is_base in (True, False)
                                    for entry in DEP.WORKSPACES.values()])
         worktrees = subprocess.check_output(["git", "worktree", "list", "--porcelain"],
@@ -242,6 +304,31 @@ class PolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "new unaudited dependencies"):
                     self.run_delta(previous, missing)
 
+    def test_delta_delivery_reports_all_new_missing_audits(self):
+        missing = [{"name": "new-dependency", "version": "1.0.0", "missing_criteria": ["safe-to-deploy"]}]
+        with patch("builtins.print") as output:
+            self.assertEqual(self.run_delta([], missing, allow_missing_audits=True), 0)
+        self.assertEqual(output.call_count, len(DEP.WORKSPACES))
+        for call, workspace in zip(output.call_args_list, DEP.WORKSPACES):
+            self.assertIn(f"{workspace}: new unaudited dependencies (nonblocking)", call.args[0])
+            self.assertIn("('new-dependency', '1.0.0', 'safe-to-deploy')", call.args[0])
+
+    def test_delivery_blocks_gaps_for_crates_with_explicit_violation_records(self):
+        path = self.root / "supply-chain/audits.toml"
+        with path.open("a") as file:
+            file.write('\n[[audits.rejected]]\nwho = "Test Reviewer"\ncriteria = "safe-to-run"\n'
+                       'violation = "=1.2.3"\nnotes = "Test source review"\n')
+        missing = [{"name": "unrelated", "version": "1.2.3", "missing_criteria": ["safe-to-run"]}]
+        self.assertEqual(self.run_delta([], missing, allow_missing_audits=True), 0)
+        missing[0]["name"] = "rejected"
+        with self.assertRaisesRegex(ValueError, "explicit violation records"):
+            self.run_delta([], missing, allow_missing_audits=True)
+        gap = {"conclusion": "fail (vetting)", "suggest": None, "failures": missing}
+        result, report = self.run_full_check(gap, allow_missing_audits=True)
+        self.assertEqual(result, 1)
+        self.assertFalse(report["gate_passed"])
+        self.assertIn("explicit violation records", report["workspaces"]["main"]["error"])
+
     def test_delta_rejects_ledger_poisoned_in_previous_commit(self):
         missing = [{"name": "new-dependency", "version": "1.0.0", "missing_criteria": ["safe-to-run"]}]
         # run_delta commits this poisoned ledger BEFORE scanning the base.
@@ -266,7 +353,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_delta_fails_closed_on_base_error_and_removes_worktree(self):
         with self.assertRaisesRegex(ValueError, "invalid cargo-vet JSON"):
-            self.run_delta([], [], base_error=True)
+            self.run_delta([], [], base_error=True, allow_missing_audits=True)
         worktrees = subprocess.check_output(["git", "worktree", "list", "--porcelain"],
                                            cwd=self.root, text=True)
         self.assertEqual(worktrees.count("worktree "), 1)
@@ -277,17 +364,20 @@ class PolicyTests(unittest.TestCase):
                                        ("fail (vetting)", 0), ("fail (vetting)", -9)):
             with self.subTest(conclusion=conclusion, returncode=returncode):
                 with self.assertRaisesRegex(ValueError, "cargo-vet failed"):
-                    self.run_delta(previous, previous, conclusion, returncode)
+                    self.run_delta(previous, previous, conclusion, returncode, allow_missing_audits=True)
 
     def test_delta_rejects_malformed_cargo_vet_results(self):
         for output in ("invalid JSON", "[]", "{}", '{"conclusion":"success","failures":{}}',
-                       '{"conclusion":"fail (vetting)","failures":[{}]}'):
+                       '{"conclusion":"fail (vetting)","failures":[{}],"suggest":null}'):
             with self.subTest(output=output), self.assertRaises(ValueError):
-                self.run_delta([], [], output=output)
+                self.run_delta([], [], output=output, allow_missing_audits=True)
 
     def test_delta_workflow_resolves_only_new_branch_push_base(self):
         workflow = (ROOT / ".github/workflows/dependency-assurance.yml").read_text()
-        step = workflow.split("      - name: Reject audit debt introduced by this change\n", 1)[1]
+        strict, delta = workflow.split("\n  strict-vet:\n", 1)[1].split("\n  audit-delta:\n", 1)
+        self.assertIn("run: python3 scripts/security/dependencies.py check --report ", strict)
+        self.assertNotIn("--allow-missing-audits", strict)
+        step = delta.split("      - name: Report audit debt introduced by this change\n", 1)[1]
         lines = step.split("        run: |\n", 1)[1].splitlines(keepends=True)
         end = next((index for index, line in enumerate(lines)
                     if line.strip() and not line.startswith("          ")), len(lines))
@@ -307,7 +397,8 @@ class PolicyTests(unittest.TestCase):
                     env={**os.environ, "BASE_SHA": supplied, "DEFAULT_BRANCH": "main"},
                     capture_output=True, text=True, check=True)
                 self.assertEqual(result.stdout.splitlines(),
-                                 ["scripts/security/dependencies.py", "check-delta", "--base", expected])
+                                 ["scripts/security/dependencies.py", "check-delta", "--base", expected,
+                                  "--allow-missing-audits"])
 
 
 if __name__ == "__main__":

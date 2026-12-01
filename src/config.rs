@@ -4,11 +4,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::crypto::mldsa;
+use crate::crypto::{
+    identity,
+    pq::{self, PqMode},
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de, Deserialize};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::Zeroizing;
+
+type AbsoluteSecret = Zeroizing<[u8; 32]>;
+const ABSOLUTE_ENTROPY_SOURCE: &str = "physical-trng";
+const ABSOLUTE_KEY_FIELD: &str = "crypto.absolute_key";
 
 pub(crate) const DEFAULT_REPLAY_CACHE_PATH: &str = "/var/lib/parallax/parallax-replay.cache";
 /// Default authenticated-replay-cache capacity. Sized against the freshness
@@ -58,6 +66,28 @@ pub enum ConfigError {
     },
     #[error("crypto.psk must decode to at least 32 bytes")]
     WeakPsk,
+    #[error("crypto.absolute_key is required in Absolute mode")]
+    MissingAbsoluteKey,
+    #[error("crypto.absolute_key is only accepted in Absolute mode")]
+    UnexpectedAbsoluteKey,
+    #[error("crypto.absolute_key must be a separate {{ file = \"...\" }} reference")]
+    AbsoluteKeyFileRequired,
+    #[error("the Absolute key package must contain entropy_source = \"physical-trng\" and an absolute_key entry")]
+    InvalidAbsoluteKeyPackage,
+    #[error("the Absolute key package must be a regular file")]
+    AbsoluteKeyNotRegularFile,
+    #[error("the Absolute entropy input must be a regular file containing exactly 32 raw bytes")]
+    InvalidAbsoluteEntropyFile,
+    #[error("crypto.absolute_key cannot share a file with the configuration or its other secrets")]
+    SharedAbsoluteKeyFile,
+    #[error("{field} looks guessable; Absolute mode requires two independently generated 32-byte secrets")]
+    LowEntropyAbsoluteSecret { field: &'static str },
+    #[error(
+        "crypto.psk and crypto.absolute_key must be different, independently generated secrets"
+    )]
+    IdenticalAbsoluteSecrets,
+    #[error("an embedded Absolute profile needs the separate physical-TRNG key package supplied in memory")]
+    EmbeddedAbsoluteKeyRequired,
     #[error("{field}: a secret reference must set exactly one of `file`, `env`, or `sealed`")]
     SecretReference { field: &'static str },
     #[error("{field}: failed to read the referenced secret (missing file/env, bad permissions, or unknown entry)")]
@@ -204,8 +234,12 @@ pub struct CryptoConfig {
     /// key derivation rest on, so it MUST be CSPRNG-generated (`plx init` or
     /// `openssl rand -base64 32`). A low-entropy / guessable PSK is rejected at
     /// startup on a server in any build profile (`ConfigError::LowEntropyPsk`);
-    /// client mode only warns.
+    /// Standard and Fortress clients warn. Absolute always checks two
+    /// independently generated, exactly 32-byte inputs at startup.
     pub psk: SecretSource,
+    /// Separate offline secret required for Absolute mode and withheld from sealing.
+    #[serde(default)]
+    pub absolute_key: Option<SecretSource>,
 }
 
 /// Where a long-lived secret's bytes come from. Deserializes from **either** an
@@ -238,6 +272,7 @@ pub enum SecretSource {
 pub struct ResolvedSecret {
     b64: Zeroizing<String>,
     was_inline: bool,
+    physical_trng: bool,
 }
 
 /// Indirection table for a secret: exactly one of the fields must be set.
@@ -341,18 +376,40 @@ impl SecretSource {
         }
     }
 
+    pub(crate) fn file_reference(&self) -> Option<&str> {
+        match self {
+            Self::Reference(SecretRef {
+                file: Some(spec),
+                env: None,
+                sealed: None,
+            }) => Some(spec),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sealed_reference(&self) -> Option<&str> {
+        match self {
+            Self::Reference(SecretRef {
+                file: None,
+                env: None,
+                sealed: Some(spec),
+            }) => Some(spec),
+            _ => None,
+        }
+    }
+
     /// If this secret is an unresolved `{ file = "<path>#<frag>" }` reference, the
     /// sidecar path part (without the `#fragment`). `plx seal` uses this to delete
     /// the plaintext sidecar after sealing its secret. Only meaningful before
     /// resolution (a [`SecretSource::Resolved`] no longer remembers its origin).
     pub(crate) fn file_reference_path(&self) -> Option<&str> {
-        match self {
-            Self::Reference(r) => r
-                .file
-                .as_deref()
-                .map(|spec| crate::secret_store::split_fragment(spec).0),
-            _ => None,
-        }
+        self.file_reference()
+            .map(|spec| crate::secret_store::split_fragment(spec).0)
+    }
+
+    fn sealed_reference_path(&self) -> Option<&str> {
+        self.sealed_reference()
+            .map(|spec| crate::secret_store::split_fragment(spec).0)
     }
 
     /// Resolve any indirection in place, reading `file`/`env`/`sealed` sources.
@@ -365,10 +422,12 @@ impl SecretSource {
                 // leave a second, non-zeroized heap copy of the secret behind.
                 b64: Zeroizing::new(std::mem::take(s)),
                 was_inline: true,
+                physical_trng: false,
             },
             Self::Reference(reference) => ResolvedSecret {
                 b64: reference.resolve(field, base)?,
                 was_inline: false,
+                physical_trng: false,
             },
         };
         *self = Self::Resolved(resolved);
@@ -379,8 +438,8 @@ impl SecretSource {
 /// One long-lived secret field of a [`Config`], with every name a secret-handling
 /// site needs. This is the single authoritative description of a secret: the
 /// resolution, inline-detection, memory-protection, and `plx seal` paths all
-/// enumerate secrets through [`Config::secret_sources`] so a newly added secret
-/// cannot silently skip sealing or scrubbing.
+/// enumerate ordinary secrets through [`Config::secret_sources`]. The Absolute
+/// key is provisioned and resolved independently.
 pub(crate) struct SecretFieldRef<'a> {
     /// Dotted config path (`crypto.psk`): resolution-error field, inline warning.
     pub dotted: &'static str,
@@ -479,6 +538,9 @@ pub struct ClientConfig {
     pub sni: String,
     pub server_public_key: String,
     pub server_identity_public_key: String,
+    /// Post-quantum handshake mode. Must match the server's configuration.
+    #[serde(default)]
+    pub pq_mode: PqMode,
     /// Optional `accept-language` header value advertised in the camouflage H2/H3
     /// request. Defaults (when unset) to the Safari en-US string
     /// [`crate::fingerprint::http2::SAFARI26_ACCEPT_LANGUAGE`]. Operators in a
@@ -558,6 +620,9 @@ pub struct ServerConfig {
     pub nat64_prefixes: Vec<Nat64Prefix>,
     pub private_key: SecretSource,
     pub identity_secret_key: SecretSource,
+    /// Post-quantum handshake mode. Must match the client's configuration.
+    #[serde(default)]
+    pub pq_mode: PqMode,
     #[serde(default = "default_replay_cache_path")]
     pub replay_cache_path: PathBuf,
     #[serde(default = "default_replay_cache_capacity")]
@@ -945,9 +1010,15 @@ impl Config {
         // symlink / TOCTOU window that exists when a path-based permission check
         // and a separate path-based read can resolve to different inodes.
         let raw = read_secret_config_file(path)?;
-        let mut cfg =
-            toml::from_str::<Self>(raw.as_str()).map_err(|e| toml_error(raw.as_str(), e))?;
+        Self::from_file_contents(path, &raw)
+    }
+
+    /// Validates and resolves the config from an already permission-checked
+    /// snapshot, so callers that rewrite it use the same bytes they validated.
+    pub(crate) fn from_file_contents(path: &Path, raw: &str) -> Result<Self, ConfigError> {
+        let mut cfg = toml::from_str::<Self>(raw).map_err(|e| toml_error(raw, e))?;
         cfg.resolve_paths_relative_to(path);
+        cfg.resolve_absolute_key(path)?;
         cfg.resolve_secrets(path)?;
         cfg.validate()?;
         Ok(cfg)
@@ -968,6 +1039,7 @@ impl Config {
         let mut cfg =
             toml::from_str::<Self>(raw.as_str()).map_err(|e| toml_error(raw.as_str(), e))?;
         cfg.resolve_paths_relative_to(path);
+        cfg.resolve_absolute_key(path)?;
         match cfg.resolve_secrets(path) {
             Ok(()) => {
                 cfg.validate()?;
@@ -983,12 +1055,13 @@ impl Config {
 
     /// Parses and validates a client-mode config held in memory, for an embedder
     /// (see `parallax::embed`). It never touches the filesystem or the
-    /// environment: every secret must be inline (a `file`/`env`/`sealed`
-    /// reference is rejected), and no permission checks apply because there is no
-    /// file. `client.listen` names the CLI's SOCKS5 listener, which an embedded
-    /// client does not have, so it may be omitted; a `plx init` client config
-    /// imports unchanged. Otherwise validation is exactly [`Config::validate`].
-    pub(crate) fn from_embedded_client_toml(raw: &str) -> Result<Self, ConfigError> {
+    /// environment. Ordinary secrets must be inline. Absolute mode receives its
+    /// separate key package in memory and ignores an optional file placeholder.
+    /// `client.listen` may be omitted because an embedded client has no listener.
+    pub(crate) fn from_embedded_client_toml(
+        raw: &str,
+        absolute_key: Option<&str>,
+    ) -> Result<Self, ConfigError> {
         let mut table: toml::Table = toml::from_str(raw).map_err(|e| toml_error(raw, e))?;
         if let Some(toml::Value::Table(client)) = table.get_mut("client") {
             client
@@ -999,6 +1072,15 @@ impl Config {
             .map_err(|err| ConfigError::EmbeddedProfileShape(err.message().to_owned()))?;
         if cfg.mode != Mode::Client || cfg.server.is_some() {
             return Err(ConfigError::EmbeddedRequiresClientMode);
+        }
+        if cfg.pq_mode() == PqMode::High {
+            if cfg.crypto.absolute_key.is_some() && cfg.absolute_key_file().is_none() {
+                return Err(ConfigError::AbsoluteKeyFileRequired);
+            }
+            let key = absolute_key.ok_or(ConfigError::EmbeddedAbsoluteKeyRequired)?;
+            cfg.crypto.absolute_key = Some(parse_absolute_key_file(key)?);
+        } else if absolute_key.is_some() || cfg.crypto.absolute_key.is_some() {
+            return Err(ConfigError::UnexpectedAbsoluteKey);
         }
         for (field, source) in cfg.secret_sources_mut() {
             if !source.is_inline_secret() {
@@ -1031,10 +1113,113 @@ impl Config {
                 field.source.as_b64().as_bytes(),
             );
         }
+        if let Some(SecretSource::Resolved(key)) = &self.crypto.absolute_key {
+            crate::process_hardening::protect_secret_bytes(
+                "config.crypto.absolute_key",
+                key.b64.as_bytes(),
+            );
+        }
     }
 
-    /// The authoritative set of long-lived secret fields (see [`SecretFieldRef`]).
-    /// Every secret-handling site enumerates secrets through this one method.
+    fn pq_mode(&self) -> PqMode {
+        match self.mode {
+            Mode::Client => self.client.as_ref().map(|config| config.pq_mode),
+            Mode::Server => self.server.as_ref().map(|config| config.pq_mode),
+        }
+        .unwrap_or_default()
+    }
+
+    /// Returns the unresolved file path for the independently provisioned key.
+    /// The optional `#absolute_key` selector is stripped from the path.
+    pub(crate) fn absolute_key_file(&self) -> Option<&str> {
+        let spec = self.crypto.absolute_key.as_ref()?.file_reference()?;
+        let (path, field) = crate::secret_store::split_fragment(spec);
+        (!path.trim().is_empty() && matches!(field, None | Some("absolute_key"))).then_some(path)
+    }
+
+    fn validate_absolute_key_source(&self) -> Result<(), ConfigError> {
+        match (self.pq_mode() == PqMode::High, &self.crypto.absolute_key) {
+            (false, None) => Ok(()),
+            (false, Some(_)) => Err(ConfigError::UnexpectedAbsoluteKey),
+            (true, None) => Err(ConfigError::MissingAbsoluteKey),
+            (true, Some(SecretSource::Resolved(key))) if key.physical_trng => Ok(()),
+            (true, Some(_)) if self.absolute_key_file().is_some() => Ok(()),
+            (true, Some(_)) => Err(ConfigError::AbsoluteKeyFileRequired),
+        }
+    }
+
+    fn resolve_absolute_key(&mut self, config_path: &Path) -> Result<(), ConfigError> {
+        use std::io::Read;
+
+        self.validate_absolute_key_source()?;
+        let Some(spec) = self.absolute_key_file() else {
+            return Ok(());
+        };
+        let base = config_path.parent().unwrap_or_else(|| Path::new("."));
+        let key_path = crate::secret_store::resolve_path(base, spec);
+        let ordinary_secrets = self.secret_sources();
+        let uses_sealed_storage = ordinary_secrets
+            .iter()
+            .any(|field| field.source.sealed_reference_path().is_some());
+        if same_file(&key_path, config_path)
+            || uses_sealed_storage
+                && same_file(&key_path, &crate::secret_store::host_key_path(None))
+            || ordinary_secrets.iter().any(|field| {
+                [
+                    field.source.file_reference_path(),
+                    field.source.sealed_reference_path(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|path| same_file(&key_path, &crate::secret_store::resolve_path(base, path)))
+            })
+        {
+            return Err(ConfigError::SharedAbsoluteKeyFile);
+        }
+        if !fs::symlink_metadata(&key_path)?.is_file() {
+            return Err(ConfigError::AbsoluteKeyNotRegularFile);
+        }
+        // Check the open descriptor too. A concurrent replacement must not
+        // block the open or turn this read into a streaming operation.
+        let mut file = open_secret_file(&key_path, true)?;
+        if !file.metadata()?.is_file() {
+            return Err(ConfigError::AbsoluteKeyNotRegularFile);
+        }
+        let mut raw = Zeroizing::new(String::new());
+        file.read_to_string(&mut raw)?;
+        self.crypto.absolute_key = Some(parse_absolute_key_file(raw.as_str())?);
+        Ok(())
+    }
+
+    /// Returns the PSK supplied to the runtime's authentication and key schedule.
+    /// Absolute combines independently provisioned inputs. Other modes use the
+    /// configured PSK directly. A file-backed configuration must be loaded first.
+    pub fn effective_psk(&self) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
+        self.validate_absolute_key_source()?;
+        if self.pq_mode() == PqMode::High {
+            let (psk, absolute_key) = self.absolute_psk_inputs()?;
+            Ok(pq::absolute_psk(&psk, &absolute_key))
+        } else {
+            decode_psk(self.crypto.psk.as_b64())
+        }
+    }
+
+    fn absolute_psk_inputs(&self) -> Result<(AbsoluteSecret, AbsoluteSecret), ConfigError> {
+        let psk = decode_absolute_secret("crypto.psk", self.crypto.psk.as_b64())?;
+        let source = self
+            .crypto
+            .absolute_key
+            .as_ref()
+            .ok_or(ConfigError::MissingAbsoluteKey)?;
+        let absolute_key = decode_absolute_secret("crypto.absolute_key", source.as_b64())?;
+        if bool::from(psk.as_slice().ct_eq(absolute_key.as_slice())) {
+            return Err(ConfigError::IdenticalAbsoluteSecrets);
+        }
+        Ok((psk, absolute_key))
+    }
+
+    /// The long-lived secret fields managed by ordinary provisioning and sealing.
+    /// Absolute's independently provisioned key has its own lifecycle.
     ///
     /// NOTE: Rust's borrow model can't express a single iterator yielding both
     /// shared and `&mut` views, so [`Config::secret_sources_mut`] mirrors this
@@ -1170,6 +1355,7 @@ impl Config {
                 "experimental profiles require server mode",
             ));
         }
+        self.validate_absolute_key_source()?;
 
         match self.mode {
             Mode::Client => {
@@ -1195,7 +1381,7 @@ impl Config {
                 decode_base64_bytes_exact(
                     "client.server_identity_public_key",
                     &client.server_identity_public_key,
-                    mldsa::public_key_bytes(),
+                    identity::public_key_bytes_for(client.pq_mode),
                 )?;
             }
             Mode::Server => {
@@ -1270,7 +1456,6 @@ impl Config {
     /// secrets to have been resolved (see [`Config::resolve_secrets`]); on an
     /// unresolved `Reference` the bytes are empty and this fails.
     fn validate_secret_bytes(&self) -> Result<(), ConfigError> {
-        let psk = decode_psk(self.crypto.psk.as_b64())?;
         // The PSK is one of the two secrets the whole auth scheme rests on (it
         // salts the carrier-mask and auth-key HKDFs, the initial session key, and
         // keys replay/AEAD derivation). A low-entropy / human-chosen PSK is
@@ -1278,14 +1463,19 @@ impl Config {
         // policy is keyed on the mode alone, NOT the build profile, so `plx check`
         // gives the same verdict regardless of how the binary was compiled and the
         // strict reject path is exercised by the default `cargo test`.
-        check_psk_strength(&psk, matches!(self.mode, Mode::Server))?;
+        if self.pq_mode() == PqMode::High {
+            self.absolute_psk_inputs()?;
+        } else {
+            let psk = decode_psk(self.crypto.psk.as_b64())?;
+            check_psk_strength(&psk, matches!(self.mode, Mode::Server))?;
+        }
         if let Mode::Server = self.mode {
             if let Some(server) = self.server.as_ref() {
                 decode_key32_secret("server.private_key", server.private_key.as_b64())?;
                 decode_base64_secret_exact(
                     "server.identity_secret_key",
                     server.identity_secret_key.as_b64(),
-                    mldsa::secret_key_bytes(),
+                    identity::secret_key_bytes_for(server.pq_mode),
                 )?;
             }
         }
@@ -1432,18 +1622,35 @@ fn dir_accepts_probe_file(dir: &Path) -> bool {
     }
 }
 
+/// Identifies aliased secret paths, including hard links on Unix.
+pub(crate) fn same_file(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(left), Ok(right)) = (fs::metadata(left), fs::metadata(right)) {
+            if left.dev() == right.dev() && left.ino() == right.ino() {
+                return true;
+            }
+        }
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
 #[cfg(unix)]
-pub(crate) fn read_secret_config_file(path: &Path) -> Result<Zeroizing<String>, ConfigError> {
-    use std::io::Read;
+fn open_secret_file(path: &Path, nonblocking: bool) -> Result<fs::File, ConfigError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     // O_NOFOLLOW: refuse to open the config if its final path component is a
     // symlink (a classic way to aim a privileged reader at another file). It
     // guards only the last component, but together with the fd-based permission
     // check below it removes the path-vs-read race.
-    let mut file = fs::OpenOptions::new()
+    let flags = libc::O_NOFOLLOW | if nonblocking { libc::O_NONBLOCK } else { 0 };
+    let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(flags)
         .open(path)?;
 
     // fstat the OPEN fd, not the path, so the inode whose permissions we approve
@@ -1461,14 +1668,43 @@ pub(crate) fn read_secret_config_file(path: &Path) -> Result<Zeroizing<String>, 
         });
     }
 
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)?;
-    Ok(Zeroizing::new(raw))
+    Ok(file)
 }
 
 #[cfg(not(unix))]
+fn open_secret_file(path: &Path, _nonblocking: bool) -> Result<fs::File, ConfigError> {
+    Ok(fs::File::open(path)?)
+}
+
 pub(crate) fn read_secret_config_file(path: &Path) -> Result<Zeroizing<String>, ConfigError> {
-    Ok(Zeroizing::new(fs::read_to_string(path)?))
+    use std::io::Read;
+
+    let mut raw = Zeroizing::new(String::new());
+    open_secret_file(path, false)?.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+pub(crate) fn read_absolute_entropy_file(path: &Path) -> Result<AbsoluteSecret, ConfigError> {
+    use std::io::Read;
+
+    // A hardware capture is a fixed-size regular file, not a streaming source.
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(ConfigError::InvalidAbsoluteEntropyFile);
+    }
+    // A concurrent replacement by a FIFO must not block before fstat.
+    let mut file = open_secret_file(path, true)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != 32 {
+        return Err(ConfigError::InvalidAbsoluteEntropyFile);
+    }
+    let mut key = Zeroizing::new([0; 32]);
+    file.read_exact(key.as_mut())?;
+    let mut extra = Zeroizing::new([0; 1]);
+    if file.read(extra.as_mut())? != 0 {
+        return Err(ConfigError::InvalidAbsoluteEntropyFile);
+    }
+    check_absolute_entropy(ABSOLUTE_KEY_FIELD, &key)?;
+    Ok(key)
 }
 
 impl TrafficConfig {
@@ -1563,6 +1799,60 @@ pub fn decode_psk(value: &str) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
         return Err(ConfigError::WeakPsk);
     }
     Ok(Zeroizing::new(decoded))
+}
+
+fn decode_absolute_secret(field: &'static str, value: &str) -> Result<AbsoluteSecret, ConfigError> {
+    let decoded = decode_key32_secret(field, value)?;
+    check_absolute_entropy(field, &decoded)?;
+    Ok(decoded)
+}
+
+fn check_absolute_entropy(field: &'static str, key: &[u8; 32]) -> Result<(), ConfigError> {
+    if psk_looks_low_entropy(key) {
+        return Err(ConfigError::LowEntropyAbsoluteSecret { field });
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbsoluteKeyFile {
+    entropy_source: String,
+    #[serde(deserialize_with = "deserialize_absolute_key_text")]
+    absolute_key: Zeroizing<String>,
+}
+
+fn deserialize_absolute_key_text<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Zeroizing::new)
+}
+
+fn parse_absolute_key_file(raw: &str) -> Result<SecretSource, ConfigError> {
+    let package = toml::from_str::<AbsoluteKeyFile>(raw)
+        .map_err(|_| ConfigError::InvalidAbsoluteKeyPackage)?;
+    // This checks the operator's declaration, not the provenance of the bytes.
+    if package.entropy_source != ABSOLUTE_ENTROPY_SOURCE {
+        return Err(ConfigError::InvalidAbsoluteKeyPackage);
+    }
+    decode_absolute_secret(ABSOLUTE_KEY_FIELD, package.absolute_key.as_str())?;
+    Ok(SecretSource::Resolved(ResolvedSecret {
+        b64: package.absolute_key,
+        was_inline: false,
+        physical_trng: true,
+    }))
+}
+
+pub(crate) fn encode_absolute_key_file(key: &[u8; 32]) -> Zeroizing<String> {
+    let mut record = Zeroizing::new(format!(
+        "entropy_source = \"{ABSOLUTE_ENTROPY_SOURCE}\"\nabsolute_key = \""
+    ));
+    // 44 Base64 characters, closing quote and newline.
+    record.reserve(46);
+    STANDARD.encode_string(key, &mut record);
+    record.push_str("\"\n");
+    record
 }
 
 /// Heuristic, conservative low-entropy check for a decoded PSK.
@@ -1888,13 +2178,14 @@ pub mod fuzz {
     use super::{Config, ConfigError};
 
     pub fn validate_embedded_client_toml(raw: &str) -> Result<(), ConfigError> {
-        Config::from_embedded_client_toml(raw).map(|_| ())
+        Config::from_embedded_client_toml(raw, None).map(|_| ())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::mldsa;
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     /// A 32-byte, high-entropy (32 distinct bytes) PSK for configs that must
@@ -3971,6 +4262,66 @@ psk = "{STRONG_PSK}"
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, contents).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_disk_profile_rejects_an_unmarked_offline_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.toml");
+        let key_path = dir.path().join("absolute.toml");
+        // Synthetic fixture values. Real key provisioning supplies TRNG output.
+        use sha2::{Digest, Sha256};
+        let psk: [u8; 32] = Sha256::digest(b"regular credential fixture").into();
+        let key: [u8; 32] = Sha256::digest(b"offline credential fixture").into();
+        let identity = STANDARD.encode(vec![0; identity::public_key_bytes_for(PqMode::High)]);
+        write_0600(
+            &path,
+            &format!(
+                r#"mode = "client"
+[crypto]
+psk = "{}"
+absolute_key = {{ file = "absolute.toml#absolute_key" }}
+[client]
+pq_mode = "absolute"
+listen = "127.0.0.1:1080"
+server_addr = "example.invalid:443"
+sni = "example.invalid"
+server_public_key = "{KEY}"
+server_identity_public_key = "{identity}"
+"#,
+                STANDARD.encode(psk)
+            ),
+        );
+        write_0600(
+            &key_path,
+            &format!("absolute_key = \"{}\"\n", STANDARD.encode(key)),
+        );
+        assert!(matches!(
+            Config::load(&path),
+            Err(ConfigError::InvalidAbsoluteKeyPackage)
+        ));
+        assert!(matches!(
+            Config::load_for_check(&path),
+            Err(ConfigError::InvalidAbsoluteKeyPackage)
+        ));
+        write_0600(&key_path, &encode_absolute_key_file(&key));
+        let (config, validated) = Config::load_for_check(&path).unwrap();
+        assert!(validated);
+        assert_eq!(
+            *config.effective_psk().unwrap(),
+            *pq::absolute_psk(&psk, &key)
+        );
+        fs::remove_file(&key_path).unwrap();
+        fs::create_dir(&key_path).unwrap();
+        assert!(matches!(
+            Config::load(&path),
+            Err(ConfigError::AbsoluteKeyNotRegularFile)
+        ));
+        assert!(matches!(
+            Config::load_for_check(&path),
+            Err(ConfigError::AbsoluteKeyNotRegularFile)
+        ));
     }
 
     #[cfg(unix)]

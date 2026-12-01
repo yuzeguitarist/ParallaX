@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rand::{CryptoRng, RngCore};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -5,8 +7,9 @@ use zeroize::Zeroizing;
 use crate::{
     config::TrafficConfig,
     crypto::{
+        frodo,
         identity::{self, IdentityError},
-        pq::{self, PqError},
+        pq::{self, PqError, PqMode},
         session::{
             derive_client_keys, derive_client_keys_from_shared, expand_epoch_keys,
             x25519_shared_secret, AeadCodec, CipherSuite, SessionError, SessionKeys, X25519KeyPair,
@@ -129,12 +132,14 @@ pub struct ClientDataSession {
     seal_to_server: DataRecordCodec,
     open_from_server: DataRecordCodec,
     keys: SessionKeys,
+    pq_mode: PqMode,
     pq_identity_binding: Option<[u8; 32]>,
 }
 
 pub struct PendingPqRekey {
     x25519: X25519KeyPair,
     mlkem: pq::MlKemKeyPair,
+    frodo_secret: Option<Arc<frodo::SecretKey>>,
     request_payload: Vec<u8>,
 }
 
@@ -145,6 +150,10 @@ impl PendingPqRekey {
 
     pub fn mlkem_secret_key(&self) -> &[u8] {
         &self.mlkem.secret
+    }
+
+    pub(crate) fn frodo_secret_key(&self) -> Option<Arc<frodo::SecretKey>> {
+        self.frodo_secret.clone()
     }
 
     pub fn identity_binding(&self, server_key_exchange_payload: &[u8]) -> [u8; 32] {
@@ -159,6 +168,7 @@ impl ClientDataSession {
             seal_to_server,
             open_from_server,
             keys,
+            pq_mode: PqMode::Legacy,
             pq_identity_binding: None,
         };
         session.keys.protect_secret_memory();
@@ -174,11 +184,29 @@ impl ClientDataSession {
     where
         R: RngCore + CryptoRng + rand::Rng + ?Sized,
     {
+        self.build_pq_rekey_record_for(PqMode::Legacy, None, rng)
+    }
+
+    pub(crate) fn build_pq_rekey_record_for<R>(
+        &mut self,
+        mode: PqMode,
+        frodo_keypair: Option<frodo::KeyPair>,
+        rng: &mut R,
+    ) -> Result<(Vec<u8>, PendingPqRekey), ClientHandshakeError>
+    where
+        R: RngCore + CryptoRng + rand::Rng + ?Sized,
+    {
+        let frodo_key_part = match (mode.frodo_tag(), frodo_keypair.as_ref()) {
+            (None, None) => None,
+            (Some(tag), Some(keys)) => Some((keys.public.as_slice(), tag)),
+            _ => return Err(PqError::ProfileMismatch.into()),
+        };
         let x25519 = X25519KeyPair::generate();
         let mlkem = pq::keypair();
         crate::process_hardening::protect_secret_bytes("pq_rekey.x25519_private", &x25519.private);
         crate::process_hardening::protect_secret_bytes("pq_rekey.mlkem_secret", &mlkem.secret);
-        let request = PqRekeyRequest::encode_borrowed(&x25519.public, &mlkem.public)?;
+        let request =
+            PqRekeyRequest::encode_key_parts(&x25519.public, &mlkem.public, frodo_key_part)?;
         // Shape the rekey record into a browser-modeled record-size distribution and
         // apply per-session aggregate decorrelation padding (PAR-35), so the
         // client->server PQ burst falls inside the Safari H2 page-traffic distribution
@@ -197,11 +225,13 @@ impl ClientDataSession {
         let chunks = FramedChunk::encode_all_browser_shaped(&request, max_chunk, rng)?;
         self.seal_to_server
             .seal_pq_flight(&chunks, rng, &mut record)?;
+        self.pq_mode = mode;
         Ok((
             record,
             PendingPqRekey {
                 x25519,
                 mlkem,
+                frodo_secret: frodo_keypair.map(|keys| Arc::new(keys.secret)),
                 request_payload: request,
             },
         ))
@@ -215,10 +245,16 @@ impl ClientDataSession {
     ) -> Result<(), ClientHandshakeError> {
         let exchange_payload = self.open_from_server.open(record)?;
         let (exchange, cipher_suite) = ServerKeyExchange::decode_ref_with_suite(&exchange_payload)?;
+        self.pq_mode.check_data_cipher_suite(cipher_suite)?;
         let pq_identity_binding = pending.identity_binding(&exchange_payload);
         let x25519_shared =
             Zeroizing::new(pending.x25519_shared_secret(&exchange.server_x25519_public));
-        let pq_shared = pq::decapsulate(exchange.mlkem_ciphertext, &pending.mlkem.secret)?;
+        let pq_shared = self.pq_mode.decapsulate(
+            exchange.mlkem_ciphertext,
+            pending.mlkem_secret_key(),
+            pending.frodo_secret.as_deref(),
+            &pq_identity_binding,
+        )?;
         self.apply_pq_rekey_shared_with_identity_binding(
             cipher_suite,
             &x25519_shared,
@@ -418,7 +454,8 @@ impl ClientDataSession {
         let pq_identity_binding = self
             .pq_identity_binding
             .ok_or(ClientHandshakeError::MissingPqIdentityBinding)?;
-        identity::verify_server_identity(
+        identity::verify_server_identity_for(
+            self.pq_mode,
             server_identity_public_key,
             signature,
             &self.keys.transcript_hash,
@@ -438,6 +475,10 @@ impl ClientDataSession {
 
     pub fn transcript_hash(&self) -> [u8; 32] {
         self.keys.transcript_hash
+    }
+
+    pub(crate) fn pq_mode(&self) -> PqMode {
+        self.pq_mode
     }
 
     pub fn epoch(&self) -> u64 {

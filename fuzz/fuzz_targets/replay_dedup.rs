@@ -119,7 +119,7 @@ fn check_input(data: &[u8]) {
     // Narrow nonce/transcript value spaces (1 byte each) make collisions — and
     // thus Replayed — frequent under mutation; the signed offset reaches both the
     // stale-past and future-skew sides of the window.
-    for op in data[2..].chunks_exact(4) {
+    for op in data[2..].as_chunks::<4>().0 {
         let nonce = [op[0], 0, 0, 0, 0, 0, 0, 0];
         let transcript = [op[1]; 32];
         let offset = op[2] as i8 as i64;

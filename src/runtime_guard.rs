@@ -615,11 +615,13 @@ mod tests {
             mode: Mode::Client,
             crypto: CryptoConfig {
                 psk: "test-psk-not-read-by-runtime-guard".into(),
+                absolute_key: None,
             },
             traffic: TrafficConfig::default(),
             udp: UdpConfig::default(),
             transport: Default::default(),
             client: Some(ClientConfig {
+                pq_mode: Default::default(),
                 listen: "127.0.0.1:1080".parse::<SocketAddr>().unwrap(),
                 server_addr: server_addr.to_owned(),
                 sni: "example.com".to_owned(),

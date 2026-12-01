@@ -1,6 +1,66 @@
 
 # cargo-vet audits file
 
+[[audits.cpubits]]
+who = "Ajit Koti <ajitkoti@zer07labs.com>"
+criteria = "safe-to-deploy"
+version = "0.1.1"
+notes = """
+Inherited exact-version statement, not a source audit performed by ParallaX.
+Source: https://github.com/agentcontextdistributionprotocol/acdp-rs/blob/3bd347870362dd40fb94871ff4458ca42cae1477/supply-chain/audits.toml
+Worksheet: https://github.com/agentcontextdistributionprotocol/acdp-rs/blob/3bd347870362dd40fb94871ff4458ca42cae1477/supply-chain/worksheets/cpubits-0.1.1.md
+The reviewed archive SHA-256 matches both ParallaX locks: 15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae.
+The published review covers the complete source and the exported macro arms.
+This version has no Cargo features, build script, or runtime dependency.
+The review records a compile error in the standalone 16-bit macro arm.
+The original decision describes an AI-assisted review and its limits.
+"""
+
+[[audits.cpufeatures]]
+who = "Alex Franchuk <afranchuk@mozilla.com>"
+criteria = "safe-to-deploy"
+version = "0.3.1"
+notes = """
+Inherited exact-version statement, not a source audit performed by ParallaX.
+Source: https://github.com/mozilla/supply-chain/blob/0b0f88f7f35f158a650c0d8f1891a75e8c4f26eb/audits.toml
+Exact archive SHA-256: 5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566.
+The original decision covers the release without a target restriction and
+notes the libc-only dependency and confined unsafe code. An independent
+published worksheet documents full-source review of the same archive:
+https://github.com/agentcontextdistributionprotocol/acdp-rs/blob/3bd347870362dd40fb94871ff4458ca42cae1477/supply-chain/worksheets/cpufeatures-0.3.1.md
+The ParallaX review note records the Apple sysctl assumptions and device-test limit.
+"""
+
+[[audits.crypto-common]]
+who = "Ajit Koti <ajitkoti@zer07labs.com>"
+criteria = "safe-to-deploy"
+version = "0.2.2"
+notes = """
+Inherited exact-version statement, not a source audit performed by ParallaX.
+Source: https://github.com/agentcontextdistributionprotocol/acdp-rs/blob/3bd347870362dd40fb94871ff4458ca42cae1477/supply-chain/audits.toml
+Worksheet: https://github.com/agentcontextdistributionprotocol/acdp-rs/blob/3bd347870362dd40fb94871ff4458ca42cae1477/supply-chain/worksheets/crypto-common-0.2.2.md
+The reviewed archive SHA-256 matches both ParallaX locks: ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453.
+The published review covers the complete source, including the rand_core
+feature. Both ParallaX workspaces enable rand_core only, a subset of the
+reviewed features. The original decision records a panic in the unrelated
+hazmat u128 array serialization methods and documents AI assistance.
+"""
+
+[[audits.rand_core]]
+who = "Ajit Koti <ajitkoti@zer07labs.com>"
+criteria = "safe-to-deploy"
+version = "0.10.1"
+notes = """
+Inherited exact-version statement, not a source audit performed by ParallaX.
+Source: https://github.com/agentcontextdistributionprotocol/acdp-rs/blob/3bd347870362dd40fb94871ff4458ca42cae1477/supply-chain/audits.toml
+Worksheet: https://github.com/agentcontextdistributionprotocol/acdp-rs/blob/3bd347870362dd40fb94871ff4458ca42cae1477/supply-chain/worksheets/rand_core-0.10.1.md
+The reviewed archive SHA-256 matches both ParallaX locks: 63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69.
+The published review covers the complete source, including RNG traits and
+the block and word helpers, and inspects tests. This version has no Cargo
+features, build script, or runtime dependency. The original decision
+documents AI assistance and scopes out the quality of external RNGs.
+"""
+
 [[audits.rustix]]
 who = "Mohammed Rami Benhamida <bloop.dex@gmail.com>"
 criteria = "safe-to-deploy"

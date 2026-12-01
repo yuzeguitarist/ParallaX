@@ -10,9 +10,7 @@ use tokio::time::Instant;
 
 use crate::{
     client::runtime::{self, ClientRuntimeError},
-    config::{
-        decode_base64_bytes, decode_key32, decode_psk, Config, ConfigError, Mode, TrafficConfig,
-    },
+    config::{decode_base64_bytes, decode_key32, Config, ConfigError, Mode, TrafficConfig},
     handshake::client::{ClientDataSession, ClientHandshakeError},
     protocol::command::{
         SpeedTestAck, SpeedTestAckError, SpeedTestAckKind, SpeedTestRequest, SpeedTestRequestError,
@@ -372,7 +370,14 @@ pub(crate) async fn run_with_plan(
     // comparison); with udp off / the probe not Verified it is `None` and the report
     // stays TCP-only.
     let client = config.client.clone().ok_or(SpeedError::MissingClient)?;
-    let psk = decode_psk(config.crypto.psk.as_b64())?;
+    let psk = config.effective_psk()?;
+    let Config {
+        traffic,
+        udp,
+        crypto,
+        ..
+    } = config;
+    drop(crypto);
     crate::process_hardening::protect_secret_bytes("runtime.crypto.psk", psk.as_slice());
     let server_public = decode_key32("client.server_public_key", &client.server_public_key)?;
     let server_identity_public = decode_base64_bytes(
@@ -384,8 +389,8 @@ pub(crate) async fn run_with_plan(
     let handshake_start = Instant::now();
     let (server, mut data_session, quic_carrier) = runtime::establish_authenticated_data_session(
         &client,
-        config.traffic,
-        &config.udp,
+        traffic,
+        &udp,
         psk.as_slice(),
         &server_public,
         &server_identity_public,
@@ -431,7 +436,7 @@ pub(crate) async fn run_with_plan(
         let quic_keys =
             crate::crypto::session::expand_substream_keys(data_session.session_keys(), stream_id)
                 .map_err(|err| SpeedError::Io(io::Error::other(err.to_string())))?;
-        let mut quic_session = ClientDataSession::new(quic_keys, config.traffic)?;
+        let mut quic_session = ClientDataSession::new(quic_keys, traffic)?;
         let (mut quic_writer, mut quic_reader, keep_alive) = carrier.into_legs();
         let quic_run = measure_run(
             Transport::Quic,
@@ -468,7 +473,7 @@ pub(crate) async fn run_with_plan(
         config_fingerprint: client_config_fingerprint(&client),
         server_addr: client.server_addr,
         sni: client.sni,
-        traffic: TrafficEvidence::from(config.traffic),
+        traffic: TrafficEvidence::from(traffic),
         max_payload_chunk_len,
         plan,
         handshake,
@@ -763,7 +768,7 @@ fn median(sorted: &[f64]) -> f64 {
         return 0.0;
     }
     let mid = sorted.len() / 2;
-    if sorted.len() % 2 == 0 {
+    if sorted.len().is_multiple_of(2) {
         (sorted[mid - 1] + sorted[mid]) / 2.0
     } else {
         sorted[mid]
@@ -1240,12 +1245,14 @@ mod tests {
             mode: Mode::Server,
             crypto: CryptoConfig {
                 psk: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                absolute_key: None,
             },
             traffic: TrafficConfig::default(),
             udp: UdpConfig::default(),
             transport: Default::default(),
             client: None,
             server: Some(ServerConfig {
+                pq_mode: Default::default(),
                 listen: "127.0.0.1:8443".parse::<SocketAddr>().unwrap(),
                 fallback_addr: "fallback.example:443".to_owned(),
                 data_target: None,
@@ -1275,6 +1282,7 @@ mod tests {
             mode: Mode::Client,
             crypto: CryptoConfig {
                 psk: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                absolute_key: None,
             },
             traffic: TrafficConfig::default(),
             udp: UdpConfig::default(),
@@ -1303,6 +1311,7 @@ mod tests {
         let mut cfg = client_only_config();
         cfg.crypto.psk = "AA==".into();
         cfg.client = Some(ClientConfig {
+            pq_mode: Default::default(),
             listen: "127.0.0.1:1080".parse().unwrap(),
             server_addr: "example.com:443".to_owned(),
             sni: "example.com".to_owned(),

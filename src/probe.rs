@@ -671,11 +671,13 @@ mod tests {
             mode: Mode::Client,
             crypto: CryptoConfig {
                 psk: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                absolute_key: None,
             },
             traffic: TrafficConfig::default(),
             udp: UdpConfig::default(),
             transport: Default::default(),
             client: Some(ClientConfig {
+                pq_mode: Default::default(),
                 listen: "127.0.0.1:1080".parse().unwrap(),
                 server_addr: "example.com:443".to_owned(),
                 sni: "camouflage.example:443".to_owned(),
@@ -692,12 +694,14 @@ mod tests {
             mode: Mode::Server,
             crypto: CryptoConfig {
                 psk: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                absolute_key: None,
             },
             traffic: TrafficConfig::default(),
             udp: UdpConfig::default(),
             transport: Default::default(),
             client: None,
             server: Some(ServerConfig {
+                pq_mode: Default::default(),
                 listen: "127.0.0.1:8443".parse().unwrap(),
                 fallback_addr: "fallback.example:443".to_owned(),
                 data_target: None,

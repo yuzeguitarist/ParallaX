@@ -16,10 +16,12 @@ use zeroize::Zeroizing;
 use crate::{
     bench::{self, BenchmarkOptions},
     client::runtime,
-    config::{Config, ReplayCacheWritability, DEFAULT_REPLAY_CACHE_PATH},
+    config::{same_file, Config, ReplayCacheWritability, SecretSource, DEFAULT_REPLAY_CACHE_PATH},
     crypto::{
         identity,
+        pq::PqMode,
         session::{derive_client_keys, AeadCodec, X25519KeyPair},
+        slh,
     },
     handshake::server,
     netmatrix, probe, process_hardening,
@@ -48,6 +50,16 @@ enum Command {
     },
     /// Generate an X25519 key pair for the ParallaX control plane.
     Keygen,
+    /// Import hardware entropy as an independent Absolute key.
+    #[command(alias = "keygen-absolute")]
+    ImportAbsoluteKey {
+        /// Owner-only file containing exactly 32 raw bytes from a physical TRNG.
+        #[arg(long)]
+        entropy_file: PathBuf,
+        /// New owner-only TOML key file. Existing files are preserved.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Locally verify AEAD key derivation with generated ephemeral material.
     CryptoSelfTest,
     /// Run the ParallaX server handshake/fallback listener.
@@ -131,10 +143,12 @@ enum Command {
         /// only references, so a leaked config alone is not a bearer credential.
         #[arg(long)]
         inline_secrets: bool,
+        /// Post-quantum mode for both profiles. Absolute requires a separate physical-entropy key.
+        #[arg(long, value_enum, default_value = "standard", ignore_case = true)]
+        pq_mode: PqMode,
     },
-    /// Machine-bind a config's secrets: encrypt them into a sealed bundle under a
-    /// host-local key and rewrite the config to reference it. After sealing, the
-    /// config and bundle are useless on any other machine.
+    /// Machine-bind regular config secrets in a sealed bundle. The separate
+    /// Absolute key remains in its independently provisioned file.
     Seal {
         #[arg(short, long, default_value = "parallax.toml")]
         config: PathBuf,
@@ -158,15 +172,18 @@ pub async fn run() -> anyhow::Result<()> {
 
 async fn handle_command(command: Command) -> anyhow::Result<()> {
     // Disable core dumps / ptrace dumpability before any subcommand runs. The
-    // one-shot key-generating commands (Keygen, CryptoSelfTest, Init,
-    // ConfigTemplate) mint X25519/ML-KEM/ML-DSA secrets and a PSK; without this
-    // a crash mid-keygen could spill fresh private keys into a core file. The
+    // one-shot key-generating commands mint private keys and PSKs; without
+    // this a crash mid-keygen could spill fresh private keys into a core file. The
     // call is idempotent and best-effort, so the long-lived paths that also
     // harden via prepare_long_lived_process() are unaffected.
     process_hardening::harden_current_process();
     match command {
         Command::Check { config } => check_config(config)?,
         Command::Keygen => print_keypair(),
+        Command::ImportAbsoluteKey {
+            entropy_file,
+            output,
+        } => import_absolute_key(&entropy_file, &output)?,
         Command::CryptoSelfTest => crypto_self_test()?,
         Command::Serve { config } => run_server(config).await?,
         Command::Client { config } => run_client(config).await?,
@@ -185,7 +202,7 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
             &server_addr,
             &fallback_addr,
             &sni,
-        ),
+        )?,
         Command::Probe { dest, config } => run_probe(dest, config).await?,
         Command::Init {
             dest,
@@ -194,6 +211,7 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
             client_listen,
             output,
             inline_secrets,
+            pq_mode,
         } => write_init_config(
             &dest,
             &server_addr,
@@ -201,6 +219,7 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
             &client_listen,
             &output,
             inline_secrets,
+            pq_mode,
         )?,
         Command::Seal {
             config,
@@ -387,17 +406,25 @@ fn write_init_config(
     client_listen: &str,
     output: &Path,
     inline_secrets: bool,
+    pq_mode: PqMode,
 ) -> anyhow::Result<()> {
     let target = probe::ProbeTarget::parse(dest)?;
+    let slh_keys = (pq_mode == PqMode::High)
+        .then(slh::keypair)
+        .transpose()
+        .context("generate SLH-DSA server identity")?;
+    let km = generate_init_key_material(slh_keys)?;
     if inline_secrets {
-        let generated = generate_config_template(
+        let generated = render_inline_config(
             server_listen,
             client_listen,
             server_addr,
             &target.authority(),
             &target.host,
+            &km,
+            pq_mode,
         );
-        write_init_files(output, &generated)
+        write_init_files(output, &generated)?;
     } else {
         let generated = generate_referenced_config(
             server_listen,
@@ -405,9 +432,27 @@ fn write_init_config(
             server_addr,
             &target.authority(),
             &target.host,
+            &km,
+            pq_mode,
         );
-        write_referenced_init_files(output, &generated)
+        write_referenced_init_files(output, &generated)?;
     }
+    if pq_mode == PqMode::High {
+        println!(
+            "Absolute requires a separately provisioned key. Capture 32 raw bytes from a \
+             trusted physical TRNG on an offline machine and run \
+             `plx import-absolute-key --entropy-file entropy.raw --output {ABSOLUTE_SECRETS_FILE}`. \
+             Place a copy alongside each config through a separate secure channel."
+        );
+    }
+    Ok(())
+}
+
+fn import_absolute_key(entropy_file: &Path, output: &Path) -> anyhow::Result<()> {
+    let key = crate::config::read_absolute_entropy_file(entropy_file)
+        .context("read raw Absolute hardware entropy")?;
+    let record = crate::config::encode_absolute_key_file(&key);
+    write_secret_file(output, record.as_str())
 }
 
 /// Encrypt a config's secrets into a machine-bound sealed bundle and rewrite the
@@ -418,21 +463,49 @@ fn seal_config(
     output: Option<&Path>,
     host_key: Option<&Path>,
 ) -> anyhow::Result<()> {
-    // Load (and thus resolve any existing references) so we seal the real secret
-    // values regardless of how the source config stored them.
-    let cfg = load_config(config)?;
-    cfg.validate()?;
-
-    // Re-read the raw config text through the hardened reader (Zeroizing: it may
-    // hold inline secrets). Used both to discover plaintext sidecars to remove and
-    // to rewrite the file below.
+    // Resolve the secrets, find their sidecars, and rewrite the config from the
+    // same permission-checked snapshot. It can contain inline secrets.
     let original = crate::config::read_secret_config_file(config)
-        .with_context(|| format!("failed to re-read {}", config.display()))?;
+        .with_context(|| format!("failed to load {}", config.display()))?;
+    let cfg = Config::from_file_contents(config, original.as_str())
+        .with_context(|| format!("failed to load {}", config.display()))?;
+    let unresolved: Config = toml::from_str(original.as_str())
+        .map_err(|_| anyhow::anyhow!("failed to re-parse {}", config.display()))?;
+
+    let config_dir = config
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let bundle_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
+        let mut path = config.as_os_str().to_owned();
+        path.push(".secrets.enc");
+        PathBuf::from(path)
+    });
+    let used_host_key = secret_store::host_key_path(host_key);
+    let runtime_host_key = secret_store::host_key_path(None);
+    let mut retained = vec![config, bundle_path.as_path(), used_host_key.as_path()];
+    let absolute_key_reference = unresolved
+        .crypto
+        .absolute_key
+        .as_ref()
+        .and_then(SecretSource::file_reference)
+        .map(str::to_owned);
+    let absolute_key_file = unresolved
+        .absolute_key_file()
+        .map(|path| secret_store::resolve_path(config_dir, path));
+    if let Some(path) = absolute_key_file.as_deref() {
+        anyhow::ensure!(
+            !same_file(path, &runtime_host_key)
+                && !retained.iter().any(|other| same_file(path, other)),
+            "the Absolute key file must be separate from the config, sealed bundle and host key"
+        );
+        retained.push(path);
+    }
+    let plaintext_sidecars = unresolved.referenced_secret_files();
+    drop(unresolved);
 
     // Hold the resolved secrets in Zeroizing so the plaintext base64 is scrubbed
-    // when sealing finishes, matching the Zeroizing discipline used elsewhere.
-    // Enumerate via the authoritative secret list so a newly added secret is
-    // sealed automatically rather than silently skipped here.
+    // when sealing finishes. The Absolute key uses separate file provisioning.
     let secrets: Vec<(&'static str, Zeroizing<String>)> = cfg
         .secret_sources()
         .into_iter()
@@ -444,29 +517,6 @@ fn seal_config(
         })
         .collect();
 
-    let host_key_bytes = match secret_store::load_host_key(host_key) {
-        Ok(key) => key,
-        Err(secret_store::SealError::HostKeyMissing { path }) => {
-            let key = secret_store::create_host_key(host_key)?;
-            println!("Created host keyfile: {}", path.display());
-            key
-        }
-        Err(err) => return Err(err.into()),
-    };
-    // The load/create above protected their own buffers, but returning the Copy
-    // array moved the key here; protect the copy resident for the whole seal.
-    process_hardening::protect_secret_bytes("cli.seal.host_key", host_key_bytes.as_slice());
-
-    let config_dir = config
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let bundle_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
-        let mut path = config.as_os_str().to_owned();
-        path.push(".secrets.enc");
-        PathBuf::from(path)
-    });
     // Explicit --output may share a bundle with another config. Scope entries
     // to the config's canonical identity so equal field names never replace
     // another config's keys. Existing bare fragments remain readable and are
@@ -480,6 +530,69 @@ fn seal_config(
         .iter()
         .map(|(field, _)| (*field, format!("{namespace}.{field}")))
         .collect();
+    let bundle_ref = sealed_bundle_reference(config_dir, &bundle_path)?;
+
+    // Validate the actual rewritten sources before creating or replacing files.
+    // A quoted or dotted key can parse successfully while its old reference
+    // still targets a plaintext sidecar that sealing would delete.
+    let rewritten = Zeroizing::new(rewrite_secrets_to_sealed(
+        original.as_str(),
+        &bundle_ref,
+        entries
+            .iter()
+            .map(|(field, entry)| (*field, entry.as_str())),
+    ));
+    let check: Config = toml::from_str(rewritten.as_str()).map_err(|_| {
+        anyhow::anyhow!(
+            "rewritten config for {} is not valid TOML",
+            config.display()
+        )
+    })?;
+    let fields = check.secret_sources();
+    anyhow::ensure!(
+        fields.len() == entries.len(),
+        "rewriting {} changed the ordinary secret fields",
+        config.display()
+    );
+    let mismatched: Vec<_> = fields
+        .iter()
+        .zip(&entries)
+        .filter_map(|(field, (name, entry))| {
+            let actual = field
+                .source
+                .sealed_reference()
+                .map(secret_store::split_fragment);
+            let expected = Some((bundle_ref.as_str(), Some(entry.as_str())));
+            (field.seal_key != *name || actual != expected).then_some(field.dotted)
+        })
+        .collect();
+    anyhow::ensure!(
+        mismatched.is_empty(),
+        "could not rewrite these secrets to the expected sealed references in {}: {}. \
+         Use simple, unquoted assignments under their TOML tables and retry.",
+        config.display(),
+        mismatched.join(", ")
+    );
+    let rewritten_absolute_key = check.crypto.absolute_key.as_ref();
+    anyhow::ensure!(
+        rewritten_absolute_key.is_some() == absolute_key_reference.is_some()
+            && rewritten_absolute_key.and_then(SecretSource::file_reference)
+                == absolute_key_reference.as_deref(),
+        "rewriting {} changed the independent Absolute key reference",
+        config.display()
+    );
+
+    let host_key_bytes = match secret_store::load_host_key(host_key) {
+        Ok(key) => key,
+        Err(secret_store::SealError::HostKeyMissing { path }) => {
+            let key = secret_store::create_host_key(host_key)?;
+            println!("Created host keyfile: {}", path.display());
+            key
+        }
+        Err(err) => return Err(err.into()),
+    };
+    // Keep the host key's current buffer protected for the whole seal.
+    process_hardening::protect_secret_bytes("cli.seal.host_key", host_key_bytes.as_slice());
 
     // Merge into an existing bundle rather than clobbering it, so sealing one
     // config never silently drops entries another config sealed into the same
@@ -516,51 +629,11 @@ fn seal_config(
     // default 0644 would expose salts/nonces/field names and a pre-planted symlink
     // could redirect the write.
     write_secret_file_overwrite(&bundle_path, &secret_store::bundle_to_toml(&bundle))?;
-
-    // The bundle is on disk now, so canonicalization succeeds: build a reference
-    // the config can actually resolve, even when `--output` points elsewhere.
-    let bundle_ref = sealed_bundle_reference(&config_dir, &bundle_path)?;
-
-    // The rewrite output can still carry inline secrets if a line wasn't matched,
-    // so keep it in Zeroizing too.
-    let rewritten = Zeroizing::new(rewrite_secrets_to_sealed(
-        original.as_str(),
-        &bundle_ref,
-        entries
-            .iter()
-            .map(|(field, entry)| (*field, entry.as_str())),
-    ));
-
-    // Fail closed: re-parse the rewrite and refuse to touch the config if ANY
-    // secret is still inline (e.g. a dotted/multi-line key the line rewriter could
-    // not match). Better to abort than to report success while leaving plaintext.
-    let check: Config = toml::from_str(rewritten.as_str()).map_err(|_| {
-        anyhow::anyhow!(
-            "internal error: rewritten config for {} is not valid TOML; \
-             aborting without modifying it",
-            config.display()
-        )
-    })?;
-    let still_inline = check.inline_secret_fields();
-    anyhow::ensure!(
-        still_inline.is_empty(),
-        "could not rewrite every secret to a sealed reference in {} (still inline: {}); \
-         aborting without modifying the file. Convert any dotted/multi-line key (e.g. \
-         `crypto.psk = ...`) to a simple `key = ...` under its [table] and retry.",
-        config.display(),
-        still_inline.join(", ")
-    );
-
     write_secret_file_overwrite(config, rewritten.as_str())?;
 
     // Remove the plaintext sidecars the secrets were read from: leaving them on
     // disk keeps the directory a bearer credential, which defeats sealing.
-    let used_host_key = secret_store::host_key_path(host_key);
-    let removed = remove_referenced_sidecars(
-        &config_dir,
-        original.as_str(),
-        &[config, &bundle_path, &used_host_key],
-    );
+    let removed = remove_referenced_sidecars(config_dir, plaintext_sidecars, &retained);
 
     println!(
         "Sealed {} secret(s) into {}",
@@ -579,7 +652,6 @@ fn seal_config(
     // --host-key <custom>` records the path nowhere, so the server would fail to
     // start with a sealed config unless PARALLAX_HOST_KEY_FILE points operators
     // back at it.
-    let runtime_host_key = secret_store::host_key_path(None);
     let host_key_discoverable = match (
         used_host_key.canonicalize(),
         runtime_host_key.canonicalize(),
@@ -604,25 +676,15 @@ fn seal_config(
     Ok(())
 }
 
-/// Delete the plaintext `{ file = "..." }` sidecars the sealed secrets were read
-/// from. Parses the PRE-rewrite config text to recover the references (resolution
-/// has already erased them on the loaded `Config`). Best-effort and idempotent:
-/// a missing or undeletable sidecar is skipped. Returns the paths actually removed.
+/// Delete plaintext sidecars for the sealed secrets. Returns paths actually removed.
 fn remove_referenced_sidecars(
     config_dir: &Path,
-    original: &str,
+    reference_paths: Vec<String>,
     retained: &[&Path],
 ) -> Vec<PathBuf> {
-    let Ok(unresolved) = toml::from_str::<Config>(original) else {
-        return Vec::new();
-    };
     let mut removed = Vec::new();
-    for rel in unresolved.referenced_secret_files() {
-        let path = if Path::new(&rel).is_absolute() {
-            PathBuf::from(&rel)
-        } else {
-            config_dir.join(&rel)
-        };
+    for reference in reference_paths {
+        let path = secret_store::resolve_path(config_dir, &reference);
         // Preserve files still needed by the sealed config, including aliases.
         if retained.iter().any(|keep| same_file(&path, keep)) {
             continue;
@@ -632,22 +694,6 @@ fn remove_referenced_sidecars(
         }
     }
     removed
-}
-
-fn same_file(left: &Path, right: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(left), Ok(right)) = (fs::metadata(left), fs::metadata(right)) {
-            if left.dev() == right.dev() && left.ino() == right.ino() {
-                return true;
-            }
-        }
-    }
-    match (left.canonicalize(), right.canonicalize()) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => left == right,
-    }
 }
 
 /// Build the reference a sealed config should use to find its bundle. A relative
@@ -663,18 +709,14 @@ fn sealed_bundle_reference(config_dir: &Path, bundle_path: &Path) -> anyhow::Res
     let bundle_dir = bundle_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let same_dir = match (bundle_dir.canonicalize(), config_dir.canonicalize()) {
-        (Ok(bundle), Ok(config)) => bundle == config,
-        _ => false,
-    };
-    if same_dir {
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()
+        .with_context(|| format!("failed to resolve directory for {}", bundle_path.display()))?;
+    if bundle_dir == config_dir.canonicalize()? {
         return Ok(file_name.to_owned());
     }
-    let absolute = bundle_path
-        .canonicalize()
-        .unwrap_or_else(|_| bundle_path.to_path_buf());
-    absolute
+    bundle_dir
+        .join(file_name)
         .to_str()
         .map(str::to_owned)
         .context("sealed bundle output path must be valid UTF-8")
@@ -682,8 +724,7 @@ fn sealed_bundle_reference(config_dir: &Path, bundle_path: &Path) -> anyhow::Res
 
 /// Rewrite each named secret assignment line to a `{ sealed = "<bundle>#<entry>" }`
 /// reference, preserving the rest of the file (comments, formatting, ordering).
-/// Secrets are always single-line assignments, so a line-targeted rewrite is
-/// safe and avoids a lossy TOML round-trip.
+/// Matches bare assignment keys. The caller verifies the resulting sources.
 fn rewrite_secrets_to_sealed<'a>(
     original: &str,
     bundle_name: &str,
@@ -756,18 +797,19 @@ fn print_config_template(
     server_addr: &str,
     fallback_addr: &str,
     sni: &str,
-) {
+) -> anyhow::Result<()> {
     let generated = generate_config_template(
         server_listen,
         client_listen,
         server_addr,
         fallback_addr,
         sni,
-    );
+    )?;
     println!(
         "# ===== server parallax.toml =====\n{}# ===== client parallax.toml =====\n{}",
         generated.server, generated.client
     );
+    Ok(())
 }
 
 struct GeneratedConfig {
@@ -803,8 +845,27 @@ fn generate_config_template(
     server_addr: &str,
     fallback_addr: &str,
     sni: &str,
+) -> anyhow::Result<GeneratedConfig> {
+    Ok(render_inline_config(
+        server_listen,
+        client_listen,
+        server_addr,
+        fallback_addr,
+        sni,
+        &generate_init_key_material(None)?,
+        PqMode::Legacy,
+    ))
+}
+
+fn render_inline_config(
+    server_listen: &str,
+    client_listen: &str,
+    server_addr: &str,
+    fallback_addr: &str,
+    sni: &str,
+    km: &InitKeyMaterial,
+    pq_mode: PqMode,
 ) -> GeneratedConfig {
-    let km = generate_init_key_material();
     render_config_pair(
         server_listen,
         client_listen,
@@ -818,31 +879,55 @@ fn generate_config_template(
         &toml_basic_string(&km.server_private),
         &toml_basic_string(&km.identity_secret),
         &toml_basic_string(&km.psk),
+        pq_mode,
     )
 }
 
 /// Freshly generated key material for `plx init`, shared by both the inline and
 /// referenced variants.
 struct InitKeyMaterial {
-    psk: String,
+    psk: Zeroizing<String>,
     server_private: String,
     server_public: String,
     identity_secret: String,
     identity_public: String,
 }
 
-fn generate_init_key_material() -> InitKeyMaterial {
-    let mut psk = [0_u8; 32];
-    OsRng.fill_bytes(&mut psk);
+fn generate_symmetric_key() -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0_u8; 32]);
+    OsRng
+        .try_fill_bytes(key.as_mut())
+        .context("obtain randomness from the operating system")?;
+    Ok(key)
+}
+
+fn generate_init_key_material(slh_keys: Option<slh::KeyPair>) -> anyhow::Result<InitKeyMaterial> {
+    let psk = generate_symmetric_key().context("generate the initial PSK")?;
     let server_keys = X25519KeyPair::generate();
     let server_identity_keys = identity::keypair();
-    InitKeyMaterial {
-        psk: STANDARD.encode(psk),
+    let (identity_public, identity_secret) = if let Some(slh_keys) = slh_keys {
+        let mut secret = Zeroizing::new(Vec::with_capacity(
+            server_identity_keys.secret.len() + slh_keys.secret.len(),
+        ));
+        secret.extend_from_slice(&server_identity_keys.secret);
+        secret.extend_from_slice(&slh_keys.secret[..]);
+        (
+            STANDARD.encode([server_identity_keys.public.as_slice(), &slh_keys.public].concat()),
+            STANDARD.encode(secret.as_slice()),
+        )
+    } else {
+        (
+            STANDARD.encode(&server_identity_keys.public),
+            STANDARD.encode(&server_identity_keys.secret),
+        )
+    };
+    Ok(InitKeyMaterial {
+        psk: Zeroizing::new(STANDARD.encode(psk.as_slice())),
         server_private: STANDARD.encode(server_keys.private),
         server_public: STANDARD.encode(server_keys.public),
-        identity_secret: STANDARD.encode(&server_identity_keys.secret),
-        identity_public: STANDARD.encode(&server_identity_keys.public),
-    }
+        identity_secret,
+        identity_public,
+    })
 }
 
 /// Render the paired server/client TOML. The secret-bearing lines are the only
@@ -861,19 +946,30 @@ fn render_config_pair(
     private_key_rhs: &str,
     identity_secret_key_rhs: &str,
     client_psk_rhs: &str,
+    pq_mode: PqMode,
 ) -> GeneratedConfig {
     let server_listen = toml_basic_string(server_listen);
     let client_listen = toml_basic_string(client_listen);
     let server_addr = toml_basic_string(server_addr);
     let fallback_addr = toml_basic_string(fallback_addr);
     let sni = toml_basic_string(sni);
+    let pq_mode_line = match pq_mode {
+        PqMode::Legacy => "",
+        PqMode::Frodo => "pq_mode = \"fortress\"\n",
+        PqMode::High => "pq_mode = \"absolute\"\n",
+    };
+    let absolute_key_line = if pq_mode == PqMode::High {
+        format!("absolute_key = {{ file = \"{ABSOLUTE_SECRETS_FILE}#absolute_key\" }}\n")
+    } else {
+        String::new()
+    };
 
     let server = format!(
         r#"mode = "server"
 
 [crypto]
 psk = {server_psk_rhs}
-
+{absolute_key_line}
 [traffic]
 min_padding = 0
 max_padding = 0
@@ -886,7 +982,7 @@ max_concurrent_streams = 4
 [server]
 listen = {server_listen}
 fallback_addr = {fallback_addr}
-private_key = {private_key_rhs}
+{pq_mode_line}private_key = {private_key_rhs}
 identity_secret_key = {identity_secret_key_rhs}
 replay_cache_path = "{DEFAULT_REPLAY_CACHE_PATH}"
 authorized_sni = [{sni}]
@@ -899,7 +995,7 @@ strict_tls13 = true
 
 [crypto]
 psk = {client_psk_rhs}
-
+{absolute_key_line}
 [traffic]
 min_padding = 0
 max_padding = 0
@@ -912,7 +1008,7 @@ max_concurrent_streams = 4
 [client]
 listen = {client_listen}
 server_addr = {server_addr}
-sni = {sni}
+{pq_mode_line}sni = {sni}
 server_public_key = "{server_public}"
 server_identity_public_key = "{identity_public}"
 "#
@@ -1036,6 +1132,7 @@ struct ReferencedConfig {
 
 const SERVER_SECRETS_FILE: &str = "parallax.server.secrets.toml";
 const CLIENT_SECRETS_FILE: &str = "parallax.client.secrets.toml";
+const ABSOLUTE_SECRETS_FILE: &str = "parallax.absolute.secrets.toml";
 
 /// Build paired configs whose secrets live in separate 0600 sidecar files that
 /// the configs only reference. A leaked config alone is then not a credential.
@@ -1045,9 +1142,9 @@ fn generate_referenced_config(
     server_addr: &str,
     fallback_addr: &str,
     sni: &str,
+    km: &InitKeyMaterial,
+    pq_mode: PqMode,
 ) -> ReferencedConfig {
-    let km = generate_init_key_material();
-
     let GeneratedConfig { server, client } = render_config_pair(
         server_listen,
         client_listen,
@@ -1062,6 +1159,7 @@ fn generate_referenced_config(
         &format!(r#"{{ file = "{SERVER_SECRETS_FILE}#private_key" }}"#),
         &format!(r#"{{ file = "{SERVER_SECRETS_FILE}#identity_secret_key" }}"#),
         &format!(r#"{{ file = "{CLIENT_SECRETS_FILE}#psk" }}"#),
+        pq_mode,
     );
 
     let server_secrets = format!(
@@ -1069,12 +1167,14 @@ fn generate_referenced_config(
          psk = \"{}\"\n\
          private_key = \"{}\"\n\
          identity_secret_key = \"{}\"\n",
-        km.psk, km.server_private, km.identity_secret,
+        km.psk.as_str(),
+        km.server_private,
+        km.identity_secret,
     );
     let client_secrets = format!(
         "# ParallaX CLIENT secrets — SENSITIVE. Keep mode 0600. Never commit, never paste.\n\
          psk = \"{}\"\n",
-        km.psk,
+        km.psk.as_str(),
     );
 
     ReferencedConfig {
@@ -1143,6 +1243,144 @@ mod tests {
     static HOST_KEY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn init_help_and_parse_use_security_profile_names() {
+        let help = Cli::try_parse_from(["plx", "init", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("default: standard"));
+        for name in ["standard", "fortress", "absolute"] {
+            assert!(help.contains(&format!("- {name}:")));
+        }
+        for (name, expected) in [
+            ("standard", PqMode::Legacy),
+            ("fortress", PqMode::Frodo),
+            ("absolute", PqMode::High),
+            ("Absolute", PqMode::High),
+            ("legacy", PqMode::Legacy),
+            ("frodo", PqMode::Frodo),
+            ("high", PqMode::High),
+        ] {
+            assert!(matches!(
+                Cli::try_parse_from(["plx", "init", "example.com", "--pq-mode", name])
+                    .unwrap().command,
+                Command::Init { pq_mode, .. } if pq_mode == expected
+            ));
+        }
+    }
+
+    // Fixture data only. Production imports the operator's physical TRNG capture verbatim.
+    const ENTROPY_FIXTURE: [u8; 32] = [
+        0x37, 0x8c, 0x69, 0x00, 0xf2, 0x53, 0x10, 0x2d, 0x6a, 0xff, 0xe7, 0xb1, 0x87, 0x0a, 0x97,
+        0x71, 0x28, 0x41, 0xdb, 0x3e, 0x85, 0x18, 0x2e, 0x05, 0x49, 0x99, 0xb8, 0xe0, 0x22, 0x5c,
+        0xed, 0x70,
+    ];
+
+    fn write_entropy_fixture(path: &Path, entropy: &[u8]) {
+        fs::write(path, entropy).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    fn write_absolute_key_fixture(output: &Path) {
+        let entropy_file = output.with_file_name("entropy.raw");
+        write_entropy_fixture(&entropy_file, &ENTROPY_FIXTURE);
+        import_absolute_key(&entropy_file, output).unwrap();
+    }
+
+    #[test]
+    fn absolute_import_requires_explicit_hardware_entropy() {
+        for command in ["import-absolute-key", "keygen-absolute"] {
+            assert!(Cli::try_parse_from(["plx", command, "--output", "absolute.toml"]).is_err());
+            assert!(matches!(
+                Cli::try_parse_from([
+                    "plx", command, "--entropy-file", "entropy.raw", "--output", "absolute.toml"
+                ]).unwrap().command,
+                Command::ImportAbsoluteKey { entropy_file, output }
+                    if entropy_file == Path::new("entropy.raw")
+                        && output == Path::new("absolute.toml")
+            ));
+        }
+    }
+
+    #[test]
+    fn absolute_import_preserves_binary_entropy_and_writes_owner_only_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let entropy_file = dir.path().join("entropy.raw");
+        let first = dir.path().join(ABSOLUTE_SECRETS_FILE);
+        let second = dir.path().join("second.toml");
+        write_entropy_fixture(&entropy_file, &ENTROPY_FIXTURE);
+        import_absolute_key(&entropy_file, &first).unwrap();
+        let first_record = fs::read_to_string(&first).unwrap();
+        let parsed: toml::Table = toml::from_str(&first_record).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["entropy_source"].as_str(), Some("physical-trng"));
+        let secret = parsed["absolute_key"].as_str().unwrap();
+        assert_eq!(STANDARD.decode(secret).unwrap(), ENTROPY_FIXTURE);
+        assert!(import_absolute_key(&entropy_file, &first).is_err());
+        assert!(fs::read_to_string(&first).unwrap() == first_record);
+        import_absolute_key(&entropy_file, &second).unwrap();
+        assert!(fs::read_to_string(second).unwrap() == first_record);
+        assert!(import_absolute_key(&entropy_file, &entropy_file).is_err());
+        assert_eq!(fs::read(entropy_file).unwrap(), ENTROPY_FIXTURE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_import_rejects_short_long_and_weak_entropy_without_creating_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let entropy_file = dir.path().join("entropy.raw");
+        let output = dir.path().join(ABSOLUTE_SECRETS_FILE);
+        for entropy in [
+            &ENTROPY_FIXTURE[..31],
+            &[ENTROPY_FIXTURE.as_slice(), &[0x5b]].concat(),
+            &[0x70; 32],
+        ] {
+            write_entropy_fixture(&entropy_file, entropy);
+            assert!(import_absolute_key(&entropy_file, &output).is_err());
+            assert!(!output.exists());
+        }
+    }
+
+    #[test]
+    fn absolute_init_writes_key_references_without_generating_the_key_file() {
+        for inline_secrets in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_init_config(
+                "example.com",
+                "203.0.113.10:443",
+                "127.0.0.1:0",
+                "127.0.0.1:1080",
+                dir.path(),
+                inline_secrets,
+                PqMode::High,
+            )
+            .unwrap();
+            assert!(!dir.path().join(ABSOLUTE_SECRETS_FILE).exists());
+            for role in ["client", "server"] {
+                let path = dir.path().join(format!("parallax.{role}.toml"));
+                let text = fs::read_to_string(&path).unwrap();
+                let config: toml::Table = toml::from_str(&text).unwrap();
+                assert_eq!(config[role]["pq_mode"].as_str(), Some("absolute"));
+                assert_eq!(
+                    config["crypto"]["absolute_key"]["file"].as_str(),
+                    Some("parallax.absolute.secrets.toml#absolute_key")
+                );
+                assert!(Config::load(&path).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn generated_templates_validate_and_share_key_material() {
         let generated = generate_config_template(
             "0.0.0.0:443",
@@ -1150,7 +1388,8 @@ mod tests {
             "203.0.113.10:443",
             "cloudflare.com:443",
             "cloudflare.com",
-        );
+        )
+        .unwrap();
 
         let server = toml::from_str::<Config>(&generated.server).unwrap();
         let client = toml::from_str::<Config>(&generated.client).unwrap();
@@ -1199,7 +1438,8 @@ mod tests {
             "203.0.113.10:443",
             fallback_addr,
             sni,
-        );
+        )
+        .unwrap();
 
         let server = toml::from_str::<toml::Value>(&generated.server).unwrap();
         let server_table = server["server"].as_table().unwrap();
@@ -1261,7 +1501,8 @@ mod tests {
             "example.com:443",
             "example.com:443",
             "example.com",
-        );
+        )
+        .unwrap();
         let server_path = dir.path().join("parallax.server.toml");
         fs::write(&server_path, &generated.server).unwrap();
         #[cfg(unix)]
@@ -1292,7 +1533,8 @@ mod tests {
             "example.com:443",
             "example.com:443",
             "example.com",
-        );
+        )
+        .unwrap();
         // Point the server's replay cache at a file under the read-only dir by
         // rewriting the template's default path line (an absolute path is used
         // verbatim, so no config-relative resolution applies).
@@ -1350,7 +1592,8 @@ mod tests {
             "203.0.113.10:443",
             "cloudflare.com:443",
             "cloudflare.com",
-        );
+        )
+        .unwrap();
         let client_path = dir.path().join("parallax.client.toml");
         fs::write(&client_path, &generated.client).unwrap();
         #[cfg(unix)]
@@ -1375,6 +1618,7 @@ mod tests {
             "127.0.0.1:1080",
             dir.path(),
             true,
+            PqMode::Frodo,
         )
         .unwrap();
         let server_path = dir.path().join("parallax.server.toml");
@@ -1382,15 +1626,18 @@ mod tests {
         assert!(server_path.exists());
         assert!(client_path.exists());
 
-        let server: Config = toml::from_str(&fs::read_to_string(&server_path).unwrap()).unwrap();
+        let server_text = fs::read_to_string(&server_path).unwrap();
+        assert!(server_text.contains("pq_mode = \"fortress\""));
+        let server: Config = toml::from_str(&server_text).unwrap();
         server.validate().unwrap();
         let client: Config = toml::from_str(&fs::read_to_string(&client_path).unwrap()).unwrap();
         client.validate().unwrap();
-        assert_eq!(client.client.unwrap().server_addr, "203.0.113.10:443");
-        assert_eq!(
-            server.server.unwrap().authorized_sni,
-            vec![String::from("example.com")]
-        );
+        let client = client.client.unwrap();
+        let server = server.server.unwrap();
+        assert_eq!(client.server_addr, "203.0.113.10:443");
+        assert_eq!(client.pq_mode, PqMode::Frodo);
+        assert_eq!(server.authorized_sni, vec![String::from("example.com")]);
+        assert_eq!(server.pq_mode, PqMode::Frodo);
     }
 
     #[test]
@@ -1403,6 +1650,7 @@ mod tests {
             "127.0.0.1:1080",
             dir.path(),
             true,
+            PqMode::Legacy,
         )
         .unwrap_err();
         assert!(format!("{err:?}").contains("target cannot be empty"));
@@ -1435,7 +1683,8 @@ mod tests {
             "example.com:443",
             "example.com:443",
             "example.com",
-        );
+        )
+        .unwrap();
 
         write_init_files(dir.path(), &generated).unwrap();
 
@@ -1465,6 +1714,7 @@ mod tests {
             "127.0.0.1:1080",
             dir.path(),
             false,
+            PqMode::Legacy,
         )
         .unwrap();
 
@@ -1506,7 +1756,8 @@ mod tests {
             "example.com:443",
             "example.com:443",
             "example.com",
-        );
+        )
+        .unwrap();
         let server_path = dir.path().join("parallax.server.toml");
         fs::write(&server_path, &generated.server).unwrap();
         fs::set_permissions(&server_path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1562,7 +1813,8 @@ mod tests {
             "example.com:443",
             "example.com:443",
             "example.com",
-        );
+        )
+        .unwrap();
         let server_path = dir.path().join("parallax.server.toml");
         fs::write(&server_path, &generated.server).unwrap();
         fs::set_permissions(&server_path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1617,7 +1869,8 @@ mod tests {
                     "example.com:443",
                     "example.com:443",
                     "example.com",
-                );
+                )
+                .unwrap();
                 write_secret_file(path, &generated.server).unwrap();
                 expected.push(Config::load(path).unwrap());
                 seal_config(path, output, None).unwrap();
@@ -1651,7 +1904,8 @@ mod tests {
                 "example.com:443",
                 "example.com:443",
                 "example.com",
-            );
+            )
+            .unwrap();
             write_secret_file_overwrite(&first_path, &rotated.server).unwrap();
             let rotated = Config::load(&first_path).unwrap();
             seal_config(&first_path, output, None).unwrap();
@@ -1679,7 +1933,8 @@ mod tests {
                 "example.com:443",
                 "example.com:443",
                 "example.com",
-            );
+            )
+            .unwrap();
             let before: Config = toml::from_str(&generated.server).unwrap();
             let key = secret_store::create_host_key(None).unwrap();
             let fields = before.secret_sources();
@@ -1724,7 +1979,8 @@ mod tests {
                 "example.com:443",
                 "example.com:443",
                 "example.com",
-            );
+            )
+            .unwrap();
             write_secret_file_overwrite(&config_path, &rotated.server).unwrap();
             seal_config(
                 &config_path,
@@ -1769,7 +2025,8 @@ mod tests {
                     "example.com:443",
                     "example.com:443",
                     "example.com",
-                );
+                )
+                .unwrap();
                 write_secret_file(&staged_config, &generated.server).unwrap();
                 let expected = Config::load(&staged_config).unwrap();
                 seal_config(&staged_config, None, None).unwrap();
@@ -1795,6 +2052,65 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn seal_rejects_unrewritten_file_references_without_touching_files() {
+        let _env_guard = HOST_KEY_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_init_config(
+            "example.com",
+            "203.0.113.10:443",
+            "127.0.0.1:0",
+            "127.0.0.1:1080",
+            dir.path(),
+            false,
+            PqMode::High,
+        )
+        .unwrap();
+        let config = dir.path().join("parallax.server.toml");
+        let sidecar = dir.path().join(SERVER_SECRETS_FILE);
+        let absolute = dir.path().join(ABSOLUTE_SECRETS_FILE);
+        let host_key = dir.path().join("host.key");
+        let bundle = dir.path().join("custom.enc");
+        write_absolute_key_fixture(&absolute);
+        let original_config = fs::read_to_string(&config).unwrap();
+        let expanded_config: toml::Value = toml::from_str(&original_config).unwrap();
+        let original_sidecar = fs::read(&sidecar).unwrap();
+        let original_absolute = fs::read(&absolute).unwrap();
+
+        for config_text in [
+            original_config.replacen("psk = ", "\"psk\" = ", 1),
+            original_config
+                .replacen("[crypto]\n", "", 1)
+                .replacen("psk = ", "crypto.psk = ", 1)
+                .replacen("absolute_key = ", "crypto.absolute_key = ", 1),
+            toml::to_string(&expanded_config).unwrap(),
+        ] {
+            fs::write(&config, &config_text).unwrap();
+            assert!(Config::load(&config).is_ok());
+            let err = seal_config(&config, Some(&bundle), Some(&host_key)).unwrap_err();
+            assert!(err.to_string().contains("could not rewrite these secrets"));
+            assert!(fs::read_to_string(&config).unwrap() == config_text);
+            assert!(fs::read(&sidecar).unwrap() == original_sidecar);
+            assert!(fs::read(&absolute).unwrap() == original_absolute);
+            assert!(!host_key.exists());
+            assert!(!bundle.exists());
+        }
+    }
+
+    #[test]
+    fn seal_reference_for_fresh_relative_output_uses_canonical_parent() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let config_dir = dir.path().join("profile");
+        fs::create_dir(&config_dir).unwrap();
+        let bundle = PathBuf::from(dir.path().file_name().unwrap()).join("bundle.enc");
+        assert!(bundle.is_relative() && !bundle.exists());
+        assert_eq!(
+            PathBuf::from(sealed_bundle_reference(&config_dir, &bundle).unwrap()),
+            dir.path().canonicalize().unwrap().join("bundle.enc")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn seal_output_in_other_dir_resolves() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1806,7 +2122,8 @@ mod tests {
             "example.com:443",
             "example.com:443",
             "example.com",
-        );
+        )
+        .unwrap();
         let server_path = dir.path().join("parallax.server.toml");
         fs::write(&server_path, &generated.server).unwrap();
         fs::set_permissions(&server_path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1851,25 +2168,45 @@ mod tests {
             "127.0.0.1:1080",
             dir.path(),
             false,
+            PqMode::High,
         )
         .unwrap();
 
         let server_path = dir.path().join("parallax.server.toml");
         let sidecar = dir.path().join(SERVER_SECRETS_FILE);
         assert!(sidecar.exists(), "init should write the plaintext sidecar");
+        let absolute = dir.path().join(ABSOLUTE_SECRETS_FILE);
+        write_absolute_key_fixture(&absolute);
+        let original_key = fs::read_to_string(&absolute).unwrap();
+        let alias = dir.path().join("absolute-alias");
+        fs::hard_link(&absolute, &alias).unwrap();
 
         // Capture the resolved secrets so we can prove they survive the round-trip.
         let before = Config::load(&server_path).unwrap();
         let psk_b64 = before.crypto.psk.as_b64().to_owned();
-        let private_b64 = before
-            .server
-            .as_ref()
-            .unwrap()
-            .private_key
-            .as_b64()
-            .to_owned();
+        let server_before = before.server.as_ref().unwrap();
+        let private_b64 = server_before.private_key.as_b64();
+        let identity_b64 = server_before.identity_secret_key.as_b64();
+        assert_eq!(server_before.pq_mode, PqMode::High);
 
         let host_key = dir.path().join("host.key");
+        assert!(seal_config(&server_path, Some(&alias), Some(&host_key))
+            .unwrap_err()
+            .to_string()
+            .contains("Absolute key file must be separate"));
+        assert!(!host_key.exists());
+        assert!(seal_config(&server_path, None, Some(&alias))
+            .unwrap_err()
+            .to_string()
+            .contains("Absolute key file must be separate"));
+        std::env::set_var(crate::secret_store::HOST_KEY_ENV, &alias);
+        let seal_result = seal_config(&server_path, None, Some(&host_key));
+        std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
+        assert!(seal_result
+            .unwrap_err()
+            .to_string()
+            .contains("Absolute key file must be separate"));
+        assert!(!host_key.exists());
         seal_config(&server_path, None, Some(&host_key)).unwrap();
 
         // The plaintext sidecar is gone, and the bundle exists in its place.
@@ -1881,8 +2218,13 @@ mod tests {
 
         // The rewritten config references the bundle, with no inline secret bytes.
         let rewritten = fs::read_to_string(&server_path).unwrap();
+        assert!(fs::read_to_string(&absolute).unwrap() == original_key);
+        assert!(fs::read_to_string(&alias).unwrap() == original_key);
+        assert!(rewritten
+            .contains("absolute_key = { file = \"parallax.absolute.secrets.toml#absolute_key\" }"));
         assert!(!rewritten.contains(&psk_b64));
-        assert!(!rewritten.contains(&private_b64));
+        assert!(!rewritten.contains(private_b64));
+        assert!(!rewritten.contains(identity_b64));
         assert!(rewritten.contains("sealed = \"parallax.server.toml.secrets.enc#config-"));
 
         // It loads and resolves back to the original secret bytes.
@@ -1890,10 +2232,10 @@ mod tests {
         let after = Config::load(&server_path).unwrap();
         std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
         assert_eq!(after.crypto.psk.as_b64(), psk_b64);
-        assert_eq!(
-            after.server.as_ref().unwrap().private_key.as_b64(),
-            private_b64
-        );
+        let server_after = after.server.as_ref().unwrap();
+        assert_eq!(server_after.pq_mode, PqMode::High);
+        assert_eq!(server_after.private_key.as_b64(), private_b64);
+        assert!(server_after.identity_secret_key.as_b64() == identity_b64);
         assert!(after.inline_secret_fields().is_empty());
     }
 
@@ -1911,6 +2253,7 @@ mod tests {
             "127.0.0.1:1080",
             dir.path(),
             false,
+            PqMode::Legacy,
         )
         .unwrap();
         let host_key = dir.path().join("host.key");
@@ -1919,22 +2262,17 @@ mod tests {
         let alias = dir.path().join("host-alias.key");
         fs::hard_link(&host_key, &alias).unwrap();
         let config = dir.path().join("parallax.client.toml");
-        let mut value: toml::Value = fs::read_to_string(&config).unwrap().parse().unwrap();
-        value["crypto"]["psk"] = toml::Value::try_from(std::collections::BTreeMap::from([(
-            "file",
-            "./host-alias.key",
-        )]))
+        let client_config = fs::read_to_string(&config).unwrap().replace(
+            &format!(r#"psk = {{ file = "{CLIENT_SECRETS_FILE}#psk" }}"#),
+            r#"psk = { file = "./host-alias.key" }"#,
+        );
+        let server_config = fs::read_to_string(dir.path().join("parallax.server.toml")).unwrap();
+        let (_, server_table) = server_config.split_once("\n[server]\n").unwrap();
+        fs::write(
+            &config,
+            format!("{client_config}\n[server]\n{server_table}"),
+        )
         .unwrap();
-        let server_config: toml::Value =
-            fs::read_to_string(dir.path().join("parallax.server.toml"))
-                .unwrap()
-                .parse()
-                .unwrap();
-        value
-            .as_table_mut()
-            .unwrap()
-            .insert("server".into(), server_config["server"].clone());
-        fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
         let inactive = dir.path().join(SERVER_SECRETS_FILE);
         let inactive_bytes = fs::read(&inactive).unwrap();
@@ -1964,7 +2302,8 @@ mod tests {
             "example.com:443",
             "example.com:443",
             "example.com",
-        );
+        )
+        .unwrap();
         let server_path = dir.path().join("parallax.server.toml");
         fs::write(&server_path, &generated.server).unwrap();
         fs::set_permissions(&server_path, fs::Permissions::from_mode(0o600)).unwrap();

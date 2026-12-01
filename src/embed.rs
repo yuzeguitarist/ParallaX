@@ -34,8 +34,8 @@ use crate::{
         ClientRelayLimits, ClientRuntimeError, ClientUdpAssociation, UdpOpenError, UdpSendError,
     },
     config::{
-        decode_base64_bytes, decode_key32, decode_psk, ClientConfig, Config, ConfigError,
-        TrafficConfig, UdpConfig,
+        decode_base64_bytes, decode_key32, ClientConfig, Config, ConfigError, TrafficConfig,
+        UdpConfig,
     },
 };
 
@@ -45,7 +45,7 @@ pub use crate::tls::safari26::ServerCertVerifier;
 /// Version of this module's public contract. An embedder pins the value it was
 /// written against and fails its build on a mismatch; see `EMBEDDING.md` for the
 /// bump policy and changelog.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 4;
 
 /// Datagrams an association buffers toward the embedder before dropping.
 const UDP_ASSOCIATION_QUEUE: usize = 64;
@@ -82,10 +82,11 @@ pub enum EmbedError {
 
 /// A validated client profile: the CLI's client TOML, held in memory.
 ///
-/// Secrets must be inline (`psk = "base64…"`); file, environment, and sealed
-/// references are rejected because resolving them would touch the host's
-/// filesystem or environment. `client.listen` may be omitted. Validation is the
-/// CLI's own, minus the file-permission checks that only apply to files.
+/// The ordinary PSK must be inline (`psk = "base64…"`). Absolute profiles also
+/// need a separately provisioned physical-entropy key package in memory. An
+/// optional `absolute_key` file reference is treated as a placeholder. Profile
+/// parsing never reads files or environment variables. `client.listen` may be
+/// omitted.
 pub struct ClientProfile {
     config: ClientConfig,
     traffic: TrafficConfig,
@@ -96,13 +97,25 @@ pub struct ClientProfile {
 }
 
 impl ClientProfile {
-    /// Parses and validates a client-mode TOML profile. The caller owns `toml`
-    /// and should wipe it once this returns; every copy this crate keeps of a
-    /// secret is zeroized on drop.
+    /// Parses and validates a Standard or Fortress client profile. The caller
+    /// owns `toml` and should wipe it after this returns. Copies of secrets kept
+    /// by the resulting profile are zeroized on drop.
     pub fn from_toml_str(toml: &str) -> Result<Self, EmbedError> {
-        let config = Config::from_embedded_client_toml(toml)?;
+        Self::from_config(Config::from_embedded_client_toml(toml, None)?)
+    }
+
+    /// Parses an Absolute client profile with a separately provisioned TOML key
+    /// package containing `entropy_source = "physical-trng"` and `absolute_key`.
+    /// The source label records the operator's declaration of origin. The caller
+    /// owns both inputs and should wipe them after this returns. The resulting
+    /// profile retains only the derived PSK.
+    pub fn from_toml_str_with_absolute_key(toml: &str, key_toml: &str) -> Result<Self, EmbedError> {
+        Self::from_config(Config::from_embedded_client_toml(toml, Some(key_toml))?)
+    }
+
+    fn from_config(config: Config) -> Result<Self, EmbedError> {
         let client = config.client.clone().ok_or(ConfigError::MissingClient)?;
-        let psk = decode_psk(config.crypto.psk.as_b64())?;
+        let psk = config.effective_psk()?;
         let server_public = decode_key32("client.server_public_key", &client.server_public_key)?;
         let server_identity_public = Arc::<[u8]>::from(
             decode_base64_bytes(

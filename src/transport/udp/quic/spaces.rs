@@ -406,7 +406,7 @@ mod generated_properties {
                 .map(|n| base + 2 * n)
                 .chain(case.payload(400).iter().map(|b| base + u64::from(*b)));
             for pn in history {
-                let new = !watermark.is_some_and(|low| pn <= low) && seen.insert(pn);
+                let new = watermark.is_none_or(|low| pn > low) && seen.insert(pn);
                 prop_assert_eq!(actual.insert(pn), new);
                 let mut ranges = intervals(&seen);
                 if ranges.len() > 32 {

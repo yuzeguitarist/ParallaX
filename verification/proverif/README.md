@@ -1,10 +1,14 @@
 # Symbolic authenticated rekey / identity slice
 
-This model checks the client-side acceptance of the pinned server identity and
-the associated PQ-rekey messages. It is a protocol slice, not a verification of
-the whole proxy, TLS implementation, traffic camouflage or computational hybrid
-construction. The verifier is [ProVerif 2.05](https://bblanche.gitlabpages.inria.fr/proverif/),
-using symbolic perfect cryptography and an active Dolev-Yao network attacker.
+This model checks client-side acceptance of the pinned ML-DSA-87 server
+identity and the associated X25519/ML-KEM-1024 rekey in Standard (`standard`,
+also accepted as `legacy`). The model abstracts transport and record
+protection. Fortress (`fortress`) and Absolute (`absolute`) require a
+separate model of the KEM combiner and mode binding. Absolute also requires
+modeling the SLH-DSA-SHA2-256f co-signature and the independent offline key
+combined with the regular PSK. The verifier is
+[ProVerif 2.05](https://bblanche.gitlabpages.inria.fr/proverif/), using symbolic
+perfect cryptography and an active Dolev-Yao network attacker.
 
 Run the fail-closed checker:
 
@@ -95,13 +99,13 @@ behavior.
 
 | Model term / transition | Owning source and meaning |
 | --- | --- |
-| `request(client_dh, client_kem)` | `ClientDataSession::build_pq_rekey_record` generates fresh X25519 and ML-KEM keys; the PX1Q bytes are retained by `PendingPqRekey`. |
+| `request(client_dh, client_kem)` | In Standard, `ClientDataSession::build_pq_rekey_record_for` generates fresh X25519 and ML-KEM keys. `PendingPqRekey` retains the exact PX1Q bytes. |
 | `response(server_dh, ciphertext, selected)` | `ServerKeyExchange::encode_with_suite` appends the negotiated suite byte; `decode_ref_with_suite` includes it in the canonical accepted payload. |
-| `binding(request, response)` | `crypto::identity::pq_rekey_binding` hashes the domain label, 32-bit request length, complete request, 32-bit response length and complete response. `PendingPqRekey::identity_binding` and the server use those original encoded bytes. |
+| `binding(request, response)` | `crypto::identity::pq_rekey_binding` hashes the domain label, 32-bit request length, complete request, 32-bit response length and complete response. The client pending rekey and the server's `encapsulate_pq_blocking` use those original encoded bytes. |
 | `identity_message(label, epoch, transcript, static_pin, binding)` | `crypto::identity::identity_message` emits the fixed label, epoch, transcript hash, configured static X25519 public key and binding, in that order. The parameter name `server_x25519_public_key` does **not** mean the new ephemeral key at the runtime callsite; the ephemeral server key is covered through the response binding. |
-| `checked_identity(signature, identity_public, context)` | `verify_server_identity_payload_blocking` pins the configured identity key, reconstructs the message from the session context and stored binding, then calls `identity::verify_server_identity` with the fixed ML-DSA context. |
+| `checked_identity(signature, identity_public, context)` | `verify_server_identity_payload_blocking` verifies the proof against the configured identity key. In Standard, `identity::verify_server_identity_for` delegates to `identity::verify_server_identity` with the fixed ML-DSA context. The verification message uses the stored session context and rekey binding. |
 | `sandwich_chain(old, dh, pq, psk)` | `crypto::pq::hybrid_sandwich_rekey` uses the old chain as HKDF-Extract salt; its input writer domain-separates X25519, ML-KEM-1024 and the length-prefixed PSK. |
-| `client_key(chain, epoch, transcript)` | `crypto::session::expand_epoch_keys` applies the client-direction label, epoch and transcript. The suite selects the record cipher; it is authenticated in the response but is not added to this KDF in the model or production. |
+| `client_key(chain, epoch, transcript)` | `crypto::session::expand_epoch_keys` applies the client-direction label, epoch and transcript. The Standard response authenticates the suite, which selects the record cipher independently of epoch key expansion. |
 | Client acceptance and secret release | `establish_authenticated_data_session_inner` finishes PQ application and verifies the identity before returning the usable session. The model's application ciphertext abstracts later data records, not their sizes, counters or framing. The embedder's optional certificate verifier reaches only the outer camouflage TLS connect; it does not touch the PQ rekey or the identity check. |
 
 Relevant sources are [identity.rs](../../src/crypto/identity.rs),

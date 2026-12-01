@@ -569,7 +569,7 @@ pub fn reassemble_crypto_stream(frames: &[InitialFrame]) -> Vec<u8> {
             // simulator we surface the partial reassembly so callers can decide
             // whether to retry.
             let pad = (offset - cur) as usize;
-            out.extend(std::iter::repeat(0).take(pad));
+            out.extend(std::iter::repeat_n(0, pad));
             cur = offset;
         }
         let end = offset + data.len() as u64;
@@ -953,7 +953,7 @@ pub(crate) fn build_test_initial_packet_ext(
     let bare = header_overhead + varint_max_size + pn_len + frames.len() + auth_tag;
     let pad = total_len.saturating_sub(bare);
     let mut padded_payload = frames;
-    padded_payload.extend(std::iter::repeat(0_u8).take(pad));
+    padded_payload.extend(std::iter::repeat_n(0_u8, pad));
     let payload_plus_pn_plus_tag = padded_payload.len() + pn_len + auth_tag;
     if payload_plus_pn_plus_tag > 16383 {
         return Err(QuicInitialError::BadLength);

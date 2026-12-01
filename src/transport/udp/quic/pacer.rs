@@ -53,8 +53,7 @@ impl Pacer {
         if self.burst_tokens > 0 {
             return true;
         }
-        // MSRV 1.80: `map_or(true, ...)` instead of the 1.82 `is_none_or`.
-        self.next_send_time.map_or(true, |t| now >= t)
+        self.next_send_time.is_none_or(|t| now >= t)
     }
 
     /// Account for one sent DATA packet of `size` bytes at rate `pacing_rate`

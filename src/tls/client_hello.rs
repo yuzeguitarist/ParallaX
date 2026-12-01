@@ -145,7 +145,7 @@ fn parse_sni(data: &[u8]) -> Result<Option<String>, ClientHelloError> {
 fn parse_supported_versions(data: &[u8]) -> Result<bool, ClientHelloError> {
     let mut c = Cursor::new(data, 0, data.len());
     let len = c.u8()? as usize;
-    if len % 2 != 0 || len > c.remaining() {
+    if !len.is_multiple_of(2) || len > c.remaining() {
         return Err(ClientHelloError::InvalidLength);
     }
     let end = c.pos + len;

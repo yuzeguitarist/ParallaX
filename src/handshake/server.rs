@@ -35,17 +35,18 @@ use crate::protocol::command::MUX_CARRIER_SUSPECT_AFTER;
 
 use crate::{
     config::{
-        decode_base64_secret, decode_key32_secret, decode_psk, Config, ConfigError, Mode,
-        Nat64Prefix, ServerConfig, TcpMuxRecordProfile, TrafficConfig, UdpConfig,
+        decode_base64_secret, decode_key32_secret, Config, ConfigError, Mode, Nat64Prefix,
+        ServerConfig, TcpMuxRecordProfile, TrafficConfig, UdpConfig,
     },
     crypto::{
         auth::{
             derive_server_auth_key_from_shared, recover_stateful_auth_material_from_parsed,
             verify_masked_stateful_client_hello_auth_with_parsed_material, AuthError, ClientAuth,
         },
+        frodo,
         identity::{self, IdentityError},
         parallel,
-        pq::{self, PqError},
+        pq::{self, PqError, PqMode},
         replay::{
             current_unix_timestamp, ReplayCache, ReplayCacheError, ReplayEntry,
             ReplayInsertOutcome, DEFAULT_REPLAY_WINDOW_SECS,
@@ -62,7 +63,6 @@ use crate::{
             PqRekeyRequest, ServerIdentityChunk, ServerIdentityChunkError, ServerIdentityProof,
             ServerIdentityProofError, ServerKeyExchange, ServerKeyExchangeError, SpeedTestAck,
             SpeedTestRequest, SpeedTestRequestError, UdpAssociateRequest, UdpAssociateStatus,
-            MAX_PQ_HANDSHAKE_FRAME,
         },
         data::{
             max_plaintext_len, relay_read_buffer_len, should_parallelize_aead, DataRecordCodec,
@@ -875,6 +875,7 @@ pub async fn run(config: Config) -> Result<(), HandshakeServerError> {
     if config.mode != Mode::Server {
         return Err(HandshakeServerError::WrongMode);
     }
+    let psk = config.effective_psk()?;
     // Server UDP-offer parameters, read in run_authenticated_data_mode to decide
     // whether to offer the UDP fast plane (vs decline) and how long to wait on the
     // probe. Threaded as a cheap-to-clone Arc, mirroring how `traffic` flows down
@@ -923,7 +924,7 @@ pub async fn run(config: Config) -> Result<(), HandshakeServerError> {
         );
     }
     let traffic = config.traffic;
-    let psk = decode_psk(config.crypto.psk.as_b64())?;
+    drop(config);
     crate::process_hardening::protect_secret_bytes("runtime.crypto.psk", psk.as_slice());
     let psk = Arc::new(psk);
     let replay_cache = Arc::new(Mutex::new(
@@ -1134,6 +1135,7 @@ pub async fn run(config: Config) -> Result<(), HandshakeServerError> {
 /// one could be rekeyed by another before either fsync. A missing cache still
 /// fails closed in `commit_pending_replay_entry`. The accept-loop admission
 /// permit stays with [`run`], which keeps the cache it loaded at startup.
+/// Pass the key returned by [`Config::effective_psk`].
 pub async fn handle_connection(
     client: TcpStream,
     config: &ServerConfig,
@@ -1371,6 +1373,7 @@ async fn handle_connection_inner(
                 config.data_target.as_deref(),
                 &config.nat64_prefixes,
                 secrets.identity_secret_key(),
+                config.pq_mode,
                 psk,
                 traffic,
                 udp,
@@ -2761,6 +2764,7 @@ async fn run_authenticated_data_mode(
     fixed_data_target: Option<&str>,
     nat64_prefixes: &[Nat64Prefix],
     identity_secret_key: Arc<crate::process_hardening::MaskedSecret>,
+    pq_mode: PqMode,
     sandwich_secret: &[u8],
     traffic: TrafficConfig,
     udp: &UdpConfig,
@@ -2913,7 +2917,7 @@ async fn run_authenticated_data_mode(
                         // gracefully (drain->FIN), never a bare-drop RST -- the
                         // no-RST contract every other arm in this loop honors.
                         let first_payload = match pq_rekey_reassembler
-                            .push(&chunk_payload, MAX_PQ_HANDSHAKE_FRAME)
+                            .push(&chunk_payload, pq_mode.request_frame_limit())
                         {
                             Ok(Some(payload)) => payload,
                             Ok(None) => continue,
@@ -2929,7 +2933,13 @@ async fn run_authenticated_data_mode(
                                 return Ok(());
                             }
                         };
-                        let pq_rekey = match PqRekeyRequest::decode_ref(first_payload.as_slice()) {
+                        let pq_rekey = match PqRekeyRequest::decode_ref(&first_payload)
+                            .map_err(HandshakeServerError::from)
+                            .and_then(|request| {
+                                pq_mode.split_public_keys(request.client_mlkem_public_key)?;
+                                Ok(request)
+                            })
+                        {
                             Ok(pq_rekey) => pq_rekey,
                             Err(err) => {
                                 tracing::debug!(cid, error = %err, "malformed PX1Q payload; graceful teardown");
@@ -2944,7 +2954,6 @@ async fn run_authenticated_data_mode(
                             }
                         };
                         let client_x25519_public = pq_rekey.client_x25519_public;
-                        let client_mlkem_public_key = pq_rekey.client_mlkem_public_key.to_vec();
                         if !commit_pending_replay_entry(&mut pending_replay).await? {
                             tracing::warn!(cid, "closing on replayed ClientHello after data proof");
                             // Blur the replay close-time tell (M-5): hold the inert
@@ -3019,26 +3028,17 @@ async fn run_authenticated_data_mode(
                             &server_ephemeral.private,
                             &client_x25519_public,
                         ));
-                        let pq_encapsulation =
-                            encapsulate_mlkem_blocking(client_mlkem_public_key).await?;
-                        // The ML-KEM shared secret is a `Zeroizing<[u8; 32]>` field, so
-                        // moving it out here into a wipe-on-drop local scrubs it on ANY
-                        // return (every `?` between here and the rekey — encode / seal /
-                        // write / rekey). `.ciphertext` is moved into the key-exchange
-                        // payload below (partially moving the struct), which is why the
-                        // secret is a self-wiping FIELD rather than relying on struct
-                        // Drop glue that a partial move would forbid.
-                        let pq_shared_secret = pq_encapsulation.shared_secret;
-                        let cipher_suite = server_data_cipher_suite();
-                        let key_exchange_payload = ServerKeyExchange {
-                            server_x25519_public: server_ephemeral.public,
-                            mlkem_ciphertext: pq_encapsulation.ciphertext,
-                        }
-                        .encode_with_suite(cipher_suite)?;
-                        let pq_identity_binding =
-                            identity::pq_rekey_binding(first_payload.as_slice(), &key_exchange_payload);
+                        let cipher_suite = server_data_cipher_suite(pq_mode);
+                        let (key_exchange_payload, pq_shared_secret, pq_identity_binding) =
+                            encapsulate_pq_blocking(
+                                pq_mode,
+                                first_payload,
+                                server_ephemeral.public,
+                                cipher_suite,
+                            )
+                            .await?;
                         crate::process_hardening::protect_secret_bytes(
-                            "pq_rekey.mlkem_shared_secret",
+                            "pq_rekey.kem_shared_secret",
                             &*pq_shared_secret,
                         );
                         let mut rng = StdRng::from_entropy();
@@ -3106,6 +3106,7 @@ async fn run_authenticated_data_mode(
                         // pin its secret pages too — not just the local `rekeyed_keys`.
                         handshake.session_keys.protect_secret_memory();
                         let identity_signature = sign_server_identity_blocking(
+                            pq_mode,
                             identity_secret_key,
                             rekeyed_keys.transcript_hash,
                             handshake.server_public_key,
@@ -3126,12 +3127,19 @@ async fn run_authenticated_data_mode(
                             max_pq_chunk,
                             &mut rng,
                         )?;
+                        // The high-mode proof spans many records. Keep it a single
+                        // flight instead of paying a configured delay for each chunk.
+                        let identity_timing = if pq_mode == PqMode::High {
+                            TimingProfile::from_config(TrafficConfig::default())
+                        } else {
+                            timing
+                        };
                         write_server_identity_chunks(
                             &mut client_write,
                             &mut server_seal,
                             identity_chunks,
                             &mut rng,
-                            timing,
+                            identity_timing,
                             cid,
                         )
                         .await?;
@@ -4166,13 +4174,42 @@ fn is_ipv6_nat64(ip: Ipv6Addr) -> bool {
     is_denied_outbound_ipv4(embedded)
 }
 
-async fn encapsulate_mlkem_blocking(
-    client_mlkem_public_key: Vec<u8>,
-) -> Result<pq::MlKemEncapsulation, HandshakeServerError> {
-    Ok(tokio::task::spawn_blocking(move || pq::encapsulate(&client_mlkem_public_key)).await??)
+async fn encapsulate_pq_blocking(
+    mode: PqMode,
+    request_payload: Vec<u8>,
+    server_x25519_public: [u8; 32],
+    cipher_suite: CipherSuite,
+) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>, [u8; 32]), HandshakeServerError> {
+    tokio::task::spawn_blocking(move || {
+        // The worker owns the encoded request for both encapsulation and the
+        // transcript binding, avoiding a copy of the large Frodo public key.
+        let request = PqRekeyRequest::decode_ref(&request_payload)?;
+        let (mlkem_public_key, frodo_public_key) =
+            mode.split_public_keys(request.client_mlkem_public_key)?;
+        let mut encapsulation = pq::encapsulate(mlkem_public_key)?;
+        let frodo_secret = if let Some(public_key) = frodo_public_key {
+            let (ciphertext, shared_secret) =
+                frodo::encapsulate(public_key).map_err(PqError::from)?;
+            encapsulation.ciphertext.extend_from_slice(&ciphertext);
+            Some(shared_secret)
+        } else {
+            None
+        };
+        let exchange_payload = ServerKeyExchange {
+            server_x25519_public,
+            mlkem_ciphertext: encapsulation.ciphertext,
+        }
+        .encode_with_suite(cipher_suite)?;
+        let binding = identity::pq_rekey_binding(&request_payload, &exchange_payload);
+        let shared_secret =
+            mode.combine_kem_secrets(encapsulation.shared_secret, frodo_secret, &binding);
+        Ok((exchange_payload, shared_secret, binding))
+    })
+    .await?
 }
 
 async fn sign_server_identity_blocking(
+    mode: PqMode,
     identity_secret_key: Arc<crate::process_hardening::MaskedSecret>,
     transcript_hash: [u8; 32],
     server_public_key: [u8; 32],
@@ -4183,7 +4220,8 @@ async fn sign_server_identity_blocking(
     // sign window (the `with_plaintext` scratch is wiped the moment signing returns).
     Ok(tokio::task::spawn_blocking(move || {
         identity_secret_key.with_plaintext(|sk| {
-            identity::sign_server_identity(
+            identity::sign_server_identity_for(
+                mode,
                 sk,
                 &transcript_hash,
                 &server_public_key,
@@ -4276,13 +4314,13 @@ fn apply_server_pq_rekey(
     Ok(next_keys)
 }
 
-/// Picks the data-plane AEAD for a new session: AES-256-GCM where the CPU has
-/// AES hardware (then it is ~2x ChaCha20-Poly1305), otherwise ChaCha. Both are
-/// equally strong 256-bit AEADs, so this is a pure throughput choice, signaled
-/// to the client in the AEAD-sealed ServerKeyExchange (no downgrade surface). A
-/// busy server's per-byte AEAD cost is the scaling bottleneck, so the server's
-/// hardware decides the session suite.
-fn server_data_cipher_suite() -> CipherSuite {
+/// High mode requires ChaCha20-Poly1305 for the inner records. Other modes
+/// prefer AES-256-GCM on CPUs with hardware AES and use ChaCha20-Poly1305
+/// elsewhere. The AEAD-sealed ServerKeyExchange carries the selected suite.
+fn server_data_cipher_suite(pq_mode: PqMode) -> CipherSuite {
+    if pq_mode == PqMode::High {
+        return CipherSuite::ChaCha20Poly1305;
+    }
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         if std::arch::is_x86_feature_detected!("aes") {
@@ -8606,6 +8644,14 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn high_mode_uses_chacha20_poly1305() {
+        assert_eq!(
+            server_data_cipher_suite(PqMode::High),
+            CipherSuite::ChaCha20Poly1305
+        );
+    }
+
     #[tokio::test]
     async fn fragmented_server_hello_preserves_forwarded_wire_bytes() {
         let record = crate::tls::server_hello::tests::server_hello_fixture();
@@ -9888,6 +9934,7 @@ mod tests {
                 None,
                 &[],
                 Arc::new(crate::process_hardening::MaskedSecret::new(&[1; 32])),
+                PqMode::Legacy,
                 PSK,
                 TrafficConfig::default(),
                 &UdpConfig::default(),
@@ -10007,6 +10054,7 @@ mod tests {
                     None,
                     &[],
                     identity_secret,
+                    PqMode::Legacy,
                     PSK,
                     traffic,
                     &UdpConfig::default(),
@@ -15726,6 +15774,7 @@ mod tests {
             nat64_prefixes: vec![],
             private_key: STANDARD.encode(server_keys.private).into(),
             identity_secret_key: STANDARD.encode(&server_identity_keys.secret).into(),
+            pq_mode: PqMode::Legacy,
             replay_cache_path,
             replay_cache_capacity: crate::config::DEFAULT_REPLAY_CACHE_CAPACITY,
             authorized_sni: vec![String::from("example.com")],

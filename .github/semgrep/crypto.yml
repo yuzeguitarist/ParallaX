@@ -22,7 +22,7 @@ rules:
             let end = sequence.checked_add(record_count).ok_or(SessionError::NonceExhausted)?;
             if suite == CipherSuite::Aes256Gcm {
               let auth_blocks = (OUTER_TLS_RECORD_LIMIT - AEAD_TAG_LEN).div_ceil(16).checked_add(aad_len.div_ceil(16));
-              if end > AES_GCM_RECORD_LIMIT || auth_blocks.map_or(true, |blocks| blocks > AES_GCM_MAX_AUTH_BLOCKS) {
+              if end > AES_GCM_RECORD_LIMIT || auth_blocks.is_none_or(|blocks| blocks > AES_GCM_MAX_AUTH_BLOCKS) {
                 return Err(DataRecordError::KeyUsageLimit);
               }
             }

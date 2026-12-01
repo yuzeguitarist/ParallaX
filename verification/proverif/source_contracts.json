@@ -11,7 +11,7 @@
     {"id": "verify_server_identity", "path": "src/crypto/identity.rs", "function": "verify_server_identity", "sha256": "c55a406b8ece691393409346f2489759712a547e32ffd11dbb6f18489788074a"},
     {"id": "identity_domain_labels", "path": "src/crypto/identity.rs", "start": "const IDENTITY_CONTEXT:", "end": "#[derive(Debug, Error)]", "sha256": "bdbad13a4a6bc8b4d9dda3c08bf1bfb99257f4a668c87796bf1e4133c2e8b6ed"},
     {"id": "identity_binding", "path": "src/handshake/client.rs", "function": "identity_binding", "sha256": "04a3c422589c00151693db079154cd75ffdbe5bc96a424b8ac72d39d278077ae"},
-    {"id": "build_pq_rekey_record", "path": "src/handshake/client.rs", "function": "build_pq_rekey_record", "sha256": "dcf915186b529437ee3da00e00924063b6871673cb78dd19e258a79486a66745"},
+    {"id": "build_pq_rekey_record_for", "path": "src/handshake/client.rs", "function": "build_pq_rekey_record_for", "sha256": "4f555daff4de808e6556a10ebcc06d6ee8e96e6c90d5619dc10e6cc74b73a796"},
     {"id": "apply_pq_rekey_shared", "path": "src/handshake/client.rs", "function": "apply_pq_rekey_shared", "sha256": "dfa4001ab4f8f8b803ae2b07e9d86a939d5eb2db73b28ea78ca832c2f5dc1689"},
     {"id": "apply_pq_rekey_shared_with_identity_binding", "path": "src/handshake/client.rs", "function": "apply_pq_rekey_shared_with_identity_binding", "sha256": "46fbe70e4e762253fe6065e566da3981c2ef9ad13a9c97f17d1b327ce8cda3b2"},
     {"id": "apply_server_pq_rekey", "path": "src/handshake/server.rs", "function": "apply_server_pq_rekey", "sha256": "31516abdeb91ef532097813eb4277a9e73e30436875be7fadbd6094955119887"},
@@ -24,10 +24,16 @@
     {"id": "transcript_hash", "path": "src/handshake/transcript.rs", "function": "transcript_hash", "sha256": "773b18bb3797b082e78f9d6b7a6048d0b4392b8a79aefa6768a8b7ee6dac028d"},
     {"id": "encode_with_suite", "path": "src/protocol/command.rs", "function": "encode_with_suite", "sha256": "adb6d561377fff06994dc81d10699f7a4b7ef20a18315dd9b2c9865c6eaf4f04"},
     {"id": "decode_ref_with_suite", "path": "src/protocol/command.rs", "function": "decode_ref_with_suite", "sha256": "72af50bf169fe0b22bcbb01a4b0e8e916cb947b8d4f4a08bf67aea815e11d951"},
-    {"id": "apply_server_key_exchange_record_blocking", "path": "src/client/runtime.rs", "function": "apply_server_key_exchange_record_blocking", "sha256": "14b59b35182721f89adc72ca0ac969252b048ea1069f3d1e828083211ef26e5b"},
-    {"id": "verify_server_identity_payload_blocking", "path": "src/client/runtime.rs", "function": "verify_server_identity_payload_blocking", "sha256": "ffc39dd87611d1ccbb3424ad171c5746aeb28d5e4cd154fb7c4c3b53491424ad"},
-    {"id": "establish_authenticated_data_session_inner", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "552e9720c06d5017179d449acc453b29712b2663e1b47321e3ce8e69e5cf8779"},
-    {"id": "server_pq_wire_binding", "path": "src/handshake/server.rs", "start": "let key_exchange_payload = ServerKeyExchange {", "end": "crate::process_hardening::protect_secret_bytes(\n                            \"pq_rekey.mlkem_shared_secret\",", "sha256": "eebb9e8e305d5e53ec6bcd55385361039efd726f895d2e8cf62f0144676890b1"},
-    {"id": "server_identity_call_fields", "path": "src/handshake/server.rs", "start": "let identity_signature = sign_server_identity_blocking(", "end": "let identity_payload = ServerIdentityProof {", "sha256": "599c6b64ae0c8bdaf27adebea44e7ddb8a22e41db77591cc412ba9574b95004f"}
+    {"id": "apply_server_key_exchange_record_blocking", "path": "src/client/runtime.rs", "function": "apply_server_key_exchange_record_blocking", "sha256": "9dd37c3908d49ad696f80ce4b8a0b9933a4d5bb693ddb5629e1ae67d36bfb1ce"},
+    {"id": "verify_server_identity_payload_blocking", "path": "src/client/runtime.rs", "function": "verify_server_identity_payload_blocking", "sha256": "df74301ca47a837b43e9548b38b498524dfeb757960ca2be2189263b74d3da74"},
+    {"id": "establish_authenticated_data_session_inner", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "2e9f1fbc1757fbddb74cbe9dbf0a3145135e33a6664a50e4318ba56627a7d751"},
+    {"id": "server_pq_wire_binding", "path": "src/handshake/server.rs", "function": "encapsulate_pq_blocking", "sha256": "383d9b82067ab0f0ba78145a2267add463d0ea38dc750a1df0e856296d4c0309"},
+    {"id": "server_identity_call_fields", "path": "src/handshake/server.rs", "start": "let identity_signature = sign_server_identity_blocking(", "end": "let identity_payload = ServerIdentityProof {", "sha256": "0df0b39639c6bc013a02d35af4fd69c7b502c998676962c32795fc602f87fe46"},
+    {"id": "sign_server_identity_blocking", "path": "src/handshake/server.rs", "function": "sign_server_identity_blocking", "sha256": "407994823131e464a9d3a172e97617a57922e689584588778620b45e9d2df342"},
+    {"id": "sign_server_identity_for", "path": "src/crypto/identity.rs", "function": "sign_server_identity_for", "sha256": "a42048e525cb8371dd9769486eefcdf9386f41c71b0ff9b3648ef31dfd5fbf9a"},
+    {"id": "verify_server_identity_for", "path": "src/crypto/identity.rs", "function": "verify_server_identity_for", "sha256": "36da6e22693b27cba9ba6d93481f136a37b2a0eda6c44fdfdd4c9c005652cb1a"},
+    {"id": "combine_kem_secrets", "path": "src/crypto/pq.rs", "function": "combine_kem_secrets", "sha256": "c971626308176c19cc7916ffe1a4318a42a8511afa5cf8f3c6701a3de9c6d065"},
+    {"id": "encode_key_parts", "path": "src/protocol/command.rs", "function": "encode_key_parts", "sha256": "30f3db4e9e3a4e454852f26493f4359c49a2e4d4fe61ce2a16f826e41996978f"},
+    {"id": "server_pq_wire_binding_call_fields", "path": "src/handshake/server.rs", "start": "let (key_exchange_payload, pq_shared_secret, pq_identity_binding) =", "end": "crate::process_hardening::protect_secret_bytes(", "sha256": "037fe381c87d8dcaac818da2bcc090ba0cff36413f3957b4baac64f1a5a9b99a"}
   ]
 }

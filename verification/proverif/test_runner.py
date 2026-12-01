@@ -137,7 +137,7 @@ class ResultValidationTests(unittest.TestCase):
 
 class SourceContractTests(unittest.TestCase):
     def test_current_reviewed_regions_match(self):
-        self.assertEqual(len(checker.check_source_contracts()), 24)
+        self.assertEqual(len(checker.check_source_contracts()), 30)
 
     def require_actual_source_deletion_rejected(self, identifier, removed):
         contracts = json.loads(checker.CONTRACTS.read_text())["regions"]

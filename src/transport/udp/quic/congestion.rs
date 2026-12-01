@@ -226,7 +226,7 @@ impl Bbr {
         }
         let expired = self
             .rtprop_stamp
-            .map_or(true, |s| now.duration_since(s) > BBR_RTPROP_WINDOW);
+            .is_none_or(|s| now.duration_since(s) > BBR_RTPROP_WINDOW);
         if self.rtprop.is_zero() || rtt < self.rtprop || expired {
             self.rtprop = rtt;
             self.rtprop_stamp = Some(now);
@@ -259,7 +259,7 @@ impl Bbr {
             _ => {
                 let due = self
                     .last_probe_rtt
-                    .map_or(true, |t| now.duration_since(t) >= BBR_PROBE_RTT_INTERVAL);
+                    .is_none_or(|t| now.duration_since(t) >= BBR_PROBE_RTT_INTERVAL);
                 // Only probe once we have a model worth re-measuring against.
                 if due && self.filled_pipe {
                     self.prior_cwnd = self.cwnd;

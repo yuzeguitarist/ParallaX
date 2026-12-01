@@ -32,15 +32,15 @@ use crate::{
     client::local::{LocalReader, LocalWriter},
     client::socks::{self, SocksError},
     config::{
-        decode_base64_bytes, decode_key32, decode_psk, ClientConfig, Config, ConfigError, Mode,
-        TrafficConfig, UdpConfig,
+        decode_base64_bytes, decode_key32, ClientConfig, Config, ConfigError, Mode, TrafficConfig,
+        UdpConfig,
     },
-    crypto::{auth::AuthError, identity, parallel, pq, session::SessionKeys},
+    crypto::{auth::AuthError, frodo, identity, parallel, pq, session::SessionKeys},
     handshake::client::{self, ClientDataSession, ClientHandshakeError, PendingPqRekey},
     protocol::command::{
         ConnectRequest, ConnectRequestError, FramedReassembler, MuxFrame, MuxFrameError,
         MuxFrameKind, MuxFrameRef, MuxPayloadPool, ServerIdentityChunk, ServerIdentityProof,
-        ServerKeyExchange, UdpAssociateRequest, UdpAssociateStatus, MAX_PQ_HANDSHAKE_FRAME,
+        ServerKeyExchange, UdpAssociateRequest, UdpAssociateStatus,
     },
     protocol::data::{
         max_plaintext_len, relay_read_buffer_len, should_parallelize_aead, DataRecordCodec,
@@ -306,6 +306,7 @@ pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
     if config.mode != Mode::Client {
         return Err(ClientRuntimeError::WrongMode);
     }
+    let psk = config.effective_psk()?;
     // Client UDP-negotiation parameters, read at the data-session seam to decide
     // whether to open a PX1G UdpRequest and how long to probe. Threaded as a
     // cheap-to-clone Arc, mirroring how `traffic` flows into the pools.
@@ -345,7 +346,8 @@ pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
         .client
         .clone()
         .ok_or(ClientRuntimeError::MissingClient)?;
-    let psk = decode_psk(config.crypto.psk.as_b64())?;
+    let traffic = config.traffic;
+    drop(config);
     crate::process_hardening::protect_secret_bytes("runtime.crypto.psk", psk.as_slice());
     let psk = Arc::new(psk);
     let server_public = decode_key32("client.server_public_key", &client.server_public_key)?;
@@ -363,11 +365,11 @@ pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
     // alongside `udp` so a black-holed UDP path is probed at most once per
     // `UDP_BLACKHOLE_TTL` instead of on every connection.
     let udp_reachability = Arc::new(UdpReachability::new(UDP_BLACKHOLE_TTL));
-    let mux_sessions = if config.traffic.max_concurrent_streams > 1 {
+    let mux_sessions = if traffic.max_concurrent_streams > 1 {
         let mux_sessions = ClientMuxPool::new(
             Arc::clone(&client),
             server_addr.clone(),
-            config.traffic,
+            traffic,
             Arc::clone(&udp),
             Arc::clone(&udp_reachability),
             Arc::clone(&psk),
@@ -426,7 +428,6 @@ pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
         let client = Arc::clone(&client);
         let psk = Arc::clone(&psk);
         let server_identity_public = Arc::clone(&server_identity_public);
-        let traffic = config.traffic;
         let udp = Arc::clone(&udp);
         let reachability = Arc::clone(&udp_reachability);
         let server_addr = server_addr.clone();
@@ -458,6 +459,7 @@ pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
     }
 }
 
+/// Relays a local connection with the key returned by [`Config::effective_psk`].
 pub async fn handle_local_connection(
     local: TcpStream,
     config: &ClientConfig,
@@ -3150,19 +3152,33 @@ async fn establish_authenticated_data_session_inner(
     server_identity_public: Arc<[u8]>,
     cert_verifier: Option<&Arc<dyn ServerCertVerifier>>,
 ) -> Result<(TcpStream, ClientDataSession, Option<RetainedClientQuic>), ClientRuntimeError> {
-    let (mut server, mut data_session) = connect_and_establish_data_session(
+    let connect = connect_and_establish_data_session(
         server_addr,
         config,
         traffic,
         psk,
         server_public,
         cert_verifier,
-    )
-    .await?;
-    let (pq_record, pending_rekey) = data_session.build_pq_rekey_record(&mut OsRng)?;
+    );
+    let (frodo_keypair, (mut server, mut data_session)) = if config.pq_mode.frodo_tag().is_some() {
+        let generate_keypair = async {
+            let keypair = tokio::task::spawn_blocking(frodo::keypair)
+                .await?
+                .map_err(|err| ClientHandshakeError::from(pq::PqError::from(err)))?;
+            Ok::<_, ClientRuntimeError>(Some(keypair))
+        };
+        // Generate a fresh Frodo key while the TCP carrier and camouflage TLS
+        // handshake are in flight. Standard connections start no extra job.
+        tokio::try_join!(generate_keypair, connect)?
+    } else {
+        (None, connect.await?)
+    };
+    let (pq_record, pending_rekey) =
+        data_session.build_pq_rekey_record_for(config.pq_mode, frodo_keypair, &mut OsRng)?;
     server.write_all(&pq_record).await?;
     apply_server_key_exchange_after_residuals(&mut server, &mut data_session, &pending_rekey, psk)
         .await?;
+    drop(pending_rekey);
     let identity_payload = read_server_identity_payload(&mut server, &mut data_session).await?;
     verify_server_identity_payload_blocking(
         &data_session,
@@ -3538,8 +3554,9 @@ async fn apply_server_key_exchange_record_blocking(
     // accumulate until the whole key-exchange frame is recovered (Ok(false) =>
     // need more chunks), then decode and apply the rekey once (Ok(true)).
     let chunk_range = data_session.open_server_record_in_place_payload_range(record)?;
+    let mode = data_session.pq_mode();
     let exchange_payload = match reassembler
-        .push(&record[chunk_range], MAX_PQ_HANDSHAKE_FRAME)
+        .push(&record[chunk_range], mode.exchange_frame_limit())
         .map_err(ClientHandshakeError::from)?
     {
         Some(payload) => payload,
@@ -3547,14 +3564,23 @@ async fn apply_server_key_exchange_record_blocking(
     };
     let (exchange, cipher_suite) = ServerKeyExchange::decode_ref_with_suite(&exchange_payload)
         .map_err(ClientHandshakeError::from)?;
+    mode.check_data_cipher_suite(cipher_suite)
+        .map_err(ClientHandshakeError::from)?;
     let pq_identity_binding = pending_rekey.identity_binding(&exchange_payload);
     let x25519_shared =
         zeroize::Zeroizing::new(pending_rekey.x25519_shared_secret(&exchange.server_x25519_public));
-    let mlkem_ciphertext = exchange.mlkem_ciphertext.to_vec();
+    let ciphertext_end = exchange_payload.len() - 1;
+    let ciphertext_range = ciphertext_end - exchange.mlkem_ciphertext.len()..ciphertext_end;
     let secret_key = zeroize::Zeroizing::new(pending_rekey.mlkem_secret_key().to_vec());
+    let frodo_key = pending_rekey.frodo_secret_key();
     let pq_shared = tokio::task::spawn_blocking(move || {
-        pq::decapsulate(&mlkem_ciphertext, secret_key.as_slice())
-            .map_err(ClientHandshakeError::from)
+        mode.decapsulate(
+            &exchange_payload[ciphertext_range],
+            secret_key.as_slice(),
+            frodo_key.as_deref(),
+            &pq_identity_binding,
+        )
+        .map_err(ClientHandshakeError::from)
     })
     .await??;
     data_session.apply_pq_rekey_shared_with_identity_binding(
@@ -3577,10 +3603,12 @@ async fn verify_server_identity_payload_blocking(
     let server_x25519_public_key = *server_x25519_public_key;
     let pq_identity_binding = data_session.pq_identity_binding()?;
     let epoch = data_session.epoch();
+    let mode = data_session.pq_mode();
     tokio::task::spawn_blocking(move || {
         let signature =
             ServerIdentityProof::signature(&payload).map_err(ClientHandshakeError::from)?;
-        identity::verify_server_identity(
+        identity::verify_server_identity_for(
+            mode,
             server_identity_public_key.as_ref(),
             signature,
             &transcript_hash,
@@ -3611,14 +3639,20 @@ async fn read_server_identity_payload(
     let mut assembled = Vec::new();
     let mut server_records = TlsRecordReader::new(server);
     let mut record = Vec::new();
+    let high_proof_len = (data_session.pq_mode() == pq::PqMode::High)
+        .then(|| 8 + identity::signature_bytes_for(pq::PqMode::High));
+    let max_payload = high_proof_len.unwrap_or(MAX_SERVER_IDENTITY_PAYLOAD);
 
     loop {
         server_records.read_record_into(&mut record).await?;
         data_session.open_server_record_in_place(&mut record)?;
         let chunk = ServerIdentityChunk::decode_ref(&record).map_err(ClientHandshakeError::from)?;
         let total_len = chunk.total_len as usize;
-        if total_len == 0 || total_len > MAX_SERVER_IDENTITY_PAYLOAD {
+        if total_len == 0 || total_len > max_payload {
             return Err(ClientRuntimeError::ServerIdentityTooLarge);
+        }
+        if high_proof_len.is_some_and(|len| len != total_len) {
+            return Err(ClientRuntimeError::InvalidServerIdentityChunks);
         }
         match expected_total {
             Some(expected) if expected != total_len => {
@@ -5867,6 +5901,7 @@ mod tests {
         let payload_pool = payload_pool.clone();
         let pool = ClientMuxPool::new(
             Arc::new(ClientConfig {
+                pq_mode: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_addr: "127.0.0.1:9".into(),
                 sni: "example.invalid".into(),
@@ -6312,7 +6347,10 @@ mod tests {
             let payload_len = u16::from_be_bytes([buf[offset + 3], buf[offset + 4]]) as usize;
             let end = offset + crate::tls::record::TLS_HEADER_LEN + payload_len;
             let chunk = codec.open(&buf[offset..end]).unwrap();
-            if let Some(payload) = reassembler.push(&chunk, MAX_PQ_HANDSHAKE_FRAME).unwrap() {
+            if let Some(payload) = reassembler
+                .push(&chunk, pq::PqMode::Legacy.exchange_frame_limit())
+                .unwrap()
+            {
                 assert_eq!(
                     end,
                     buf.len(),
@@ -7058,6 +7096,7 @@ mod tests {
         let server_identity_keys = crate::crypto::identity::keypair();
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client_config = Arc::new(ClientConfig {
+            pq_mode: Default::default(),
             listen: local.local_addr().unwrap(),
             server_addr: stall_addr.to_string(),
             sni: "example.com".to_owned(),
@@ -8380,11 +8419,13 @@ mod tests {
             mode: crate::config::Mode::Client,
             crypto: crate::config::CryptoConfig {
                 psk: STANDARD.encode(PSK).into(),
+                absolute_key: None,
             },
             traffic: TrafficConfig::default(),
             udp,
             transport: Default::default(),
             client: Some(ClientConfig {
+                pq_mode: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_addr: parallax_addr.to_string(),
                 sni: "example.com".to_owned(),
@@ -9093,6 +9134,7 @@ mod tests {
     ) -> ClientMuxPool {
         let pool = embedded_mux_pool(
             ClientConfig {
+                pq_mode: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_addr: parallax_addr.to_string(),
                 sni: "example.com".to_owned(),
@@ -10190,6 +10232,7 @@ mod tests {
         replay_cache_path: std::path::PathBuf,
     ) -> ServerConfig {
         ServerConfig {
+            pq_mode: Default::default(),
             listen: "127.0.0.1:0".parse().unwrap(),
             fallback_addr: fallback_addr.to_string(),
             data_target: Some(target_addr.to_string()),
@@ -10331,6 +10374,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client_config = Arc::new(ClientConfig {
+            pq_mode: Default::default(),
             listen: addr,
             server_addr: parallax_addr.to_string(),
             sni: "example.com".to_owned(),
@@ -10381,6 +10425,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client_config = Arc::new(ClientConfig {
+            pq_mode: Default::default(),
             listen: addr,
             server_addr: parallax_addr.to_string(),
             sni: "example.com".to_owned(),
@@ -10447,6 +10492,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client_config = ClientConfig {
+            pq_mode: Default::default(),
             listen: addr,
             server_addr: parallax_addr.to_string(),
             sni: "example.com".to_owned(),
@@ -10484,6 +10530,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client_config = ClientConfig {
+            pq_mode: Default::default(),
             listen: addr,
             server_addr: parallax_addr.to_string(),
             sni: "example.com".to_owned(),

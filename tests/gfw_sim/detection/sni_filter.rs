@@ -292,7 +292,7 @@ fn parse_supported_versions(data: &[u8]) -> Result<Vec<u16>, ClientHelloParseErr
         ));
     }
     let list_len = data[0] as usize;
-    if 1 + list_len > data.len() || list_len % 2 != 0 {
+    if 1 + list_len > data.len() || !list_len.is_multiple_of(2) {
         return Err(ClientHelloParseError::MalformedExtension(
             EXT_SUPPORTED_VERSIONS,
         ));
@@ -311,7 +311,7 @@ fn parse_u16_list_u16len(data: &[u8], ext: u16) -> Result<Vec<u16>, ClientHelloP
         return Err(ClientHelloParseError::MalformedExtension(ext));
     }
     let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
-    if 2 + list_len > data.len() || list_len % 2 != 0 {
+    if 2 + list_len > data.len() || !list_len.is_multiple_of(2) {
         return Err(ClientHelloParseError::MalformedExtension(ext));
     }
     let mut out = Vec::with_capacity(list_len / 2);
@@ -451,12 +451,12 @@ impl<'a> Cursor<'a> {
     fn u16_vec_u16len(&mut self, field: &'static str) -> Result<Vec<u16>, ClientHelloParseError> {
         let len = self.u16(field)? as usize;
         self.need(len, field)?;
-        if len % 2 != 0 {
+        if !len.is_multiple_of(2) {
             return Err(ClientHelloParseError::MalformedLength);
         }
         let mut out = Vec::with_capacity(len / 2);
-        for chunk in self.data[self.pos..self.pos + len].chunks_exact(2) {
-            out.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+        for &chunk in self.data[self.pos..self.pos + len].as_chunks::<2>().0 {
+            out.push(u16::from_be_bytes(chunk));
         }
         self.pos += len;
         Ok(out)

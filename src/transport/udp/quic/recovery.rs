@@ -58,11 +58,7 @@ impl RttEstimator {
             rtt_sample
         };
         // rttvar = 3/4 * rttvar + 1/4 * |smoothed - adjusted|
-        let var_sample = if smoothed > adjusted {
-            smoothed - adjusted
-        } else {
-            adjusted - smoothed
-        };
+        let var_sample = smoothed.abs_diff(adjusted);
         self.rttvar = (self.rttvar * 3 + var_sample) / 4;
         // smoothed = 7/8 * smoothed + 1/8 * adjusted
         self.smoothed = Some((smoothed * 7 + adjusted) / 8);
