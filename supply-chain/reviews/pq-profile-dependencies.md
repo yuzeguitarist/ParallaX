@@ -122,8 +122,17 @@ python3 .github/scripts/test_dependency_policy.py
 python3 scripts/security/dependencies.py check-delta --base 49d5da9fa53ead39fd154e6b0bb4ce427962fb1b
 ```
 
-With the four inherited records, the frozen comparison still reports 15
-newly missing package versions in the root graph. The fuzz graph requires
-the corresponding `safe-to-run` criteria. The incremental gate remains
-failing for this branch. Existing debt counts are reported independently by
-the full frozen checker.
+With the four inherited records, the original profile change accounts for
+15 newly missing package versions. The separate advisory remediation adds
+three versions to the comparison with the same base: `x25519-dalek 3.0.0`,
+`curve25519-dalek 5.1.0`, and `fiat-crypto 0.3.0`. The current delta is
+18 unique versions in each of the root and fuzz graphs. The X25519 public
+key and shared secret still match the RFC 7748 vectors. Both updated
+lockfiles pass the independent `cargo-deny` check without an advisory
+exception. [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620).
+
+The strict command above exits nonzero on this comparison. The delivery
+workflow uses `--allow-missing-audits` to report the gaps while allowing
+delivery to continue. The full frozen checker reports both existing and
+new missing criteria. See the [dependency assurance policy](../README.md)
+for the delivery and strict audit modes.

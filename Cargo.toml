@@ -89,7 +89,7 @@ tokio = { version = "1.37", features = ["io-util", "macros", "net", "rt-multi-th
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.7", features = ["derive"] }
 
 # SHA-2 hardware dispatch on Apple ARM64 reduces the cost of the SLH-DSA
