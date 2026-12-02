@@ -5,4 +5,5 @@
 //! primitives now share one implementation, so behavior and emitted bytes are
 //! unchanged.
 
+pub(crate) mod fs;
 pub mod hex;

@@ -1,5 +1,5 @@
 use std::{
-    fmt, fs,
+    fmt, fs, io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
@@ -8,6 +8,7 @@ use crate::crypto::{
     identity,
     pq::{self, PqMode},
 };
+use crate::util::fs::{open_file_for_reading, require_regular_file};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de, Deserialize};
 use subtle::ConstantTimeEq;
@@ -17,6 +18,8 @@ use zeroize::Zeroizing;
 type AbsoluteSecret = Zeroizing<[u8; 32]>;
 const ABSOLUTE_ENTROPY_SOURCE: &str = "physical-trng";
 const ABSOLUTE_KEY_FIELD: &str = "crypto.absolute_key";
+const MAX_ABSOLUTE_KEY_FILE_BYTES: u64 = 4096;
+pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) const DEFAULT_REPLAY_CACHE_PATH: &str = "/var/lib/parallax/parallax-replay.cache";
 /// Default authenticated-replay-cache capacity. Sized against the freshness
@@ -76,6 +79,12 @@ pub enum ConfigError {
     InvalidAbsoluteKeyPackage,
     #[error("the Absolute key package must be a regular file")]
     AbsoluteKeyNotRegularFile,
+    #[cfg(target_os = "linux")]
+    #[error("the Absolute key package must have exactly one hard link: {path:?}")]
+    AbsoluteKeyHardLinks { path: PathBuf },
+    #[cfg(target_os = "linux")]
+    #[error("unsafe directory in Absolute key path {path:?}: use real directories owned by root or the current user, with no group/world write access except in sticky directories")]
+    AbsoluteKeyDirectory { path: PathBuf },
     #[error("the Absolute entropy input must be a regular file containing exactly 32 raw bytes")]
     InvalidAbsoluteEntropyFile,
     #[error("crypto.absolute_key cannot share a file with the configuration or its other secrets")]
@@ -90,8 +99,12 @@ pub enum ConfigError {
     EmbeddedAbsoluteKeyRequired,
     #[error("{field}: a secret reference must set exactly one of `file`, `env`, or `sealed`")]
     SecretReference { field: &'static str },
-    #[error("{field}: failed to read the referenced secret (missing file/env, bad permissions, or unknown entry)")]
+    #[error("{field}: the referenced secret file or environment variable is missing")]
     SecretRead { field: &'static str },
+    #[error(
+        "{field}: the referenced secret cannot be read or does not contain the requested entry"
+    )]
+    InvalidSecretSource { field: &'static str },
     #[error("{field}: failed to open the sealed secret (wrong host key, tampered bundle, or missing entry)")]
     SecretSeal { field: &'static str },
     #[error("{field}: cannot open the sealed secret because the host keyfile is missing; set $PARALLAX_HOST_KEY_FILE (or place the keyfile at /var/lib/parallax/host.key) to the host key used by `plx seal`")]
@@ -180,15 +193,13 @@ pub enum ConfigError {
 
 impl ConfigError {
     /// True when secret resolution failed *because the source is unavailable* on
-    /// this host (missing host key, or a missing sidecar file / env var /
-    /// bundle entry) — as opposed to a malformed reference. `plx check` treats
+    /// this host (missing host key, sidecar file, bundle, or env var).
+    /// `plx check` treats
     /// these as "cannot decrypt here" and degrades to a structure-only check.
     fn is_secret_unavailable(&self) -> bool {
         matches!(
             self,
-            ConfigError::SecretHostKey { .. }
-                | ConfigError::SecretRead { .. }
-                | ConfigError::SecretSeal { .. }
+            ConfigError::SecretHostKey { .. } | ConfigError::SecretRead { .. }
         )
     }
 }
@@ -474,6 +485,11 @@ impl SecretRef {
                         crate::secret_store::SealError::HostKeyPermissions { .. } => {
                             ConfigError::SecretHostKeyPermissions { field }
                         }
+                        crate::secret_store::SealError::Io(err)
+                            if err.kind() == io::ErrorKind::NotFound =>
+                        {
+                            ConfigError::SecretRead { field }
+                        }
                         _ => ConfigError::SecretSeal { field },
                     }
                 })
@@ -507,17 +523,20 @@ fn resolve_file_secret(
         // already documented at `secret_store.rs`'s equivalent arm.
         #[cfg(unix)]
         err @ ConfigError::InsecureConfigPermissions { .. } => err,
-        _ => ConfigError::SecretRead { field },
+        ConfigError::Read(err) if err.kind() == io::ErrorKind::NotFound => {
+            ConfigError::SecretRead { field }
+        }
+        _ => ConfigError::InvalidSecretSource { field },
     })?;
     match fragment {
         None => Ok(Zeroizing::new(text.trim().to_owned())),
         Some(key) => {
-            let table: toml::Table =
-                toml::from_str(text.as_str()).map_err(|_| ConfigError::SecretRead { field })?;
+            let table: toml::Table = toml::from_str(text.as_str())
+                .map_err(|_| ConfigError::InvalidSecretSource { field })?;
             let value = table
                 .get(key)
                 .and_then(toml::Value::as_str)
-                .ok_or(ConfigError::SecretRead { field })?;
+                .ok_or(ConfigError::InvalidSecretSource { field })?;
             Ok(Zeroizing::new(value.to_owned()))
         }
     }
@@ -526,7 +545,10 @@ fn resolve_file_secret(
 fn resolve_env_secret(name: &str, field: &'static str) -> Result<Zeroizing<String>, ConfigError> {
     // Hold the raw env value in Zeroizing so the (untrimmed) copy is scrubbed on
     // drop rather than left in the heap after we copy the trimmed text out.
-    let value = Zeroizing::new(std::env::var(name).map_err(|_| ConfigError::SecretRead { field })?);
+    let value = Zeroizing::new(std::env::var(name).map_err(|err| match err {
+        std::env::VarError::NotPresent => ConfigError::SecretRead { field },
+        std::env::VarError::NotUnicode(_) => ConfigError::InvalidSecretSource { field },
+    })?);
     Ok(Zeroizing::new(value.trim().to_owned()))
 }
 
@@ -1019,7 +1041,7 @@ impl Config {
         let mut cfg = toml::from_str::<Self>(raw).map_err(|e| toml_error(raw, e))?;
         cfg.resolve_paths_relative_to(path);
         cfg.resolve_absolute_key(path)?;
-        cfg.resolve_secrets(path)?;
+        cfg.resolve_secrets(path, false)?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1031,8 +1053,8 @@ impl Config {
     /// cannot resolve *because the source is unavailable* (missing host key,
     /// sidecar, or env var), it degrades to structure-only and reports that via the
     /// returned flag instead of failing, so a sealed config is still checkable on a
-    /// machine without the key. A malformed config or a present-but-wrong secret
-    /// still fails. Returns `(config, secrets_validated)`.
+    /// machine without the key. Invalid references still fail, including those
+    /// encountered after an unavailable source. Returns `(config, secrets_validated)`.
     pub fn load_for_check(path: impl AsRef<Path>) -> Result<(Self, bool), ConfigError> {
         let path = path.as_ref();
         let raw = read_secret_config_file(path)?;
@@ -1040,17 +1062,12 @@ impl Config {
             toml::from_str::<Self>(raw.as_str()).map_err(|e| toml_error(raw.as_str(), e))?;
         cfg.resolve_paths_relative_to(path);
         cfg.resolve_absolute_key(path)?;
-        match cfg.resolve_secrets(path) {
-            Ok(()) => {
-                cfg.validate()?;
-                Ok((cfg, true))
-            }
-            Err(err) if err.is_secret_unavailable() => {
-                cfg.validate_structure()?;
-                Ok((cfg, false))
-            }
-            Err(err) => Err(err),
+        let fully_resolved = cfg.resolve_secrets(path, true)?;
+        cfg.validate_structure()?;
+        if fully_resolved {
+            cfg.validate_secret_bytes()?;
         }
+        Ok((cfg, fully_resolved))
     }
 
     /// Parses and validates a client-mode config held in memory, for an embedder
@@ -1149,8 +1166,6 @@ impl Config {
     }
 
     fn resolve_absolute_key(&mut self, config_path: &Path) -> Result<(), ConfigError> {
-        use std::io::Read;
-
         self.validate_absolute_key_source()?;
         let Some(spec) = self.absolute_key_file() else {
             return Ok(());
@@ -1179,14 +1194,23 @@ impl Config {
         if !fs::symlink_metadata(&key_path)?.is_file() {
             return Err(ConfigError::AbsoluteKeyNotRegularFile);
         }
-        // Check the open descriptor too. A concurrent replacement must not
-        // block the open or turn this read into a streaming operation.
-        let mut file = open_secret_file(&key_path, true)?;
-        if !file.metadata()?.is_file() {
+        #[cfg(target_os = "linux")]
+        let file = open_absolute_key_linux(&key_path)?;
+        #[cfg(not(target_os = "linux"))]
+        let file = open_file_for_reading(&key_path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(ConfigError::AbsoluteKeyNotRegularFile);
         }
-        let mut raw = Zeroizing::new(String::new());
-        file.read_to_string(&mut raw)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return Err(ConfigError::AbsoluteKeyHardLinks { path: key_path });
+            }
+        }
+        check_secret_permissions(&key_path, &metadata)?;
+        let raw = read_limited_file(file, MAX_ABSOLUTE_KEY_FILE_BYTES)?;
         self.crypto.absolute_key = Some(parse_absolute_key_file(raw.as_str())?);
         Ok(())
     }
@@ -1324,15 +1348,26 @@ impl Config {
     }
     /// Resolve every secret field's `file`/`env`/`sealed` indirection to its
     /// value, in place, relative to the config file's directory.
-    fn resolve_secrets(&mut self, config_path: &Path) -> Result<(), ConfigError> {
+    fn resolve_secrets(
+        &mut self,
+        config_path: &Path,
+        allow_unavailable: bool,
+    ) -> Result<bool, ConfigError> {
         let base = config_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let mut fully_resolved = true;
         for (field, source) in self.secret_sources_mut() {
-            source.resolve_in_place(field, base)?;
+            match source.resolve_in_place(field, base) {
+                Ok(()) => {}
+                Err(err) if allow_unavailable && err.is_secret_unavailable() => {
+                    fully_resolved = false;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        Ok(())
+        Ok(fully_resolved)
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1639,49 +1674,97 @@ pub(crate) fn same_file(left: &Path, right: &Path) -> bool {
     }
 }
 
-#[cfg(unix)]
-fn open_secret_file(path: &Path, nonblocking: bool) -> Result<fs::File, ConfigError> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+fn check_secret_permissions(_path: &Path, _metadata: &fs::Metadata) -> Result<(), ConfigError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
 
-    // O_NOFOLLOW: refuse to open the config if its final path component is a
-    // symlink (a classic way to aim a privileged reader at another file). It
-    // guards only the last component, but together with the fd-based permission
-    // check below it removes the path-vs-read race.
-    let flags = libc::O_NOFOLLOW | if nonblocking { libc::O_NONBLOCK } else { 0 };
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)?;
-
-    // fstat the OPEN fd, not the path, so the inode whose permissions we approve
-    // is exactly the inode we then read — no TOCTOU between check and read.
-    let metadata = file.metadata()?;
-    let mode = metadata.mode() & 0o777;
-    let uid = metadata.uid();
-    let euid = rustix::process::geteuid().as_raw();
-    if mode & 0o077 != 0 || uid != euid {
-        return Err(ConfigError::InsecureConfigPermissions {
-            path: path.to_path_buf(),
-            mode,
-            uid,
-            euid,
-        });
+        let mode = _metadata.mode() & 0o777;
+        let uid = _metadata.uid();
+        let euid = rustix::process::geteuid().as_raw();
+        if mode & 0o077 != 0 || uid != euid {
+            return Err(ConfigError::InsecureConfigPermissions {
+                path: _path.to_path_buf(),
+                mode,
+                uid,
+                euid,
+            });
+        }
     }
-
-    Ok(file)
+    Ok(())
 }
 
-#[cfg(not(unix))]
-fn open_secret_file(path: &Path, _nonblocking: bool) -> Result<fs::File, ConfigError> {
-    Ok(fs::File::open(path)?)
+#[cfg(target_os = "linux")]
+fn open_absolute_key_linux(path: &Path) -> Result<fs::File, ConfigError> {
+    use std::{borrow::Cow, os::unix::fs::MetadataExt};
+
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+
+    let absolute = if path.is_absolute() {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(std::env::current_dir()?.join(path))
+    };
+    let name = absolute
+        .file_name()
+        .ok_or(ConfigError::AbsoluteKeyNotRegularFile)?;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory =
+        fs::File::from(openat(CWD, "/", flags, Mode::empty()).map_err(io::Error::from)?);
+    let euid = rustix::process::geteuid().as_raw();
+    let mut components = absolute
+        .parent()
+        .ok_or(ConfigError::AbsoluteKeyNotRegularFile)?
+        .components()
+        .skip(1);
+    loop {
+        let metadata = directory.metadata()?;
+        // Sticky directories such as /tmp prevent other users from replacing an
+        // entry owned by us or root. Each child is checked on its own descriptor.
+        if (metadata.uid() != 0 && metadata.uid() != euid)
+            || (metadata.mode() & 0o022 != 0 && metadata.mode() & libc::S_ISVTX == 0)
+        {
+            return Err(ConfigError::AbsoluteKeyDirectory {
+                path: path.to_path_buf(),
+            });
+        }
+        let Some(component) = components.next() else {
+            break;
+        };
+        directory = fs::File::from(
+            openat(&directory, component.as_os_str(), flags, Mode::empty())
+                .map_err(io::Error::from)?,
+        );
+    }
+    // Keep the entire walk descriptor-relative. This works without openat2,
+    // including under older kernels and systemd syscall restrictions.
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    Ok(fs::File::from(
+        openat(directory, name, flags, Mode::empty()).map_err(io::Error::from)?,
+    ))
 }
 
-pub(crate) fn read_secret_config_file(path: &Path) -> Result<Zeroizing<String>, ConfigError> {
+pub(crate) fn read_limited_file(file: fs::File, limit: u64) -> io::Result<Zeroizing<String>> {
     use std::io::Read;
 
     let mut raw = Zeroizing::new(String::new());
-    open_secret_file(path, false)?.read_to_string(&mut raw)?;
+    file.take(limit + 1).read_to_string(&mut raw)?;
+    if raw.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds the {limit}-byte limit"),
+        ));
+    }
     Ok(raw)
+}
+
+pub(crate) fn read_secret_config_file(path: &Path) -> Result<Zeroizing<String>, ConfigError> {
+    let file = open_file_for_reading(path)?;
+    let metadata = file.metadata()?;
+    require_regular_file(&metadata)?;
+    check_secret_permissions(path, &metadata)?;
+    Ok(read_limited_file(file, MAX_CONFIG_FILE_BYTES)?)
 }
 
 pub(crate) fn read_absolute_entropy_file(path: &Path) -> Result<AbsoluteSecret, ConfigError> {
@@ -1692,11 +1775,12 @@ pub(crate) fn read_absolute_entropy_file(path: &Path) -> Result<AbsoluteSecret, 
         return Err(ConfigError::InvalidAbsoluteEntropyFile);
     }
     // A concurrent replacement by a FIFO must not block before fstat.
-    let mut file = open_secret_file(path, true)?;
+    let mut file = open_file_for_reading(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() != 32 {
         return Err(ConfigError::InvalidAbsoluteEntropyFile);
     }
+    check_secret_permissions(path, &metadata)?;
     let mut key = Zeroizing::new([0; 32]);
     file.read_exact(key.as_mut())?;
     let mut extra = Zeroizing::new([0; 1]);
@@ -4264,10 +4348,78 @@ psk = "{STRONG_PSK}"
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_and_secret_checks_reject_nonregular_sources() {
+        use rustix::fs::{mkfifoat, Mode as FileMode, CWD};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("secret.fifo");
+        mkfifoat(CWD, &fifo, FileMode::RUSR | FileMode::WUSR).unwrap();
+        assert!(matches!(
+            Config::load(&fifo),
+            Err(ConfigError::Read(err)) if err.kind() == io::ErrorKind::InvalidData
+        ));
+
+        let path = dir.path().join("client.toml");
+        let identity = STANDARD.encode(vec![0_u8; identity::public_key_bytes_for(PqMode::Legacy)]);
+        let config = |secret| {
+            format!(
+                r#"mode = "client"
+[crypto]
+psk = {secret}
+[client]
+listen = "127.0.0.1:1080"
+server_addr = "example.invalid:443"
+sni = "example.invalid"
+server_public_key = "{KEY}"
+server_identity_public_key = "{identity}"
+"#
+            )
+        };
+        write_0600(&path, &config(r#"{ file = "secret.fifo" }"#));
+        assert!(matches!(
+            Config::load_for_check(&path),
+            Err(ConfigError::InvalidSecretSource { .. })
+        ));
+        write_0600(&path, &config(r#"{ sealed = "secret.fifo#psk" }"#));
+        assert!(matches!(
+            Config::load_for_check(&path),
+            Err(ConfigError::SecretSeal { .. })
+        ));
+        write_0600(&path, &config(r#"{ file = "missing.toml" }"#));
+        assert!(!Config::load_for_check(&path).unwrap().1);
+
+        write_0600(
+            &path,
+            r#"mode = "server"
+[crypto]
+psk = { file = "missing.toml" }
+[server]
+listen = "127.0.0.1:8443"
+fallback_addr = "example.invalid:443"
+private_key = { file = "secret.fifo" }
+identity_secret_key = "{unused}"
+authorized_sni = ["example.invalid"]
+"#,
+        );
+        assert!(matches!(
+            Config::load_for_check(&path),
+            Err(ConfigError::InvalidSecretSource {
+                field: "server.private_key"
+            })
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn absolute_disk_profile_rejects_an_unmarked_offline_key() {
-        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let path = dir.path().join("client.toml");
         let key_path = dir.path().join("absolute.toml");
         // Synthetic fixture values. Real key provisioning supplies TRNG output.
@@ -4312,6 +4464,41 @@ server_identity_public_key = "{identity}"
             *config.effective_psk().unwrap(),
             *pq::absolute_psk(&psk, &key)
         );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::symlink;
+
+            let alias = dir.path().join("alias.toml");
+            fs::hard_link(&key_path, &alias).unwrap();
+            assert!(matches!(
+                Config::load(&path),
+                Err(ConfigError::AbsoluteKeyHardLinks { .. })
+            ));
+            fs::remove_file(alias).unwrap();
+
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+            assert!(matches!(
+                Config::load(&path),
+                Err(ConfigError::AbsoluteKeyDirectory { .. })
+            ));
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+            let linked = dir.path().join("alias-dir");
+            symlink(dir.path(), &linked).unwrap();
+            assert!(Config::load(linked.join("client.toml")).is_err());
+        }
+        write_0600(
+            &key_path,
+            &format!(
+                "{}# {}",
+                encode_absolute_key_file(&key).as_str(),
+                " ".repeat(MAX_ABSOLUTE_KEY_FILE_BYTES as usize)
+            ),
+        );
+        assert!(matches!(
+            Config::load(&path),
+            Err(ConfigError::Read(err)) if err.kind() == io::ErrorKind::InvalidData
+        ));
         fs::remove_file(&key_path).unwrap();
         fs::create_dir(&key_path).unwrap();
         assert!(matches!(

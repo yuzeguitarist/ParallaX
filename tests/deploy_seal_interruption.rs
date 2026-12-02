@@ -5,7 +5,10 @@
 use std::{
     fs,
     io::{Seek, Write},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::{
+        fs::{DirBuilderExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::Path,
     process::Command,
 };
@@ -13,7 +16,7 @@ use std::{
 use parallax::config::Config;
 
 const STUB: &str = r#"
-import json, os, pathlib, shutil, subprocess, sys
+import json, os, pathlib, shutil, stat, subprocess, sys
 root = pathlib.Path(os.environ['VPS_ROOT'])
 command = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -33,6 +36,8 @@ if command == 'install':
             i += 2
         elif arg == '-d':
             directory = True
+            i += 1
+        elif arg == '-T':
             i += 1
         else:
             paths.append(pathlib.Path(arg) if arg == '/dev/stdin' else checked(arg))
@@ -70,7 +75,15 @@ elif command == 'runuser':
         bundle.symlink_to(root / 'root-only')
     raise SystemExit(result.returncode)
 elif command == 'id':
-    print(os.getuid())
+    print(1001)
+elif command == 'stat':
+    path = pathlib.Path(args[-1])
+    metadata = path.stat()
+    # Model ownership in the guest independently from the local test runner.
+    owner = 1001 if path == root / 'var/lib/parallax' else 0
+    mode = stat.S_IMODE(metadata.st_mode) if root in path.parents else 0o755
+    fields = {'%u': str(owner), '%a': format(mode, 'o'), '%h': str(metadata.st_nlink)}
+    print(' '.join(fields[item] for item in args[1].split()))
 elif command == 'uname':
     print('Darwin')
 elif command == 'ufw':
@@ -153,7 +166,10 @@ fn assert_same_config(actual: &Config, expected: &Config) {
 #[test]
 fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    // macOS places tempfiles below /var, which is a host symlink. The payload
+    // sees the canonical sandbox path, as it would on the simulated VPS.
+    let sandbox_root = dir.path().canonicalize().unwrap();
+    let root = sandbox_root.as_path();
     let host_key = root.join("host.key");
     std::env::set_var(parallax::secret_store::HOST_KEY_ENV, &host_key);
     let python = Command::new("python3")
@@ -172,8 +188,10 @@ fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
     .unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir(root.join("commands")).unwrap();
-    fs::create_dir_all(root.join("etc/systemd/system")).unwrap();
-    fs::create_dir(root.join("run")).unwrap();
+    let mut system_dirs = fs::DirBuilder::new();
+    system_dirs.recursive(true).mode(0o755);
+    system_dirs.create(root.join("etc/systemd/system")).unwrap();
+    system_dirs.create(root.join("run")).unwrap();
     for command in [
         "install",
         "rm",
@@ -182,6 +200,7 @@ fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
         "uname",
         "ufw",
         "chown",
+        "stat",
         "systemctl",
     ] {
         std::os::unix::fs::symlink(&stub, root.join("commands").join(command)).unwrap();

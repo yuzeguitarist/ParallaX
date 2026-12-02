@@ -7,11 +7,29 @@
 | Component | Algorithm | Code | Role |
 |---|---|---|---|
 | PQ KEM | ML-KEM-1024 | `src/crypto/pq.rs` | Shared secret for data-plane rekey (`aws-lc-rs` backend). |
+| Additional PQ KEM | FrodoKEM-1344-AES | `src/crypto/frodo.rs` | Additional rekey input in Fortress and Absolute. |
 | Server identity | ML-DSA-87 | `src/crypto/identity.rs`, `src/crypto/mldsa/` | Pinned server identity proof. The signature primitive is a hand-rolled FIPS 204 implementation — see [Hand-Rolled ML-DSA-87](Hand-Rolled-ML-DSA-87.md). |
+| Additional server identity | SLH-DSA-SHA2-256f | `src/crypto/slh.rs` | Second required signature in Absolute. |
 | Classical ECDH | X25519 | `src/crypto/session.rs` | Hybrid rekey input. |
 | Symmetric input | PSK | `src/config.rs` | Sandwich rekey binding. |
 
-## PQ rekey flow
+## Security profiles
+
+Set matching `pq_mode` values in `[client]` and `[server]`. A mismatch fails
+the handshake. The client never retries with a weaker profile.
+
+| Profile | Key establishment | Required identity signatures | Inner TCP AEAD |
+|---|---|---|---|
+| Standard (`standard`, default) | X25519, ML-KEM-1024, PSK | ML-DSA-87 | AES-256-GCM or ChaCha20-Poly1305 |
+| Fortress (`fortress`) | X25519, ML-KEM-1024, FrodoKEM-1344-AES, PSK | ML-DSA-87 | AES-256-GCM or ChaCha20-Poly1305 |
+| Absolute (`absolute`) | X25519, ML-KEM-1024, FrodoKEM-1344-AES, PSK plus an independent physical-entropy key | ML-DSA-87 and SLH-DSA-SHA2-256f | ChaCha20-Poly1305 |
+
+The legacy spellings `legacy`, `frodo`, and `high` select Standard, Fortress,
+and Absolute, respectively. `high` requires the same independent key package.
+See [Linux runtime policy](Systemd-Service-&-Security-Hardening.md#in-process-hardening)
+for the process controls applied alongside these cryptographic profiles.
+
+## Standard PQ rekey flow
 
 ```text
 client
@@ -52,15 +70,41 @@ The PQ rekey binding hashes both the client PQ rekey request and the server key
 exchange payload. This prevents replaying a valid identity proof across a
 different rekey exchange.
 
-## Config material
+## Absolute key provisioning
 
-Generated server config includes:
+Generate a paired configuration in an empty directory with
+`plx init <DEST> --server-addr <HOST>:443 --pq-mode absolute`. The CLI generates
+both identity keys and writes a placeholder file reference in each config.
+Import a separate 32-byte binary capture from a trusted external physical
+TRNG on an offline machine.
 
-- `server.identity_secret_key`
+```bash
+plx import-absolute-key --entropy-file absolute-trng.bin --output parallax.absolute.secrets.toml
+```
 
-Generated client config includes:
+Provision the resulting TOML once per endpoint over a trusted channel separate
+from the regular PSK. Keep both PSK inputs independently generated and exactly
+32 bytes each. The package's `physical-trng` marker records the operator's
+declaration about its source.
 
-- `client.server_identity_public_key`
+```toml
+[crypto]
+absolute_key = { file = "parallax.absolute.secrets.toml#absolute_key" }
+```
+
+Relative references resolve from the config directory. An absolute path can
+point at a separate read-only mount. Give the regular file mode `0600`, with
+ownership by the running user, and keep it at or below 4 KiB. On Linux, every
+directory in the path must be a real directory owned by root or the running
+user. The process must be able to traverse those directories. Each directory
+must deny group and other writes unless it has the sticky bit. The file must
+have one hard link and remain separate from the config and ordinary key files.
+Run `plx check -c <config>` as the running account on each endpoint.
+
+The public and private identity configuration fields contain the concatenation
+of the ML-DSA and SLH-DSA key bytes, in that order. When either PSK input changes,
+update both peers and set the server to a new replay journal with a writable
+parent. See the [separate key and rotation instructions](../README.md#absolute-offline-key).
 
 ## Operational implications
 

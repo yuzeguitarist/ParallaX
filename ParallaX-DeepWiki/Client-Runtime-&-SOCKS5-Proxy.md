@@ -10,20 +10,22 @@ ParallaX data sessions. It is implemented in `src/client/runtime.rs` and
 
 ## Startup sequence
 
-1. `plx client` loads a client config.
-2. Process hardening and TCP fd-limit bumping run before the listener starts.
+1. `plx client` applies early process hardening and raises the TCP fd limit.
+2. The CLI loads the config and protects the resolved secret buffers.
 3. `RuntimeGuard::acquire_client` prevents conflicting speed tests for the
    same configured server.
-4. The SOCKS5 listener binds to `client.listen`; config validation requires a
+4. On Linux the CLI installs the
+   [runtime sandbox](Systemd-Service-&-Security-Hardening.md#in-process-hardening).
+5. The SOCKS5 listener binds to `client.listen`; config validation requires a
    loopback address.
-5. The client builds its session pool from `traffic.max_concurrent_streams`: the
+6. The client builds its session pool from `traffic.max_concurrent_streams`: the
    default (`4`, i.e. `> 1`) selects a `ClientMuxPool` that multiplexes SOCKS
    streams as substreams over one authenticated session; `1` selects a
    `WarmSessionPool` of one-stream-per-session connections. With `[udp].enabled`
    the client also tries the experimental UDP/QUIC fast plane (see below): mux
    mode can switch the shared session to mux-over-QUIC after a verified probe,
    while single-stream mode can use a retained QUIC leg for that one relay.
-6. Each accepted local TCP connection is dispatched to the mux pool (default) or
+7. Each accepted local TCP connection is dispatched to the mux pool (default) or
    a warm session, in an async task under the fd-derived relay connection limit.
 
 ## SOCKS5 behavior
