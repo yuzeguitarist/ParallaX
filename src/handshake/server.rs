@@ -3204,12 +3204,8 @@ async fn run_authenticated_data_mode(
                         // The global limit still bounds every session.
                         drop(source_slot.take());
 
-                        // Set on the Verified+enabled path only: the retained
-                        // ephemeral QUIC endpoint and the accepted connection,
-                        // kept alive so the single-Connect relay can carry data
-                        // over a reliable bidi stream. `None` on every other path
-                        // (declined, probe not Verified, or udp.enabled=false), in
-                        // which case the relay stays byte-identical on TCP.
+                        // Keep the accepted QUIC connection and H3 streams only
+                        // after a verified probe. Other sessions relay over TCP.
                         let mut retained_quic: Option<ServerProbedQuic> = None;
                         let mut quic_cleanup = SessionQuicCloseGuard(None);
 
@@ -3223,7 +3219,7 @@ async fn run_authenticated_data_mode(
                             &client_record[first_payload_range.clone()],
                         ) {
                             use crate::protocol::command::{
-                                UdpDecline, UdpOffer, UdpProbeAck, UDP_CC_BBR,
+                                UdpDecline, UdpOffer, UdpProbeAck, UdpProbeStatus, UDP_CC_BBR,
                                 UDP_DECLINE_DISABLED, UDP_FEC_ADAPTIVE,
                             };
 
@@ -3290,158 +3286,112 @@ async fn run_authenticated_data_mode(
                                 write_all_with_handshake_timeout(&mut client_write, &offer_record)
                                     .await?;
 
-                                // Best-effort, fully time-bounded: accept the client's
-                                // QUIC connection and answer one probe. The QUIC
-                                // handshake (`incoming.await`) and the datagram read
-                                // inside `serve_probe` MUST be bounded too — a peer that
-                                // completes the handshake then goes silent on datagrams
-                                // (a black-holed/throttled UDP path, exactly what this
-                                // probe exists to detect) would otherwise pin this task
-                                // on quinn's ~30s idle timeout and stall the TCP control
-                                // stream (PX1P + the real command stay unread). A timeout
-                                // here does NOT desync: the client always sends PX1P next
-                                // and we always read it below.
-                                // The server's probe budget must comfortably exceed
-                                // the client's TOTAL patience (connect window + probe
-                                // window = 2x probe_timeout), because the server's
-                                // clock starts when it writes the offer — one offer
-                                // propagation ahead of the client's connect clock. Use
-                                // 2x the configured timeout: large enough that a real-
-                                // RTT QUIC handshake + probe round-trip finishes before
-                                // the endpoint is closed, yet still far below quinn's
-                                // ~30s idle pin (the H1 anti-stall goal). A single 1x
-                                // window let a real handshake consume the whole budget
-                                // and misreport a healthy path as Unreachable.
-                                let probe_budget = std::time::Duration::from_millis(
+                                // Allow slack for offer propagation and the client's
+                                // RTT-aware budget. The handoff and H3 exchange share
+                                // one deadline.
+                                let probe_budget = Duration::from_millis(
                                     u64::from(udp.probe_timeout_ms.max(1)),
                                 )
                                 .saturating_mul(2);
                                 let probe_deadline = Instant::now() + probe_budget;
-                                // Retain the accepted connection and its H3 streams
-                                // beyond the negotiation deadline on success; the
-                                // helper explicitly closes it on timeout or failure.
-                                // `serve_probe` only QUEUES its reply, so the
-                                // connection must stay alive past the probe
-                                // regardless; here we additionally keep it for the
-                                // data path when the client confirms Verified.
-                                // Accept the probe QUIC connection ONLY from the
-                                // authenticated TCP peer's source IP (L-6): the carrier
-                                // is reachable by anyone, and although the marker fork
-                                // already gates termination, the source-IP check keeps
-                                // a racing/off-path connector that somehow learned the
-                                // offer_id from stealing the slot. peer_addr() reads it
-                                // off the live socket; None fails closed (decline QUIC,
-                                // stay on TCP).
                                 let expect_ip = client_write.peer_addr().ok().map(|a| a.ip());
-                                // Await the carrier's handoff for this offer_id (bounded
-                                // by the probe deadline), then use the SAME deadline
-                                // for the H3 probe and SETTINGS exchange. A peer must
-                                // not escape the budget by completing the handoff and
-                                // then withholding a stream or frame.
-                                let probed_conn: Option<ServerProbedQuic> =
-                                    match timeout_at(probe_deadline, rx).await {
-                                        Ok(Ok(pending)) => {
-                                            let conn = pending.into_connection();
-                                            // No await between taking the queued
-                                            // lease and installing session cleanup.
-                                            quic_cleanup.0 = Some(conn.clone());
-                                            if expect_ip
-                                                .is_some_and(|ip| conn.remote_address().ip() == ip)
-                                            {
-                                                serve_probed_quic_on_conn(
-                                                    conn,
-                                                    sandwich_secret,
-                                                    &offer_id,
-                                                    cid,
-                                                    probe_deadline,
-                                                )
-                                                .await
-                                            } else {
-                                                tracing::debug!(
-                                                    cid,
-                                                    peer = %conn.remote_address(),
-                                                    "declining fast-plane QUIC (source IP / fail-closed)"
-                                                );
-                                                conn.close(0u32.into(), b"source-ip-mismatch");
-                                                None
-                                            }
-                                        }
-                                        _ => {
+                                let (ack_status, probed_conn) = {
+                                    let probe = async {
+                                        let Ok(Ok(pending)) = timeout_at(probe_deadline, rx).await
+                                        else {
                                             carrier.unregister(&offer_id);
-                                            None
+                                            return None;
+                                        };
+                                        let conn = pending.into_connection();
+                                        quic_cleanup.0 = Some(conn.clone());
+                                        // Require the authenticated TCP peer's source IP
+                                        // before using the carrier for this session.
+                                        if expect_ip
+                                            .is_none_or(|ip| conn.remote_address().ip() != ip)
+                                        {
+                                            tracing::debug!(
+                                                cid,
+                                                peer = %conn.remote_address(),
+                                                "declining fast-plane QUIC (source IP / fail-closed)"
+                                            );
+                                            conn.close(0u32.into(), b"source-ip-mismatch");
+                                            quic_cleanup.0 = None;
+                                            return None;
+                                        }
+                                        let probed = serve_probed_quic_on_conn(
+                                            conn,
+                                            sandwich_secret,
+                                            &offer_id,
+                                            cid,
+                                            probe_deadline,
+                                        )
+                                        .await;
+                                        if probed.is_none() {
+                                            quic_cleanup.0 = None;
+                                        }
+                                        probed
+                                    };
+                                    tokio::pin!(probe);
+
+                                    // An authenticated negative outcome can end the
+                                    // UDP wait early. Keep the same TCP read future
+                                    // if QUIC finishes while a record is in progress.
+                                    client_record.clear();
+                                    let (ack_read, completed_probe) = {
+                                        let ack = client_records.read_record_into(&mut client_record);
+                                        tokio::pin!(ack);
+                                        tokio::select! {
+                                            ack = &mut ack => (Ok(ack), None),
+                                            probed = &mut probe => (
+                                                tokio::time::timeout(PX1_CONTROL_READ_TIMEOUT, ack).await,
+                                                Some(probed),
+                                            ),
                                         }
                                     };
-                                if probed_conn.is_none() {
-                                    quic_cleanup.0 = None;
-                                }
-
-                                client_record.clear();
-                                // BOUNDED read: we are holding the ephemeral QUIC
-                                // endpoint (a live UDP-socket fd) and the accepted
-                                // connection (`probed_conn`) while waiting for the
-                                // client's PX1P ack. A misbehaving client that
-                                // withholds PX1P here would otherwise pin both
-                                // indefinitely (the keep-alive masks quinn's idle
-                                // timeout). On timeout, eagerly close both so the
-                                // UDP fd is released promptly, then fail the
-                                // connection. A real client always sends PX1P next.
-                                match tokio::time::timeout(
-                                    PX1_CONTROL_READ_TIMEOUT,
-                                    client_records.read_record_into(&mut client_record),
-                                )
-                                .await
-                                {
-                                    Ok(res) => match res {
-                                        Ok(()) => {}
-                                        Err(err) if is_clean_close(&err) => {
-                                            if let Some(probed) = probed_conn {
-                                                probed.conn.close(0u32.into(), b"px1p-eof");
+                                    match ack_read {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(err)) if is_clean_close(&err) => return Ok(()),
+                                        Ok(Err(err)) => return Err(HandshakeServerError::Io(err)),
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                cid,
+                                                "udp PX1P ack read timed out; releasing QUIC connection"
+                                            );
+                                            return Err(HandshakeServerError::Io(io::Error::new(
+                                                io::ErrorKind::TimedOut,
+                                                "udp PX1P ack read timed out",
+                                            )));
+                                        }
+                                    }
+                                    let ack_range =
+                                        client_open.open_in_place_payload_range(&mut client_record)?;
+                                    let ack_status =
+                                        match UdpProbeAck::decode(&client_record[ack_range]) {
+                                            Ok(ack) if ack.offer_id == offer_id => {
+                                                tracing::info!(cid, status = ?ack.status, "udp probe ack");
+                                                Some(ack.status)
                                             }
-                                            return Ok(());
+                                            Ok(ack) => {
+                                                tracing::debug!(
+                                                    cid,
+                                                    status = ?ack.status,
+                                                    "udp probe ack offer_id mismatch; declining"
+                                                );
+                                                None
+                                            }
+                                            Err(err) => {
+                                                tracing::debug!(cid, error = %err, "udp probe ack decode failed");
+                                                None
+                                            }
+                                        };
+                                    let probed = match completed_probe {
+                                        Some(probed) => probed,
+                                        None if ack_status == Some(UdpProbeStatus::Verified) => {
+                                            probe.await
                                         }
-                                        Err(err) => return Err(HandshakeServerError::Io(err)),
-                                    },
-                                    Err(_) => {
-                                        tracing::warn!(
-                                            cid,
-                                            "udp PX1P ack read timed out; releasing QUIC connection"
-                                        );
-                                        if let Some(probed) = probed_conn {
-                                            probed.conn.close(0u32.into(), b"px1p-timeout");
-                                        }
-                                        return Err(HandshakeServerError::Io(io::Error::new(
-                                            io::ErrorKind::TimedOut,
-                                            "udp PX1P ack read timed out",
-                                        )));
-                                    }
-                                }
-                                let ack_range =
-                                    client_open.open_in_place_payload_range(&mut client_record)?;
-                                let ack_status = match UdpProbeAck::decode(&client_record[ack_range])
-                                {
-                                    Ok(ack) if ack.offer_id == offer_id => {
-                                        tracing::info!(cid, status = ?ack.status, "udp probe ack");
-                                        Some(ack.status)
-                                    }
-                                    Ok(ack) => {
-                                        // The ack echoed a DIFFERENT offer_id than the
-                                        // one we generated for this session. It is
-                                        // AEAD-authenticated, so this is defense-in-
-                                        // depth, but a mismatched offer_id is never a
-                                        // valid response to THIS offer: treat it as a
-                                        // declined probe (do NOT retain QUIC) and fall
-                                        // through to the TCP path.
-                                        tracing::debug!(
-                                            cid,
-                                            status = ?ack.status,
-                                            "udp probe ack offer_id mismatch; declining"
-                                        );
-                                        None
-                                    }
-                                    Err(err) => {
-                                        tracing::debug!(cid, error = %err, "udp probe ack decode failed");
-                                        None
-                                    }
+                                        None => None,
+                                    };
+                                    (ack_status, probed)
                                 };
 
                                 // Retain the QUIC connection for the data relay
@@ -3452,12 +3402,15 @@ async fn run_authenticated_data_mode(
                                 // client), so both ends gate on the SAME signal:
                                 // the client commits its relay to QUIC iff its probe
                                 // was Verified, and the server retains iff the ack
-                                // says Verified. Any other outcome -> drop the conn
-                                // and close the endpoint, staying on TCP.
+                                // says Verified. Otherwise close only the accepted
+                                // connection and continue over TCP.
                                 match udp_retention_decision(ack_status, probed_conn.is_some()) {
                                     UdpRetentionDecision::Retain => {
                                         let probed = probed_conn
                                             .expect("Retain implies a retained connection");
+                                        probed
+                                            .conn
+                                            .enable_large_stream_windows(probed.relay_send.id());
                                         tracing::info!(
                                             cid,
                                             "retaining QUIC fast-plane connection for data relay"
@@ -3493,10 +3446,9 @@ async fn run_authenticated_data_mode(
                                         // Not Verified: the client also stays on TCP.
                                         // Close any accepted connection (the shared
                                         // carrier itself persists for other sessions).
-                                        if let Some(probed) = probed_conn {
-                                            probed.conn.close(0u32.into(), b"done");
+                                        if let Some(conn) = quic_cleanup.0.take() {
+                                            conn.close(0u32.into(), b"done");
                                         }
-                                        quic_cleanup.0 = None;
                                     }
                                 }
                             } else {
@@ -5383,6 +5335,7 @@ impl DataRelay {
                 relay_send,
                 relay_recv,
             } = probed;
+            conn.watch_relay_path(relay_send.id());
             // Hold the connection + H3 control streams alive across the relay.
             // `_h3_control` must not drop early (the control/encoder uni streams must
             // stay open per RFC 9114 §6.2.1). The carrier endpoint is process-wide.
@@ -5476,6 +5429,9 @@ impl DataRelay {
             // the backstop never truncates it.
             let relay = async { tokio::try_join!(upload, download) };
             let relay_outcome = tokio::select! {
+                () = conn.wait_relay_failure() => {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, "QUIC carrier failed during relay").into());
+                }
                 joined = relay => Some(joined),
                 _ = relay_idle_watchdog(activity, idle_timeout) => {
                     tracing::debug!(
@@ -5785,6 +5741,8 @@ async fn run_authenticated_mux_quic_data_mode(
     // The probe bidi carried raw H3 probe DATA; the client does not reuse it, so
     // quiesce it (finish our send half, drop the recv half). Business substreams
     // arrive as fresh bidis below.
+    conn.enable_mux_stream_fairness(relay_send.id());
+    conn.watch_relay_path(relay_send.id() + 4);
     relay_send.finish();
     drop(relay_recv);
     // Hold the H3 control set alive for the session's duration.

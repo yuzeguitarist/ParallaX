@@ -31,7 +31,7 @@ Read this first; it is deliberately honest about scope.
   breaks for real users (can't connect / can't proxy)" bug that unit tests miss.
 - **Extreme-network robustness.** The proxy keeps working under added latency,
   jitter, bandwidth caps, and (on the QUIC path) packet loss / reorder /
-  duplication.
+  duplication. QUIC runs also verify the server's actual relay mode.
 - **No regression against a battery of *known, public* distinguishers.** The
   flows are not caught by the fast inline analyzer here, **and** — the strong
   check — the live captures are additionally replayed through the repo's own
@@ -48,7 +48,7 @@ Read this first; it is deliberately honest about scope.
 
 The inline analyzer is intentionally lightweight. To get much closer to a real
 censor, `gfw-box relay --capture` records the **exact censor-visible wire bytes**
-of every flow (ClientHello, the server's first records, and the whole record
+of each TCP flow (ClientHello, the server's first records, and the whole record
 length/timing series), and `tests/gfw_live_replay.rs` replays those **live
 captures** through the repo's **`GfwSimulator`** (`tests/gfw_sim`) — the strong,
 multi-layer clean-room pipeline modelled on the public GFW research and the 2025
@@ -63,7 +63,9 @@ This reuses the repo's real detection code instead of a weaker copy, and is
 honest about residual signal: a live ParallaX flow currently lands at
 `Suspicious` (never `Block`) — mildly anomalous to burst-statistics but
 fingerprinted as genuine Safari — so the gate is `!= Block`, matching how the
-repo's own `gfw_simulator` scenarios judge the burst path.
+repo's own `gfw_simulator` scenarios judge the burst path. In QUIC mode, this
+replay covers the TCP control path. UDP impairment counters and server relay
+mode evidence cover the QUIC data path.
 
 **What it does NOT prove (important):**
 
@@ -152,8 +154,10 @@ tell).
 ## Link profiles
 
 `perfect`, `broadband`, `mobile_4g`, `mobile_3g`, `transpacific`, `lossy`,
-`satellite` — each sets one-way latency, jitter, bandwidth cap, and (UDP path
-only) loss / duplication / reorder. See `src/link.rs`.
+`satellite` — both paths apply one-way latency and jitter. TCP uses the preset
+bandwidth cap. UDP applies packet loss, duplication and reordering. Use a
+packet-level shaper for TCP/QUIC throughput comparisons under the same loss
+and bandwidth budget. See `src/link.rs`.
 
 ## Scenarios (17)
 
@@ -167,10 +171,11 @@ download + VoIP call), `download-ramp` (sequential increasing sizes). Plus a
 `live-reachability` phase that fetches real public HTTPS sites through the
 tunnel. See `src/scenario.rs`.
 
-> The QUIC fast plane is a *single-Connect* relay — it carries one proxied
-> connection at a time, not several concurrent ones — so the concurrency-based
-> scenarios (`parallel`, `web`, `web-heavy`, `mixed`) are **TCP-only**. The
-> orchestrator selects the transport-appropriate default set automatically.
+Both transports run the same default scenarios in mux mode, including
+`parallel`, `web`, `web-heavy`, and `mixed`. The client can reuse a mux
+session across scenarios, so QUIC evidence uses the server log for the whole
+client lifetime within each profile. The standalone `protocol_e2e` suite
+covers successful application transfer when UDP is blackholed and TCP takes over.
 
 ## Running locally
 
@@ -195,13 +200,21 @@ so the box can own the advertised UDP port without colliding with the server.
 
 `labreport` returns success (exit 0) only when **all** hold:
 
-- every scenario completed and transferred the expected bytes (including live
-  real-internet reachability),
+- at least one scenario ran and every required scenario completed its transfer.
+  The report marks live HTTPS reachability as skipped if none of its direct
+  fetches completed successfully,
+- in QUIC mode, the server selected QUIC mux for at least one session and TCP
+  mux for zero sessions through each successful application scenario, with the
+  window starting when that profile's client starts,
 - the passive middle-box flagged **zero** ParallaX flows as a proxy (aggregated
   across all link profiles),
 - the active differential prober found **no** distinguisher vs the origin, and
 - the **negative control was flagged** — i.e. the detector proved it has teeth
   (otherwise a "0 flagged" result would be meaningless and the run FAILS).
+
+In QUIC mode, each successful speed comparison has both a TCP and a QUIC run
+in its `runs` array. The speed phase records a warning when a comparison could
+not complete or the QUIC measurement is missing.
 
 All per-component JSON artifacts (`scenario-*.json`, `speed-*.json`,
 `box-*.json`, `control.json`, `probe.json`, `lab-report.json`) are written to

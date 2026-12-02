@@ -199,13 +199,14 @@ jobs:
           print(f"- **verdict:** {'PASS' if d['pass'] else 'FAIL'}")
           print(f"- {d['summary']}")
           print("")
-          print("| scenario | link | ok | download | upload | rtt(ms) |")
+          print("| scenario | link | status | download | upload | rtt(ms) |")
           print("|---|---|---|---|---|---|")
           for s in d["scenarios"]:
               dl = f"{s['download_mbps']:.1f}" if s.get("download_mbps") else "-"
               ul = f"{s['upload_mbps']:.1f}" if s.get("upload_mbps") else "-"
               rtt = f"{s['rtt_ms']['median']:.1f}" if s.get("rtt_ms") else "-"
-              print(f"| {s['scenario']} | {s['link_profile']} | {'ok' if s['ok'] else 'FAIL'} | {dl} | {ul} | {rtt} |")
+              status = "skipped" if s["ok"] and s["detail"].startswith("skipped:") else "ok" if s["ok"] else "FAIL"
+              print(f"| {s['scenario']} | {s['link_profile']} | {status} | {dl} | {ul} | {rtt} |")
           PY
           else
             echo "no lab-report.json produced" >> "$GITHUB_STEP_SUMMARY"

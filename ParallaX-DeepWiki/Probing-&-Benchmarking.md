@@ -27,7 +27,7 @@ results can be compared across releases. See
 `speed` performs a real ParallaX handshake and data transfer against the
 configured server. It emits text or JSON evidence with:
 
-- schema `parallax.speed.evidence.v1`
+- schema `parallax.speed.evidence.v2`
 - config fingerprint
 - server address and SNI
 - traffic profile
@@ -41,14 +41,20 @@ QUIC run is included only when `[udp].enabled` is on and the UDP probe verifies.
 Text output mirrors this with `[transport=tcp]` and, when applicable,
 `[transport=quic]` sections.
 
+Upload timing runs from before the first write through the authenticated
+server byte-count confirmation, including the confirmation's return delay.
+The v1 report stopped the clock at local write completion, which could count
+bytes still queued for delivery. Download timing starts when the first payload
+record arrives and ends when the full payload has arrived.
+
 Do not run `plx client` and `plx speed` for the same config at the same time;
 the runtime guard is designed to fail fast in that case.
 
 ## `plx netmatrix`
 
-`netmatrix` (`src/netmatrix.rs`) reuses the `plx speed` data path but interposes
-an **emulated loopback shaper** between the client and the configured server, so it
-is reproducible on one machine instead of depending on live-network conditions. It
+`netmatrix` (`src/netmatrix.rs`) measures the `plx speed` TCP path through an
+**emulated loopback shaper**. Use `scripts/netem-bdp-bench.sh` to measure both
+TCP and QUIC through a shaped link. The TCP matrix
 sweeps a fixed 8-cell matrix of network impairments, each applied symmetrically to
 both directions:
 
@@ -61,11 +67,10 @@ The shaper applies one-way latency via a delay line plus an optional token-bucke
 bandwidth cap. It covers **latency and bandwidth only** — TCP-based emulation cannot
 inject packet loss or reordering, which need a Linux `netns` + `tc qdisc netem`
 setup. Requires client mode with `client.server_addr` set. Text output is a table;
-`--json` emits schema `parallax.netmatrix.v1` with per-cell `profile`, `rtt_ms`,
+`--json` emits schema `parallax.netmatrix.v2` with per-cell `profile`, `rtt_ms`,
 `bandwidth_mbit`, `handshake_ms`, `download_median_mbps`, and `upload_median_mbps`.
 
-The upload figure is a loose upper bound (client write-completion time, not
-server-receive time); the download figure is accurate.
+The matrix uses the same upload and download timing as `plx speed`.
 
 ## Recommended use
 

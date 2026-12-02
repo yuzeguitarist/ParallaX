@@ -38,7 +38,7 @@ pub struct AckInfo {
     pub in_flight: u64,
     /// Connection-wide cumulative delivered bytes after this ACK (BBR round count).
     pub delivered: u64,
-    /// The sender was application-limited (not cwnd-limited) — suppresses growth.
+    /// Application-limited feedback cannot advance the bandwidth round.
     pub app_limited: bool,
 }
 
@@ -120,6 +120,8 @@ pub struct Bbr {
     cwnd: u64,
     /// Bottleneck bandwidth estimate (bytes/sec), the max over the round filter.
     btlbw: u64,
+    /// Highest normal Startup sample. Tail feedback cannot raise this evidence.
+    startup_max_non_app_limited_rate: u64,
     /// Per-round max delivery-rate samples (a sliding max-filter).
     rate_filter: [u64; BBR_BTLBW_FILTER_LEN],
     filter_idx: usize,
@@ -154,6 +156,7 @@ impl Bbr {
             mode: BbrMode::Startup,
             cwnd: INITIAL_WINDOW,
             btlbw: 0,
+            startup_max_non_app_limited_rate: 0,
             rate_filter: [0; BBR_BTLBW_FILTER_LEN],
             filter_idx: 0,
             round_rate_max: 0,
@@ -312,16 +315,32 @@ impl Bbr {
 impl Controller for Bbr {
     fn on_ack(&mut self, info: &AckInfo) {
         self.update_rtprop(info.rtt, info.now);
-        // An app-limited sample (the sender ran out of data, not bandwidth) must not
-        // raise the bottleneck-bandwidth estimate or advance the round model, or BBR
-        // would lock in an under-estimate of the path (RFC draft / AckInfo contract).
+        // App-limited acknowledgments do not advance the round model. A modestly
+        // higher sample during Startup can still reveal useful delivery from the
+        // tail of a flight that already left the send queue.
         if !info.app_limited {
+            if self.mode == BbrMode::Startup {
+                self.startup_max_non_app_limited_rate = self
+                    .startup_max_non_app_limited_rate
+                    .max(info.delivery_rate);
+            }
             self.update_btlbw(info.delivery_rate);
             if info.delivered >= self.next_round_delivered {
                 // ~one window of data per round (a cheap proxy for one RTT).
                 self.next_round_delivered = info.delivered + self.cwnd.max(MAX_DATAGRAM_SIZE);
                 self.on_round_start(info.now);
             }
+        } else if self.mode == BbrMode::Startup && self.btlbw > 0 && info.delivery_rate > self.btlbw
+        {
+            // Clamp to the pre-ACK pace and to the pace supported by normal
+            // samples. Consecutive app-limited ACKs cannot raise the latter bound.
+            let evidence_ceiling =
+                (BBR_STARTUP_PACING_GAIN * self.startup_max_non_app_limited_rate as f64) as u64;
+            let rate = info
+                .delivery_rate
+                .min(self.pacing_rate())
+                .min(evidence_ceiling);
+            self.update_btlbw(rate);
         }
         self.check_probe_rtt(info.now, info.in_flight);
         self.set_cwnd(info.bytes_acked);
@@ -504,9 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn bbr_ignores_app_limited_samples_for_bandwidth() {
-        // An app-limited ACK (sender out of data, not bandwidth) must not raise the
-        // bottleneck-bandwidth model, even with a high reported delivery rate.
+    fn bbr_app_limited_sample_cannot_seed_bandwidth_model() {
         let now = Instant::now();
         let mut cc = Bbr::new();
         let mut limited = bbr_ack(10_000_000, 50, 500_000, now);
@@ -514,8 +531,54 @@ mod tests {
         cc.on_ack(&limited);
         assert_eq!(
             cc.btlbw, 0,
-            "app-limited samples must not raise the bottleneck-bandwidth estimate"
+            "app-limited samples cannot establish the initial model"
         );
+    }
+
+    #[test]
+    fn bbr_startup_tail_cannot_ratchet_past_normal_sample_evidence() {
+        let now = Instant::now();
+        let mut cc = Bbr::new();
+        cc.on_ack(&bbr_ack(100_000, 150, 1_200, now));
+        assert_eq!(cc.mode, BbrMode::Startup);
+        let round_end = cc.next_round_delivered;
+        let prev_pace = cc.pacing_rate();
+
+        let mut tail = bbr_ack(800_000, 150, round_end + 1, now + Duration::from_secs(1));
+        tail.app_limited = true;
+        cc.on_ack(&tail);
+        assert_eq!(cc.btlbw, prev_pace);
+        assert_eq!(cc.next_round_delivered, round_end);
+
+        for _ in 0..4 {
+            tail.now += Duration::from_millis(1);
+            tail.delivered += MAX_DATAGRAM_SIZE;
+            tail.delivery_rate = u64::MAX;
+            cc.on_ack(&tail);
+            assert_eq!(cc.btlbw, prev_pace);
+            assert_eq!(cc.next_round_delivered, round_end);
+        }
+
+        tail.delivery_rate = 1;
+        cc.on_ack(&tail);
+        assert_eq!(cc.btlbw, prev_pace);
+
+        cc.on_ack(&bbr_ack(200_000, 150, tail.delivered + 1, tail.now));
+        assert_eq!(cc.mode, BbrMode::Startup);
+        let next_round_end = cc.next_round_delivered;
+        tail.delivered += 2;
+        tail.now += Duration::from_millis(1);
+        tail.delivery_rate = u64::MAX;
+        cc.on_ack(&tail);
+        let new_ceiling = (BBR_STARTUP_PACING_GAIN * 200_000.0) as u64;
+        assert_eq!(cc.btlbw, new_ceiling);
+        assert_eq!(cc.next_round_delivered, next_round_end);
+
+        cc.mode = BbrMode::ProbeBw;
+        tail.delivery_rate = 800_000;
+        cc.on_ack(&tail);
+        assert_eq!(cc.btlbw, new_ceiling);
+        assert_eq!(cc.next_round_delivered, next_round_end);
     }
 
     #[test]

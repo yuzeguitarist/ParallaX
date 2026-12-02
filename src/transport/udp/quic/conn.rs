@@ -14,6 +14,7 @@
 //! land in later slices; a lossless loopback completes without them.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -471,13 +472,13 @@ const MAX_CRYPTO_REASSEMBLY: usize = 64 * 1024;
 /// fragments cannot exhaust per-entry overhead even within the byte budget.
 const MAX_CRYPTO_PENDING_FRAGMENTS: usize = 256;
 
-/// Cap on out-of-order STREAM bytes buffered per stream. Connection/stream flow
+/// Default cap on out-of-order STREAM bytes buffered per stream. Connection/stream flow
 /// control bounds the high watermark (the furthest offset seen), but NOT the
 /// reassembly buffer: duplicate or overlapping out-of-order fragments do not
 /// advance the watermark yet still buffer bytes. This byte cap (mirroring the
 /// per-stream receive window) plus the zero-length guard and entry-count cap below
 /// bound that buffer (memory-exhaustion DoS otherwise).
-const MAX_STREAM_REASSEMBLY: usize = 2 * 1024 * 1024;
+const MAX_STREAM_REASSEMBLY: usize = STREAM_RECV_WINDOW as usize;
 
 /// Entry-count cap on out-of-order STREAM fragments per stream (complements the
 /// byte cap): bounds buffered tuples against a tiny-fragment flood.
@@ -557,6 +558,15 @@ const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
 /// Cap on PTO exponential backoff (`2^pto_count`) so a long outage cannot overflow
 /// the timer arithmetic; 2^8 = 256× the base PTO is far beyond any live path.
 const MAX_PTO_BACKOFF: u32 = 8;
+
+/// A pending relay Open can treat the path as stalled after both this interval
+/// without authenticated traffic and three unanswered application-space PTOs.
+const PATH_STALL_SILENCE: Duration = Duration::from_secs(3);
+/// Give a restored route a fresh transmission after a short interruption
+/// before the application watchdog can retire its carrier.
+const PATH_RECOVERY_GRACE: Duration = Duration::from_secs(2);
+/// Padding in the ordinary 1-RTT PING, for the header-protection sample.
+const PING_PADDING: usize = 3;
 
 /// Keep-alive period bounds: send a PING once the connection has been idle for a
 /// per-cycle random interval drawn uniformly from `[MIN, MAX]`, to stop the peer's
@@ -775,8 +785,10 @@ struct Space {
 #[derive(Default)]
 struct Stream {
     // Send half (bytes this endpoint transmits on the stream).
-    send: Vec<u8>,
-    /// Absolute stream offset of `send[0]`: the fully-acked prefix is compacted
+    send: VecDeque<u8>,
+    /// First business write in the current nonempty send backlog.
+    relay_send_since: Option<Instant>,
+    /// Absolute stream offset of `send[0]`: the fully-acked prefix is discarded
     /// away (see [`Connection::compact_send_buffer`]), so an absolute offset `o`
     /// indexes `send` at `o - send_base`.
     send_base: u64,
@@ -854,6 +866,18 @@ impl Stream {
             ..Self::default()
         }
     }
+
+    /// Bytes starting at an absolute send offset up to the end of its contiguous
+    /// part of the ring. A STREAM frame can stop at the wrap without copying.
+    fn send_slice(&self, offset: u64) -> &[u8] {
+        let index = (offset - self.send_base) as usize;
+        let (first, second) = self.send.as_slices();
+        if index < first.len() {
+            &first[index..]
+        } else {
+            &second[index - first.len()..]
+        }
+    }
 }
 
 /// The relay's data stream: client-initiated bidirectional stream 0 (RFC 9000
@@ -864,15 +888,20 @@ const RELAY_STREAM_ID: u64 = 0;
 /// Initial per-stream receive window we advertise (MAX_STREAM_DATA); extended as
 /// the app reads. Matches the Safari `initial_max_stream_data` value.
 const STREAM_RECV_WINDOW: u64 = 2 * 1024 * 1024;
+/// Larger stream window for one continuously consumed, authenticated bidi.
+const LARGE_STREAM_RECV_WINDOW: u64 = 4 * 1024 * 1024;
+const LARGE_STREAM_MIN_CONSUMED: u64 = STREAM_RECV_WINDOW / 2;
+const LARGE_STREAM_MIN_RTT: Duration = Duration::from_millis(100);
 
-/// Cap on bytes a stream's send half may hold buffered (unsent + in flight +
-/// awaiting compaction). The async write path stops accepting bytes once the
+/// Cap on bytes a stream's send half may hold buffered (unsent + unacknowledged
+/// or held behind a gap). The async write path stops accepting bytes once the
 /// backlog reaches this (see [`Connection::stream_send_capacity`]) and resumes as
 /// ACKs reclaim the buffer — without it an application writing faster than the
 /// peer acknowledges would grow `Stream::send` without bound (memory-DoS,
 /// finding #28). Sized to the per-stream receive window so a well-behaved peer
 /// can keep a full window in flight.
 pub(super) const STREAM_SEND_BUFFER: usize = 2 * 1024 * 1024;
+const LARGE_STREAM_SEND_BUFFER: usize = LARGE_STREAM_RECV_WINDOW as usize;
 const CONN_SEND_BUFFER: usize = 16 * 1024 * 1024;
 
 /// Initial connection-level receive window we advertise (MAX_DATA); extended as
@@ -887,6 +916,56 @@ const MAX_PEER_STREAMS: usize = 64;
 /// Stream-id bit 1 (RFC 9000 §2.1): set for unidirectional streams.
 fn is_uni(id: u64) -> bool {
     id & 0x2 != 0
+}
+
+struct MuxStreamSchedule {
+    probe_stream_id: u64,
+    last_sent: u64,
+}
+
+impl MuxStreamSchedule {
+    fn is_business_stream(&self, id: u64) -> bool {
+        id > self.probe_stream_id && !is_uni(id)
+    }
+}
+
+struct RelayPathWatch {
+    first_bidi_id: u64,
+    recovery_probe_at: Option<Instant>,
+    stall: Option<RelayPathStall>,
+}
+
+enum RelayPathStall {
+    Detected,
+    Reported,
+}
+
+struct LargeStreamWindows {
+    first_bidi_id: u64,
+    receive_stream: Option<u64>,
+    send_stream: Option<u64>,
+}
+
+impl LargeStreamWindows {
+    fn eligible(&self, id: u64) -> bool {
+        id >= self.first_bidi_id && !is_uni(id)
+    }
+
+    fn receive_window(&self, id: u64) -> u64 {
+        if self.receive_stream == Some(id) {
+            LARGE_STREAM_RECV_WINDOW
+        } else {
+            STREAM_RECV_WINDOW
+        }
+    }
+
+    fn release_send(&mut self, id: u64) -> bool {
+        if self.send_stream != Some(id) {
+            return false;
+        }
+        self.send_stream = None;
+        true
+    }
 }
 
 /// Reassemble an in-order fragment and any buffered fragments it makes
@@ -1050,6 +1129,12 @@ pub struct Connection {
     zero_rtt_keys: Option<Keys>,
     /// All open streams, keyed by stream id (RFC 9000 §2.1).
     streams: BTreeMap<u64, Stream>,
+    /// Round-robin cursor installed only after entering authenticated mux mode.
+    mux_stream_schedule: Option<MuxStreamSchedule>,
+    /// Opt-in growth for authenticated relays, with one wide bidi per direction.
+    large_stream_windows: Option<LargeStreamWindows>,
+    /// Shorter silences are actionable only when an authenticated relay has send work.
+    relay_path_watch: Option<RelayPathWatch>,
     /// Next stream id this endpoint will allocate for an outgoing bidi / uni stream.
     next_bidi: u64,
     next_uni: u64,
@@ -1204,6 +1289,9 @@ impl Connection {
             write_level: SPACE_INITIAL,
             zero_rtt_keys: None,
             streams: BTreeMap::new(),
+            mux_stream_schedule: None,
+            large_stream_windows: None,
+            relay_path_watch: None,
             next_bidi,
             next_uni,
             peer_streams_opened: [0; 2],
@@ -1412,6 +1500,17 @@ impl Connection {
         self.clear_ack_schedules();
     }
 
+    /// Retire the carrier locally when its authenticated TCP control leg fails.
+    pub(super) fn close_for_relay_control_failure(&mut self, now: Instant) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        self.closed = Some(CloseReason::LocalApp(0, b"relay control failed".to_vec()));
+        self.clear_ack_schedules();
+        self.close_time = Some(now);
+        true
+    }
+
     /// Close with a transport error, preserving its code and triggering frame.
     pub fn close_transport(&mut self, error_code: u64, frame_type: u64, reason: &[u8]) {
         if self.closed.is_some() {
@@ -1434,6 +1533,113 @@ impl Connection {
     /// Whether the connection has closed (locally, by the peer, or on idle).
     pub fn is_closed(&self) -> bool {
         self.closed.is_some()
+    }
+
+    /// Start of the authenticated silence, once the path owes several PTOs.
+    fn path_stall_quiet_since(&self, since: Instant) -> Option<Instant> {
+        if self.is_closed()
+            || !self.handshake_confirmed
+            || self.pto_count < 3
+            || self.spaces[SPACE_DATA].sent.in_flight() == 0
+        {
+            return None;
+        }
+        Some(self.last_recv_time.unwrap_or(since).max(since))
+    }
+
+    fn relay_path_silence_started_at(&self) -> Option<Instant> {
+        let watch = self.relay_path_watch.as_ref()?;
+        let first_pending = self
+            .streams
+            .range(watch.first_bidi_id..)
+            .filter_map(|(_, stream)| stream.relay_send_since)
+            .min()?;
+        Some(
+            self.last_recv_time
+                .unwrap_or(self.created_at)
+                .max(first_pending),
+        )
+    }
+
+    fn relay_path_recovery_state(&self) -> Option<(Instant, Option<Instant>)> {
+        // Avoid inspecting stream backlogs during normal recovery and after ACKs.
+        self.path_stall_quiet_since(self.created_at)?;
+        let since = self.relay_path_silence_started_at()?;
+        let probe = self
+            .relay_path_watch
+            .as_ref()?
+            .recovery_probe_at
+            .filter(|probe| *probe >= since + PATH_RECOVERY_GRACE);
+        Some((since, probe))
+    }
+
+    fn relay_path_stall_check_at(&self) -> Option<Instant> {
+        let (since, probe) = self.relay_path_recovery_state()?;
+        // A fresh transmission gets a full base PTO to prove recovery.
+        Some((since + PATH_STALL_SILENCE).max(probe? + self.base_pto_duration(SPACE_DATA)))
+    }
+
+    fn relay_path_recheck_at(&self) -> Option<Instant> {
+        let (since, probe) = self.relay_path_recovery_state()?;
+        if probe.is_some() || !self.peer_addr_validated || self.probe_pending > 0 {
+            return None;
+        }
+        let base_pto = self.base_pto_duration(SPACE_DATA);
+        let recheck = since + PATH_RECOVERY_GRACE + base_pto;
+        let transport_pto =
+            self.spaces[SPACE_DATA].last_ack_eliciting? + self.pto_duration(SPACE_DATA);
+        // A PING would advance the transport PTO's send-time anchor. Give an
+        // upcoming normal PTO priority so it can retransmit the pending data.
+        if transport_pto <= (since + PATH_STALL_SILENCE).max(recheck + base_pto) {
+            return None;
+        }
+        let keys = self.spaces[SPACE_DATA].keys.as_ref()?;
+        // Short header (including up to four PN bytes), PING, PADDING and tag.
+        let ping_size = 1 + self.dcid.len() + 4 + 1 + PING_PADDING + keys.local.packet.tag_len();
+        if self.bytes_in_flight() + ping_size as u64 > self.cc.window() {
+            return None;
+        }
+        // One ordinary PING covers a backed-off transport timer that would
+        // otherwise leave newly queued work with no timely recovery check.
+        Some(recheck)
+    }
+
+    fn record_relay_recovery_probe(&mut self, now: Instant) {
+        if now < self.last_recv_time.unwrap_or(self.created_at) + PATH_RECOVERY_GRACE {
+            return;
+        }
+        let Some(since) = self.relay_path_silence_started_at() else {
+            return;
+        };
+        let check_after = since + PATH_RECOVERY_GRACE;
+        if let Some(watch) = &mut self.relay_path_watch {
+            if now >= check_after
+                && watch
+                    .recovery_probe_at
+                    .is_none_or(|probe| probe < check_after)
+            {
+                // Only the first send after the grace starts this deadline.
+                // Locally queued writes cannot keep it alive.
+                watch.recovery_probe_at = Some(now);
+            }
+        }
+    }
+
+    pub(super) fn relay_path_stalled(&self) -> bool {
+        self.relay_path_watch
+            .as_ref()
+            .is_some_and(|watch| watch.stall.is_some())
+    }
+
+    pub(super) fn take_relay_path_stall(&mut self) -> bool {
+        let Some(watch) = &mut self.relay_path_watch else {
+            return false;
+        };
+        if matches!(watch.stall, Some(RelayPathStall::Detected)) {
+            watch.stall = Some(RelayPathStall::Reported);
+            return true;
+        }
+        false
     }
 
     /// Whether the closing/draining period (RFC 9000 §10.2) has elapsed, so the
@@ -1485,6 +1691,45 @@ impl Connection {
         self.tls.peer_transport_parameters()
     }
 
+    pub(crate) fn enable_mux_stream_fairness(&mut self, probe_stream_id: u64) {
+        self.mux_stream_schedule = Some(MuxStreamSchedule {
+            probe_stream_id,
+            last_sent: probe_stream_id,
+        });
+    }
+
+    pub(crate) fn enable_large_stream_windows(&mut self, first_bidi_id: u64) {
+        debug_assert!(!self.is_handshaking());
+        self.large_stream_windows.get_or_insert(LargeStreamWindows {
+            first_bidi_id,
+            receive_stream: None,
+            send_stream: None,
+        });
+    }
+
+    pub(super) fn watch_relay_path(&mut self, first_bidi_id: u64) {
+        debug_assert!(!self.is_handshaking());
+        debug_assert!(!is_uni(first_bidi_id));
+        self.relay_path_watch.get_or_insert(RelayPathWatch {
+            first_bidi_id,
+            recovery_probe_at: None,
+            stall: None,
+        });
+    }
+
+    fn has_long_rtt(&self) -> bool {
+        // The pre-sample 333 ms RTT is a recovery default rather than a path
+        // measurement. A legitimate qualifying path has a nonzero sample.
+        !self.rtt.min().is_zero() && self.rtt.smoothed() >= LARGE_STREAM_MIN_RTT
+    }
+
+    fn allows_wide_send(&self, id: u64) -> bool {
+        self.large_stream_windows.as_ref().is_some_and(|windows| {
+            windows.send_stream == Some(id)
+                || (windows.send_stream.is_none() && windows.eligible(id) && self.has_long_rtt())
+        })
+    }
+
     /// Open a new outgoing bidirectional stream, returning its id (RFC 9000 §2.1).
     /// The relay's first call returns the data stream ([`RELAY_STREAM_ID`]).
     pub fn open_bi(&mut self) -> u64 {
@@ -1519,10 +1764,7 @@ impl Connection {
         }
     }
 
-    /// Take the id of the next peer-initiated bidirectional stream, if any. A stream
-    /// the peer reset before sending a byte (a cancelled HTTP/3 request stream,
-    /// which Safari opens and cancels ahead of its real request) carries nothing to
-    /// serve, so it is skipped rather than handed to the application.
+    /// Take the id of the next readable peer-initiated bidirectional stream, if any.
     #[cfg(test)]
     pub fn accept_bi(&mut self) -> Option<u64> {
         self.accept_bi_with_progress().0
@@ -1530,16 +1772,25 @@ impl Connection {
 
     pub(super) fn accept_bi_with_progress(&mut self) -> (Option<u64>, bool) {
         let mut discarded = false;
-        while let Some(id) = self.accept_bidi.pop_front() {
-            let cancelled_empty = self
-                .streams
-                .get(&id)
-                .is_some_and(|s| s.recv_reset.is_some() && s.recv_high == 0);
-            if !cancelled_empty {
+        let mut index = 0;
+        // The receive stream limit bounds this queue. A higher stream id
+        // implicitly opens lower ids, but those streams may have no readable
+        // bytes yet (including Safari's unused HTTP/3 request before its reset).
+        while let Some(&id) = self.accept_bidi.get(index) {
+            let stream = &self.streams[&id];
+            if stream.recv_reset.is_some() && stream.recv_high == 0 {
+                self.accept_bidi.remove(index);
+                self.discard_stream_recv(id);
+                discarded = true;
+            } else if stream.recv_off != 0
+                || stream.recv_fin == Some(stream.recv_off)
+                || stream.recv_reset.is_some()
+            {
+                self.accept_bidi.remove(index);
                 return (Some(id), discarded);
+            } else {
+                index += 1;
             }
-            self.discard_stream_recv(id);
-            discarded = true;
         }
         (None, discarded)
     }
@@ -1558,11 +1809,32 @@ impl Connection {
             self.close_transport(0x01, 0x08, b"stream send buffer exceeded");
             return;
         }
+        let wide_allowed = self.allows_wide_send(id);
+        let watch_relay_send = self
+            .relay_path_watch
+            .as_ref()
+            .is_some_and(|watch| id >= watch.first_bidi_id && !is_uni(id) && !data.is_empty());
         self.create_local_stream(id);
         if let Some(s) = self.streams.get_mut(&id) {
             if !s.fin && s.reset.is_none() {
-                s.send.extend_from_slice(data);
+                let new_len = s.send.len() + data.len();
+                if let Some(windows) = self.large_stream_windows.as_mut().filter(|windows| {
+                    wide_allowed
+                        && windows.send_stream.is_none()
+                        && new_len > STREAM_SEND_BUFFER
+                        && new_len <= LARGE_STREAM_SEND_BUFFER
+                }) {
+                    // Claim only on a write that needs the extra room. Reserve
+                    // the wide limit exactly to avoid geometric over-allocation.
+                    s.send
+                        .reserve_exact(LARGE_STREAM_SEND_BUFFER - s.send.len());
+                    windows.send_stream = Some(id);
+                }
+                s.send.extend(data);
                 self.send_buffered_total += data.len();
+                if watch_relay_send && s.relay_send_since.is_none() {
+                    s.relay_send_since = Some(Instant::now());
+                }
             }
         }
     }
@@ -1573,7 +1845,12 @@ impl Connection {
     /// reclaims buffer space, instead of buffering without bound (finding #28).
     pub fn stream_send_capacity(&self, id: u64) -> usize {
         let buffered = self.streams.get(&id).map_or(0, |s| s.send.len());
-        STREAM_SEND_BUFFER
+        let window = if self.allows_wide_send(id) {
+            LARGE_STREAM_SEND_BUFFER
+        } else {
+            STREAM_SEND_BUFFER
+        };
+        window
             .saturating_sub(buffered)
             .min(CONN_SEND_BUFFER.saturating_sub(self.send_buffered_total))
     }
@@ -1602,8 +1879,12 @@ impl Connection {
                 s.reset = Some(error_code);
                 s.retransmit.clear();
                 self.send_buffered_total -= s.send.len();
-                s.send = Vec::new();
+                s.send = VecDeque::new();
+                s.relay_send_since = None;
                 s.send_base = s.send_off;
+                if let Some(windows) = &mut self.large_stream_windows {
+                    windows.release_send(id);
+                }
             }
         }
     }
@@ -1615,13 +1896,22 @@ impl Connection {
     /// control SETTINGS goes out first), since RESET_STREAM otherwise outranks
     /// stream data in [`Self::poll_transmit`].
     pub fn cancel_stream(&mut self, id: u64, error_code: u64) {
-        self.reset_stream(id, error_code);
-        let cancel_after: Vec<u64> = self
+        let cancel_after = self
             .streams
             .keys()
             .copied()
             .filter(|&other| other != id && self.has_unsent_data(other))
             .collect();
+        self.cancel_stream_after(id, error_code, cancel_after);
+    }
+
+    /// Abort a relay bidi without waiting for unrelated writes on the carrier.
+    pub(super) fn abort_stream(&mut self, id: u64, error_code: u64) {
+        self.cancel_stream_after(id, error_code, Vec::new());
+    }
+
+    fn cancel_stream_after(&mut self, id: u64, error_code: u64, cancel_after: Vec<u64>) {
+        self.reset_stream(id, error_code);
         if let Some(s) = self.streams.get_mut(&id) {
             if !s.stop_sending {
                 s.stop_sending = true;
@@ -1647,6 +1937,7 @@ impl Connection {
     /// stream's MAX_STREAM_DATA and the connection's MAX_DATA so the peer may send
     /// more (the updates are emitted by `poll_transmit`).
     pub fn read_stream(&mut self, id: u64) -> Vec<u8> {
+        let long_rtt = self.large_stream_windows.is_some() && self.has_long_rtt();
         let Some(s) = self.streams.get_mut(&id) else {
             return Vec::new();
         };
@@ -1655,10 +1946,24 @@ impl Connection {
         let n = data.len() as u64;
         s.recv_consumed += n;
         s.recv_credited += n;
-        s.recv_max = s.recv_consumed + STREAM_RECV_WINDOW;
-        // Advertise a bigger window once half of it has been consumed since the
-        // last MAX_STREAM_DATA (avoids a frame per read).
-        if s.recv_max - s.recv_max_sent >= STREAM_RECV_WINDOW / 2 {
+        let mut window = STREAM_RECV_WINDOW;
+        if let Some(windows) = &mut self.large_stream_windows {
+            if windows.receive_stream.is_none()
+                && long_rtt
+                && windows.eligible(id)
+                && n != 0
+                && s.recv_consumed >= LARGE_STREAM_MIN_CONSUMED
+                && s.recv_fin.is_none()
+                && !s.recv_released
+            {
+                windows.receive_stream = Some(id);
+            }
+            window = windows.receive_window(id);
+        }
+        s.recv_max = s.recv_consumed + window;
+        // Renew credit every 256 KiB. Most of the window can stay in flight
+        // while the update crosses a high-RTT path.
+        if s.recv_max - s.recv_max_sent >= STREAM_RECV_WINDOW / 8 {
             s.need_max_stream_data = true;
         }
         if s.recv_reset.is_none() && s.recv_fin.is_some_and(|fin| s.recv_off >= fin) {
@@ -1736,6 +2041,12 @@ impl Connection {
         }
         if let Some(s) = self.streams.remove(&id) {
             self.send_buffered_total -= s.send.len();
+        }
+        if let Some(windows) = &mut self.large_stream_windows {
+            windows.release_send(id);
+            if windows.receive_stream == Some(id) {
+                windows.receive_stream = None;
+            }
         }
         self.accept_bidi.retain(|&queued| queued != id);
         self.accept_uni.retain(|&queued| queued != id);
@@ -2282,6 +2593,15 @@ impl Connection {
         let probing = self.probe_pending > 0;
         let congestion_ok =
             probing || self.bytes_in_flight() + self.pmtud.current_mtu() as u64 <= self.cc.window();
+        // Consume the idle observation as soon as STREAM work is queued, even
+        // when flow control or the congestion window blocks that work.
+        if self.mux_stream_schedule.is_some()
+            && self.pacer.was_empty()
+            && self.has_queued_stream_output()
+        {
+            self.pacer
+                .queue_refilled(now, self.pmtud.current_mtu(), self.cc.pacing_rate());
+        }
         // Packet pacing gate (PAR-23): spread bulk DATA-stream packets at the
         // controller's target rate. A PTO probe bypasses pacing (forward progress);
         // so do pure ACKs, handshake CRYPTO, HANDSHAKE_DONE, flow-control updates,
@@ -2404,6 +2724,18 @@ impl Connection {
                 return Some(dg);
             }
         }
+        if self
+            .relay_path_recheck_at()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return Some(self.build_ping_packet(now));
+        }
+        if self.mux_stream_schedule.is_some()
+            && !self.pacer.was_empty()
+            && !self.has_queued_stream_output()
+        {
+            self.pacer.queue_empty(now);
+        }
         None
     }
 
@@ -2416,20 +2748,18 @@ impl Connection {
     /// is the peer's value and is added only for confirmed Application data;
     /// Initial/Handshake peers must ACK immediately.
     fn pto_duration(&self, space: usize) -> Duration {
-        let extra =
-            peer_ack_delay_for_pto(space, self.handshake_confirmed, self.peer_max_ack_delay);
-        (self.rtt.pto_base() + extra) * 2u32.pow(self.pto_count.min(MAX_PTO_BACKOFF))
+        self.base_pto_duration(space) * 2u32.pow(self.pto_count.min(MAX_PTO_BACKOFF))
+    }
+
+    fn base_pto_duration(&self, space: usize) -> Duration {
+        self.rtt.pto_base()
+            + peer_ack_delay_for_pto(space, self.handshake_confirmed, self.peer_max_ack_delay)
     }
 
     /// How long to remain in the closing/draining state before the connection is
     /// considered drained and reapable (RFC 9000 §10.2: at least 3×PTO).
     fn drain_duration(&self) -> Duration {
-        3 * (self.rtt.pto_base()
-            + peer_ack_delay_for_pto(
-                SPACE_DATA,
-                self.handshake_confirmed,
-                self.peer_max_ack_delay,
-            ))
+        3 * self.base_pto_duration(SPACE_DATA)
     }
 
     /// The earliest loss-detection / PTO deadline, for the async layer to arm a
@@ -2455,6 +2785,12 @@ impl Connection {
         }
         if let Some(ack) = self.pending_data_ack_deadline() {
             earliest(ack);
+        }
+        if let Some(check) = self
+            .relay_path_stall_check_at()
+            .or_else(|| self.relay_path_recheck_at())
+        {
+            earliest(check);
         }
         for sp in &self.spaces {
             if let Some(lt) = sp.loss_time {
@@ -2524,13 +2860,22 @@ impl Connection {
             }
             return;
         }
+        // A running relay with outgoing work can stop before the general idle timeout.
+        let relay_path_stalled = self
+            .relay_path_stall_check_at()
+            .is_some_and(|deadline| now >= deadline);
         // Idle timeout (RFC 9000 §10.1): close the connection if silent too long.
         // Reads the SAME `last_recv_time.unwrap_or(created_at)` origin as
         // `next_timeout`, so the cold-start backstop deadline armed there also
         // fires here even when no packet ever AEAD-opened.
-        if self.closed.is_none()
-            && now >= self.last_recv_time.unwrap_or(self.created_at) + IDLE_TIMEOUT
+        if relay_path_stalled
+            || now >= self.last_recv_time.unwrap_or(self.created_at) + IDLE_TIMEOUT
         {
+            if relay_path_stalled {
+                if let Some(watch) = &mut self.relay_path_watch {
+                    watch.stall = Some(RelayPathStall::Detected);
+                }
+            }
             self.closed = Some(CloseReason::IdleTimeout);
             self.clear_ack_schedules();
             self.close_time = Some(now);
@@ -2748,6 +3093,9 @@ impl Connection {
             // offset index (only DATA-space packets carry STREAM frames).
             if space == SPACE_DATA {
                 self.index_sent_stream_ranges(&content);
+                if self.pto_count != 0 && size <= self.pmtud.current_mtu() {
+                    self.record_relay_recovery_probe(now);
+                }
             }
             self.spaces[space].sent_content.insert(pn, content);
             self.spaces[space].last_ack_eliciting = Some(now);
@@ -3106,7 +3454,7 @@ impl Connection {
     fn build_ping_packet(&mut self, now: Instant) -> Vec<u8> {
         self.ping_pending = false;
         self.seal_data_packet(
-            &[Frame::Ping, Frame::Padding(3)],
+            &[Frame::Ping, Frame::Padding(PING_PADDING)],
             true,
             SentContent::default(),
             now,
@@ -3324,34 +3672,49 @@ impl Connection {
         datagram
     }
 
-    /// The id of the next stream with something to send, in ascending id order:
-    /// a resend (always allowed), a pending empty FIN, or fresh bytes that fit
-    /// within both the connection and per-stream flow-control windows. `None` if
-    /// every stream is idle or flow-control blocked.
+    /// Select a stream with a resend, an empty FIN, or fresh data that fits the
+    /// flow-control windows. Authenticated mux rotates through business bidis,
+    /// preserving the priority of lower-id H3 setup and control streams.
     fn next_stream_to_send(&self) -> Option<u64> {
         let conn_window = self.send_max_data.saturating_sub(self.send_data_total);
-        self.streams
+        let ready = |id, s: &Stream| {
+            if !self.stream_can_send(id) || s.reset.is_some() {
+                return false;
+            }
+            if !s.retransmit.is_empty() {
+                return true;
+            }
+            let buffered_end = s.send_base + s.send.len() as u64;
+            if s.fin && !s.fin_sent && s.send_off == buffered_end {
+                return true; // an empty FIN consumes no flow-control credit
+            }
+            s.send_off < buffered_end && s.send_max > s.send_off && conn_window > 0
+        };
+        let first = self
+            .streams
             .iter()
-            .find(|(&id, s)| {
-                if !self.stream_can_send(id) {
-                    return false;
-                }
-                if s.reset.is_some() {
-                    return false; // a reset stream sends RESET_STREAM, not data
-                }
-                if !s.retransmit.is_empty() {
-                    return true;
-                }
-                let buffered_end = s.send_base + s.send.len() as u64;
-                let all_sent = s.send_off == buffered_end;
-                if s.fin && !s.fin_sent && all_sent {
-                    return true; // an empty FIN consumes no flow-control credit
-                }
-                let fresh = s.send_off < buffered_end;
-                let stream_window = s.send_max.saturating_sub(s.send_off);
-                fresh && stream_window > 0 && conn_window > 0
-            })
-            .map(|(&id, _)| id)
+            .find_map(|(&id, s)| ready(id, s).then_some(id))?;
+        let Some(schedule) = &self.mux_stream_schedule else {
+            return Some(first);
+        };
+        if !schedule.is_business_stream(first) || first > schedule.last_sent {
+            return Some(first);
+        }
+
+        self.streams
+            .range((Excluded(schedule.last_sent), Unbounded))
+            .find_map(|(&id, s)| (schedule.is_business_stream(id) && ready(id, s)).then_some(id))
+            .or(Some(first))
+    }
+
+    /// Includes queued work that `next_stream_to_send` cannot schedule yet.
+    fn has_queued_stream_output(&self) -> bool {
+        self.streams.values().any(|s| {
+            s.reset.is_none()
+                && (s.send_off < s.send_base + s.send.len() as u64
+                    || !s.retransmit.is_empty()
+                    || (s.fin && !s.fin_sent))
+        })
     }
 
     /// The id of the next stream that owes a RESET_STREAM, if any.
@@ -3422,37 +3785,37 @@ impl Connection {
 
         let s = &self.streams[&id];
         let offset = s.retransmit.first().map_or(s.send_off, |range| range.0);
+        let data = s.send_slice(offset);
         let frame_hdr = 1 + super::varint::size(id) + super::varint::size(offset) + 2;
         // A lost range may have been sent before a PMTU blackhole reset, so size
         // retransmissions and fresh data against the current validated MTU.
         let budget = self
             .pmtud
             .current_mtu()
-            .saturating_sub(pn_offset + pn_len + tag_len + frame_hdr);
-        let (offset, end, fin, is_retransmit) = if let Some(&(off, len, fin)) = s.retransmit.first()
-        {
-            let chunk = len.min(budget.max(1) as u64);
-            (off, off + chunk, fin && chunk == len, true)
+            .saturating_sub(pn_offset + pn_len + tag_len + frame_hdr)
+            .max(1)
+            .min(data.len());
+        let (end, fin, is_retransmit) = if let Some(&(_, len, fin)) = s.retransmit.first() {
+            let chunk = len.min(budget as u64);
+            (offset + chunk, fin && chunk == len, true)
         } else {
             let buffered_end = s.send_base + s.send.len() as u64;
-            let remaining = (buffered_end - offset) as usize;
             // Clamp the fresh chunk to both flow-control windows (RFC 9000 §4.1).
             let conn_window = self.send_max_data.saturating_sub(self.send_data_total);
             let fc_window = s.send_max.saturating_sub(offset).min(conn_window) as usize;
-            let chunk = remaining.min(budget.max(1)).min(fc_window);
+            let chunk = budget.min(fc_window);
             let end = offset + chunk as u64;
             // Carry the FIN only once the final buffered byte is in this frame.
             let fin = s.fin && !s.fin_sent && end == buffered_end;
-            (offset, end, fin, false)
+            (end, fin, false)
         };
 
         let datagram = {
-            let s = &self.streams[&id];
             let frame = Frame::Stream {
                 id,
                 offset,
                 fin,
-                data: &s.send[(offset - s.send_base) as usize..(end - s.send_base) as usize],
+                data: &data[..(end - offset) as usize],
             };
             let keys = self.spaces[SPACE_DATA].keys.as_ref().unwrap();
             seal_packet(&keys.local, header, &[frame])
@@ -3481,6 +3844,13 @@ impl Connection {
             if fin {
                 s.fin_sent = true;
             }
+        }
+        if let Some(schedule) = self
+            .mux_stream_schedule
+            .as_mut()
+            .filter(|schedule| schedule.is_business_stream(id))
+        {
+            schedule.last_sent = id;
         }
         datagram
     }
@@ -3518,11 +3888,12 @@ impl Connection {
         let pn_offset = header.pn_offset();
 
         let s = &self.streams[&id];
-        let (offset, end, fin, is_retransmit) = if let Some(&(off, len, fin)) = s.retransmit.first()
-        {
-            (off, off + len, fin, true)
+        let offset = s.retransmit.first().map_or(s.send_off, |range| range.0);
+        let data = s.send_slice(offset);
+        let (end, fin, is_retransmit) = if let Some(&(_, len, fin)) = s.retransmit.first() {
+            let chunk = len.min(data.len() as u64);
+            (offset + chunk, fin && chunk == len, true)
         } else {
-            let offset = s.send_off;
             let frame_hdr = 1 + super::varint::size(id) + super::varint::size(offset) + 2;
             // 0-RTT data uses the same validated path MTU; before any probe completes
             // (the usual case this early) current_mtu() is the BASE ceiling, unchanged.
@@ -3531,22 +3902,20 @@ impl Connection {
                 .current_mtu()
                 .saturating_sub(pn_offset + pn_len + tag_len + frame_hdr);
             let buffered_end = s.send_base + s.send.len() as u64;
-            let remaining = (buffered_end - offset) as usize;
             let conn_window = self.send_max_data.saturating_sub(self.send_data_total);
             let fc_window = s.send_max.saturating_sub(offset).min(conn_window) as usize;
-            let chunk = remaining.min(budget.max(1)).min(fc_window);
+            let chunk = data.len().min(budget.max(1)).min(fc_window);
             let end = offset + chunk as u64;
             let fin = s.fin && !s.fin_sent && end == buffered_end;
-            (offset, end, fin, false)
+            (end, fin, false)
         };
 
         let datagram = {
-            let s = &self.streams[&id];
             let frame = Frame::Stream {
                 id,
                 offset,
                 fin,
-                data: &s.send[(offset - s.send_base) as usize..(end - s.send_base) as usize],
+                data: &data[..(end - offset) as usize],
             };
             let keys = self.zero_rtt_keys.as_ref().expect("0-RTT keys present");
             seal_packet(&keys.local, header, &[frame])
@@ -3561,7 +3930,13 @@ impl Connection {
         self.record_sent(SPACE_DATA, pn, datagram.len(), true, content, now);
         let s = self.streams.get_mut(&id).unwrap();
         if is_retransmit {
-            s.retransmit.remove(0);
+            let (_, len, range_fin) = s.retransmit[0];
+            let sent = end - offset;
+            if sent == len {
+                s.retransmit.remove(0);
+            } else {
+                s.retransmit[0] = (end, len - sent, range_fin);
+            }
         } else {
             self.send_data_total += end - s.send_off;
             s.send_off = end;
@@ -4116,14 +4491,9 @@ impl Connection {
                 }
                 _ => 0,
             };
-            // App-limited (draft-cheng-iccrg-delivery-rate-estimation): the sender ran
-            // out of data rather than bandwidth. A sample taken while app-limited must
-            // not raise BBR's bottleneck-bandwidth estimate, or an interactive/bursty
-            // flow that briefly drains its send buffer would lock in an under-estimate
-            // of the path and then under-send. Proxy it from current state: no stream
-            // has bytes (or a FIN) queued AND we are below the congestion window (so the
-            // gap is the app's, not the cwnd's). This was hard-coded `false`, which made
-            // every quiet gap look like a true bandwidth ceiling.
+            // Use current send eligibility as a proxy for application-limited
+            // feedback. These samples skip round advancement. During Startup,
+            // BBR can use a higher rate within the pace supported by normal samples.
             let app_limited =
                 self.next_stream_to_send().is_none() && self.bytes_in_flight() < self.cc.window();
             let info = AckInfo {
@@ -4209,9 +4579,9 @@ impl Connection {
     /// (re)transmission — fresh bytes from `send_off`, queued lost ranges, and
     /// ranges in flight awaiting an ACK — has been acknowledged and can never be
     /// resent, so it is dropped and `send_base` advanced to keep absolute-offset
-    /// indexing correct. Amortized O(1)/byte: compaction only runs once the dead
-    /// prefix is at least as large as the live tail it would memmove. The lowest
-    /// in-flight offset comes from the per-stream index
+    /// indexing correct. A ring releases the prefix immediately by advancing
+    /// its head, so small ACKs restore writer credit without moving the tail.
+    /// The lowest in-flight offset comes from the per-stream index
     /// ([`Stream::sent_range_offsets`], O(log n)) rather than rescanning every
     /// in-flight packet's ranges, which cost
     /// O(acked_streams × in_flight_packets) per ACK under a large cwnd.
@@ -4230,12 +4600,24 @@ impl Connection {
             low = low.min(off);
         }
         let reclaim = low.saturating_sub(s.send_base) as usize;
-        if reclaim == 0 || reclaim < s.send.len() - reclaim {
+        if reclaim == 0 {
             return;
         }
         s.send.drain(..reclaim);
         self.send_buffered_total -= reclaim;
         s.send_base = low;
+        if s.send.is_empty() {
+            s.relay_send_since = None;
+            if self
+                .large_stream_windows
+                .as_mut()
+                .is_some_and(|windows| windows.release_send(id))
+            {
+                // Return the wide allocation before another live stream can take
+                // the slot. Sustained bulk can reuse it while bytes remain queued.
+                s.send = VecDeque::new();
+            }
+        }
     }
 
     /// Requeue the retransmittable content of declared-lost packets and report whether
@@ -4462,7 +4844,13 @@ impl Connection {
                 } else {
                     fragment_charge(replaced_len)
                 };
-                if s.recv_pending_bytes + data.len() - replaced_len > MAX_STREAM_REASSEMBLY
+                let reassembly_limit = self
+                    .large_stream_windows
+                    .as_ref()
+                    .map_or(MAX_STREAM_REASSEMBLY, |windows| {
+                        windows.receive_window(id) as usize
+                    });
+                if s.recv_pending_bytes + data.len() - replaced_len > reassembly_limit
                     || (replaced == 0 && s.recv_pending.len() >= MAX_STREAM_PENDING_FRAGMENTS)
                     || self.recv_pending_total + charge - replaced > MAX_CONN_REASSEMBLY
                     || !self.receive_memory.reserve(charge)
@@ -5579,6 +5967,84 @@ mod tests {
         );
         assert_eq!(server.accept_bi(), None);
         assert_eq!(server.read_stream(request), b"request");
+    }
+
+    #[test]
+    fn request_bidi_is_accepted_before_the_earlier_empty_bidi_is_cancelled() {
+        let (mut client, mut server) = connected_pair();
+        let mut now = Instant::now();
+        drive_acked_at(&mut client, &mut server, &mut now);
+
+        let cancelled = client.open_bi();
+        client.cancel_stream(cancelled, 0x10c);
+        let cancellation = client.build_reset_packet(cancelled, now);
+        let request = client.open_bi();
+        client.send_stream(request, b"request");
+        let request_packet = client.build_stream_packet(request, now);
+
+        // The wire request can arrive first because UDP can reorder datagrams.
+        // On resumption the request can also precede cancellation as early data.
+        server.handle_datagram(&request_packet, now).unwrap();
+        assert!(server.streams.contains_key(&cancelled), "implicit open");
+        assert_eq!(server.accept_bi_with_progress(), (Some(request), false));
+        assert_eq!(server.read_stream(request), b"request");
+        assert_eq!(server.accept_bi_with_progress(), (None, false));
+        assert_eq!(server.accept_bidi.front(), Some(&cancelled));
+
+        server.handle_datagram(&cancellation, now).unwrap();
+        assert_eq!(server.accept_bi_with_progress(), (None, true));
+        assert!(server.accept_bidi.is_empty());
+        drive_acked_at(&mut client, &mut server, &mut now);
+        assert!(!server.streams.contains_key(&cancelled));
+    }
+
+    #[test]
+    fn aborting_empty_business_bidi_returns_credit_with_a_queued_sibling() {
+        let (mut client, mut server) = connected_pair();
+        let mut now = Instant::now();
+        drive_acked_at(&mut client, &mut server, &mut now);
+        let limit = client.send_max_streams[0];
+        let abandoned = client.open_bi();
+        let sibling = client.open_bi();
+        client.send_stream(sibling, b"unrelated queued request");
+        client.abort_stream(abandoned, 0);
+        assert_eq!(client.next_stream_to_reset(), Some(abandoned));
+        drive_acked_at(&mut client, &mut server, &mut now);
+        assert_eq!(server.accept_bi(), Some(sibling));
+        assert_eq!(server.read_stream(sibling), b"unrelated queued request");
+        drive_acked_at(&mut client, &mut server, &mut now);
+        assert!(!client.streams.contains_key(&abandoned));
+        assert!(!server.streams.contains_key(&abandoned));
+        assert_eq!(client.send_max_streams[0], limit + 1);
+    }
+
+    #[test]
+    fn earlier_bidi_becomes_ready_when_contiguous_bytes_arrive() {
+        let (mut client, mut server) = connected_pair();
+        let now = Instant::now();
+        let earlier = client.open_bi();
+        let body = vec![b'x'; client.current_mtu() + 17];
+        client.send_stream(earlier, &body);
+        client.finish_stream(earlier);
+        let earlier_prefix = client.build_stream_packet(earlier, now);
+        let earlier_tail = client.build_stream_packet(earlier, now);
+        let later = client.open_bi();
+        client.send_stream(later, b"later request");
+        let later_request = client.build_stream_packet(later, now);
+
+        server.handle_datagram(&earlier_tail, now).unwrap();
+        let stream = &server.streams[&earlier];
+        assert_eq!(stream.recv_fin, Some(body.len() as u64));
+        assert_eq!(stream.recv_off, 0);
+        assert_eq!(server.accept_bi(), None);
+        server.handle_datagram(&later_request, now).unwrap();
+        assert_eq!(server.accept_bi(), Some(later));
+        assert_eq!(server.read_stream(later), b"later request");
+
+        server.handle_datagram(&earlier_prefix, now).unwrap();
+        assert_eq!(server.accept_bi(), Some(earlier));
+        assert_eq!(server.read_stream(earlier), body);
+        assert!(server.stream_recv_finished(earlier));
     }
 
     #[test]
@@ -7674,6 +8140,216 @@ mod tests {
     }
 
     #[test]
+    fn pending_open_stall_requires_ptos_and_fresh_authenticated_silence() {
+        let now = Instant::now();
+        let (mut client, mut server) = key_phase_pair(CipherSuite::Aes128GcmSha256, now);
+        let open_started = now + Duration::from_millis(100);
+        let id = client.open_bi();
+        client.send_stream(id, b"request bytes");
+        while client.poll_transmit(open_started).is_some() {}
+        assert_eq!(client.path_stall_quiet_since(open_started), None);
+
+        for expected in 1..=3 {
+            let send = client.spaces[SPACE_DATA].last_ack_eliciting.unwrap();
+            let timeout = send + client.pto_duration(SPACE_DATA);
+            client.handle_timeout(timeout);
+            assert_eq!(client.pto_count, expected);
+            assert!(client.poll_transmit(timeout).is_some());
+        }
+        assert_eq!(
+            client.path_stall_quiet_since(open_started),
+            Some(open_started)
+        );
+
+        let peer_packet = server.test_data_packet(&[Frame::Ping, Frame::Padding(3)]);
+        let received = open_started + Duration::from_secs(2);
+        client.handle_datagram(&peer_packet, received).unwrap();
+        client
+            .handle_datagram(&peer_packet, received + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(client.path_stall_quiet_since(open_started), Some(received));
+
+        let largest = client.spaces[SPACE_DATA].send.peek() - 1;
+        let ack = Ack {
+            largest,
+            delay: 0,
+            ranges: vec![(largest, largest)],
+            ecn: None,
+        };
+        let packet = server.test_data_packet(&[Frame::Ack(ack)]);
+        client
+            .handle_datagram(&packet, received + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(client.path_stall_quiet_since(open_started), None);
+    }
+
+    #[test]
+    fn relay_path_stall_needs_current_business_work_and_peer_silence() {
+        let now = Instant::now();
+        let (mut client, mut server) = key_phase_pair(CipherSuite::Aes128GcmSha256, now);
+        let old = client.open_bi();
+        let business = client.open_bi();
+        client.send_stream(business, b"pre-authentication data");
+        client.watch_relay_path(business);
+        client.send_stream(old, b"older bidi");
+        let control = client.open_uni();
+        client.send_stream(control, b"H3 control stream");
+        while client.poll_transmit(now).is_some() {}
+
+        for expected in 1..=3 {
+            let send = client.spaces[SPACE_DATA].last_ack_eliciting.unwrap();
+            let timeout = send + client.pto_duration(SPACE_DATA);
+            client.handle_timeout(timeout);
+            assert_eq!(client.pto_count, expected);
+            assert!(client.poll_transmit(timeout).is_some());
+        }
+        assert!(client.path_stall_quiet_since(now).is_some());
+        assert_eq!(client.relay_path_stall_check_at(), None);
+        assert!(!client.take_relay_path_stall());
+
+        client.send_stream(business, b"business bytes");
+        let last_sent = client.spaces[SPACE_DATA].last_ack_eliciting.unwrap();
+        let started = last_sent + Duration::from_millis(1);
+        client.streams.get_mut(&business).unwrap().relay_send_since = Some(started);
+        assert_eq!(client.relay_path_stall_check_at(), None);
+
+        let ping = server.test_data_packet(&[Frame::Ping, Frame::Padding(3)]);
+        let received = started + Duration::from_secs(2);
+        client.handle_datagram(&ping, received).unwrap();
+        client
+            .handle_datagram(&ping, received + Duration::from_secs(1))
+            .unwrap();
+        // Even after the silence deadline, wait if no recent packet gave a
+        // restored path a chance to respond. Let the original PTO fire.
+        let silence_deadline = received + PATH_STALL_SILENCE;
+        assert_eq!(client.relay_path_stall_check_at(), None);
+        let probe_at = silence_deadline.max(last_sent + client.pto_duration(SPACE_DATA));
+        client.handle_timeout(silence_deadline);
+        assert!(!client.is_closed());
+        if probe_at != silence_deadline {
+            client.handle_timeout(probe_at);
+        }
+        while client.poll_transmit(probe_at).is_some() {}
+        assert_eq!(client.spaces[SPACE_DATA].last_ack_eliciting, Some(probe_at));
+        let deadline = probe_at + client.base_pto_duration(SPACE_DATA);
+        assert_eq!(client.relay_path_stall_check_at(), Some(deadline));
+        let before_deadline = deadline - Duration::from_millis(1);
+        client.handle_timeout(before_deadline);
+        assert!(!client.is_closed());
+        let _later_packet = client.build_ping_packet(before_deadline);
+        assert_eq!(
+            client.spaces[SPACE_DATA].last_ack_eliciting,
+            Some(before_deadline)
+        );
+        assert_eq!(
+            client.relay_path_stall_check_at(),
+            Some(deadline),
+            "later local sends must not extend an existing verification deadline"
+        );
+        while client.poll_transmit(before_deadline).is_some() {}
+        assert!(client.next_timeout().is_some_and(|t| t <= deadline));
+        client.handle_timeout(deadline);
+        assert!(client.is_closed());
+        assert!(client.relay_path_stalled());
+        assert!(client.take_relay_path_stall());
+        assert!(!client.take_relay_path_stall());
+        assert!(client.relay_path_stalled());
+    }
+
+    #[test]
+    fn relay_path_rechecks_when_idle_backoff_outlasts_new_work() {
+        let now = Instant::now();
+        let (mut client, _) = key_phase_pair(CipherSuite::Aes128GcmSha256, now);
+        client.rtt = RttEstimator::new();
+        for _ in 0..16 {
+            client.rtt.update(Duration::ZERO, Duration::from_millis(8));
+        }
+        let base_pto = client.base_pto_duration(SPACE_DATA);
+        let id = client.open_bi();
+        client.watch_relay_path(id);
+        // Start from an established, idle connection and lose its keepalive.
+        let mut clock = now + KEEP_ALIVE_MIN;
+        client.build_ping_packet(clock);
+        for count in 1..=MAX_PTO_BACKOFF {
+            clock += client.pto_duration(SPACE_DATA);
+            client.handle_timeout(clock);
+            assert_eq!(client.pto_count, count);
+            while client.poll_transmit(clock).is_some() {}
+        }
+        assert_eq!(
+            client.relay_path_watch.as_ref().unwrap().recovery_probe_at,
+            None
+        );
+
+        let started = clock + Duration::from_millis(1);
+        client.send_stream(id, b"new work on the idle carrier");
+        client.streams.get_mut(&id).unwrap().relay_send_since = Some(started);
+        while client.poll_transmit(started).is_some() {}
+        let transport_pto = started + client.pto_duration(SPACE_DATA);
+        let stall = started + PATH_STALL_SILENCE;
+        assert!(transport_pto > stall);
+
+        let recheck = started + PATH_RECOVERY_GRACE + base_pto;
+        let before_recheck = recheck - Duration::from_millis(1);
+        assert!(client.poll_transmit(before_recheck).is_none());
+
+        client.pto_count = MAX_PTO_BACKOFF - 2;
+        let upcoming_pto = started + client.pto_duration(SPACE_DATA);
+        assert!(recheck < upcoming_pto && upcoming_pto < stall);
+        assert_eq!(client.next_timeout(), Some(upcoming_pto));
+        assert!(client.poll_transmit(recheck).is_none());
+        client.pto_count = MAX_PTO_BACKOFF;
+
+        let mtu_candidate = client.pmtud.current_mtu() + 8;
+        assert_eq!(
+            client.build_mtu_probe_packet(mtu_candidate, recheck).len(),
+            mtu_candidate
+        );
+        assert_eq!(client.next_timeout(), Some(recheck));
+        client.handle_timeout(recheck);
+        assert!(client.poll_transmit(recheck).is_some());
+        assert_eq!(client.pto_count, MAX_PTO_BACKOFF);
+        assert_eq!(
+            client.relay_path_watch.as_ref().unwrap().recovery_probe_at,
+            Some(recheck)
+        );
+        assert!(client.poll_transmit(recheck).is_none());
+        assert_eq!(client.next_timeout(), Some(stall));
+        client.handle_timeout(stall);
+        assert!(client.take_relay_path_stall());
+    }
+
+    #[test]
+    fn relay_path_watch_disarms_after_ack_or_stream_reset() {
+        let now = Instant::now();
+        let (mut client, mut server) = key_phase_pair(CipherSuite::Aes128GcmSha256, now);
+        let id = client.open_bi();
+        client.watch_relay_path(id);
+        client.send_stream(id, b"will be acknowledged");
+        assert!(client.streams[&id].relay_send_since.is_some());
+        while client.poll_transmit(now).is_some() {}
+        let largest = client.spaces[SPACE_DATA].send.peek() - 1;
+        let ack = Ack {
+            largest,
+            delay: 0,
+            ranges: vec![(0, largest)],
+            ecn: None,
+        };
+        let packet = server.test_data_packet(&[Frame::Ack(ack)]);
+        client
+            .handle_datagram(&packet, now + Duration::from_millis(10))
+            .unwrap();
+        assert!(client.streams[&id].send.is_empty());
+        assert_eq!(client.streams[&id].relay_send_since, None);
+
+        client.send_stream(id, b"will be reset");
+        assert!(client.streams[&id].relay_send_since.is_some());
+        client.reset_stream(id, 0);
+        assert_eq!(client.streams[&id].relay_send_since, None);
+        assert!(!client.relay_path_stalled());
+    }
+
+    #[test]
     fn delayed_ack_two_ordered_packets_share_one_ack() {
         let now = Instant::now();
         let (mut client, mut server) = key_phase_pair(CipherSuite::Aes128GcmSha256, now);
@@ -9172,6 +9848,70 @@ mod tests {
     }
 
     #[test]
+    fn mux_business_stream_does_not_wait_for_older_bulk_stream() {
+        let (mut client, mut server) = connected_pair();
+        let mut now = Instant::now();
+        drive_acked_at(&mut client, &mut server, &mut now);
+
+        assert_eq!(client.open_bi(), 0); // reserved request stream
+        let control = client.open_uni();
+        let probe = client.open_bi();
+        client.enable_mux_stream_fairness(probe);
+        let bulk = client.open_bi();
+        let interactive = client.open_bi();
+        client.send_stream(control, b"control");
+        client.send_stream(probe, b"probe tail");
+        client.finish_stream(probe);
+        client.send_stream(bulk, &[b'x'; 4 * MAX_DATAGRAM]);
+        client.send_stream(interactive, b"ping");
+        client.finish_stream(interactive);
+
+        // Inspect real delivered STREAM frames. ACKs and other connection-level
+        // packets do not consume a stream turn.
+        for expected in [control, probe, bulk, interactive, bulk] {
+            let offset = client.streams[&expected].send_off;
+            let before = client.send_data_total;
+            while client.send_data_total == before {
+                let packet = client.poll_transmit(now).expect("stream packet ready");
+                server.handle_datagram(&packet, now).unwrap();
+            }
+            assert!(client.streams[&expected].send_off > offset);
+        }
+
+        assert_eq!(server.read_stream(control), b"control");
+        assert_eq!(server.read_stream(probe), b"probe tail");
+        assert!(server.stream_recv_finished(probe));
+        assert!(!server.read_stream(bulk).is_empty());
+        assert!(client.has_unsent_data(bulk), "bulk must still be queued");
+        assert_eq!(server.read_stream(interactive), b"ping");
+        assert!(server.stream_recv_finished(interactive));
+    }
+
+    #[test]
+    fn mux_flow_control_blocked_stream_is_not_a_pacer_idle_queue() {
+        let (mut client, mut server) = connected_pair();
+        let mut now = Instant::now();
+        drive_acked_at(&mut client, &mut server, &mut now);
+
+        let probe = client.open_bi();
+        client.enable_mux_stream_fairness(probe);
+        while client.poll_transmit(now).is_some() {}
+        assert!(client.pacer.was_empty());
+
+        let id = client.open_bi();
+        client.send_stream(id, b"queued with no peer credit");
+        client.streams.get_mut(&id).unwrap().send_max = 0;
+        assert!(client.next_stream_to_send().is_none());
+        while client.poll_transmit(now).is_some() {}
+        assert!(!client.pacer.was_empty());
+
+        now += Duration::from_millis(30);
+        while client.poll_transmit(now).is_some() {}
+        assert!(client.has_unsent_data(id));
+        assert!(!client.pacer.was_empty());
+    }
+
+    #[test]
     fn large_transfer_exceeds_window_via_flow_control() {
         let now = Instant::now();
         let dcid = ConnectionId::new(&[0x5f; 8]);
@@ -9217,6 +9957,260 @@ mod tests {
             received, payload,
             "bytes intact and in order across the window"
         );
+    }
+
+    #[test]
+    fn stream_credit_renews_after_256_kib_without_growing_the_window() {
+        let (_, mut server) = connected_pair();
+        let grant = 256 * 1024;
+        server
+            .recv_stream(RELAY_STREAM_ID, 0, false, &vec![0; grant - 1])
+            .unwrap();
+        assert_eq!(server.read_stream(RELAY_STREAM_ID).len(), grant - 1);
+        assert!(!server.streams[&RELAY_STREAM_ID].need_max_stream_data);
+
+        server
+            .recv_stream(RELAY_STREAM_ID, (grant - 1) as u64, false, &[0])
+            .unwrap();
+        assert_eq!(server.read_stream(RELAY_STREAM_ID).len(), 1);
+        let stream = &server.streams[&RELAY_STREAM_ID];
+        assert!(stream.need_max_stream_data);
+        assert_eq!(stream.recv_max - stream.recv_consumed, STREAM_RECV_WINDOW);
+    }
+
+    #[test]
+    fn large_stream_send_capacity_keeps_rtt_connection_and_allocation_bounds() {
+        let (_, mut server) = connected_pair();
+        server.rtt = RttEstimator::new();
+        server.enable_large_stream_windows(5);
+        assert_eq!(server.stream_send_capacity(5), STREAM_SEND_BUFFER);
+
+        server.rtt.update(Duration::ZERO, Duration::from_millis(25));
+        assert_eq!(server.stream_send_capacity(5), STREAM_SEND_BUFFER);
+
+        server.rtt = RttEstimator::new();
+        server.rtt.update(Duration::ZERO, LARGE_STREAM_MIN_RTT);
+        assert_eq!(server.stream_send_capacity(1), STREAM_SEND_BUFFER);
+        assert_eq!(server.stream_send_capacity(7), STREAM_SEND_BUFFER);
+        assert_eq!(server.stream_send_capacity(5), LARGE_STREAM_SEND_BUFFER);
+        let payload = vec![0x5c; STREAM_SEND_BUFFER];
+        server.send_stream(5, &payload[..STREAM_SEND_BUFFER * 3 / 4]);
+        server.send_stream(5, &payload[..STREAM_SEND_BUFFER / 2]);
+        server.send_stream(5, &payload[..STREAM_SEND_BUFFER * 3 / 4]);
+        assert_eq!(server.streams[&5].send.capacity(), LARGE_STREAM_SEND_BUFFER);
+        for id in [9, 13, 17, 21, 25, 29] {
+            assert_eq!(server.stream_send_capacity(id), STREAM_SEND_BUFFER);
+            server.send_stream(id, &payload);
+            assert_eq!(server.stream_send_capacity(id), 0);
+        }
+        assert_eq!(server.send_buffered_total, CONN_SEND_BUFFER);
+        assert_eq!(server.stream_send_capacity(33), 0);
+
+        let now = Instant::now();
+        server.streams.get_mut(&5).unwrap().send_max = LARGE_STREAM_SEND_BUFFER as u64;
+        let first = server.spaces[SPACE_DATA].send.peek();
+        while server.has_unsent_data(5) {
+            server.build_stream_packet(5, now);
+        }
+        let last = server.spaces[SPACE_DATA].send.peek() - 1;
+        let ack = |low, high| Ack {
+            largest: high,
+            delay: 0,
+            ranges: vec![(low, high)],
+            ecn: None,
+        };
+        let arrived = now + LARGE_STREAM_MIN_RTT;
+        server
+            .recv_ack(SPACE_DATA, &ack(first, first), None, arrived)
+            .unwrap();
+        assert_eq!(server.streams[&5].send.capacity(), LARGE_STREAM_SEND_BUFFER);
+        assert_eq!(server.stream_send_capacity(9), 0);
+        server
+            .recv_ack(SPACE_DATA, &ack(first + 1, last), None, arrived)
+            .unwrap();
+        // The stream is still open, but retaining its wide deque would let
+        // successive streams accumulate wide allocations below the logical cap.
+        assert_eq!(server.streams[&5].send.capacity(), 0);
+        assert_eq!(server.stream_send_capacity(9), STREAM_SEND_BUFFER);
+        server.send_stream(9, &payload);
+        assert_eq!(server.streams[&9].send.capacity(), LARGE_STREAM_SEND_BUFFER);
+        assert_eq!(server.stream_send_capacity(13), 0);
+        server.reset_stream(9, 0);
+        assert_eq!(server.streams[&9].send.capacity(), 0);
+        assert_eq!(server.stream_send_capacity(13), STREAM_SEND_BUFFER);
+    }
+
+    #[test]
+    fn large_receive_window_tracks_one_active_bidi_and_its_reassembly() {
+        let (mut client, mut server) = connected_pair();
+        let now = Instant::now();
+        for id in [0, 4, 8, 12, 16] {
+            assert_eq!(client.open_bi(), id);
+        }
+        server.rtt = RttEstimator::new();
+        server.rtt.update(Duration::ZERO, LARGE_STREAM_MIN_RTT);
+        let sample = vec![0x51; LARGE_STREAM_MIN_CONSUMED as usize];
+
+        let consume_sample = |server: &mut Connection, id, fin| {
+            server.recv_stream(id, 0, fin, &sample).unwrap();
+            assert_eq!(server.read_stream(id), sample);
+            let stream = &server.streams[&id];
+            stream.recv_max - stream.recv_consumed
+        };
+        assert_eq!(consume_sample(&mut server, 0, false), STREAM_RECV_WINDOW);
+        server.enable_large_stream_windows(8);
+        for (id, fin) in [(4, false), (10, false), (8, true)] {
+            assert_eq!(consume_sample(&mut server, id, fin), STREAM_RECV_WINDOW);
+        }
+
+        let widened = 12;
+        let waiting = 16;
+        assert_eq!(
+            consume_sample(&mut server, widened, false),
+            LARGE_STREAM_RECV_WINDOW
+        );
+        assert_eq!(server.streams[&widened].recv_max_sent, STREAM_RECV_WINDOW);
+        assert_eq!(
+            consume_sample(&mut server, waiting, false),
+            STREAM_RECV_WINDOW
+        );
+        let grant = server.build_flow_update_packet(now);
+        client.handle_datagram(&grant, now).unwrap();
+        assert_eq!(
+            client.streams[&widened].send_max,
+            LARGE_STREAM_MIN_CONSUMED + LARGE_STREAM_RECV_WINDOW
+        );
+
+        // A one-byte hole keeps >2 MiB of valid fragments pending within the
+        // expanded window. Filling it releases all shared reassembly charges.
+        let fragment = [0x73; 1024];
+        let fragments = MAX_STREAM_REASSEMBLY / fragment.len() + 1;
+        for i in 0..fragments {
+            let offset = LARGE_STREAM_MIN_CONSUMED + 1 + (i * fragment.len()) as u64;
+            server
+                .recv_stream(widened, offset, false, &fragment)
+                .unwrap();
+        }
+        let pending = fragments * fragment.len();
+        assert_eq!(server.streams[&widened].recv_pending_bytes, pending);
+        assert!(server.recv_pending_total <= MAX_CONN_REASSEMBLY);
+        server
+            .recv_stream(widened, LARGE_STREAM_MIN_CONSUMED, false, &[0x61])
+            .unwrap();
+        let received = server.read_stream(widened);
+        assert_eq!(received.len(), pending + 1);
+        assert_eq!(received[0], 0x61);
+        assert!(received[1..].iter().all(|&b| b == 0x73));
+        assert_eq!(server.recv_pending_total, 0);
+        assert_eq!(server.receive_memory.used, 0);
+
+        let end = LARGE_STREAM_MIN_CONSUMED + received.len() as u64;
+        server.recv_stream(widened, end, true, &[]).unwrap();
+        assert!(server.read_stream(widened).is_empty());
+        server.finish_stream(widened);
+        let end = server.build_stream_packet(widened, now);
+        let arrival = now + LARGE_STREAM_MIN_RTT / 2;
+        client.handle_datagram(&end, arrival).unwrap();
+        let ack = client.build_ack_packet(SPACE_DATA, arrival);
+        server
+            .handle_datagram(&ack, now + LARGE_STREAM_MIN_RTT)
+            .unwrap();
+        assert!(!server.streams.contains_key(&widened));
+
+        server
+            .recv_stream(waiting, LARGE_STREAM_MIN_CONSUMED, false, &[1])
+            .unwrap();
+        assert_eq!(server.read_stream(waiting), [1]);
+        let stream = &server.streams[&waiting];
+        assert_eq!(
+            stream.recv_max - stream.recv_consumed,
+            LARGE_STREAM_RECV_WINDOW
+        );
+    }
+
+    #[test]
+    fn first_partial_ack_restores_capacity_on_a_full_send_buffer() {
+        let (mut client, mut server) = connected_pair();
+        let mut now = Instant::now();
+        drive_acked_at(&mut client, &mut server, &mut now);
+
+        let id = client.open_bi();
+        client.send_stream(id, &vec![0x4a; STREAM_SEND_BUFFER]);
+        assert_eq!(client.stream_send_capacity(id), 0);
+
+        let packet = client.build_stream_packet(id, now);
+        let bytes_sent = client.streams[&id].send_off as usize;
+        assert!(bytes_sent > 0 && bytes_sent < STREAM_SEND_BUFFER / 2);
+        server.handle_datagram(&packet, now).unwrap();
+        let ack = server.build_ack_packet(SPACE_DATA, now);
+        client.handle_datagram(&ack, now).unwrap();
+
+        assert_eq!(client.stream_send_capacity(id), bytes_sent);
+        assert_eq!(client.send_buffered_total, STREAM_SEND_BUFFER - bytes_sent);
+        client.send_stream(id, &vec![0x5b; bytes_sent]);
+        assert_eq!(client.stream_send_capacity(id), 0);
+        assert_eq!(client.send_buffered_total, STREAM_SEND_BUFFER);
+    }
+
+    #[test]
+    fn wrapped_send_buffer_delivers_fresh_data_and_retransmissions() {
+        let (mut client, mut server) = connected_pair();
+        let mut now = Instant::now();
+        drive_acked_at(&mut client, &mut server, &mut now);
+
+        let id = client.open_bi();
+        let capacity = client.current_mtu() + 77;
+        let send = &mut client.streams.get_mut(&id).unwrap().send;
+        *send = VecDeque::with_capacity(capacity);
+        let boundary = send.capacity() as u64;
+        let mut payload: Vec<u8> = (0..boundary).map(|i| (i % 251) as u8).collect();
+        client.send_stream(id, &payload);
+
+        let first = client.build_stream_packet(id, now);
+        let first_end = client.streams[&id].send_off;
+        assert!(first_end > 1 && first_end < boundary);
+        server.handle_datagram(&first, now).unwrap();
+        let ack = server.build_ack_packet(SPACE_DATA, now);
+        client.handle_datagram(&ack, now).unwrap();
+
+        let tail = vec![0xdb; first_end as usize / 2];
+        client.send_stream(id, &tail);
+        client.finish_stream(id);
+        payload.extend_from_slice(&tail);
+        assert_eq!(client.streams[&id].send.as_slices().1, tail);
+
+        let mut retransmitted_at_wrap = false;
+        while client.next_stream_to_send().is_some() {
+            let start = client.streams[&id].send_off;
+            let packet = client.build_stream_packet(id, now);
+            let end = client.streams[&id].send_off;
+            assert!(end > start);
+            let packet = if start < boundary && end == boundary {
+                // Lose the last packet before the wrap. Its retry still borrows
+                // the first slice, while subsequent fresh data uses the second.
+                client.queue_probe();
+                assert_eq!(
+                    client.streams[&id].retransmit,
+                    [(start, end - start, false)]
+                );
+                let charged = client.send_data_total;
+                let retry = client.build_stream_packet(id, now);
+                assert_eq!(client.send_data_total, charged);
+                retransmitted_at_wrap = true;
+                retry
+            } else {
+                packet
+            };
+            server.handle_datagram(&packet, now).unwrap();
+            let ack = server.build_ack_packet(SPACE_DATA, now);
+            client.handle_datagram(&ack, now).unwrap();
+        }
+
+        assert!(retransmitted_at_wrap);
+        assert!(server.stream_recv_finished(id));
+        assert_eq!(server.read_stream(id), payload);
+        assert!(client.streams[&id].fin_acked);
+        assert_eq!(client.send_buffered_total, 0);
     }
 
     #[test]
@@ -9491,7 +10485,7 @@ mod tests {
         let per_stream = PACKETS / STREAMS;
         for &id in &ids {
             let s = client.streams.get_mut(&id).unwrap();
-            s.send = vec![0xa5; (per_stream * RANGE_LEN) as usize];
+            s.send = VecDeque::from(vec![0xa5; (per_stream * RANGE_LEN) as usize]);
             s.send_off = per_stream * RANGE_LEN;
         }
 

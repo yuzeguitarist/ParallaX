@@ -19,9 +19,9 @@
 #
 # Exit codes:
 #   0 = PASS.
-#   1 = a genuine lab FAILURE (a scenario failed, a ParallaX flow was flagged,
-#       the active probe found a distinguisher, or the strong-pipeline replay
-#       blocked ParallaX / did not block the control).
+#   1 = a genuine lab FAILURE (a scenario failed, QUIC fell back to TCP,
+#       a ParallaX flow was flagged, the active probe found a distinguisher,
+#       or the strong-pipeline replay blocked ParallaX / missed the control).
 #   2 = a HARNESS/SETUP error (plx init/check, config rewrite, readiness wait) —
 #       a real bug that must fail CI.
 #   3 = an ENVIRONMENT error ONLY: the fallback origin is unreachable over IPv4.
@@ -36,21 +36,10 @@ PLX="${PLX:?set PLX to the plx binary path}"
 LAB_BIN_DIR="${LAB_BIN_DIR:?set LAB_BIN_DIR to the gfw-lab target dir}"
 TRANSPORT="${TRANSPORT:-tcp}"            # tcp | quic
 PROFILES="${PROFILES:-perfect broadband mobile_4g transpacific}"
-# Default scenario set is transport-aware. The QUIC fast plane is a
-# "single-Connect relay" (see the client's startup log), so it does not carry
-# multiple *concurrent* proxied connections; the concurrency-based scenarios
-# (parallel, web) are therefore TCP-only. All other shapes run on both.
-# 17 scenarios total. Concurrency-based ones (parallel, web, web-heavy, mixed)
-# ride multiple simultaneous proxied connections, which the QUIC fast plane —
-# a single-Connect relay — does not carry, so they are TCP-only. The orchestrator
-# picks the transport-appropriate set automatically.
-if [ "${TRANSPORT}" = "quic" ]; then
-  SCENARIOS="${SCENARIOS:-download upload bidirectional serial single-stream video call \
-large-upload video-hd chat burst api-poll download-ramp}"
-else
-  SCENARIOS="${SCENARIOS:-download upload bidirectional serial parallel single-stream video call web \
+# Both generated configurations use mux, so both carriers run the parallel
+# download, web-object and mixed video/call workloads as well.
+SCENARIOS="${SCENARIOS:-download upload bidirectional serial parallel single-stream video call web \
 large-upload video-hd web-heavy chat burst api-poll mixed download-ramp}"
-fi
 FALLBACK_HOST="${FALLBACK_HOST:-www.cloudflare.com}"
 FALLBACK_PORT="${FALLBACK_PORT:-443}"
 WORKDIR="${WORKDIR:-$(mktemp -d /tmp/plx-lab.XXXXXX)}"
@@ -105,6 +94,44 @@ wait_for_log() { # <file> <pattern> <timeout>
   done
   echo "!! timed out waiting for '$pat' in $file"; tail -n 20 "$file" 2>/dev/null || true
   return 1
+}
+
+record_quic_relay_evidence() { # <server log> <byte offset before client startup> <scenario JSON>
+  # A verified probe alone cannot prove the relay selected QUIC. The generated
+  # clients use mux and share sessions across scenarios, so inspect the isolated
+  # client's whole server-log window through each completed application transfer.
+  # A successful workload plus QUIC mux and zero TCP mux sessions rules out a
+  # successful transfer on a TCP fallback, even when both modes were negotiated.
+  python3 - "$@" <<'PY'
+import json
+import sys
+
+log_path, offset, report_path = sys.argv[1:]
+try:
+    with open(log_path, "rb") as log:
+        if log.seek(0, 2) < int(offset):
+            raise OSError("server log was truncated during QUIC measurement")
+        log.seek(int(offset))
+        lines = log.read()
+except OSError as err:
+    verified = False
+    evidence = f"relay evidence unavailable: {err}"
+else:
+    tcp = lines.count(b"ParallaX mux data mode started")
+    quic = lines.count(b"ParallaX mux-over-QUIC data mode started")
+    verified = quic > 0 and tcp == 0
+    evidence = f"relay sessions since client startup: QUIC={quic}, TCP={tcp}"
+
+with open(report_path, encoding="utf-8") as report:
+    outcome = json.load(report)
+outcome["ok"] = outcome["ok"] and verified
+outcome["detail"] += f" | {evidence}"
+with open(report_path, "w", encoding="utf-8") as report:
+    json.dump(outcome, report, indent=2)
+    report.write("\n")
+print(f"   {evidence}")
+sys.exit(0 if outcome["ok"] else 1)
+PY
 }
 
 # --------------------------------------------------------------------------
@@ -188,9 +215,10 @@ echo "-- configs generated and validated"
 PIDS+=("$!")
 wait_for_log "$WORKDIR/origin.log" "origin listening" 10 || exit 2
 
-RUST_LOG=parallax=info "$PLX" serve -c "$SERVER_CFG" >"$WORKDIR/server.log" 2>&1 &
+SERVER_LOG="$WORKDIR/server.log"
+RUST_LOG=parallax=info "$PLX" serve -c "$SERVER_CFG" >"$SERVER_LOG" 2>&1 &
 PIDS+=("$!")
-wait_for_log "$WORKDIR/server.log" "server listening on" "$READY_TIMEOUT" || exit 2
+wait_for_log "$SERVER_LOG" "server listening on" "$READY_TIMEOUT" || exit 2
 echo "-- origin + server up"
 
 FAIL=0
@@ -222,6 +250,9 @@ for PROFILE in $PROFILES; do
 
   # Start the client (dials the box).
   CLIENT_LOG="$WORKDIR/client-$PROFILE.log"
+  if [ "$TRANSPORT" = "quic" ]; then
+    SERVER_LOG_OFFSET=$(wc -c <"$SERVER_LOG") || exit 2
+  fi
   RUST_LOG=parallax=info "$PLX" client -c "$CLIENT_CFG" >"$CLIENT_LOG" 2>&1 &
   CLIENT_PID="$!"
   PIDS+=("$CLIENT_PID")
@@ -261,7 +292,8 @@ for PROFILE in $PROFILES; do
     if "$TRAFFICGEN" --socks "$CLIENT_SOCKS" --connect-host origin.internal --connect-port 80 \
         --scenario "$S" --link-name "$PROFILE" --timeout-secs "$SCEN_TIMEOUT" \
         "${SIZE_ARGS[@]}" \
-        --report "$OUT" >>"$WORKDIR/trafficgen.log" 2>&1; then
+        --report "$OUT" >>"$WORKDIR/trafficgen.log" 2>&1 &&
+       { [ "$TRANSPORT" != "quic" ] || record_quic_relay_evidence "$SERVER_LOG" "$SERVER_LOG_OFFSET" "$OUT"; }; then
       echo "   [ok]   $S"
     else
       echo "   [FAIL] $S"
@@ -277,7 +309,19 @@ for PROFILE in $PROFILES; do
   # Throughput evidence over the impaired link (also analysed by the box).
   SPEED_OUT="$WORKDIR/speed-$PROFILE.json"
   if timeout 120 "$PLX" speed -c "$CLIENT_CFG" --json >"$SPEED_OUT" 2>"$WORKDIR/speed-$PROFILE.err"; then
-    echo "   [ok]   plx speed"
+    if [ "$TRANSPORT" = "quic" ] && ! python3 - "$SPEED_OUT" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as report:
+    runs = json.load(report)["runs"]
+sys.exit(0 if [run["transport"] for run in runs] == ["tcp", "quic"] else 1)
+PY
+    then
+      echo "   [warn] plx speed lacks verified TCP and QUIC measurements (see speed-$PROFILE.json)"
+    else
+      echo "   [ok]   plx speed"
+    fi
   else
     echo "   [warn] plx speed did not complete (see speed-$PROFILE.err)"
   fi
@@ -354,15 +398,16 @@ if "$PLX" check -c "$LIVE_SERVER_CFG" >/dev/null 2>&1 && "$PLX" check -c "$LIVE_
     reach_pass=0
     reach_eligible=0
     for site in www.cloudflare.com www.wikipedia.org example.com www.apple.com; do
-      direct=$(curl -4 -sS -o /dev/null -w '%{http_code}' --max-time 20 "https://$site/" 2>>"$WORKDIR/reachability.log" || echo 000)
-      if ! echo "$direct" | grep -qE '^(2|3)'; then
+      if ! direct=$(curl -4 --noproxy '*' -sS -o /dev/null -w '%{http_code}' \
+          --max-time 20 "https://$site/" 2>>"$WORKDIR/reachability.log") ||
+          ! [[ "$direct" =~ ^[23][0-9]{2}$ ]]; then
         echo "   [skip] https://$site (direct fetch $direct — site/network, not proxy)"
         continue
       fi
       reach_eligible=$((reach_eligible + 1))
-      code=$(curl -4 --socks5-hostname 127.0.0.1:1099 -sS -o /dev/null \
-        -w '%{http_code}' --max-time 30 "https://$site/" 2>>"$WORKDIR/reachability.log" || echo 000)
-      if echo "$code" | grep -qE '^(2|3)'; then
+      if code=$(curl -4 --noproxy '' --socks5-hostname 127.0.0.1:1099 -sS -o /dev/null \
+          -w '%{http_code}' --max-time 30 "https://$site/" 2>>"$WORKDIR/reachability.log") &&
+          [[ "$code" =~ ^[23][0-9]{2}$ ]]; then
         echo "   [ok]   https://$site -> $code (direct $direct)"
         reach_pass=$((reach_pass + 1))
       else
@@ -391,6 +436,10 @@ if [ "${REACH_ENV_ERROR:-0}" -eq 1 ]; then
   echo "::warning::live-reachability skipped (no direct internet)" 2>/dev/null || true
 elif [ "$REACH_OK" -eq 1 ]; then
   printf '{"scenario":"live-reachability","link_profile":"real-internet","ok":true,"detail":"fetched real public HTTPS sites through the tunnel"}\n' >"$LIVE_SCEN"
+  if [ "$TRANSPORT" = "quic" ] && ! record_quic_relay_evidence "$WORKDIR/server.live.log" 0 "$LIVE_SCEN"; then
+    echo "   [FAIL] live reachability lacked a QUIC-only relay"
+    FAIL=1
+  fi
 else
   printf '{"scenario":"live-reachability","link_profile":"real-internet","ok":false,"detail":"could not fetch real HTTPS sites through the tunnel"}\n' >"$LIVE_SCEN"
   FAIL=1

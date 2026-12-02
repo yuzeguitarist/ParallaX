@@ -85,6 +85,7 @@ impl ClientMuxPool {
 
     async fn ensure_warm(&self) -> Result<(), Error> {
         loop {
+            let changed = self.signals.pool_changed.notified();
             if self.is_shut_down() {
                 return Err(shut_down_error());
             }

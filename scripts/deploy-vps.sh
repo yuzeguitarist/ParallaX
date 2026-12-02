@@ -27,7 +27,7 @@ Equivalent explicit form:
 Options:
   --host <ssh-target>          SSH target, for example root@1.2.3.4.
   --dest <domain[:port]>       Camouflage/fallback TLS target.
-  --server-addr <host:port>    Address clients should dial. Defaults to SSH host:443.
+  --server-addr <host:port>    Address clients should dial. Defaults to the SSH host and server listen port.
   --ssh-port <port>            SSH port. Defaults to 22.
   --server-listen <addr:port>  VPS listen address. Defaults to 0.0.0.0:443.
   --client-listen <addr:port>  Local SOCKS listen address. Defaults to 127.0.0.1:1080.
@@ -43,6 +43,7 @@ Options:
   --no-install-build-tools     Do not install missing local build helpers; fail with instructions instead.
   --enable-bbr                 Configure VPS tcp_bbr + fq during deploy. Default.
   --no-enable-bbr              Skip remote BBR/fq sysctl configuration.
+  --enable-quic                Enable QUIC in both newly generated configs. Default off.
   --seal                       Run plx seal on the VPS after install so no plaintext
                                secret stays at rest in the server config. Default.
   --no-seal                    Skip sealing; the server config keeps inline plaintext
@@ -422,7 +423,7 @@ interactive_flow_partial_argv() {
   fi
 
   local inferred=""
-  inferred="$(infer_server_addr "$SSH_TARGET")"
+  inferred="$(infer_server_addr "$SSH_TARGET" "${SERVER_LISTEN##*:}")"
   if [[ -z "$SERVER_ADDR" ]]; then
     SERVER_ADDR="$inferred"
   fi
@@ -432,7 +433,7 @@ interactive_flow_partial_argv() {
   printf '\n' >&2
 
   if [[ -z "$SERVER_ADDR" ]]; then
-    SERVER_ADDR="$(infer_server_addr "$SSH_TARGET")"
+    SERVER_ADDR="$(infer_server_addr "$SSH_TARGET" "${SERVER_LISTEN##*:}")"
   fi
 
   printf 'Optional: review profiling, build mode, remote paths, sudo, reuse-config, or dry-run.\n' >&2
@@ -701,11 +702,27 @@ repo_root() {
 }
 
 infer_server_addr() {
-  local target=$1
+  local target=$1 port=${2:-443}
   local host=${target##*@}
-  host=${host%%:*}
+  case "$host" in
+    \[*\]*) host="${host%%]*}]" ;;
+    *:*:*) host="[$host]" ;;
+    *) host=${host%%:*} ;;
+  esac
   [[ -n "$host" ]] || die "cannot infer server address from SSH target: $target"
-  printf '%s:443' "$host"
+  printf '%s:%s' "$host" "$port"
+}
+
+validate_deploy_listener() {
+  local listener=$1 port=${1##*:}
+  if [[ "$listener" == \[*%* ]]; then
+    die "VPS deployment does not support scoped IPv6 listeners (%zone). Use an unscoped listen address: $listener"
+  fi
+  if [[ "$listener" == *:* && "$port" =~ ^[0-9]{1,5}$ ]] && \
+    (( 10#$port >= 1 && 10#$port <= 65535 )); then
+    return 0
+  fi
+  die "VPS deployment requires a fixed server listen port from 1 to 65535: $listener"
 }
 
 safe_name() {
@@ -751,25 +768,34 @@ build_host_tools_and_configs() {
   local client_cfg=$3
 
   need_cmd cargo
-  mkdir -p "$deploy_dir"
+  if [[ "$DRY_RUN" == "0" ]]; then
+    mkdir -p "$deploy_dir"
+  fi
 
   if [[ "$REUSE_CONFIG" == "1" ]]; then
     [[ -f "$server_cfg" ]] || die "--reuse-config requested but missing $server_cfg"
     [[ -f "$client_cfg" ]] || die "--reuse-config requested but missing $client_cfg"
   else
-    rm -f "$server_cfg" "$client_cfg"
+    validate_deploy_listener "$SERVER_LISTEN"
+    if [[ "$DRY_RUN" == "0" ]]; then
+      rm -f "$server_cfg" "$client_cfg"
+    fi
     deploy_info_log "generating local-only server/client configs"
     # Inline secrets here on purpose: the deploy flow uploads a single
     # self-contained server config to the VPS (kept 0600, never committed).
     # After install, the deploy runs `plx seal` on the server (unless --no-seal)
     # so the config at rest on the VPS stops carrying plaintext secrets.
     # Interactive `plx init` defaults to split/referenced secret files.
+    local init_options=(--inline-secrets)
+    if [[ "$ENABLE_QUIC" == "1" ]]; then
+      init_options+=(--enable-quic)
+    fi
     run cargo run --locked --quiet --bin plx -- init "$DEST" \
       --server-addr "$SERVER_ADDR" \
       --server-listen "$SERVER_LISTEN" \
       --client-listen "$CLIENT_LISTEN" \
       --output "$deploy_dir" \
-      --inline-secrets
+      "${init_options[@]}"
   fi
 
   normalize_server_replay_cache_path "$server_cfg"
@@ -782,6 +808,25 @@ build_host_tools_and_configs() {
 
   run cargo run --locked --quiet --bin plx -- check -c "$server_cfg"
   run cargo run --locked --quiet --bin plx -- check -c "$client_cfg"
+
+  if [[ "$DRY_RUN" == "0" ]]; then
+    local listener_info unexpected
+    listener_info="$(cargo run --locked --quiet --bin plx -- check --server-listener -c "$server_cfg")" \
+      || die "failed to read the validated server socket from $server_cfg"
+    IFS=' ' read -r DEPLOY_LISTENER DEPLOY_QUIC unexpected <<< "$listener_info"
+    [[ "$listener_info" != *$'\n'* && -z "$unexpected" && \
+      ( "$DEPLOY_QUIC" == "true" || "$DEPLOY_QUIC" == "false" ) ]] || \
+      die "plx check returned invalid server listener information"
+    validate_deploy_listener "$DEPLOY_LISTENER"
+  elif [[ "$REUSE_CONFIG" == "1" ]]; then
+    DEPLOY_LISTENER=""
+    warn "dry run leaves the reused listener and firewall rules unresolved until plx check runs"
+  else
+    DEPLOY_LISTENER="$SERVER_LISTEN"
+    if [[ "$ENABLE_QUIC" == "1" ]]; then
+      DEPLOY_QUIC="true"
+    fi
+  fi
 
   deploy_info_log "probing camouflage target before deploy"
   if [[ "$DRY_RUN" == "0" ]]; then
@@ -1104,7 +1149,7 @@ prepare_polar_token_file() {
 }
 
 cleanup_polar_token_upload_file() {
-  if [[ -n "$POLAR_TOKEN_UPLOAD_FILE" && -f "$POLAR_TOKEN_UPLOAD_FILE" ]]; then
+  if [[ "$DRY_RUN" == "0" && -n "$POLAR_TOKEN_UPLOAD_FILE" && -f "$POLAR_TOKEN_UPLOAD_FILE" ]]; then
     rm -f "$POLAR_TOKEN_UPLOAD_FILE"
   fi
 }
@@ -1124,6 +1169,57 @@ cleanup_on_exit() {
   cleanup_polar_token_upload_file
 }
 
+# Embedded in the remote script after systemd restarts the service. Additional
+# arguments form the command prefix, which is empty for a root SSH session.
+configure_remote_listener() {
+  local unit=$1 listener=$2 quic=$3
+  shift 3
+  local port=${listener##*:} destination=${listener%:*} family=inet pid tcp udp attempt status
+  if [[ "$destination" == \[*\] ]]; then
+    destination=${destination#\[}
+    destination=${destination%\]}
+    family=inet6
+    # Rust displays mapped binds with a dotted IPv4 suffix. The socket is
+    # AF_INET6, but inbound packets addressed to this bind use IPv4.
+    if [[ "$destination" == ::ffff:*.*.*.* ]]; then
+      destination=${destination#::ffff:}
+    fi
+  fi
+  case "$destination" in
+    0.0.0.0) destination=0.0.0.0/0 ;;
+    ::) destination=::/0 ;;
+  esac
+  if [[ "$quic" == "true" ]]; then
+    for ((attempt=0; attempt<40; attempt++)); do
+      pid="$("$@" systemctl show -p MainPID --value "$unit")" || return
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+        tcp="$("$@" ss -Hlntp -f "$family" "src = $listener")" || return
+        udp="$("$@" ss -Hlnup -f "$family" "src = $listener")" || return
+        if [[ "$tcp" == *"pid=$pid,"* && "$udp" == *"pid=$pid,"* && \
+          "$("$@" systemctl show -p MainPID --value "$unit")" == "$pid" ]]; then
+          break
+        fi
+      fi
+      sleep 0.25
+    done
+    if (( attempt == 40 )); then
+      printf '%s did not bind both TCP and UDP at %s. Check its journal.\n' "$unit" "$listener" >&2
+      return 1
+    fi
+    printf 'Verified TCP and UDP listeners at %s owned by %s (PID %s).\n' "$listener" "$unit" "$pid"
+  fi
+
+  if command -v ufw >/dev/null 2>&1; then
+    status="$("$@" env LC_ALL=C ufw status)" || return
+    if grep -Fqx 'Status: active' <<< "$status"; then
+      "$@" ufw allow proto tcp from any to "$destination" port "$port" comment ParallaX || return
+      if [[ "$quic" == "true" ]]; then
+        "$@" ufw allow proto udp from any to "$destination" port "$port" comment ParallaX || return
+      fi
+    fi
+  fi
+}
+
 install_remote() {
   local deploy_dir=$1
   local server_cfg=$2
@@ -1134,16 +1230,20 @@ install_remote() {
   # path lets a local attacker pre-create a socket there and, with
   # ControlMaster=auto, hijack the deploy's ssh/scp (which carry the PSK and
   # private keys). The random mktemp -d dir cannot be pre-created.
-  local control_dir
-  control_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/parallax-ssh.XXXXXX")" \
-    || die "failed to create private SSH control directory"
+  local control_dir="${TMPDIR:-/tmp}/parallax-ssh.XXXXXX"
+  if [[ "$DRY_RUN" == "0" ]]; then
+    control_dir="$(umask 077 && mktemp -d "$control_dir")" \
+      || die "failed to create private SSH control directory"
+  fi
   local control_path="$control_dir/cm.sock"
   # Publish to globals so the top-level EXIT handler tears the master down and
   # removes this dir on ALL exit paths (a RETURN trap would miss die/set-e
   # failures, which are the common case and would otherwise leak the dir and a
   # live authenticated SSH master socket for ControlPersist=5m).
-  SSH_CONTROL_DIR="$control_dir"
-  SSH_CONTROL_PATH="$control_path"
+  if [[ "$DRY_RUN" == "0" ]]; then
+    SSH_CONTROL_DIR="$control_dir"
+    SSH_CONTROL_PATH="$control_path"
+  fi
   local ssh_common_opts=(
     -o ServerAliveInterval=10
     -o ServerAliveCountMax=3
@@ -1455,7 +1555,18 @@ fi"
     warn "sealing disabled (--no-seal): the server config keeps INLINE PLAINTEXT secrets at $REMOTE_CONFIG (kept 0600, owned by the parallax user). To seal, re-run the deploy without --no-seal."
   fi
 
-  local remote_script
+  local remote_script listener_preflight="" listener_setup=""
+  if [[ -n "$DEPLOY_LISTENER" ]]; then
+    if [[ "$DEPLOY_QUIC" == "true" ]]; then
+      listener_preflight="if ! command -v systemctl >/dev/null 2>&1 || ! command -v ss >/dev/null 2>&1; then
+  printf 'QUIC listener verification requires systemd and ss (iproute2) on the VPS.\n' >&2
+  exit 1
+fi"
+    fi
+    printf -v listener_setup '%s\nconfigure_remote_listener %s %s %s %s' \
+      "$(declare -f configure_remote_listener)" "$q_service" \
+      "$(shell_quote "$DEPLOY_LISTENER")" "$(shell_quote "$DEPLOY_QUIC")" "$sudo_prefix"
+  fi
   # Build in memory with builtin printf, as for the blocks above. Bash can write
   # a heredoc before starting cat, while macOS can shrink its pipe to 512 bytes;
   # even a small document can then block deployment before SSH runs.
@@ -1467,6 +1578,7 @@ cleanup_remote_tmp() {
   rm -rf $q_tmp
 }
 trap cleanup_remote_tmp EXIT
+$listener_preflight
 $net_buffer_sysctl_script
 $bbr_install_script
 if ! id -u parallax >/dev/null 2>&1; then
@@ -1498,9 +1610,7 @@ if command -v systemctl >/dev/null 2>&1; then
 else
   echo \"systemctl not found; binary and config were installed but service was not started\" >&2
 fi
-if command -v ufw >/dev/null 2>&1 && $sudo_prefix ufw status | grep -q \"Status: active\"; then
-  $sudo_prefix ufw allow 443/tcp comment ParallaX || true
-fi
+$listener_setup
 $profile_install_script
 cleanup_remote_tmp
 trap - EXIT"
@@ -1545,6 +1655,9 @@ CARGO_PROFILE_SET="0"
 DOCKER_IMAGE="${PARALLAX_DOCKER_IMAGE:-rust:1-bookworm}"
 INSTALL_BUILD_TOOLS="yes"
 ENABLE_BBR="1"
+ENABLE_QUIC="0"
+DEPLOY_LISTENER="$SERVER_LISTEN"
+DEPLOY_QUIC="false"
 SEAL_SECRETS="1"
 PROFILE_MODE="none"
 POLAR_TOKEN_FILE=""
@@ -1586,6 +1699,7 @@ while [[ $# -gt 0 ]]; do
     --no-install-build-tools) INSTALL_BUILD_TOOLS="no"; shift ;;
     --enable-bbr) ENABLE_BBR="1"; shift ;;
     --no-enable-bbr) ENABLE_BBR="0"; shift ;;
+    --enable-quic) ENABLE_QUIC="1"; shift ;;
     --seal) SEAL_SECRETS="1"; shift ;;
     --no-seal) SEAL_SECRETS="0"; shift ;;
     --profile-mode) PROFILE_MODE=${2:-}; shift 2 ;;
@@ -1635,7 +1749,10 @@ interactive_configure
 
 [[ -n "$SSH_TARGET" ]] || die "missing SSH target — run scripts/deploy-vps.sh with no arguments for prompts, or pass --host / a positional SSH target"
 [[ -n "$DEST" ]] || die "missing camouflage DEST — run scripts/deploy-vps.sh with no arguments for prompts, or pass --dest / a second positional domain"
-[[ -n "$SERVER_ADDR" ]] || SERVER_ADDR="$(infer_server_addr "$SSH_TARGET")"
+if [[ "$REUSE_CONFIG" == "1" && "$ENABLE_QUIC" == "1" ]]; then
+  die "--enable-quic applies to fresh configs. For --reuse-config, edit the existing pair's [udp].enabled setting."
+fi
+[[ -n "$SERVER_ADDR" ]] || SERVER_ADDR="$(infer_server_addr "$SSH_TARGET" "${SERVER_LISTEN##*:}")"
 if profiling_enabled && [[ "$CARGO_PROFILE_SET" == "0" ]]; then
   CARGO_PROFILE="profiling"
 fi
@@ -1700,16 +1817,25 @@ POLAR_TOKEN_UPLOAD_FILE="$DEPLOY_DIR/polarsignals.token"
 build_host_tools_and_configs "$DEPLOY_DIR" "$SERVER_CFG" "$CLIENT_CFG"
 build_linux_binary "$ROOT"
 verify_profiling_binary_symbols
-write_unit_file "$UNIT_FILE"
+if [[ "$DRY_RUN" == "0" ]]; then
+  write_unit_file "$UNIT_FILE"
+fi
 # Register cleanup before any remote work / secret staging so it fires on every
 # exit path (success, die, or set -e abort).
 trap cleanup_on_exit EXIT
 if profiling_enabled; then
-  write_parca_agent_unit_file "$PARCA_UNIT_FILE"
-  write_polar_env_file "$POLAR_ENV_FILE"
+  if [[ "$DRY_RUN" == "0" ]]; then
+    write_parca_agent_unit_file "$PARCA_UNIT_FILE"
+    write_polar_env_file "$POLAR_ENV_FILE"
+  fi
   prepare_polar_token_file "$POLAR_TOKEN_UPLOAD_FILE"
 fi
 install_remote "$DEPLOY_DIR" "$SERVER_CFG" "$UNIT_FILE"
+
+if [[ "$DRY_RUN" == "1" ]]; then
+  log "dry run finished without applying changes"
+  exit 0
+fi
 
 printf '%s' "
 ParallaX VPS deploy finished.

@@ -131,14 +131,31 @@ jobs:
           TARGET: ${{ matrix.target }}
           SOURCE_SHA: ${{ needs.resolve.outputs.commit }}
         run: python3 scripts/security/release_artifacts.py --tag "$TAG" --target "$TARGET" --commit "$SOURCE_SHA" --output "target/release-artifacts/$TARGET"
-      - name: Run final stripped native binaries
+      - name: Verify the final stripped native binaries over TCP and QUIC
         env:
           TARGET: ${{ matrix.target }}
         shell: bash
         run: |
           set -euo pipefail
-          "target/release-artifacts/$TARGET/parallax" --version
-          "target/release-artifacts/$TARGET/plx" --version
+          test_command=(cargo test --locked --release --target "$TARGET" --test protocol_e2e)
+          smoke_tests=(
+            binary_quic_mux_isolates_concurrent_streams
+            binary_brief_quic_download_outage_preserves_original_flows
+            binary_udp_blackhole_falls_back_before_server_probe_deadline
+          )
+          # libtest succeeds when a filter matches zero tests. Require every case.
+          expected="$(printf '%s: test\n' "${smoke_tests[@]}" | LC_ALL=C sort)"
+          registered="$("${test_command[@]}" -- --list --exact "${smoke_tests[@]}" | sed -n '/: test$/p' | LC_ALL=C sort)"
+          if [[ "$registered" != "$expected" ]]; then
+            printf 'Release smoke tests changed. Expected:\n%s\nFound:\n%s\n' "$expected" "$registered" >&2
+            exit 1
+          fi
+          for name in parallax plx; do
+            binary="$PWD/target/release-artifacts/$TARGET/$name"
+            "$binary" --version
+            PARALLAX_TEST_BINARY="$binary" "${test_command[@]}" -- \
+              --include-ignored --test-threads=1 --exact "${smoke_tests[@]}"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}

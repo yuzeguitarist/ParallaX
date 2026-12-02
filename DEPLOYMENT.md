@@ -60,6 +60,34 @@ The uploaded server config is installed at:
 /etc/parallax/parallax.toml
 ```
 
+## Deploy with QUIC enabled
+
+Add `--enable-quic` when generating a new pair of configs. Both the server
+and client receive `[udp] enabled = true`. With `--reuse-config`, the
+existing files determine the transport settings. To enable QUIC for an
+existing pair, edit both files before reusing them.
+
+```bash
+bash scripts/deploy-vps.sh --enable-quic --server-listen 0.0.0.0:8443 \
+  root@YOUR_VPS_IP cloudflare.com
+```
+
+In explicit-argument mode, the generated client defaults to the SSH host and
+the server's listen port. Use `--server-addr` when the address or port reached
+by clients differs. In the guided wizard, supply the public `host:port` when
+changing the listen port in the advanced options.
+
+After systemd restarts a QUIC-enabled service, the deployer uses `ss` from
+`iproute2` to verify that the service owns both TCP and UDP listeners at the
+configured address. An active UFW receives rules for the configured address
+and TCP port, plus its UDP port after that verification. Wildcard binds
+authorize only the configured address family. An IPv6 wildcard therefore
+adds an IPv6 rule even on a host where the socket also accepts IPv4-mapped
+peers. An explicit IPv4-mapped bind uses the corresponding IPv4 destination
+in UFW. Use an unscoped IPv6 listen address, since deployment rejects `%zone`
+addresses. Verify access from the client network separately to cover
+provider firewalls and the path between the client and VPS.
+
 ---
 
 ## VPS TCP BBR tuning
@@ -405,8 +433,8 @@ Run `bash scripts/uninstall-vps.sh --help` for the full list.
 
 - The deploy script does not change local system proxy settings and does
   not touch Surge or any other client-side proxy manager.
-- The deploy script does not enable a remote firewall. If `ufw` is already
-  active, it only attempts to allow TCP/443.
+- The deploy script leaves inactive firewalls inactive. With an active UFW,
+  failure to add a required rule fails the deployment.
 - Generated TOML files contain secrets and are ignored by git.
 - Server config files are installed with mode `0600` and are validated by
   `plx serve` on every start — incorrect ownership or permissions cause

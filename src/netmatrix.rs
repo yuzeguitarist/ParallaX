@@ -19,15 +19,8 @@
 //! `--emulated` shaper covers latency and bandwidth, which are reproducible on
 //! any one machine including macOS dev.
 //!
-//! A second caveat is directional. The shaper paces BOTH directions correctly
-//! (the read side admits at the cap; see `shaper_caps_upload_direction_throughput`),
-//! and the **download** figure is trustworthy because `plx speed` measures it as
-//! the client's *read* rate, which the shaper gates directly. The **upload**
-//! figure, however, is the client's *write-completion* time, which over-reads
-//! when the OS TCP send buffer absorbs the (small) upload sample before the
-//! paced shaper backpressures it — so a capped cell can report well above the
-//! cap. Treat emulated upload as a loose upper bound; an exact upload rate needs
-//! server-receive-time accounting in `speed`, tracked separately.
+//! Download timing starts at the first payload record. Upload timing continues
+//! through the authenticated peer byte-count ACK, including its return delay.
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -245,9 +238,10 @@ pub async fn run(config: Config, json: bool) -> anyhow::Result<()> {
     for imp in MATRIX {
         let (shaper_addr, shaper) = spawn_shaper(upstream.clone(), *imp).await?;
 
-        // Point the speed client at the shaper; everything else (keys, sni,
-        // traffic, udp) is unchanged so the measured path is identical to prod.
+        // The shaper terminates and forwards TCP. A UDP probe would target
+        // the loopback shaper's address and never traverse the shaped path.
         let mut cell_config = config.clone();
+        cell_config.udp.enabled = false;
         if let Some(client) = cell_config.client.as_mut() {
             client.server_addr = shaper_addr.to_string();
         }
@@ -321,7 +315,7 @@ fn render_text(upstream: &str, cells: &[NetCell]) -> String {
 fn render_json(upstream: &str, cells: &[NetCell]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{{");
-    let _ = writeln!(out, "  \"schema\": \"parallax.netmatrix.v1\",");
+    let _ = writeln!(out, "  \"schema\": \"parallax.netmatrix.v2\",");
     let _ = writeln!(out, "  \"upstream\": \"{}\",", json_escape(upstream));
     let _ = writeln!(out, "  \"cells\": [");
     for (i, cell) in cells.iter().enumerate() {
@@ -669,7 +663,7 @@ server_identity_public_key = ""
             },
         ];
         let json = render_json("a\\b", &cells);
-        assert!(json.contains("\"schema\": \"parallax.netmatrix.v1\""));
+        assert!(json.contains("\"schema\": \"parallax.netmatrix.v2\""));
         assert!(json.contains("\"upstream\": \"a\\\\b\"")); // backslash escaped
         assert!(json.contains("\"bandwidth_mbit\": 50,"));
         assert!(json.contains("\"bandwidth_mbit\": null,")); // None -> null

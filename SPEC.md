@@ -2735,7 +2735,7 @@ tcp_recv_buffer_bytes = <bytes>       # OPTIONAL. SO_RCVBUF for relay sockets; u
             # cc, brutal_up_mbps, brutal_down_mbps, ignore_client_bandwidth, fec_profile,
             # port_hop, masque_front, ech.
 enabled = false                      # default; generated configs omit the table entirely
-probe_timeout_ms = 1000              # default; effective budget is max(this, 6x observed control RTT)
+probe_timeout_ms = 1000              # default; clamp 6x observed control RTT to [this, 1.75x this]
 max_udp_payload_bytes = 2048         # optional; unset uses this conservative effective default
 send_buffer_bytes = <bytes>           # OPTIONAL. SO_SNDBUF for the UDP carrier socket; unset = autotuning. Wire-invisible.
 recv_buffer_bytes = <bytes>           # OPTIONAL. SO_RCVBUF for the UDP carrier socket; unset = autotuning. Wire-invisible.

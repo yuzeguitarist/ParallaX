@@ -1,17 +1,8 @@
 name: ci-netem-bdp-bench
 
-# Single-connection TCP throughput over a real high-BDP, send-throttled kernel
-# link (network namespaces + veth + tc/netem/tbf), which `plx netmatrix` cannot
-# model: its userspace stream shaper buffers tens of MiB and so never exerts
-# real cwnd/sndbuf backpressure on the sender. This job builds an actual bounded
-# bottleneck queue so the sender IS backpressured — the only regime in which a
-# single-write-in-flight relay loop caps throughput at one batch per RTT, and
-# thus the only place a multi-batch in-flight pipeline change can be measured.
-#
-# It is informational/diagnostic (manual + on relevant paths), not a hard merge
-# gate: throughput on shared CI runners is noisy. It prints the speed JSON and a
-# computed efficiency (achieved / rate cap) so a before/after comparison is
-# possible from the run logs and artifacts.
+# Compare TCP and QUIC through the same kernel packet shaper and a local TLS
+# origin. Require both carriers to complete. Publish the throughput separately
+# for analysis because shared CI runners have noisy performance.
 
 on:
   workflow_dispatch:
@@ -22,6 +13,9 @@ on:
       rate_mbit:
         description: 'Per-direction rate cap (Mbit/s)'
         default: '100'
+      loss_percent:
+        description: 'Per-direction random packet loss percentage'
+        default: '0'
   pull_request:
     branches: [main, master]
     paths:
@@ -29,6 +23,11 @@ on:
       - 'src/client/**'
       - 'src/handshake/**'
       - 'src/protocol/**'
+      - 'src/tls/quic/**'
+      - 'src/speed.rs'
+      - 'src/cli.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'scripts/netem-bdp-bench.sh'
       - '.github/workflows/ci-netem-bdp-bench.yml'
 
@@ -62,8 +61,8 @@ jobs:
           shared-key: parallax-ci
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
-      - name: ensure tc/iproute2 present
-        run: sudo apt-get update && sudo apt-get install -y iproute2 jq
+      - name: install kernel benchmark prerequisites
+        run: sudo apt-get update && sudo apt-get install -y iproute2 iputils-ping ethtool jq openssl
 
       - name: build release binary
         run: cargo build --release --locked --bin plx
@@ -72,41 +71,16 @@ jobs:
         env:
           RTT_MS: ${{ github.event.inputs.rtt_ms || '150' }}
           RATE_MBIT: ${{ github.event.inputs.rate_mbit || '100' }}
+          LOSS_PERCENT: ${{ github.event.inputs.loss_percent || '0' }}
         run: |
-          set -uo pipefail
-          # Runner-owned scratch dir (NOT a root-owned mktemp under /tmp, whose
-          # 0700 perms make the later artifact upload EACCES). plx runs as root
-          # via sudo and writes world-readable files here; the upload step (the
-          # runner user) can then read them.
+          set -euo pipefail
           mkdir -p netem-work
-          # This bench is diagnostic and NON-GATING (see the header): a full run
-          # needs the server namespace to reach the real camouflage origin
-          # (server.fallback_addr, e.g. cloudflare.com:443) to splice the TLS
-          # handshake, but an isolated CI netns has no outbound route — so on a
-          # shared runner it cannot complete (it surfaces as "TLS record header
-          # ended early"). Run it via workflow_dispatch on a real box for actual
-          # numbers. Here we run best-effort: never fail the check on a bench
-          # error — upload diagnostics and emit a warning instead.
-          status=0
-          sudo --preserve-env=RTT_MS,RATE_MBIT \
+          sudo --preserve-env=RTT_MS,RATE_MBIT,LOSS_PERCENT \
             env PLX_BIN="$PWD/target/release/plx" OUT_JSON="$PWD/speed.json" WORKDIR="$PWD/netem-work" \
-            bash scripts/netem-bdp-bench.sh | tee bench.out || status="${PIPESTATUS[0]}"
-
-          if [ "$status" -ne 0 ] || [ ! -s speed.json ]; then
-            echo "::warning::netem-bdp-bench did not complete end-to-end (exit=$status); this diagnostic needs origin reachability from the server namespace, which an isolated CI runner lacks. Run via workflow_dispatch on a real box for throughput numbers. Diagnostics uploaded as artifacts."
-            exit 0
-          fi
-
-          echo "=== parsing throughput ==="
-          dn=$(jq -r '.runs[0].download.summary.median_mbps' speed.json)
-          up=$(jq -r '.runs[0].upload.summary.median_mbps' speed.json)
-          echo "download_median_mbps=$dn"
-          echo "upload_median_mbps=$up"
-          # Efficiency vs the configured rate cap. With a bounded queue < BDP,
-          # a single-in-flight loop should sit well below 1.0; a multi-batch
-          # pipeline should push it up. Printed for before/after comparison.
-          eff=$(awk -v d="$dn" -v r="$RATE_MBIT" 'BEGIN{printf "%.3f", d/r}')
-          echo "::notice::download efficiency (achieved/cap) = $eff  (rtt=${RTT_MS}ms cap=${RATE_MBIT}Mbit dn=${dn} up=${up})"
+            bash scripts/netem-bdp-bench.sh
+          jq -r --argjson cap "$RATE_MBIT" '
+            .runs[] | "\(.transport) download=\(.download.summary.median_mbps) Mbps upload=\(.upload.summary.median_mbps) Mbps download_efficiency=\(.download.summary.median_mbps / $cap)"
+          ' speed.json
 
       - name: upload speed JSON artifact
         if: always()
@@ -115,7 +89,10 @@ jobs:
           name: netem-bench-speed-json
           path: |
             speed.json
-            bench.out
+            netem-work/cover.log
+            netem-work/openssl.log
             netem-work/server.log
             netem-work/speed.err
+            netem-work/*.qdisc
+            netem-work/*.udp
           if-no-files-found: warn
