@@ -1604,6 +1604,8 @@ if [[ \"\$state_owner\" == 0 ]]; then
       [[ \"\$links\" == 1 ]] || refuse_install_path \"\$state_file\" 'legacy state file has multiple hard links'
       if [[ \"\$file_owner\" == 0 ]]; then
         legacy_state_files+=(\"\$state_file\")
+      elif [[ \"\$file_owner\" != \"\$parallax_uid\" ]]; then
+        refuse_install_path \"\$state_file\" 'legacy state file must be owned by root or the parallax service account'
       fi
     fi
   done

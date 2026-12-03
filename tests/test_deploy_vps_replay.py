@@ -22,14 +22,14 @@ SUFFIXES = ("", ".0rtt", ".marker")
 # Exact payload snapshots include the protected seal staging and cleanup paths.
 # All option combinations must retain their reviewed emitted shell content.
 PAYLOAD_SHA256 = {
-    ("0", "0", "none"): "64b4d8e475520c6b81a22e2c10c93415f401f13bec4c197eef34c5d6e2096f18",
-    ("0", "0", "polar-cloud"): "06ddcbe80226744f0cdd74577130ac2f9c3501653d018947701d3bab95c010fa",
-    ("0", "1", "none"): "206c25ff3f182f04e49601834a1e8600aa38e95ff6944e993e28e9379ea01f82",
-    ("0", "1", "polar-cloud"): "c42f7bca5620255b6ee2ae5f798e02dfabdc4d3a629017c5c142789033267d29",
-    ("1", "0", "none"): "454477d6d295c6a92d44bada5608b0c4041142290bc74a850919133a44ee6483",
-    ("1", "0", "polar-cloud"): "59772f5cce499bd954212d08ef7a87b1494551df562e5c3acdd57dc2e6900e87",
-    ("1", "1", "none"): "25aea488cadc04754b40370a2719b5f9f573de7837a7cea859eb5454b99b78a5",
-    ("1", "1", "polar-cloud"): "6dfd527a5b6e23f333839883f1dc2cdbc6d4dc0ee3c9a272bcc795b878affa33",
+    ("0", "0", "none"): "e9b6500cfc815d9a45eaf0cc2127e157d4e8374d2175ad6db18f03364dbeff01",
+    ("0", "0", "polar-cloud"): "d7250bf6c9e9572e71f9ef1b2a7fd8966ebeb57cfc75adfc79404e27080574af",
+    ("0", "1", "none"): "302dd198fc64d38ef8ae55689a794a096e0d2e8deb63cad03316d679046f8847",
+    ("0", "1", "polar-cloud"): "1acb6b5a0ba39ad059a9cac89e1f40df7fd6e25255759c26e2b270453fbce5e2",
+    ("1", "0", "none"): "67561187a7fe7389e7acf9db25ab2c02ce813eca77033988ea86c6866efd1404",
+    ("1", "0", "polar-cloud"): "f5d1620dc64ce8002b58b4ebcad34bc6c995b7c3a3356695b9f87ed7a498d8a0",
+    ("1", "1", "none"): "4462f9eca01a72b64974bb0baffabed75b19f79c84d10e7668a3c44ff8a5c98f",
+    ("1", "1", "polar-cloud"): "f4fc31f1a6d57605ba23e5b0dd20f6707a7529f5ffc06d48812d0554b6fc8a3e",
 }
 
 
@@ -281,6 +281,13 @@ install_remote /unused /unused/server.toml /unused/parallax.service
         adopted = [command[-1] for command in self.commands if command[0] == "chown"]
         self.assertCountEqual(adopted, [str(self.root / path) for path in
                                        ["var/lib/parallax/host.key", *self.legacy, *self.related]])
+
+    def test_refuses_foreign_owned_legacy_state_file_before_install(self):
+        state_file = self.root / "var/lib/parallax/host.key"
+        result = self.run_payload(reuse="1", state_uid="0", untrusted_path=str(state_file))
+        self.assert_preflight_failure(
+            result, "legacy state file must be owned by root or the parallax service account")
+        self.assertIn(str(state_file), result.stderr)
 
     def test_refuses_protected_directory_without_service_traversal(self):
         config_dir = self.root / "etc/parallax"
