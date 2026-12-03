@@ -19,7 +19,7 @@
 #
 # Exit codes:
 #   0 = PASS.
-#   1 = a genuine lab FAILURE (a scenario failed, QUIC fell back to TCP,
+#   1 = a genuine lab FAILURE (a scenario failed, a QUIC-only check saw TCP,
 #       a ParallaX flow was flagged, the active probe found a distinguisher,
 #       or the strong-pipeline replay blocked ParallaX / missed the control).
 #   2 = a HARNESS/SETUP error (plx init/check, config rewrite, readiness wait) —
@@ -96,7 +96,7 @@ wait_for_log() { # <file> <pattern> <timeout>
   return 1
 }
 
-record_quic_relay_evidence() { # <server log> <byte offset before client startup> <scenario JSON>
+record_quic_relay_evidence() { # <server log> <client-start log offset> <scenario JSON> <relay policy>
   # A verified probe alone cannot prove the relay selected QUIC. The generated
   # clients use mux and share sessions across scenarios, so inspect the isolated
   # client's whole server-log window through each completed application transfer.
@@ -106,7 +106,9 @@ record_quic_relay_evidence() { # <server log> <byte offset before client startup
 import json
 import sys
 
-log_path, offset, report_path = sys.argv[1:]
+log_path, offset, report_path, policy = sys.argv[1:]
+if policy not in ("quic-only", "allow-fallback"):
+    sys.exit(f"invalid QUIC relay evidence policy: {policy}")
 try:
     with open(log_path, "rb") as log:
         if log.seek(0, 2) < int(offset):
@@ -119,8 +121,8 @@ except OSError as err:
 else:
     tcp = lines.count(b"ParallaX mux data mode started")
     quic = lines.count(b"ParallaX mux-over-QUIC data mode started")
-    verified = quic > 0 and tcp == 0
-    evidence = f"relay sessions since client startup: QUIC={quic}, TCP={tcp}"
+    verified = quic > 0 and (tcp == 0 or policy == "allow-fallback")
+    evidence = f"relay sessions since client startup ({policy}): QUIC={quic}, TCP={tcp}"
 
 with open(report_path, encoding="utf-8") as report:
     outcome = json.load(report)
@@ -268,6 +270,7 @@ for PROFILE in $PROFILES; do
   esac
 
   # Run each traffic scenario through the SOCKS port.
+  RELAY_POLICY=quic-only
   for S in $SCENARIOS; do
     OUT="$WORKDIR/scenario-$PROFILE-$S.json"
     # On hostile links (high loss/latency, esp. over QUIC) the big bulk
@@ -295,8 +298,13 @@ for PROFILE in $PROFILES; do
         --scenario "$S" --link-name "$PROFILE" --timeout-secs "$SCEN_TIMEOUT" \
         "${SIZE_ARGS[@]}" \
         --report "$OUT" >>"$WORKDIR/trafficgen.log" 2>&1 &&
-       { [ "$TRANSPORT" != "quic" ] || record_quic_relay_evidence "$SERVER_LOG" "$SERVER_LOG_OFFSET" "$OUT"; }; then
+       { [ "$TRANSPORT" != "quic" ] || record_quic_relay_evidence "$SERVER_LOG" "$SERVER_LOG_OFFSET" "$OUT" "$RELAY_POLICY"; }; then
       echo "   [ok]   $S"
+      # On the lossy link, first prove a workload on QUIC alone. Subsequent
+      # workloads must still complete if impairment makes the client fall back.
+      if [ "$PROFILE" = "lossy" ]; then
+        RELAY_POLICY=allow-fallback
+      fi
     else
       echo "   [FAIL] $S"
       FAIL=1
@@ -438,7 +446,7 @@ if [ "${REACH_ENV_ERROR:-0}" -eq 1 ]; then
   echo "::warning::live-reachability skipped (no direct internet)" 2>/dev/null || true
 elif [ "$REACH_OK" -eq 1 ]; then
   printf '{"scenario":"live-reachability","link_profile":"real-internet","ok":true,"detail":"fetched real public HTTPS sites through the tunnel"}\n' >"$LIVE_SCEN"
-  if [ "$TRANSPORT" = "quic" ] && ! record_quic_relay_evidence "$WORKDIR/server.live.log" 0 "$LIVE_SCEN"; then
+  if [ "$TRANSPORT" = "quic" ] && ! record_quic_relay_evidence "$WORKDIR/server.live.log" 0 "$LIVE_SCEN" quic-only; then
     echo "   [FAIL] live reachability lacked a QUIC-only relay"
     FAIL=1
   fi
