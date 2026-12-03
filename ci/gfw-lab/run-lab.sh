@@ -169,11 +169,10 @@ CLIENT_CFG="$WORKDIR/parallax.client.toml"
 # Rewrite the generated server config for a hermetic, writable, controlled run:
 #   * replay cache in the workdir (default /var/lib is not writable),
 #   * data_target pinned to the local origin (operator-fixed target bypasses the
-#     SSRF screen so all proxied bytes land on our HTTP origin),
-#   * enable the UDP fast plane in QUIC mode.
-if ! python3 - "$SERVER_CFG" "$WORKDIR/replay.cache" "$ORIGIN_ADDR" "$TRANSPORT" <<'PY'
+#     SSRF screen so all proxied bytes land on our HTTP origin).
+if ! python3 - "$SERVER_CFG" "$WORKDIR/replay.cache" "$ORIGIN_ADDR" <<'PY'
 import sys
-cfg, replay, origin, transport = sys.argv[1:5]
+cfg, replay, origin = sys.argv[1:4]
 lines = open(cfg).read().splitlines()
 out = []
 for ln in lines:
@@ -187,8 +186,6 @@ if "[server]\n" not in text:
     print("no [server] section to inject data_target into", file=sys.stderr)
     sys.exit(1)
 text = text.replace("[server]\n", f'[server]\ndata_target = "{origin}"\n', 1)
-if transport == "quic":
-    text += "\n\n[udp]\nenabled = true\n"
 open(cfg, "w").write(text + "\n")
 PY
 then
@@ -200,7 +197,12 @@ fi
 grep -q '^data_target' "$SERVER_CFG" || { echo "!! data_target not injected into server config"; exit 2; }
 
 if [ "$TRANSPORT" = "quic" ]; then
-  printf '\n[udp]\nenabled = true\n' >> "$CLIENT_CFG"
+  # In the QUIC-only suite the lossy link must have enough time to establish
+  # the carrier and finish HTTP/3 setup even when initial packets are lost.
+  # Pair the fixture budgets so the server holds its offer for the full probe.
+  for cfg in "$SERVER_CFG" "$CLIENT_CFG"; do
+    printf '\n[udp]\nenabled = true\nprobe_timeout_ms = 5000\n' >> "$cfg" || exit 2
+  done
 fi
 chmod 600 "$SERVER_CFG" "$CLIENT_CFG"
 

@@ -174,8 +174,11 @@ tunnel. See `src/scenario.rs`.
 Both transports run the same default scenarios in mux mode, including
 `parallel`, `web`, `web-heavy`, and `mixed`. The client can reuse a mux
 session across scenarios, so QUIC evidence uses the server log for the whole
-client lifetime within each profile. The standalone `protocol_e2e` suite
-covers successful application transfer when UDP is blackholed and TCP takes over.
+client lifetime within each profile. The paired QUIC lab configs use a five-second
+probe budget to allow handshake retransmissions in the lossy profile. Each
+workload still requires evidence of QUIC relay with zero TCP fallback sessions.
+The standalone `protocol_e2e` suite covers successful application transfer when
+UDP is blackholed and TCP takes over.
 
 ## Running locally
 
