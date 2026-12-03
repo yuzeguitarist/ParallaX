@@ -34,9 +34,11 @@ Relevant flags:
 ## Config generation and reuse
 
 By default the script generates fresh configs through the project CLI and stores
-them under `target/parallax-deploy/<host>/`. `--reuse-config` reuses those local
-files and verifies the deployed replay-cache path is compatible with the systemd
-sandbox.
+them under `target/parallax-deploy/<host>/`. The generated pair uses Standard.
+`--reuse-config` reuses those local files and verifies that the deployed
+replay-cache path fits the systemd sandbox. Stage any separately referenced
+credentials on the server before starting a custom profile. The upload payload
+contains the server config, binary, and unit. [Absolute key provisioning](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md#absolute-key-provisioning>)
 
 ## Remote staging
 
@@ -44,9 +46,23 @@ Remote staging uses a private temporary directory created with `umask 077` and
 `mktemp -d`. The script uploads staged artifacts and installs them with explicit
 modes:
 
-- binary: `0755`
-- server config: `0600`
-- systemd unit: `0644`
+- Binary: `root:root`, `0755`
+- Server config and published sealed bundle: `parallax:parallax`, `0600`
+- Persistent state directory: `parallax:parallax`, `0700`
+- Systemd unit: `root:root`, `0644`
+
+The default flow attempts to seal ordinary server secrets as the service user
+before it restarts the server. If sealing a fresh deployment is skipped or
+fails, the installer warns that the owner-only config can contain plaintext
+credentials. Place a custom config in a dedicated directory to use automatic
+sealing. [Secret Store & Sealed Configs](Secret-Store-&-Sealed-Configs.md)
+
+For an Absolute config using a relative offline key reference, provision the
+package separately and use `--reuse-config --no-seal`. Automatic sealing runs
+from a different directory. To seal the ordinary secrets on the VPS, provision
+the same relative layout in a private staging directory, seal as `parallax`,
+then install the sealed config and bundle. Run `plx check` as `parallax` on
+the installed config.
 
 ## Network tuning
 
@@ -95,6 +111,14 @@ The script validates:
 - no spaces/control characters in sensitive flag values
 - mutually exclusive Polar token inputs
 - config reuse preconditions
+
+Before privileged writes or service restart, the remote installer checks
+existing destination parents for root ownership, real directories, and absence
+of group or other write access. It rejects final symlinks and non-regular file
+destinations. It creates a missing config directory with mode `0750` and
+`root:parallax` ownership. When `runuser` is available, the preflight verifies
+that `parallax` can traverse the config and binary directories and their
+parents. [Choose a config directory](Deployment.md#remote-artifacts)
 
 Related pages: [Deployment](Deployment.md) and
 [Systemd Service & Security Hardening](Systemd-Service-&-Security-Hardening.md).

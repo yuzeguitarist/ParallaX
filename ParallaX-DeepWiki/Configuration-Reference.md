@@ -3,8 +3,8 @@
 > Navigation: [Index](README.md) | [Getting Started](Getting-Started-&-CLI-Reference.md) | [Deployment](Deployment.md)
 
 Configuration is TOML. `Config::load` reads the file, parses it through Serde,
-resolves relative replay-cache paths, validates semantic constraints, and on
-Unix rejects group/world-readable secret files.
+resolves relative replay-cache and credential paths, and validates the selected
+profile before startup.
 
 ## Top-level fields
 
@@ -22,30 +22,29 @@ Unix rejects group/world-readable secret files.
 
 | Field | Required | Validation |
 |---|---:|---|
-| `psk` | yes | CSPRNG-generated base64 string that decodes to at least 32 bytes, **or** a secret reference (see below). Obvious low-entropy PSKs hard-fail in server mode and warn in client mode; "obvious" means fewer than 16 distinct byte values, a repeating period of at most half the length (a short block tiled to length), or a constant-stride byte ramp such as `0,1,2,…`. `plx check` prints the verdict for either mode and fails if a referenced secret file has insecure permissions. |
+| `psk` | yes | CSPRNG-generated Base64 string that decodes to at least 32 bytes, or a secret reference. A weak PSK fails on all servers and on Absolute clients. Standard and Fortress clients warn. The check looks for fewer than 16 distinct byte values, repeating blocks, and constant-stride ramps such as `0,1,2,…`. |
+| `absolute_key` | Absolute only | A separate file reference to the imported physical-entropy package. See [Absolute key provisioning](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md#absolute-key-provisioning>). |
 
-The same PSK must appear in both generated configs. It is part of ClientHello
-authentication and the hybrid rekey sandwich input.
+The paired configs use the same PSK. It is part of ClientHello authentication
+and the hybrid rekey sandwich input. In Absolute the ordinary PSK must decode
+to exactly 32 bytes and is combined with the separate physical-entropy key.
 
 ## Secret sources (`psk`, `private_key`, `identity_secret_key`)
 
-The three long-lived secret fields are **public-vs-secret aware**: each accepts
-either an inline base64 string (back-compat) or an indirection table so the
-config file itself is not a bearer credential. `Config::load` resolves every
-source to its base64 bytes once, up front, before validation; the rest of the
-runtime is unchanged regardless of where the bytes came from.
+The three ordinary secret fields accept an inline Base64 string or an
+indirection table. `Config::load` resolves each reference before validating
+secret bytes. Absolute's separately provisioned key uses its own file reference.
 
 | Form | Example | Notes |
 |---|---|---|
 | Inline | `psk = "base64=="` | Legacy. The config file IS a credential — `plx check` warns. |
 | File | `psk = { file = "parallax.secrets.toml#psk" }` | Reads a `#key` entry from a 0600 TOML sidecar (the `plx init` default), or the whole file when no `#fragment` is given. Relative paths resolve next to the config. Owner-only `0600` is enforced. |
-| Env | `psk = { env = "PARALLAX_PSK" }` | Reads the base64 from an environment variable — composes with systemd `LoadCredential=` / container secrets. |
+| Env | `psk = { env = "PARALLAX_PSK" }` | Reads the Base64 value from an environment variable in the process. |
 | Sealed | `psk = { sealed = "parallax.toml.secrets.enc#config-<hash>.psk" }` | Machine-bound: decrypted at load with the host keyfile (`$PARALLAX_HOST_KEY_FILE` or `/var/lib/parallax/host.key`). `plx seal` uses a config-scoped entry name; see [Secret Store & Sealed Configs](Secret-Store-&-Sealed-Configs.md) for shared bundles and legacy references. |
 
-Exactly one of `file` / `env` / `sealed` may be set per reference. Only these
-three fields are secret; every other config field is a public parameter. See the
-[SECURITY.md threat model](../SECURITY.md#secret-handling--config-threat-model)
-for what sealing protects against.
+Set exactly one of `file`, `env`, or `sealed` per ordinary reference. The
+[Secret Store threat model](Secret-Store-&-Sealed-Configs.md#threat-model)
+explains when a copied configuration and bundle can be decrypted.
 
 ## `[traffic]`
 
@@ -89,7 +88,8 @@ prerequisite.
 | `server_addr` | yes | Remote ParallaX server as `host:port`; IPv6 literals must be bracketed. |
 | `sni` | yes | SNI sent in the camouflage TLS handshake. |
 | `server_public_key` | yes | Base64 X25519 server public key, exactly 32 bytes. |
-| `server_identity_public_key` | yes | Base64 ML-DSA-87 server identity public key. |
+| `server_identity_public_key` | yes | Base64 ML-DSA-87 server identity public key. Absolute pins the concatenated ML-DSA-87 and SLH-DSA-SHA2-256f public keys. |
+| `pq_mode` | no | Standard by default. Fortress and Absolute require matching mode on the server. |
 | `accept_language` | no | Optional ASCII, single-line H2/H3 camouflage `accept-language` header override. Defaults to Safari-like `en-US,en;q=0.9`. |
 
 ## `[server]`
@@ -100,7 +100,8 @@ prerequisite.
 | `fallback_addr` | yes | Real TLS origin used for unauthenticated/probe traffic. |
 | `data_target` | no | Fixed upstream target for authenticated data. If omitted, the client CONNECT command chooses the target. |
 | `private_key` | yes | Base64 X25519 server secret key, exactly 32 bytes — or a secret reference (see *Secret sources*). |
-| `identity_secret_key` | yes | Base64 ML-DSA-87 server identity secret key — or a secret reference (see *Secret sources*). |
+| `identity_secret_key` | yes | Base64 identity secret key or a secret reference. Absolute uses the concatenated ML-DSA-87 and SLH-DSA-SHA2-256f secret keys. |
+| `pq_mode` | no | Standard by default. Fortress and Absolute require matching mode on the client. |
 | `replay_cache_path` | no | Defaults to `/var/lib/parallax/parallax-replay.cache`; relative paths resolve relative to the config file. |
 | `authorized_sni` | yes | Non-empty SNI allowlist for authenticated ClientHellos. Matching is case-insensitive. |
 | `strict_tls13` | no | Defaults to `true`; fallback ServerHello must negotiate TLS 1.3 when enabled. |
@@ -202,12 +203,19 @@ server_identity_public_key = "base64-mldsa-public"
 
 ## Security-sensitive loader behavior
 
-- Config files must be owned by the current Unix user.
-- Group/world permission bits are rejected.
+- Config files, plaintext secret files, and the sealing host key must be regular
+  files owned by the process user on Unix, with no group or other permission
+  bits. Use mode `0600`. The loader checks type and permissions on the opened
+  file descriptor and rejects a symlink at the final path component.
+- Configs, plaintext sidecars, and sealed bundles are limited to 4 MiB each.
+  Absolute's separate key package is limited to 4 KiB and has additional Linux
+  path checks described in [Absolute key provisioning](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md#absolute-key-provisioning>).
 - The server replay-cache path is normalized before use.
-- `plx check` can fall back to structure-only validation when a host key,
-  sidecar, or environment-backed secret is unavailable; long-lived
-  client/server/speed runs still require all secrets to resolve.
+- `plx check` reports structure-only validation when an ordinary secret source
+  is missing. Broken references, such as a present bundle that fails to decrypt
+  or a sidecar missing the requested entry, still fail the check. The Absolute
+  package is required even for `plx check`. Runtime commands require every
+  secret to resolve.
 - Secret strings are passed through best-effort memory hardening before the
   long-lived client/server/speed paths continue.
 

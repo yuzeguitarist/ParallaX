@@ -221,7 +221,7 @@ pub fn harden_current_process() {
 /// inherent, standard property of seccomp arch validation that native same-arch
 /// operation never triggers.
 ///
-/// # Call site
+/// # Call sites
 ///
 /// Wired in the long-running server path in `src/handshake/server.rs::run`, right
 /// after the PSK, replay cache and server identity are loaded — so all key loading
@@ -234,22 +234,35 @@ pub fn harden_current_process() {
 /// `lookup_host` DNS resolution and rcgen certificate generation), the TCP listener
 /// bind, the reject-path ballast warm and the `accept()` loop — issues none of the
 /// denied syscalls, so arming the filter this early costs nothing.
+/// The CLI SOCKS5 client installs it after acquiring its runtime guard and
+/// before binding its listener. The embedded client's process policy is owned
+/// by the host application.
 ///
 /// Honors `PARALLAX_DISABLE_SECCOMP` (mirroring `PARALLAX_DISABLE_ANTI_DEBUG`) for
 /// operators who must run under unusual tracing tools; when set truthy the filter
 /// is skipped and the reason is logged, so an inert layer is never silent.
 pub fn install_late_seccomp_filter() {
+    install_runtime_sandbox(false);
+}
+
+/// Apply the best-effort sandbox to a Linux client or server daemon. Absolute
+/// also forbids starting external programs and gaining execute permissions on
+/// memory mappings after initialization.
+pub(crate) fn install_runtime_sandbox(absolute: bool) {
+    #[cfg(target_os = "linux")]
+    if absolute {
+        deny_write_execute_linux();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = absolute;
+
     if !seccomp_enabled() {
-        tracing::info!(
-            "{DISABLE_SECCOMP_ENV} is set; skipping the memory-scrape seccomp denylist. \
-             The process is NOT protected against same-user memory scraping \
-             (ptrace / process_vm_readv)."
-        );
+        tracing::info!("{DISABLE_SECCOMP_ENV} is set; skipping the runtime seccomp denylist");
         return;
     }
 
     #[cfg(target_os = "linux")]
-    install_late_seccomp_filter_linux();
+    install_late_seccomp_filter_linux(absolute);
 
     #[cfg(not(target_os = "linux"))]
     tracing::debug!(
@@ -271,7 +284,33 @@ const SCRAPE_DENYLIST: &[(&str, libc::c_long)] = &[
 ];
 
 #[cfg(target_os = "linux")]
-fn install_late_seccomp_filter_linux() {
+const ABSOLUTE_EXEC_DENYLIST: &[libc::c_long] = &[libc::SYS_execve, libc::SYS_execveat];
+
+#[cfg(target_os = "linux")]
+fn deny_write_execute_linux() {
+    // SAFETY: PR_SET_MDWE takes an unsigned long bitmask, three zero arguments,
+    // and no pointers. Linux 6.3 added this prctl; older kernels reject it.
+    let result = unsafe {
+        libc::prctl(
+            libc::PR_SET_MDWE,
+            libc::c_ulong::from(libc::PR_MDWE_REFUSE_EXEC_GAIN),
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if result == -1 {
+        tracing::warn!(
+            error = %io::Error::last_os_error(),
+            "could not enable Absolute memory-deny-write-execute; continuing with the available protection"
+        );
+    } else {
+        tracing::info!("enabled Absolute memory-deny-write-execute");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_late_seccomp_filter_linux(absolute: bool) {
     // Required for an unprivileged process to load a seccomp filter; harmless if
     // already privileged and idempotent if a prior call set it. seccompiler also
     // sets this internally during apply, but doing it explicitly first both
@@ -284,12 +323,12 @@ fn install_late_seccomp_filter_linux() {
         return;
     }
 
-    let program = match build_scrape_denylist_filter() {
+    let program = match build_runtime_denylist_filter(absolute) {
         Ok(program) => program,
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                "could not compile seccomp memory-scrape denylist (unsupported arch?); \
+                "could not compile seccomp runtime denylist (unsupported arch?); \
                  continuing without it (best-effort)"
             );
             return;
@@ -304,8 +343,9 @@ fn install_late_seccomp_filter_linux() {
             let denied: Vec<&str> = SCRAPE_DENYLIST.iter().map(|(name, _)| *name).collect();
             tracing::info!(
                 ?denied,
+                rejects_program_execution = absolute,
                 "installed best-effort seccomp denylist \
-                 (memory-scrape/anti-forensics syscalls -> EPERM; all others allowed). \
+                 (denied syscalls return EPERM). \
                  Note: does not stop a root/ring-0 attacker; raises the bar against an \
                  unprivileged in-process foothold only."
             );
@@ -327,12 +367,19 @@ fn install_late_seccomp_filter_linux() {
 /// unconditionally", so the deny is not argument-dependent. Kept separate from
 /// installation so it is unit-testable without touching process state.
 #[cfg(target_os = "linux")]
-fn build_scrape_denylist_filter() -> Result<seccompiler::BpfProgram, seccompiler::BackendError> {
+fn build_runtime_denylist_filter(
+    absolute: bool,
+) -> Result<seccompiler::BpfProgram, seccompiler::BackendError> {
     use seccompiler::{SeccompAction, SeccompFilter, TargetArch};
     use std::collections::BTreeMap;
     use std::convert::TryInto;
 
     let target_arch: TargetArch = std::env::consts::ARCH.try_into()?;
+    let extra = if absolute {
+        ABSOLUTE_EXEC_DENYLIST
+    } else {
+        &[]
+    };
 
     // `c_long` is `i64` on the 64-bit targets seccompiler supports but `i32` on
     // 32-bit Linux, so the widening cast to the filter's `i64` key is required for
@@ -340,8 +387,26 @@ fn build_scrape_denylist_filter() -> Result<seccompiler::BpfProgram, seccompiler
     #[allow(clippy::unnecessary_cast)]
     let rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = SCRAPE_DENYLIST
         .iter()
-        .map(|(_, nr)| (*nr as i64, Vec::new()))
+        .map(|(_, nr)| *nr)
+        .chain(extra.iter().copied())
+        .map(|nr| (nr as i64, Vec::new()))
         .collect();
+    #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+    let rules = {
+        let mut rules = rules;
+        if absolute {
+            // x32 shares the x86-64 seccomp architecture tag. Include its exec
+            // numbers from Linux's syscall_64.tbl and the aliases used before 5.4.
+            const X32_BIT: i64 = 1 << 30;
+            rules.extend(
+                [520, 545, libc::SYS_execve, libc::SYS_execveat]
+                    .into_iter()
+                    .map(|nr| (X32_BIT | nr, Vec::new())),
+            );
+            rules.extend([(520, Vec::new()), (545, Vec::new())]);
+        }
+        rules
+    };
 
     let filter = SeccompFilter::new(
         rules,
@@ -841,7 +906,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn scrape_denylist_compiles_to_bpf() {
-        match super::build_scrape_denylist_filter() {
+        match super::build_runtime_denylist_filter(false) {
             Ok(program) => {
                 // Arch-validation preamble + one chain per denied syscall + the
                 // trailing default action => comfortably more than the raw count.
@@ -881,7 +946,7 @@ mod tests {
             eprintln!("skipping: seccomp unsupported on this arch");
             return;
         }
-        let program = super::build_scrape_denylist_filter().expect("denylist compiles");
+        let program = super::build_runtime_denylist_filter(false).expect("denylist compiles");
 
         let handle = std::thread::spawn(move || {
             // Bind the filter to THIS thread only (no TSYNC).
@@ -940,5 +1005,52 @@ mod tests {
         handle
             .join()
             .expect("filtered worker thread completed without being killed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn absolute_filter_denies_program_execution() {
+        let program = match super::build_runtime_denylist_filter(true) {
+            Ok(program) => program,
+            Err(seccompiler::BackendError::InvalidTargetArch(arch)) => {
+                eprintln!("skipping: seccomp unsupported on {arch}");
+                return;
+            }
+            Err(err) => panic!("failed to compile the Absolute seccomp filter: {err}"),
+        };
+
+        std::thread::spawn(move || {
+            let probe = || {
+                let path = c"".as_ptr();
+                let args = [std::ptr::null::<libc::c_char>()];
+                // SAFETY: the empty path and null-terminated vectors are valid C
+                // inputs. Without AT_EMPTY_PATH, neither call can start a program.
+                let execve = unsafe { libc::execve(path, args.as_ptr(), args.as_ptr()) };
+                let execve_error = std::io::Error::last_os_error().raw_os_error();
+                let execveat = unsafe {
+                    libc::syscall(
+                        libc::SYS_execveat,
+                        libc::AT_FDCWD,
+                        path,
+                        args.as_ptr(),
+                        args.as_ptr(),
+                        0,
+                    )
+                };
+                let execveat_error = std::io::Error::last_os_error().raw_os_error();
+                assert_eq!((execve, execveat), (-1, -1));
+                [execve_error, execveat_error]
+            };
+            assert_eq!(probe()[0], Some(libc::ENOENT));
+            rustix::thread::set_no_new_privs(true).expect("PR_SET_NO_NEW_PRIVS");
+            if seccompiler::apply_filter(&program).is_err() {
+                eprintln!("skipping kernel assertions: seccomp(2) unavailable");
+                return;
+            }
+            assert_eq!(probe(), [Some(libc::EPERM); 2]);
+            assert!(std::net::TcpListener::bind("127.0.0.1:0").is_ok());
+        })
+        .join()
+        .expect("Absolute-filtered worker thread completed");
     }
 }

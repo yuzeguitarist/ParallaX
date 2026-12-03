@@ -14,10 +14,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/deploy-vps.sh"
 SHELLS = list(dict.fromkeys(str(Path(shell).resolve()) for shell in
                           ("/bin/bash", shutil.which("bash"), "/opt/homebrew/bin/bash",
                            "/usr/local/bin/bash") if shell and Path(shell).is_file()))
-# Captured from the old local heredoc templates, with reference-only padding
-# selecting Bash's tempfile backend, then removing that padding from the bytes.
+# Reviewed deployment artifacts, including the server unit's sandbox settings.
 FILE_SHA256 = {
-    "server.service": "cee8717c5fe4ac51b7fdee1a5cdd602758577bc4178da9fa746413642f66fc46",
+    "server.service": "8b8dc17b026a7d0f4b3290ef51b7f58724df7fd35fa48facf8f59eec0391a139",
     "parca.service": "ef8dbae74b2cd0dfc8488df343d338296f536f2b7f8f6a12df403218b41e1938",
     "polar.env": "55a779eab8b8cc8c1b41578d387fb7bfc76c20c0c899df7fe761a6a8db96c94d",
 }
@@ -84,7 +83,7 @@ class DeployShellCompatibilityTests(unittest.TestCase):
                     self.assertTrue(output.startswith(b"ParallaX private VPS deployer.\n"))
                     self.assertTrue(output.endswith(b"https://ifconfig.me\n"))
 
-    def test_generated_files_and_guidance_keep_legacy_bytes(self):
+    def test_generated_files_and_guidance_keep_reviewed_bytes(self):
         program = self.functions + '''
 usage
 interactive_banner
@@ -111,6 +110,30 @@ write_polar_env_file "$OUTPUT_DIR/polar.env"
             with self.subTest(shell=shell):
                 env = {**os.environ, "TRIM_INPUT": " \t" + expected + "\r \t"}
                 self.assertEqual(run_bash(shell, ["-s"], script=program, env=env), expected.encode())
+
+    def test_artifacts_replace_old_links_with_private_files(self):
+        program = self.functions + '''
+write_unit_file "$OUTPUT_DIR/server.service"
+write_parca_agent_unit_file "$OUTPUT_DIR/parca.service"
+write_polar_env_file "$OUTPUT_DIR/polar.env"
+'''
+        for shell in SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                untouched = root / "unrelated"
+                untouched.write_text("unrelated data")
+                server, parca, env_file = (root / name for name in FILE_SHA256)
+                server.symlink_to(untouched)
+                os.link(untouched, parca)
+                env_file.symlink_to(root / "missing")
+                run_bash(shell, ["-s"], script=program.encode(),
+                         env={**os.environ, **VALUES, "OUTPUT_DIR": folder})
+                self.assertEqual(untouched.read_text(), "unrelated data")
+                self.assertFalse((root / "missing").exists())
+                for artifact in (server, parca, env_file):
+                    self.assertFalse(artifact.is_symlink())
+                    self.assertEqual(artifact.stat().st_nlink, 1)
+                    self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

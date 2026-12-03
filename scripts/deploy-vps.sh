@@ -665,6 +665,9 @@ require_safe_remote_path() {
   [[ "$value" == /* ]] || die "$name must be an absolute path: $value"
   require_no_space "$name" "$value"
   require_no_control "$name" "$value"
+  case "$value/" in
+    *//*|*/./*|*/../*) die "$name must name a file with no empty, '.' or '..' path components: $value" ;;
+  esac
   # These paths are written verbatim into ExecStart. systemd would interpret
   # quoting, C escapes, environment variables, or specifiers as different paths.
   case "$value" in
@@ -674,9 +677,36 @@ require_safe_remote_path() {
   esac
 }
 
+require_distinct_remote_paths() {
+  local binary=$REMOTE_BIN config=$REMOTE_CONFIG config_dir path
+  config_dir=$(dirname "$config")
+  for path in "$config" "$config.secrets.enc" "${config_dir%/}/parallax.secrets.enc"; do
+    case "$binary/" in "$path/"*) die "--remote-bin overlaps a configuration path: $path" ;; esac
+    case "$path/" in "$binary/"*) die "--remote-bin overlaps a configuration path: $path" ;; esac
+  done
+  [[ "$config" != "${config_dir%/}/parallax.secrets.enc" ]] || die "--remote-config overlaps the legacy sealed bundle: $config"
+  for path in /root /home /run/user /tmp /var/tmp /dev; do
+    case "$binary/" in "$path/"*) die "--remote-bin location is hidden from the systemd service: $path" ;; esac
+    case "$config/" in "$path/"*) die "--remote-config location is hidden from the systemd service: $path" ;; esac
+  done
+  for path in /var/lib/parallax "/etc/systemd/system/$SERVICE_NAME.service" \
+      /etc/modules-load.d/parallax-bbr.conf /etc/sysctl.d/99-parallax-bbr.conf \
+      /etc/sysctl.d/99-parallax-netbuf.conf /etc/parallax/polarsignals.token \
+      /etc/parallax/polarsignals.env /etc/systemd/system/parca-agent.service \
+      /usr/local/bin/parca-agent /snap/bin/parca-agent; do
+    case "$binary/" in "$path/"*) die "--remote-bin overlaps a managed path: $path" ;; esac
+    case "$config/" in "$path/"*) die "--remote-config overlaps a managed path: $path" ;; esac
+    case "$path/" in "$binary/"*|"$config/"*) die "deployment file overlaps a managed path: $path" ;; esac
+  done
+  if profiling_enabled && [[ "$SERVICE_NAME" == "parca-agent" ]]; then
+    die "--service-name parca-agent conflicts with the profiling service"
+  fi
+}
+
 require_safe_service_name() {
   local name=$1 value=$2
   [[ -n "$value" ]] || die "$name must not be empty"
+  [[ "$value" != -* ]] || die "$name must not start with '-': $value"
   [[ "$value" =~ ^[A-Za-z0-9_.@-]+$ ]] || \
     die "$name must contain only letters, numbers, dot, underscore, dash, or @: $value"
 }
@@ -684,6 +714,7 @@ require_safe_service_name() {
 require_safe_ssh_target() {
   local value=$1
   [[ -n "$value" ]] || die "missing SSH target"
+  [[ "$value" != . && "$value" != .. ]] || die "--host must name an SSH destination"
   [[ "$value" != -* ]] || die "--host must not start with '-': $value"
   require_no_space "--host" "$value"
   require_no_control "--host" "$value"
@@ -751,11 +782,13 @@ build_host_tools_and_configs() {
   local client_cfg=$3
 
   need_cmd cargo
-  mkdir -p "$deploy_dir"
+  ( umask 077; mkdir -p -- "$deploy_dir" )
+  [[ ! -L "$deploy_dir" && -O "$deploy_dir" ]] || die "local deploy directory must be owned by the current user and must not be a symlink: $deploy_dir"
+  chmod 0700 -- "$deploy_dir"
 
   if [[ "$REUSE_CONFIG" == "1" ]]; then
-    [[ -f "$server_cfg" ]] || die "--reuse-config requested but missing $server_cfg"
-    [[ -f "$client_cfg" ]] || die "--reuse-config requested but missing $client_cfg"
+    [[ -f "$server_cfg" && ! -L "$server_cfg" ]] || die "--reuse-config requires a regular server config at $server_cfg"
+    [[ -f "$client_cfg" && ! -L "$client_cfg" ]] || die "--reuse-config requires a regular client config at $client_cfg"
   else
     rm -f "$server_cfg" "$client_cfg"
     deploy_info_log "generating local-only server/client configs"
@@ -911,9 +944,16 @@ ensure_zigbuild_tools() {
   maybe_install_build_tool "cargo-zigbuild" "cargo install cargo-zigbuild --version $CARGO_ZIGBUILD_VERSION --locked"
 }
 
+write_deploy_file() (
+  umask 077
+  set -o noclobber
+  rm -f -- "$1"
+  printf '%s' "$2" >"$1"
+)
+
 write_unit_file() {
   local unit_file=$1
-  printf '%s' "[Unit]
+  write_deploy_file "$unit_file" "[Unit]
 Description=ParallaX server
 Wants=network-online.target
 After=network-online.target
@@ -934,6 +974,7 @@ User=parallax
 Group=parallax
 Restart=always
 RestartSec=3
+Environment=RUST_LOG=warn
 LimitNOFILE=1048576
 # The process mlock()s secret key pages to keep them out of swap
 # (src/process_hardening.rs). Without an explicit LimitMEMLOCK the distro
@@ -949,6 +990,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
+ProtectHostname=true
 ProtectClock=true
 ProtectControlGroups=true
 ProtectKernelLogs=true
@@ -960,6 +1002,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
+KeyringMode=private
 SystemCallArchitectures=native
 # Endpoint hardening. Hide other PIDs in /proc from this service (limits it as a
 # pivot for enumerating other processes). With User=parallax this is real
@@ -973,10 +1016,11 @@ ProtectProc=invisible
 # (~@debug) makes that explicit and also drops the debug syscalls. mlock(2) lives
 # in @memlock, NOT in the baseline, so add it back — dropping it would make the
 # in-process mlock() of key pages fail (degrading swap-pinning) rather than break
-# startup. SystemCallErrorNumber turns a denied syscall into EPERM instead of an
+# startup. seccomp allows the CLI to install its own late filter after setup.
+# SystemCallErrorNumber turns a denied syscall into EPERM instead of an
 # immediate SIGSYS kill, so a kernel missing a listed call degrades rather than
 # crash-loops the service.
-SystemCallFilter=@system-service @memlock
+SystemCallFilter=@system-service @memlock seccomp
 SystemCallFilter=~@debug
 SystemCallErrorNumber=EPERM
 ReadWritePaths=/var/lib/parallax
@@ -996,7 +1040,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target
-" >"$unit_file"
+"
 }
 
 profiling_enabled() {
@@ -1052,7 +1096,7 @@ validate_profile_options() {
 
 write_parca_agent_unit_file() {
   local unit_file=$1
-  printf '%s' "[Unit]
+  write_deploy_file "$unit_file" "[Unit]
 Description=Parca Agent for ParallaX Polar Signals Cloud
 Wants=network-online.target
 After=network-online.target parallax.service
@@ -1067,17 +1111,17 @@ LimitMEMLOCK=infinity
 
 [Install]
 WantedBy=multi-user.target
-" >"$unit_file"
+"
 }
 
 write_polar_env_file() {
   local env_file=$1
-  printf '%s' "PARCA_REMOTE_STORE_ADDRESS=$POLAR_STORE_ADDRESS
+  write_deploy_file "$env_file" "PARCA_REMOTE_STORE_ADDRESS=$POLAR_STORE_ADDRESS
 PARCA_NODE=$POLAR_NODE
 PARCA_HTTP_ADDRESS=$PARCA_HTTP_ADDRESS
 PARCA_EXTERNAL_LABELS=$POLAR_LABELS
 PARCA_PROJECT_ID=$POLAR_PROJECT_ID
-" >"$env_file"
+"
 }
 
 prepare_polar_token_file() {
@@ -1090,13 +1134,8 @@ prepare_polar_token_file() {
       token="$(printf '%s' "$POLAR_BEARER_TOKEN" | tr -d '\r\n[:space:]')"
     fi
     [[ -n "$token" ]] || die "Polar Signals bearer token resolved empty"
-    # Create the file with 0600 BEFORE writing the secret: a plain `>` redirect
-    # creates it at 0644 under the common umask, leaving a window in which a
-    # co-located user can open it (chmod afterwards cannot revoke an already-open
-    # fd). Creating it restricted first closes that window.
-    ( umask 077; : >"$token_file" ) || die "failed to create Polar Signals token file"
-    printf '%s' "$token" >"$token_file"
-    chmod 600 "$token_file"
+    # Replace any stale staging entry and create the new token at 0600.
+    write_deploy_file "$token_file" "$token" || die "failed to create Polar Signals token file"
   else
     log "would write sanitized Polar Signals token to $token_file"
   fi
@@ -1116,6 +1155,11 @@ cleanup_polar_token_upload_file() {
 cleanup_on_exit() {
   if [[ -n "${SSH_CONTROL_DIR:-}" ]]; then
     if [[ -n "${SSH_CONTROL_PATH:-}" ]]; then
+      if [[ -n "${REMOTE_UPLOAD_TMP:-}" ]]; then
+        ssh -o "ControlPath=$SSH_CONTROL_PATH" -p "$SSH_PORT" "$SSH_TARGET" \
+          "rm -rf -- $(shell_quote "$REMOTE_UPLOAD_TMP")" >/dev/null 2>&1 || \
+          warn "could not clean up remote upload directory: $REMOTE_UPLOAD_TMP"
+      fi
       ssh -O exit -o "ControlPath=$SSH_CONTROL_PATH" -p "$SSH_PORT" "$SSH_TARGET" 2>/dev/null || true
     fi
     rm -rf "$SSH_CONTROL_DIR"
@@ -1156,8 +1200,7 @@ install_remote() {
   local scp_args=(scp -P "$SSH_PORT" "${ssh_common_opts[@]}")
   local scp_payload=("$LINUX_PLX" "$server_cfg" "$unit_file")
   local remote_tmp mktemp_cmd
-  # shellcheck disable=SC2016 # expand TMPDIR on the remote shell, not locally.
-  mktemp_cmd='umask 077; mktemp -d "${TMPDIR:-/tmp}/parallax-deploy.XXXXXX"'
+  mktemp_cmd='umask 077; mktemp -d /tmp/parallax-deploy.XXXXXX'
 
   if profiling_enabled; then
     scp_payload+=("$PARCA_UNIT_FILE" "$POLAR_ENV_FILE" "$POLAR_TOKEN_UPLOAD_FILE")
@@ -1171,9 +1214,8 @@ install_remote() {
     if ! remote_tmp="$("${ssh_args[@]}" "$mktemp_cmd")"; then
       die "failed to create secure remote temporary directory on $SSH_TARGET"
     fi
-    [[ "$remote_tmp" == /* ]] || die "remote temporary directory must be absolute: $remote_tmp"
-    require_no_space "remote temporary directory" "$remote_tmp"
-    require_no_control "remote temporary directory" "$remote_tmp"
+    [[ "$remote_tmp" =~ ^/tmp/parallax-deploy\.[A-Za-z0-9]{6}$ ]] || die "unexpected remote temporary directory"
+    REMOTE_UPLOAD_TMP="$remote_tmp"
   fi
 
   run "${scp_args[@]}" "${scp_payload[@]}" "$SSH_TARGET:$remote_tmp/"
@@ -1235,9 +1277,9 @@ if ! grep -qw bbr <<<\"\$available_cc\"; then
   echo \"tcp_bbr is still unavailable after loading module; kernel may not support BBR\" >&2
   exit 1
 fi
-$sudo_prefix install -d -m 0755 /etc/modules-load.d /etc/sysctl.d
-printf '%s\n' tcp_bbr | $sudo_prefix tee /etc/modules-load.d/parallax-bbr.conf >/dev/null
-cat <<'PARALLAX_BBR_SYSCTL' | $sudo_prefix tee /etc/sysctl.d/99-parallax-bbr.conf >/dev/null
+$sudo_prefix mkdir -p -- /etc/modules-load.d /etc/sysctl.d
+printf '%s\n' tcp_bbr | $sudo_prefix install -T -m 0644 -o root -g root /dev/stdin /etc/modules-load.d/parallax-bbr.conf
+cat <<'PARALLAX_BBR_SYSCTL' | $sudo_prefix install -T -m 0644 -o root -g root /dev/stdin /etc/sysctl.d/99-parallax-bbr.conf
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 net.ipv4.tcp_rmem=4096 87380 67108864
@@ -1267,8 +1309,8 @@ echo \"BBR/fq enabled: tcp_congestion_control=\$current_cc default_qdisc=\$curre
   local net_buffer_sysctl_script
   printf -v net_buffer_sysctl_script '%s' "if [[ \"\$(uname -s)\" == \"Linux\" ]]; then
   echo \"Configuring VPS socket-buffer maxima (net.core.{r,w}mem_max)...\"
-  $sudo_prefix install -d -m 0755 /etc/sysctl.d
-  cat <<'PARALLAX_NETBUF_SYSCTL' | $sudo_prefix tee /etc/sysctl.d/99-parallax-netbuf.conf >/dev/null
+  $sudo_prefix mkdir -p -- /etc/sysctl.d
+  cat <<'PARALLAX_NETBUF_SYSCTL' | $sudo_prefix install -T -m 0644 -o root -g root /dev/stdin /etc/sysctl.d/99-parallax-netbuf.conf
 net.core.rmem_max=67108864
 net.core.wmem_max=67108864
 PARALLAX_NETBUF_SYSCTL
@@ -1300,9 +1342,10 @@ for i in {1..12}; do
   fi
   sleep 2
 done
-agent_cmd=\"\$(command -v parca-agent || true)\"
-if [[ -z \"\$agent_cmd\" && -x /snap/bin/parca-agent ]]; then
-  agent_cmd=/snap/bin/parca-agent
+if [[ -x \"\$profile_snap_dir/bin/parca-agent\" ]]; then
+  agent_cmd=\"\$profile_snap_dir/bin/parca-agent\"
+else
+  agent_cmd=\"\$(command -v parca-agent || true)\"
 fi
 if [[ -z \"\$agent_cmd\" ]]; then
   echo \"parca-agent was installed but no executable was found in PATH or /snap/bin\" >&2
@@ -1322,6 +1365,7 @@ case \"\$resolved_agent\" in
     exit 1
     ;;
 esac
+check_install_file \"\$resolved_agent\"
 agent_owner=\"\$(stat -c '%u' \"\$resolved_agent\" 2>/dev/null || echo 1)\"
 agent_perms=\"\$(stat -c '%a' \"\$resolved_agent\" 2>/dev/null || echo 777)\"
 if [[ \"\$agent_owner\" != \"0\" ]]; then
@@ -1333,16 +1377,17 @@ if (( 0\$agent_perms & 022 )); then
   exit 1
 fi
 agent_cmd=\"\$resolved_agent\"
-if [[ \"\$agent_cmd\" != \"/usr/local/bin/parca-agent\" ]]; then
-  $sudo_prefix ln -sf \"\$agent_cmd\" /usr/local/bin/parca-agent
+if [[ \"\$agent_cmd\" != /usr/local/bin/parca-agent && ! -e /usr/local/bin/parca-agent && ! -L /usr/local/bin/parca-agent ]]; then
+  $sudo_prefix ln -sfnT -- \"\$agent_cmd\" /usr/local/bin/parca-agent
 fi
-if [[ ! -x /snap/bin/parca-agent ]]; then
-  $sudo_prefix mkdir -p /snap/bin
-  $sudo_prefix ln -sf \"\$agent_cmd\" /snap/bin/parca-agent
+if [[ ! -x \"\$profile_snap_dir/bin/parca-agent\" ]]; then
+  $sudo_prefix mkdir -p -- \"\$profile_snap_dir/bin\"
+  $sudo_prefix ln -sfnT -- \"\$agent_cmd\" \"\$profile_snap_dir/bin/parca-agent\"
 fi
-$sudo_prefix install -m 0600 \"$remote_tmp/$polar_token_upload_name\" /etc/parallax/polarsignals.token
-$sudo_prefix install -m 0644 \"$remote_tmp/polarsignals.env\" /etc/parallax/polarsignals.env
-$sudo_prefix install -m 0644 \"$remote_tmp/parca-agent.service\" /etc/systemd/system/parca-agent.service
+$sudo_prefix mkdir -p -- /etc/parallax
+$sudo_prefix install -T -m 0600 -o root -g root $q_tmp/$polar_token_upload_name /etc/parallax/polarsignals.token
+$sudo_prefix install -T -m 0644 -o root -g root $q_tmp/polarsignals.env /etc/parallax/polarsignals.env
+$sudo_prefix install -T -m 0644 -o root -g root $q_tmp/parca-agent.service /etc/systemd/system/parca-agent.service
 if command -v systemctl >/dev/null 2>&1; then
   $sudo_prefix systemctl daemon-reload
   $sudo_prefix systemctl enable parca-agent.service
@@ -1387,7 +1432,7 @@ fi"
   # and mode we must not manage, or when the operator passed --no-seal. Seal
   # failure is non-fatal: the plaintext config is still valid, so the service
   # still starts.
-  local seal_secrets_script=""
+  local seal_secrets_script="" seal_path_checks=""
   if [[ "$SEAL_SECRETS" == "1" ]]; then
     case "$(dirname "$REMOTE_CONFIG")" in
       /|/etc|/usr|/usr/local|/usr/local/etc|/var|/var/lib|/srv|/opt|/root|/home|/tmp)
@@ -1396,12 +1441,10 @@ fi"
       *)
         local q_seal_config_name
         q_seal_config_name=$(shell_quote "$(basename "$REMOTE_CONFIG")")
+        printf -v seal_path_checks '%s' "check_parent_directories /run/parallax-seal
+check_install_file $q_remote_config.secrets.enc
+check_install_file $q_remote_config_dir/parallax.secrets.enc"
         printf -v seal_secrets_script '%s' "echo \"Sealing server secrets at rest (plx seal)...\"
-# The config dir stays root-owned: only the config file itself (and the state
-# dir) belong to the service user. The chown also reverts dirs handed to
-# parallax by earlier revisions of this script.
-$sudo_prefix chown root:root $q_remote_config_dir
-$sudo_prefix chmod 0755 $q_remote_config_dir
 if command -v runuser >/dev/null 2>&1; then
   # Keep root's input and the staging entry outside the service's writable
   # namespace. Every read and write within the service-owned child runs as
@@ -1435,8 +1478,8 @@ if command -v runuser >/dev/null 2>&1; then
   if $sudo_prefix runuser -u parallax -- $q_remote_bin seal -c \"\$seal_staging/\$seal_config_name\"; then
     if $sudo_prefix runuser -u parallax -- cat \"\$seal_staging/\$seal_config_name.secrets.enc\" | $sudo_prefix install -m 0600 -o root -g root /dev/stdin \"\$seal_root/bundle\" \\
       && $sudo_prefix runuser -u parallax -- cat \"\$seal_staging/\$seal_config_name\" | $sudo_prefix install -m 0600 -o root -g root /dev/stdin \"\$seal_root/config\"; then
-      $sudo_prefix install -m 0600 -o parallax -g parallax \"\$seal_root/bundle\" $q_remote_config.secrets.enc
-      $sudo_prefix install -m 0600 -o parallax -g parallax \"\$seal_root/config\" $q_remote_config
+      $sudo_prefix install -T -m 0600 -o parallax -g parallax \"\$seal_root/bundle\" $q_remote_config.secrets.enc
+      $sudo_prefix install -T -m 0600 -o parallax -g parallax \"\$seal_root/config\" $q_remote_config
       echo \"Server secrets are machine-bound (sealed); the config on this VPS is no longer a plaintext bearer credential.\"
     else
       echo 'warning: could not read sealed staging outputs as parallax; live bundle was not replaced.' >&2
@@ -1455,11 +1498,25 @@ fi"
     warn "sealing disabled (--no-seal): the server config keeps INLINE PLAINTEXT secrets at $REMOTE_CONFIG (kept 0600, owned by the parallax user). To seal, re-run the deploy without --no-seal."
   fi
 
-  local remote_script
+  local remote_script profile_path_checks="" bbr_path_checks=""
+  if profiling_enabled; then
+    printf -v profile_path_checks '%s' "profile_snap_dir=/snap
+if $sudo_prefix test -L /snap; then profile_snap_dir=\"\$($sudo_prefix readlink -f -- /snap)\"; fi
+check_parent_directories \"\$profile_snap_dir/bin/parca-agent\"
+check_parent_directories /usr/local/bin/parca-agent
+check_install_file /etc/parallax/polarsignals.token
+check_install_file /etc/parallax/polarsignals.env
+check_install_file /etc/systemd/system/parca-agent.service"
+  fi
+  if [[ "$ENABLE_BBR" == "1" ]]; then
+    printf -v bbr_path_checks '%s' 'check_install_file /etc/modules-load.d/parallax-bbr.conf
+check_install_file /etc/sysctl.d/99-parallax-bbr.conf'
+  fi
   # Build in memory with builtin printf, as for the blocks above. Bash can write
   # a heredoc before starting cat, while macOS can shrink its pipe to 512 bytes;
   # even a small document can then block deployment before SSH runs.
   printf -v remote_script '%s' "set -Eeuo pipefail
+umask 022
 export PATH=\"\$PATH:/usr/sbin:/sbin\"
 PARCA_AGENT_CHANNEL=$q_parca_agent_channel
 cleanup_remote_tmp() {
@@ -1467,8 +1524,60 @@ cleanup_remote_tmp() {
   rm -rf $q_tmp
 }
 trap cleanup_remote_tmp EXIT
-$net_buffer_sysctl_script
-$bbr_install_script
+refuse_install_path() {
+  printf 'Unsafe deployment path %s: %s\n' \"\$1\" \"\$2\" >&2
+  exit 1
+}
+check_parent_directories() {
+  local remaining=\"\${1#/}\" dir='' metadata owner mode
+  # Iterate from / down so each existing child is checked through a parent
+  # that other users cannot replace. Missing parents are created later.
+  while [[ \"\$remaining\" == */* ]]; do
+    dir+=/\"\${remaining%%/*}\"
+    remaining=\"\${remaining#*/}\"
+    if $sudo_prefix test -L \"\$dir\"; then
+      refuse_install_path \"\$dir\" 'parent directory must not be a symlink'
+    fi
+    if ! $sudo_prefix test -e \"\$dir\"; then break; fi
+    $sudo_prefix test -d \"\$dir\" || refuse_install_path \"\$dir\" 'parent is not a directory'
+    metadata=\"\$($sudo_prefix stat -c '%u %a' -- \"\$dir\")\"
+    read -r owner mode <<<\"\$metadata\"
+    if [[ \"\$owner\" != 0 ]] || (( (8#\$mode & 022) != 0 )); then
+      refuse_install_path \"\$dir\" 'parent must be root-owned and not writable by group or others'
+    fi
+  done
+}
+check_regular_destination() {
+  if $sudo_prefix test -L \"\$1\" || { $sudo_prefix test -e \"\$1\" && ! $sudo_prefix test -f \"\$1\"; }; then
+    refuse_install_path \"\$1\" 'destination must be a regular file or absent'
+  fi
+}
+check_install_file() {
+  check_parent_directories \"\$1\"
+  check_regular_destination \"\$1\"
+}
+check_install_file $q_remote_bin
+check_install_file $q_remote_config
+check_install_file $q_service_path
+check_parent_directories /var/lib/parallax
+$seal_path_checks
+$profile_path_checks
+$bbr_path_checks
+if [[ \"\$(uname -s)\" == Linux ]]; then
+  check_install_file /etc/sysctl.d/99-parallax-netbuf.conf
+fi
+state_owner=''
+if $sudo_prefix test -L /var/lib/parallax; then
+  refuse_install_path /var/lib/parallax 'state directory must not be a symlink'
+fi
+if $sudo_prefix test -e /var/lib/parallax; then
+  $sudo_prefix test -d /var/lib/parallax || refuse_install_path /var/lib/parallax 'state path is not a directory'
+  state_metadata=\"\$($sudo_prefix stat -c '%u %a' -- /var/lib/parallax)\"
+  read -r state_owner state_mode <<<\"\$state_metadata\"
+  if (( (8#\$state_mode & 022) != 0 )); then
+    refuse_install_path /var/lib/parallax 'state directory must not be writable by group or others'
+  fi
+fi
 if ! id -u parallax >/dev/null 2>&1; then
   echo \"Creating dedicated parallax system user for the service...\"
   nologin_shell=\"\$(command -v nologin || echo /usr/sbin/nologin)\"
@@ -1478,18 +1587,49 @@ if ! id -u parallax >/dev/null 2>&1; then
     $sudo_prefix useradd --system --user-group --home-dir /var/lib/parallax --no-create-home --shell \"\$nologin_shell\" parallax
   fi
 fi
-$sudo_prefix mkdir -p $q_remote_bin_dir $q_remote_config_dir
-$sudo_prefix install -m 0755 $q_tmp/plx $q_remote_bin
+parallax_uid=\"\$(id -u parallax)\"
+[[ \"\$parallax_uid\" != 0 ]] || refuse_install_path /var/lib/parallax 'the parallax service account must be unprivileged'
+if [[ -n \"\$state_owner\" && \"\$state_owner\" != 0 && \"\$state_owner\" != \"\$parallax_uid\" ]]; then
+  refuse_install_path /var/lib/parallax 'state directory must be owned by root or the parallax service account'
+fi
 # The service runs as User=parallax and the config loader fstat-checks that the
 # 0600 config, the seal host key, and the replay cache are owned by that exact
-# uid — root-owned files would fail startup. chown -R also adopts files left
-# root-owned by older root-running deployments.
+# uid. Adopt only the known files from a root-owned legacy state directory.
+legacy_state_files=()
+if [[ \"\$state_owner\" == 0 ]]; then
+  for state_file in /var/lib/parallax/host.key /var/lib/parallax/parallax-replay.cache{,.0rtt,.marker} $q_remote_replay_cache{,.0rtt,.marker}; do
+    check_regular_destination \"\$state_file\"
+    if $sudo_prefix test -f \"\$state_file\"; then
+      read -r file_owner links <<<\"\$($sudo_prefix stat -c '%u %h' -- \"\$state_file\")\"
+      [[ \"\$links\" == 1 ]] || refuse_install_path \"\$state_file\" 'legacy state file has multiple hard links'
+      if [[ \"\$file_owner\" == 0 ]]; then
+        legacy_state_files+=(\"\$state_file\")
+      elif [[ \"\$file_owner\" != \"\$parallax_uid\" ]]; then
+        refuse_install_path \"\$state_file\" 'legacy state file must be owned by root or the parallax service account'
+      fi
+    fi
+  done
+fi
+if ! $sudo_prefix test -d $q_remote_config_dir; then
+  $sudo_prefix install -d -m 0750 -o root -g parallax $q_remote_config_dir
+fi
+$sudo_prefix mkdir -p -- $q_remote_bin_dir
+if command -v runuser >/dev/null 2>&1; then
+  for dir in $q_remote_bin_dir $q_remote_config_dir; do
+    $sudo_prefix runuser -u parallax -g parallax -- test -x \"\$dir\" || refuse_install_path \"\$dir\" 'the parallax service account requires search (execute) permission on this directory and its parents'
+  done
+fi
+$net_buffer_sysctl_script
+$bbr_install_script
+$sudo_prefix install -T -m 0755 -o root -g root $q_tmp/plx $q_remote_bin
+for state_file in \"\${legacy_state_files[@]}\"; do
+  $sudo_prefix chown -h parallax:parallax -- \"\$state_file\"
+done
 $sudo_prefix install -d -m 0700 -o parallax -g parallax /var/lib/parallax
-$sudo_prefix chown -R parallax:parallax /var/lib/parallax
-$sudo_prefix install -m 0600 -o parallax -g parallax $q_tmp/parallax.server.toml $q_remote_config
+$sudo_prefix install -T -m 0600 -o parallax -g parallax $q_tmp/parallax.server.toml $q_remote_config
 $replay_cache_reset_script
 $seal_secrets_script
-$sudo_prefix install -m 0644 $q_tmp/parallax.service $q_service_path
+$sudo_prefix install -T -m 0644 -o root -g root $q_tmp/parallax.service $q_service_path
 if command -v systemctl >/dev/null 2>&1; then
   $sudo_prefix systemctl daemon-reload
   $sudo_prefix systemctl enable $q_service
@@ -1506,6 +1646,7 @@ cleanup_remote_tmp
 trap - EXIT"
 
   run "${ssh_args[@]}" "$remote_script"
+  REMOTE_UPLOAD_TMP=""
 
   if [[ "${DEPLOY_GUIDED_SILENT_TOOLS:-0}" == "1" ]] && [[ "$DRY_RUN" == "0" ]]; then
     guided_ok_done "Uploaded artifacts and bounced remote systemd units."
@@ -1554,6 +1695,7 @@ POLAR_TOKEN_UPLOAD_FILE=""
 # cleanup_on_exit on every exit path.
 SSH_CONTROL_DIR=""
 SSH_CONTROL_PATH=""
+REMOTE_UPLOAD_TMP=""
 POLAR_STORE_ADDRESS="grpc.polarsignals.com:443"
 POLAR_NODE=""
 POLAR_LABELS=""
@@ -1660,6 +1802,7 @@ require_safe_ssh_port "$SSH_PORT"
 require_safe_remote_path "--remote-bin" "$REMOTE_BIN"
 require_safe_remote_path "--remote-config" "$REMOTE_CONFIG"
 require_safe_service_name "--service-name" "$SERVICE_NAME"
+require_distinct_remote_paths
 require_no_space "--cargo-profile" "$CARGO_PROFILE"
 require_no_space "--profile-mode" "$PROFILE_MODE"
 require_no_space "--polar-project-id" "$POLAR_PROJECT_ID"

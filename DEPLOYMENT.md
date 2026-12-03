@@ -60,6 +60,46 @@ The uploaded server config is installed at:
 /etc/parallax/parallax.toml
 ```
 
+## Linux service and credential protection
+
+The managed service uses the dedicated `parallax` account, a read-only system
+mount with a private writable state directory, and systemd process isolation.
+Custom installation paths must use real, root-owned parent directories that
+disallow group and other writes. The service account needs traverse permission
+on the config path, for example through a directory owned by `root:parallax`
+with mode `0750`. The installer checks these paths before installing files
+or restarting the service.
+
+On Unix, config files, plaintext secret references, and the sealing host key
+must be regular files owned by the process user with no group or other
+permissions. Configs, sidecars, and sealed bundles are limited to 4 MiB each.
+`plx check` reports a structure-only result if a secret source is unavailable
+and rejects invalid references even when other sources are unavailable.
+Provision Absolute's independent key package separately using the
+[Absolute key instructions](./README.md#absolute-offline-key).
+For a reused Absolute profile with a relative key reference, automatic sealing
+runs in a separate directory and cannot resolve the package beside the live
+config. Use `--reuse-config --no-seal` after provisioning the package. To seal
+the ordinary secrets, seal as `parallax` in a private staging directory on the
+VPS with the same relative file layout, then install the sealed config and
+bundle and run `plx check` as `parallax`.
+
+On Linux, the server and standalone SOCKS5 client install a seccomp filter
+before accepting connections. Absolute also blocks new program execution
+through this filter and requests the kernel's memory-deny-write-execute
+protection. The latter is available starting with Linux 6.3. When the kernel
+declines an optional runtime protection, ParallaX logs a warning and continues
+with the protections that are available. The managed service also applies its
+own systemd sandbox and logs warnings to the journal. Set
+`RUST_LOG=parallax::process_hardening=info` to see which protections a
+standalone process enabled.
+
+These controls limit access from ordinary local processes and contain the
+service's privileges. A host administrator with control of the kernel can
+replace the service, read its live memory, and access any key it can use.
+Sealing protects a copied configuration and bundle when the host key is kept
+separate from that copy.
+
 ---
 
 ## VPS TCP BBR tuning
