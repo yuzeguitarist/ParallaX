@@ -14,10 +14,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/deploy-vps.sh"
 SHELLS = list(dict.fromkeys(str(Path(shell).resolve()) for shell in
                           ("/bin/bash", shutil.which("bash"), "/opt/homebrew/bin/bash",
                            "/usr/local/bin/bash") if shell and Path(shell).is_file()))
-# Captured from the old local heredoc templates, with reference-only padding
-# selecting Bash's tempfile backend, then removing that padding from the bytes.
+# Reviewed deployment artifacts, including the server unit's sandbox settings.
 FILE_SHA256 = {
-    "server.service": "cee8717c5fe4ac51b7fdee1a5cdd602758577bc4178da9fa746413642f66fc46",
+    "server.service": "8b8dc17b026a7d0f4b3290ef51b7f58724df7fd35fa48facf8f59eec0391a139",
     "parca.service": "ef8dbae74b2cd0dfc8488df343d338296f536f2b7f8f6a12df403218b41e1938",
     "polar.env": "55a779eab8b8cc8c1b41578d387fb7bfc76c20c0c899df7fe761a6a8db96c94d",
 }
@@ -86,7 +85,7 @@ class DeployShellCompatibilityTests(unittest.TestCase):
                     self.assertIn(b"--enable-quic", output)
                     self.assertTrue(output.endswith(b"https://ifconfig.me\n"))
 
-    def test_generated_files_and_guidance_keep_expected_bytes(self):
+    def test_generated_files_and_guidance_keep_reviewed_bytes(self):
         program = self.functions + '''
 usage
 interactive_banner
@@ -197,8 +196,10 @@ printf '%s %s\\n' "$DEPLOY_LISTENER" "$DEPLOY_QUIC"
                 existing = 'replay_cache_path = "/var/lib/parallax/parallax-replay.cache"\n'
                 (root / "parallax.server.toml").write_text(existing)
                 (root / "parallax.client.toml").touch()
+                root.chmod(0o750)
                 env = {**os.environ, "CONFIG_DIR": folder, "LISTENER_INFO": "[::1]:28443 true"}
                 self.assertEqual(run_bash(shell, ["-s"], script=program, env=env), b"[::1]:28443 true\n")
+                self.assertEqual(root.stat().st_mode & 0o777, 0o700)
                 self.assertEqual((root / "parallax.server.toml").read_text(), existing)
                 env["LISTENER_INFO"] = "[::1]:0 true"
                 with self.assertRaisesRegex(AssertionError, "fixed server listen port"):
@@ -215,6 +216,7 @@ printf '%s %s\\n' "$DEPLOY_LISTENER" "$DEPLOY_QUIC"
                 scripts.mkdir()
                 deployed = root / "target/parallax-deploy/root_example.invalid"
                 deployed.mkdir(parents=True)
+                deployed.chmod(0o750)
                 filenames = ("parallax.server.toml", "parallax.client.toml", "parallax.service",
                              "parca-agent.service", "polarsignals.env", "polarsignals.token")
                 for name in filenames:
@@ -234,6 +236,7 @@ printf '%s %s\\n' "$DEPLOY_LISTENER" "$DEPLOY_QUIC"
                 self.assertIn(b"configure_remote_listener", output)
                 preflight = output.index(b"QUIC listener verification requires systemd")
                 self.assertLess(output.index(b"trap cleanup_remote_tmp EXIT"), preflight)
+                self.assertLess(preflight, output.index(b"refuse_install_path()"))
                 self.assertLess(preflight, output.index(b"Configuring VPS socket-buffer maxima"))
                 self.assertLess(output.index(b"systemctl restart"), output.index(b"did not bind both TCP and UDP"))
                 self.assertIn(b"dry run finished without applying changes", output)
@@ -246,6 +249,31 @@ printf '%s %s\\n' "$DEPLOY_LISTENER" "$DEPLOY_QUIC"
                     run_bash(shell, [*args[:-1], "[fe80::1%2]:28443", "--enable-quic"], env=env)
                 for name in filenames:
                     self.assertEqual((deployed / name).read_text(), name)
+                self.assertEqual(deployed.stat().st_mode & 0o777, 0o750)
+
+    def test_artifacts_replace_old_links_with_private_files(self):
+        program = self.functions + '''
+write_unit_file "$OUTPUT_DIR/server.service"
+write_parca_agent_unit_file "$OUTPUT_DIR/parca.service"
+write_polar_env_file "$OUTPUT_DIR/polar.env"
+'''
+        for shell in SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                untouched = root / "unrelated"
+                untouched.write_text("unrelated data")
+                server, parca, env_file = (root / name for name in FILE_SHA256)
+                server.symlink_to(untouched)
+                os.link(untouched, parca)
+                env_file.symlink_to(root / "missing")
+                run_bash(shell, ["-s"], script=program.encode(),
+                         env={**os.environ, **VALUES, "OUTPUT_DIR": folder})
+                self.assertEqual(untouched.read_text(), "unrelated data")
+                self.assertFalse((root / "missing").exists())
+                for artifact in (server, parca, env_file):
+                    self.assertFalse(artifact.is_symlink())
+                    self.assertEqual(artifact.stat().st_nlink, 1)
+                    self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

@@ -70,6 +70,16 @@ fn physical_key_toml(key: &[u8; 32]) -> Zeroizing<String> {
     ))
 }
 
+fn absolute_fixture_dir() -> tempfile::TempDir {
+    let builder = &mut tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap()
+}
+
 fn profile_toml(server_addr: &str, server: &ServerKeys, max_streams: u8) -> String {
     let pq_mode_line = match server.pq_mode {
         PqMode::Legacy => "",
@@ -123,7 +133,7 @@ impl ServerKeys {
     }
 
     fn generate_absolute() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = absolute_fixture_dir();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_plx"))
             .args([
                 "init",
@@ -355,7 +365,7 @@ fn absolute_profiles_require_the_physical_entropy_key_package() {
 fn disk_profile_checks_the_key_package_and_file_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = absolute_fixture_dir();
     let mut keys = ServerKeys::generate();
     keys.pq_mode = PqMode::High;
     keys.identity_public
@@ -392,7 +402,7 @@ fn disk_profile_checks_the_key_package_and_file_permissions() {
 #[cfg(unix)]
 #[test]
 fn disk_profile_rejects_an_absolute_key_hard_link_to_the_host_wrapping_key() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = absolute_fixture_dir();
     let host_key = dir.path().join("host.key");
     write_private_file(&host_key, STANDARD.encode(ABSOLUTE_TEST_KEY).as_bytes());
     std::fs::hard_link(&host_key, dir.path().join("absolute.key")).unwrap();

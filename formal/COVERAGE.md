@@ -119,5 +119,6 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/transport/udp/quic/varint.rs` | not-exhaustive | variable-length integers cover 2^62 values |
 | `src/transport/udp/stable.rs` | not-exhaustive | ParallaXSplice covers registered/expired/invalid offer-DCID handoff outcomes; stable carrier sockets, cancellation timing, and task scheduling are not proved |
 | `src/transport/udp/zero_rtt.rs` | not-exhaustive | ParallaXZeroRtt guard outcomes only; the cache stores ticket bytes on disk |
+| `src/util/fs.rs` | not-exhaustive | OS file opening flags and filesystem metadata checks |
 | `src/util/hex.rs` | not-exhaustive | hex encoding of arbitrary bytes |
 | `src/util/mod.rs` | not-exhaustive | module wiring |

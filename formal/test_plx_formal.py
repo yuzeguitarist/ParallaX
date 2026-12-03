@@ -80,6 +80,21 @@ class FormalModelTests(unittest.TestCase):
         self.assertIn("VerifiedOnlyIfAuthentic", message)
         self.assertIn("RetainBadMac", message)
 
+    def test_probe_deadline_must_report_unreachable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for relative in ("src/protocol/command.rs", "src/client/runtime.rs"):
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text((plx_formal.ROOT / relative).read_text())
+            runtime = root / "src/client/runtime.rs"
+            source = runtime.read_text()
+            outcome = "outcome: crate::transport::udp::probe::ProbeOutcome::Unreachable,"
+            self.assertEqual(source.count(outcome), 1)
+            runtime.write_text(source.replace(outcome, outcome.replace("Unreachable", "Failed")))
+            with self.assertRaisesRegex(plx_formal.FormalError, "must time out the entire probe as Unreachable"):
+                plx_formal.check_probe_status_bytes(root)
+
     def test_bbr_loss_cannot_reenter_startup_full(self):
         machine = plx_formal.bbr_machine()
         bug = plx_formal.act(

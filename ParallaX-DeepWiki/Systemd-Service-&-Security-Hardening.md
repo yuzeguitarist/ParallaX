@@ -9,9 +9,13 @@
 ```text
 ExecStart=/usr/local/bin/plx serve -c /etc/parallax/parallax.toml
 WorkingDirectory=/var/lib/parallax
+User=parallax
+Group=parallax
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+LimitCORE=0
 UMask=0077
 ```
 
@@ -26,6 +30,7 @@ The generated unit enables:
 - `ProtectHome=true`
 - `PrivateTmp=true`
 - `PrivateDevices=true`
+- `ProtectHostname=true`
 - `ProtectClock=true`
 - `ProtectControlGroups=true`
 - `ProtectKernelLogs=true`
@@ -37,49 +42,55 @@ The generated unit enables:
 - `RestrictNamespaces=true`
 - `RestrictRealtime=true`
 - `RestrictSUIDSGID=true`
+- `KeyringMode=private`
+- `ProtectProc=invisible`
 - `SystemCallArchitectures=native`
+- `SystemCallFilter=@system-service @memlock seccomp` and `SystemCallFilter=~@debug`
+- `SystemCallErrorNumber=EPERM`
 - `ReadWritePaths=/var/lib/parallax`
 - `AmbientCapabilities=CAP_NET_BIND_SERVICE`
 - `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`
 
 `CAP_NET_BIND_SERVICE` allows binding to port 443 without making the service a
-general-purpose privileged process.
+general-purpose privileged process. The unit allows `seccomp` so the daemon can
+install its own process-wide filter after reading its keys.
 
 ## Filesystem layout
 
 | Path | Mode / role |
 |---|---|
-| `/usr/local/bin/plx` | executable binary |
-| `/etc/parallax/parallax.toml` | server config, installed `0600` |
-| `/var/lib/parallax` | writable state directory |
+| `/usr/local/bin/plx` | root-owned executable, mode `0755` |
+| `/etc/parallax/parallax.toml` | server config, owned by `parallax`, mode `0600` |
+| `/var/lib/parallax` | private state directory, owned by `parallax`, mode `0700` |
 | `/var/lib/parallax/parallax-replay.cache` | default replay cache |
 
-The service only needs write access to `/var/lib/parallax`.
+The service's persistent writes stay under `/var/lib/parallax`. See
+[Deployment](Deployment.md#remote-artifacts) for custom installation paths.
 
 ## In-process hardening
 
-Before long-lived `serve` and `client` paths continue, ParallaX also attempts:
+The CLI applies best-effort core-dump protection before reading or generating
+secrets. On Linux it asks the kernel to set `PR_SET_DUMPABLE=0`, which prevents
+core capture through a piped handler and restricts debugger attachment by
+ordinary local processes when applied.
+Long-lived secret buffers use best-effort `mlock` and `MADV_DONTDUMP` where
+supported, and secret buffers are zeroized on drop. The server discards the
+resolved Base64 private keys immediately after decoding the runtime keys.
 
-- no-core-dump rlimit
-- non-dumpable process flag
-- `mlock` for sensitive byte buffers
-- `MADV_DONTDUMP` for sensitive buffers
-- zeroization for secret-holding structures where practical
+| Linux tier | Runtime policy |
+|---|---|
+| Standard and Fortress | The server and standalone SOCKS5 client install a process-wide seccomp denylist before opening listeners. It returns `EPERM` for `ptrace`, cross-process memory operations, `kcmp`, `pidfd_open`, and `pidfd_getfd` when called by ParallaX threads. |
+| Absolute | Includes the same policy and also denies `execve` and `execveat` after setup. It requests `PR_SET_MDWE` to prevent memory mappings from gaining execute permissions. |
 
-These protections are best-effort and platform-dependent; they complement, but
-do not replace, file permissions and service sandboxing.
+`PR_SET_MDWE` is available starting with Linux 6.3. If the kernel or an enclosing
+sandbox rejects an optional control, ParallaX continues with the available
+protections. The systemd unit has its own `MemoryDenyWriteExecute` policy.
+`PARALLAX_DISABLE_SECCOMP=1` skips the in-process seccomp filter for diagnostics.
+The iOS and macOS embedding host owns the embedded client's process policy.
 
-On Linux the server additionally arms a seccomp **denylist** (`ptrace`,
-`process_vm_readv`/`process_vm_writev`, `pidfd_getfd`, `kcmp`, `process_madvise`)
-against same-user memory scraping. It is installed once the PSK, replay cache and
-identity key are loaded and **before** the UDP carrier binds, because the carrier
-immediately starts parsing attacker-controlled QUIC Initials; nothing after that
-point needs a denied syscall. Set `PARALLAX_DISABLE_SECCOMP` to a truthy value to skip
-it for unusual tracing tools (the skip is logged, never silent). It is a denylist, not
-an allowlist: `open` + `pread` on `/proc/<pid>/mem` is not blocked, so also set
-`kernel.yama.ptrace_scope >= 1` on the host. The runtime state directory
-(`/tmp/parallax-<euid>/…`) is checked component-wise: both the leaf and its parent
-must be euid-owned directories opened `O_NOFOLLOW|O_DIRECTORY`.
+A host administrator with control of the kernel can inspect live memory,
+replace the service, and access credentials the daemon can use. The isolation
+above limits ordinary local processes and the permissions of the daemon itself.
 
 ## Logs and debugging
 
@@ -88,8 +99,8 @@ ssh root@HOST 'systemctl status parallax --no-pager'
 ssh root@HOST 'journalctl -u parallax -n 80 --no-pager'
 ```
 
-Set `RUST_LOG=parallax=info` or a narrower filter when diagnosing handshake
-transitions.
+Set `RUST_LOG=parallax::process_hardening=info` to see which in-process controls
+were installed or skipped. Use `RUST_LOG=parallax=info` for handshake diagnostics.
 
 Related pages: [Replay Protection](Replay-Protection.md) and
 [VPS Deployment Script](VPS-Deployment-Script.md).

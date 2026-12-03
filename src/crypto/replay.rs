@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     fs::{self, OpenOptions},
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -14,7 +14,10 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::util::hex::push_hex;
+use crate::util::{
+    fs::{open_regular_file, require_regular_file},
+    hex::push_hex,
+};
 
 pub const DEFAULT_REPLAY_WINDOW_SECS: u64 = 2 * 60;
 /// Maximum clock skew tolerated on a client-supplied (MAC-bound) handshake
@@ -953,22 +956,10 @@ fn cache_tmp_path(path: &Path) -> PathBuf {
 /// through a symlink an attacker planted is exactly the path-vs-read race that
 /// discipline closes everywhere else; the read path should not be the one exception.
 fn read_cache_file(path: &Path) -> io::Result<String> {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        let mut raw = String::new();
-        file.read_to_string(&mut raw)?;
-        Ok(raw)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::read_to_string(path)
-    }
+    let mut file = open_regular_file(path)?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(raw)
 }
 
 fn open_cache_file_for_append(path: &Path) -> io::Result<fs::File> {
@@ -977,9 +968,13 @@ fn open_cache_file_for_append(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    require_regular_file(&file.metadata()?)?;
+    Ok(file)
 }
 
 fn write_cache_file(path: &Path, contents: &[u8]) -> io::Result<()> {

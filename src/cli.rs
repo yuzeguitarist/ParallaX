@@ -277,8 +277,8 @@ fn check_config(config: PathBuf, server_listener: bool) -> anyhow::Result<()> {
     );
     if !secrets_validated {
         println!(
-            "warning: host key unavailable; validated structure and permissions only — \
-             secret values not decrypted"
+            "warning: one or more secret sources are unavailable. Validated structure and \
+             permissions only."
         );
     }
     if secrets_validated && cfg.has_low_entropy_psk() {
@@ -375,6 +375,11 @@ async fn run_client(config: PathBuf) -> anyhow::Result<()> {
     let cfg = load_config(&config)?;
     cfg.protect_secret_memory();
     let _guard = RuntimeGuard::acquire_client(&cfg)?;
+    let absolute = cfg
+        .client
+        .as_ref()
+        .is_some_and(|client| client.pq_mode == PqMode::High);
+    process_hardening::install_runtime_sandbox(absolute);
     runtime::run(cfg).await?;
     Ok(())
 }
@@ -1350,6 +1355,16 @@ mod tests {
         import_absolute_key(&entropy_file, output).unwrap();
     }
 
+    #[cfg(unix)]
+    fn absolute_fixture_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     #[test]
     fn absolute_import_requires_explicit_hardware_entropy() {
         for command in ["import-absolute-key", "keygen-absolute"] {
@@ -2152,7 +2167,7 @@ mod tests {
     #[test]
     fn seal_rejects_unrewritten_file_references_without_touching_files() {
         let _env_guard = HOST_KEY_ENV_LOCK.lock().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = absolute_fixture_dir();
         write_init_config(
             "example.com",
             "203.0.113.10:443",
@@ -2260,7 +2275,7 @@ mod tests {
         // layout must delete the plaintext `*.secrets.toml`, not just rewrite the
         // config — otherwise the directory stays a bearer credential.
         let _env_guard = HOST_KEY_ENV_LOCK.lock().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = absolute_fixture_dir();
         write_init_config(
             "example.com",
             "203.0.113.10:443",
@@ -2280,8 +2295,6 @@ mod tests {
         let absolute = dir.path().join(ABSOLUTE_SECRETS_FILE);
         write_absolute_key_fixture(&absolute);
         let original_key = fs::read_to_string(&absolute).unwrap();
-        let alias = dir.path().join("absolute-alias");
-        fs::hard_link(&absolute, &alias).unwrap();
 
         // Capture the resolved secrets so we can prove they survive the round-trip.
         let before = Config::load(&server_path).unwrap();
@@ -2291,6 +2304,9 @@ mod tests {
         let identity_b64 = server_before.identity_secret_key.as_b64();
         assert_eq!(server_before.pq_mode, PqMode::High);
 
+        let alias = dir.path().join("absolute-alias");
+        // Keep the package's link count at one so the CLI gets to check the alias.
+        std::os::unix::fs::symlink(&absolute, &alias).unwrap();
         let host_key = dir.path().join("host.key");
         assert!(seal_config(&server_path, Some(&alias), Some(&host_key))
             .unwrap_err()
@@ -2309,6 +2325,9 @@ mod tests {
             .to_string()
             .contains("Absolute key file must be separate"));
         assert!(!host_key.exists());
+        assert!(fs::read_to_string(&absolute).unwrap() == original_key);
+        assert!(fs::read_to_string(&alias).unwrap() == original_key);
+        fs::remove_file(alias).unwrap();
         seal_config(&server_path, None, Some(&host_key)).unwrap();
 
         // The plaintext sidecar is gone, and the bundle exists in its place.
@@ -2321,7 +2340,6 @@ mod tests {
         // The rewritten config references the bundle, with no inline secret bytes.
         let rewritten = fs::read_to_string(&server_path).unwrap();
         assert!(fs::read_to_string(&absolute).unwrap() == original_key);
-        assert!(fs::read_to_string(&alias).unwrap() == original_key);
         assert!(rewritten
             .contains("absolute_key = { file = \"parallax.absolute.secrets.toml#absolute_key\" }"));
         assert!(!rewritten.contains(&psk_b64));

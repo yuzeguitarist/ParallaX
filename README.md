@@ -365,7 +365,9 @@ SLH-DSA key bytes.
 
 ```bash
 plx init cloudflare.com --server-addr YOUR_VPS_IP:443 --pq-mode fortress
-plx init cloudflare.com --server-addr YOUR_VPS_IP:443 --pq-mode absolute
+mkdir -m 0700 "$HOME/parallax-absolute"
+plx init cloudflare.com --server-addr YOUR_VPS_IP:443 --pq-mode absolute \
+  --output "$HOME/parallax-absolute"
 ```
 
 Choose one command per directory. The extra key, ciphertext, and mode byte
@@ -403,10 +405,13 @@ absolute_key = { file = "parallax.absolute.secrets.toml#absolute_key" }
 
 Relative paths resolve from the config file's directory. To use a separate
 read-only mount, point each config at the mounted file. On Unix, give each
-copy `0600` permissions and ownership by the user running ParallaX. Use the
-file itself at the configured path because the loader rejects final-component
-symlinks. `plx seal` keeps the Absolute package outside the regular credential
-bundle. Run `plx check -c <config>` on each endpoint after provisioning.
+copy `0600` permissions and ownership by the user running ParallaX. The package
+must be a regular file of at most 4 KiB. On Linux, use a single hard link and a
+path through real directories owned by root or the process user. Those
+directories must deny group and other write access unless they have the sticky
+bit, as is typical for `/tmp`. `plx seal` keeps the Absolute package outside the
+regular credential bundle. Run `plx check -c <config>` on each endpoint after
+provisioning.
 
 The imported package contains `entropy_source = "physical-trng"` and an
 `absolute_key` entry containing the source bytes in standard base64. The

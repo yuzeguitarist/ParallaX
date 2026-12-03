@@ -36,7 +36,7 @@ use crate::protocol::command::MUX_CARRIER_SUSPECT_AFTER;
 use crate::{
     config::{
         decode_base64_secret, decode_key32_secret, Config, ConfigError, Mode, Nat64Prefix,
-        ServerConfig, TcpMuxRecordProfile, TrafficConfig, UdpConfig,
+        SecretSource, ServerConfig, TcpMuxRecordProfile, TrafficConfig, UdpConfig,
     },
     crypto::{
         auth::{
@@ -871,7 +871,7 @@ fn marker_replay_cache_path(auth_cache_path: &std::path::Path) -> std::path::Pat
     auth_cache_path.with_file_name(name)
 }
 
-pub async fn run(config: Config) -> Result<(), HandshakeServerError> {
+pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
     if config.mode != Mode::Server {
         return Err(HandshakeServerError::WrongMode);
     }
@@ -896,11 +896,10 @@ pub async fn run(config: Config) -> Result<(), HandshakeServerError> {
         }
     }
 
-    let server = config
+    let mut server = config
         .server
-        .clone()
+        .take()
         .ok_or(HandshakeServerError::MissingServer)?;
-    let server = Arc::new(server);
     // Install deployment-wide tuning before accepting any connection. First call
     // wins (run() is one-per-process); log if a second run somehow re-sets it.
     if TIMEOUT_TUNING
@@ -936,6 +935,15 @@ pub async fn run(config: Config) -> Result<(), HandshakeServerError> {
         )?,
     ));
     let secrets = ServerRuntimeSecrets::decode(&server)?;
+    // The shared runtime configuration needs neither source after decoding.
+    // Drop the resolved (zeroizing) strings and scrub any directly supplied inline values.
+    for source in [&mut server.private_key, &mut server.identity_secret_key] {
+        if let SecretSource::Inline(value) = source {
+            value.zeroize();
+        }
+        *source = "".into();
+    }
+    let server = Arc::new(server);
     // Install the memory-scrape seccomp denylist here: the PSK, replay cache and
     // server identity are loaded (so all key-loading ran unfiltered), and this
     // still precedes the UDP carrier bind below. That matters — `QuicCarrier::bind`
@@ -946,7 +954,7 @@ pub async fn run(config: Config) -> Result<(), HandshakeServerError> {
     // needs none of the denied syscalls. Best-effort by construction (it warns and
     // continues on an old kernel or a blocking container) and never touches the
     // wire, so it cannot introduce an externally observable behavior change.
-    crate::process_hardening::install_late_seccomp_filter();
+    crate::process_hardening::install_runtime_sandbox(server.pq_mode == PqMode::High);
     // Enable 0-RTT on the experimental UDP fast plane: a STEK derived from the
     // server's stable static private key (server-only, and stable across the
     // per-session ephemeral QUIC endpoints) lets the server issue + accept

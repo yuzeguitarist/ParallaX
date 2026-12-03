@@ -4,13 +4,11 @@
 
 ## Purpose
 
-ParallaX has exactly three secret config fields — `crypto.psk`,
-`server.private_key`, and `server.identity_secret_key`. A secret reference can pull
-them from a file, an environment variable, or a **machine-bound sealed bundle**.
-`src/secret_store.rs` implements the sealed form: secrets are encrypted under a
-host-local key so that a config file plus its sealed bundle are useless if copied
-to any other machine. `plx seal` produces the bundle and rewrites the config to
-reference it.
+`plx seal` encrypts the ordinary `crypto.psk`, `server.private_key`, and
+`server.identity_secret_key` fields under a host-local key and rewrites the
+config to reference the resulting bundle. Absolute's independent physical-entropy
+package stays separate from the config, ordinary sidecars, sealed bundle, and
+host key. See [Absolute key provisioning](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md#absolute-key-provisioning>).
 
 For the reference syntax (`{ sealed = "bundle.enc#field" }`) and how it composes
 with the file/env forms, see the secret-source table in
@@ -19,20 +17,19 @@ mechanism and its threat model.
 
 ## Threat model
 
-Sealing protects against **accidental config/bundle leakage only** — a pasted
-config, a backup, a screenshare. The host keyfile is the root of trust; an attacker
-who can read it (a root or kernel compromise) is explicitly out of scope. Sealing
-turns "the config file is a credential" into "the config file is inert without this
-specific machine's keyfile."
+Sealing protects copied configs and bundles when the host key stays out of the
+copy. Anyone who obtains the host key along with the bundle can decrypt it,
+including an administrator who can read the deployment's files or inspect its
+live memory. Keep the host key separate from config and bundle exports.
 
 ## How a secret is sealed
 
 | Element | Detail |
 |---|---|
-| Host key | A 32-byte random key in a keyfile, default `/var/lib/parallax/host.key` (override with `$PARALLAX_HOST_KEY_FILE`). Must be `0600` and owned by the running user, exactly 32 bytes base64. |
+| Host key | A random 32-byte key encoded as Base64, default `/var/lib/parallax/host.key` (override with `$PARALLAX_HOST_KEY_FILE`). Store it in a regular file owned by the running user with mode `0600`. |
 | Per-secret KEK | `HKDF-SHA256(ikm = host_key, salt = random 32B, info = "parallax-seal-v1\|<entry-name>")`. |
 | Sealing AEAD | The base64 secret text is sealed with XChaCha20-Poly1305 (24-byte random nonce), AAD = `version ‖ bundle_id ‖ entry-name`. |
-| Bundle | TOML with a version (`1`), a random per-bundle id, and a map of named sealed entries (`{salt, nonce, ciphertext}`). |
+| Bundle | Regular TOML file of at most 4 MiB with version `1`, a random per-bundle id, and named sealed entries (`{salt, nonce, ciphertext}`). The installer writes its bundles with mode `0600`. |
 
 New entry names are `config-<hash>.<field>`, where `<hash>` is the hexadecimal
 SHA-256 of the config's canonical path and `<field>` is `psk`, `private_key`, or
@@ -84,7 +81,7 @@ plx seal --config parallax.toml
 # Optional: --output <bundle path>   (default <config-path>.secrets.enc)
 #           --host-key <path>        (default $PARALLAX_HOST_KEY_FILE or the path above)
 
-# 3. plx check now reports the config alone is not a credential.
+# 3. Check that the config and bundle resolve with the host key.
 plx check --config parallax.toml
 ```
 
@@ -102,8 +99,10 @@ resolves relative to the config directory. An `--output` in another directory
 produces an absolute bundle reference. A custom `--host-key` path is not stored
 in the config; set `PARALLAX_HOST_KEY_FILE` to that path in the runtime environment.
 
-A `sealed` reference that cannot be opened produces a clear error distinguishing a
-missing/insecure host keyfile from a wrong key or tampered bundle.
+On Unix the loader rejects final-component symlinks for both the bundle and
+host key. Run `plx check` as the account that will use the files. A missing
+bundle or host key can yield a structure-only result. A present bundle that is
+malformed, fails authentication, or omits the requested entry fails validation.
 
 ## Re-sealing and legacy references
 

@@ -415,28 +415,12 @@ fn open_entry(
     Ok(Zeroizing::new(text.to_owned()))
 }
 
-/// Read a sealed bundle from disk (the bundle itself is ciphertext, so it does
-/// not require restrictive permissions). The final path component is opened with
-/// `O_NOFOLLOW` on Unix — matching the project's secret-file discipline
-/// (`config::read_secret_config_file`, `replay::read_cache_file`) so a planted
-/// symlink cannot redirect the read; a swapped bundle already fails AEAD/parse,
-/// but the read path should not be the one place that follows symlinks.
+/// Read a bounded, regular sealed bundle. The bundle contains ciphertext and
+/// does not require owner-only permissions. Unix rejects final-component links.
 pub fn read_bundle(path: &Path) -> Result<SealedBundle, SealError> {
-    #[cfg(unix)]
-    let text = {
-        use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(SealError::Io)?;
-        let mut text = String::new();
-        file.read_to_string(&mut text).map_err(SealError::Io)?;
-        text
-    };
-    #[cfg(not(unix))]
-    let text = fs::read_to_string(path).map_err(SealError::Io)?;
+    let file = crate::util::fs::open_regular_file(path).map_err(SealError::Io)?;
+    let text = crate::config::read_limited_file(file, crate::config::MAX_CONFIG_FILE_BYTES)
+        .map_err(SealError::Io)?;
 
     let bundle: SealedBundle = toml::from_str(&text).map_err(|_| SealError::BundleMalformed)?;
     if bundle.version != BUNDLE_VERSION {

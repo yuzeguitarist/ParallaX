@@ -22,14 +22,14 @@ SUFFIXES = ("", ".0rtt", ".marker")
 # Exact payload snapshots include the protected seal staging and cleanup paths.
 # All option combinations must retain their reviewed emitted shell content.
 PAYLOAD_SHA256 = {
-    ("0", "0", "none"): "508830bfeda310ab3e9337d8bf13dcfa4e3d94091f1c2e60046dc5525bd66d26",
-    ("0", "0", "polar-cloud"): "983fdc8025a28b1baff64df366128f8351114d89ff8827d0eb8e4741e91e7b1b",
-    ("0", "1", "none"): "9802d4789736ce28846ff4039f8fd5784bd08515992819c9cd7384da19558c73",
-    ("0", "1", "polar-cloud"): "7f63a327f1992302190e42e8252e12c599be0c5abf452b6d8f695ecb76f7c15e",
-    ("1", "0", "none"): "8a27aa4953405dbeee48382455451990d7cf0f2e3f62106798e047776f9c6cf7",
-    ("1", "0", "polar-cloud"): "01300e7810cf65f1233cd67eb3c5f001cdf4e9a9df4a4653d4f914d72741ad2f",
-    ("1", "1", "none"): "1e634cd06f2f963052e8cbda3f69c36b47d0b82420ec7c617283516de9e74e33",
-    ("1", "1", "polar-cloud"): "74ce73d4adb4107d14960d5552506ef10b8937c536bcf36fe991016b97c2b025",
+    ("0", "0", "none"): "43a66d2032fe4437c3da03be3c401c2fb816799ab456871d87831c3d0e564836",
+    ("0", "0", "polar-cloud"): "5d8294bace555a73e7884c3ee7b4f9afa54b8a457efd83c895d72c47ea76b7d2",
+    ("0", "1", "none"): "184ec71badcd3ec5f69c2c3e5a19aed365b55025d5629e87b2b5edea88cf0270",
+    ("0", "1", "polar-cloud"): "bde2c16215c9c2b5302eb9b2c9646e2439b1af3070b468ab7ab97ad8c3182859",
+    ("1", "0", "none"): "534a09a6ba54c0c66bee8e585d2fbd9d52ca90b67ae7ba57a27d79355ba711ec",
+    ("1", "0", "polar-cloud"): "cc834a5c877d77131ac49932ec48e38fac696c0d611030a5db23a62332faf975",
+    ("1", "1", "none"): "8b5d945bb3598953a6a6544f31ba1fae1acc03ea50db439c0d22bad2f7c0aacf",
+    ("1", "1", "polar-cloud"): "a5a3823a85f61f44c42054e1df14c71b843912c726ff4915bff712eb7e598b63",
 }
 
 
@@ -63,6 +63,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 
 root = Path(os.environ["VPS_ROOT"])
@@ -97,10 +98,26 @@ elif command == "systemctl" and args[0] == "restart" and os.environ.get("SIMULAT
 elif command == "install":
     if "-d" in args:
         Path(args[-1]).mkdir(parents=True, exist_ok=True)
+        Path(args[-1]).chmod(int(args[args.index("-m") + 1], 8))
     else:
         shutil.copyfile(args[-2], args[-1])
 elif command == "id":
-    print("1001")
+    print(os.environ["SERVICE_UID"])
+elif command == "stat":
+    path = Path(args[-1])
+    owner = 0
+    mode = 0o755
+    if path.is_relative_to(root):
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if path == root / "var/lib/parallax":
+            owner = int(os.environ["STATE_UID"])
+        if str(path) == os.environ["UNTRUSTED_PATH"]:
+            owner = 1002
+    values = {"%u": str(owner), "%a": format(mode, "o"), "%h": str(path.stat().st_nlink)}
+    print(" ".join(values[item] for item in args[1].split()))
+elif command == "runuser":
+    assert args[:7] == ["-u", "parallax", "-g", "parallax", "--", "test", "-x"]
+    raise SystemExit(args[-1] == os.environ["UNTRAVERSABLE_PATH"])
 elif command == "uname":
     print("Darwin")
 elif command == "ufw":
@@ -159,14 +176,15 @@ install_remote /unused /unused/server.toml /unused/parallax.service
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="parallax-deploy-replay-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        (self.root / "etc/systemd/system").mkdir(parents=True)
+        self.root = Path(self.temp.name).resolve()
+        for directory in ("etc", "etc/systemd", "etc/systemd/system", "var", "var/lib", "var/lib/parallax"):
+            (self.root / directory).mkdir(mode=0o755)
         stub = self.root / "stub"
         stub.write_text(f"#!{sys.executable}\n{STUB}")
         stub.chmod(0o755)
         commands = self.root / "commands"
         commands.mkdir()
-        for command in ("systemctl", "rm", "id", "uname", "ufw", "install", "chown"):
+        for command in ("systemctl", "rm", "id", "uname", "ufw", "install", "chown", "stat", "runuser"):
             (commands / command).symlink_to(stub)
         self.related = [CACHE + suffix for suffix in SUFFIXES]
         self.unrelated = ["var/lib/parallax/host.key", "var/lib/parallax/other.cache",
@@ -181,7 +199,8 @@ install_remote /unused /unused/server.toml /unused/parallax.service
             path.write_text("old state\n")
 
     def run_payload(self, reuse="0", stop_exit="0", load_state="loaded", systemctl=True,
-                    service="parallax", simulate_server=False):
+                    service="parallax", simulate_server=False, state_uid="1001",
+                    service_uid="1001", untrusted_path="", untraversable_path=""):
         upload = self.root / "tmp/parallax-deploy.XXXXXX"
         upload.mkdir(parents=True, exist_ok=True)
         for name, content in (("plx", "binary fixture"), ("parallax.service", "unit fixture"),
@@ -199,6 +218,9 @@ install_remote /unused /unused/server.toml /unused/parallax.service
                                 "PATH": f"{self.root}/commands:{os.environ['PATH']}",
                                 "VPS_ROOT": str(self.root), "STOP_EXIT": stop_exit,
                                 "LOAD_STATE": load_state,
+                                "STATE_UID": state_uid, "SERVICE_UID": service_uid,
+                                "UNTRUSTED_PATH": untrusted_path,
+                                "UNTRAVERSABLE_PATH": untraversable_path,
                                 "STOP_CACHES": json.dumps([str(p) for s in SUFFIXES
                                     if (p := self.root / f"var/lib/parallax/replay-{service}.cache{s}").exists()]),
                                 "SIMULATE_SERVER": "1" if simulate_server else ""})
@@ -207,6 +229,74 @@ install_remote /unused /unused/server.toml /unused/parallax.service
         for relative in self.unrelated:
             self.assertEqual((self.root / relative).read_text(), "old state\n", relative)
         return result
+
+    def assert_preflight_failure(self, result, detail):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(detail, result.stderr)
+        self.assertFalse(any(command[0] in ("install", "chown", "systemctl")
+                             for command in self.commands), self.commands)
+
+    def test_refuses_symlinked_config_parent_before_install(self):
+        config_dir = self.root / "etc/parallax"
+        target = self.root / "unrelated"
+        target.mkdir()
+        config_dir.symlink_to(target, target_is_directory=True)
+        self.assert_preflight_failure(self.run_payload(), "parent directory must not be a symlink")
+        self.assertFalse(list(target.iterdir()))
+
+    def test_refuses_writable_or_nonroot_config_parent(self):
+        config_dir = self.root / "etc/parallax"
+        config_dir.mkdir(mode=0o770)
+        config_dir.chmod(0o770)
+        self.assert_preflight_failure(self.run_payload(), "parent must be root-owned and not writable")
+        config_dir.chmod(0o750)
+        result = self.run_payload(untrusted_path=str(config_dir))
+        self.assert_preflight_failure(result, "parent must be root-owned and not writable")
+
+    def test_refuses_destination_directory_and_dangling_symlink(self):
+        config = self.root / "etc/parallax/parallax.toml"
+        config.parent.mkdir(mode=0o755)
+        config.mkdir()
+        self.assert_preflight_failure(self.run_payload(), "destination must be a regular file or absent")
+        config.rmdir()
+        config.symlink_to(self.root / "missing")
+        self.assert_preflight_failure(self.run_payload(), "destination must be a regular file or absent")
+        self.assertTrue(config.is_symlink())
+
+    def test_current_install_preserves_config_directory_mode_and_state_entries(self):
+        config_dir = self.root / "etc/parallax"
+        config_dir.mkdir(mode=0o750)
+        config_dir.chmod(0o750)
+        result = self.run_payload(reuse="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(config_dir.stat().st_mode & 0o777, 0o750)
+        self.assertFalse(any(command[0] == "chown" for command in self.commands))
+        self.assertIn(["install", "-T", "-m", "0600", "-o", "parallax", "-g", "parallax",
+                       str(self.root / "tmp/parallax-deploy.XXXXXX/parallax.server.toml"),
+                       str(config_dir / "parallax.toml")], self.commands)
+
+    def test_adopts_known_legacy_state_files_only(self):
+        result = self.run_payload(reuse="1", state_uid="0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        adopted = [command[-1] for command in self.commands if command[0] == "chown"]
+        self.assertCountEqual(adopted, [str(self.root / path) for path in
+                                       ["var/lib/parallax/host.key", *self.legacy, *self.related]])
+
+    def test_refuses_foreign_owned_legacy_state_file_before_install(self):
+        state_file = self.root / "var/lib/parallax/host.key"
+        result = self.run_payload(reuse="1", state_uid="0", untrusted_path=str(state_file))
+        self.assert_preflight_failure(
+            result, "legacy state file must be owned by root or the parallax service account")
+        self.assertIn(str(state_file), result.stderr)
+
+    def test_refuses_protected_directory_without_service_traversal(self):
+        config_dir = self.root / "etc/parallax"
+        config_dir.mkdir(mode=0o750)
+        self.assert_preflight_failure(self.run_payload(untraversable_path=str(config_dir)),
+                                      "parallax service account requires search (execute) permission")
+
+    def test_rejects_root_service_uid(self):
+        self.assert_preflight_failure(self.run_payload(service_uid="0"), "must be unprivileged")
 
     def test_fresh_config_rotates_all_three_after_service_stop(self):
         result = self.run_payload()

@@ -4414,7 +4414,7 @@ def check_packet_bytes(root: Path = ROOT) -> None:
 
 
 def check_probe_status_bytes(root: Path = ROOT) -> None:
-    """Exhaust the PX1P status byte using the arms parsed from ``command.rs``."""
+    """Exhaust the PX1P status byte and check client probe error mapping."""
 
     src = (root / "src/protocol/command.rs").read_text()
     decoded = {
@@ -4451,11 +4451,18 @@ def check_probe_status_bytes(root: Path = ROOT) -> None:
     if invalid != 253:
         raise FormalError(f"{invalid} invalid probe-status bytes, expected 253")
     runtime = (root / "src/client/runtime.rs").read_text()
-    probe_fn = _extract_fn(runtime, "run_client_udp_probe")
+    wrapper = _extract_fn(runtime, "run_client_udp_probe").split("{", 1)[1]
+    if re.sub(r"\s+", "", wrapper) != (
+        "timeout(probe_timeout,run_client_udp_probe_inner(server,offer,psk,server_public,sni,probe_timeout),)"
+        ".await.unwrap_or(ClientProbeResult{"
+        "outcome:crate::transport::udp::probe::ProbeOutcome::Unreachable,retained:None,})}"
+    ):
+        raise FormalError("run_client_udp_probe must time out the entire probe as Unreachable without retaining QUIC")
+    probe_fn = _extract_fn(runtime, "run_client_udp_probe_inner")
     failed = ".unwrap_or(ProbeOutcome::Failed)"
     if probe_fn.count(failed) != 2:
         raise FormalError(
-            "run_client_udp_probe must map both probe setup failures with "
+            "run_client_udp_probe_inner must map both probe errors with "
             f"{failed}, found {probe_fn.count(failed)}"
         )
     zero_rtt = probe_fn.find("probe_client_read_and_verify(")
@@ -4923,7 +4930,7 @@ def correspond(root: Path = ROOT) -> None:
     if "Err(_) => false" not in ticket:
         problems.append("0-RTT accept_ticket no longer fail-closed: missing Err(_) => false")
 
-    probe = _extract_fn(runtime, "run_client_udp_probe")
+    probe = _extract_fn(runtime, "run_client_udp_probe_inner")
     _order(
         probe,
         (

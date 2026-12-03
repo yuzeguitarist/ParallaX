@@ -63,11 +63,29 @@ Defaults:
 |---|---|
 | binary | `/usr/local/bin/plx` |
 | server config | `/etc/parallax/parallax.toml` |
+| sealed bundle (on successful sealing) | `/etc/parallax/parallax.toml.secrets.enc` |
 | state directory | `/var/lib/parallax` |
+| sealing host key | `/var/lib/parallax/host.key` |
 | systemd unit | `/etc/systemd/system/parallax.service` |
 | replay cache | `/var/lib/parallax/parallax-replay.cache` |
 
-The server config is installed with mode `0600`.
+The systemd server runs as `parallax`. The server config and its installed
+bundle use mode `0600` and are owned by that account. The dedicated state
+directory uses mode `0700`. Keep the host key separate when exporting a config
+or bundle. [Secret Store & Sealed Configs](Secret-Store-&-Sealed-Configs.md)
+
+For `--remote-config`, choose a dedicated directory such as `/etc/parallax-alt`.
+Existing directories in the installation path must be real, root-owned
+directories with group and other write access disabled. The `parallax` account
+needs search permission on each ancestor and on the config directory. An
+existing `root:parallax` directory with mode `0750` works when its parents are
+also traversable. Systemd's `ProtectHome` hides home directories from the service.
+See [installer checks](VPS-Deployment-Script.md#safety-checks).
+
+Absolute's independent key package is provisioned separately on both endpoints.
+On the server, place it in the dedicated config directory or on a separate
+read-only mount visible to the service, and verify it as `parallax` before
+starting the profile. [Absolute key provisioning](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md#absolute-key-provisioning>)
 
 ## Post-deploy client
 

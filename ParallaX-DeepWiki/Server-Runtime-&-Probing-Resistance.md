@@ -9,6 +9,10 @@ listens on `server.listen`, classifies the first client bytes, forwards
 unauthenticated traffic to `server.fallback_addr`, and upgrades authenticated
 connections into ParallaX data sessions.
 
+After loading the replay journal and decoding its keys, the Linux server
+installs the [runtime sandbox](Systemd-Service-&-Security-Hardening.md#in-process-hardening)
+before it opens either the TCP listener or the optional UDP carrier.
+
 ## First-record decision tree
 
 ```text
