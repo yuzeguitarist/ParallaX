@@ -1,0 +1,29 @@
+ci/gfw-lab/README.md
+  s_0dd4f043535df9::t_35bd90272cd4ce 178-183
+ci/gfw-lab/run-lab.sh
+  s_0513fece71bd87::t_e8a3d59042f334 22,99,109-111,124-125,273,301,303-307,449
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "21ac07c19451706cf252573c4c15c3cea2ecb32b",
+  "prompts": {},
+  "sessions": {
+    "s_0513fece71bd87": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a236c8-09d8-79f0-82fe-21bf842d002b",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    },
+    "s_0dd4f043535df9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "efcabe97-2bca-4138-a76e-b3398e362413",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
