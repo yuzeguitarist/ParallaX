@@ -1,0 +1,19 @@
+verification/proverif/source_contracts.json
+  s_0513fece71bd87::t_7e12ee4d784868 29
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "df067258561a70f23b90d642c962a879da9a6df2",
+  "prompts": {},
+  "sessions": {
+    "s_0513fece71bd87": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a236c8-09d8-79f0-82fe-21bf842d002b",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
