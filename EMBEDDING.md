@@ -14,7 +14,7 @@ This file is the contract between this crate and its embedders. The Apple client
 builds against it; `scripts/check-apple.sh` and `tests/embed_contract.rs` keep
 it true.
 
-## 1. API (version 4)
+## 1. API (version 6)
 
 ```rust
 use parallax::embed::{Client, ClientOptions, ClientProfile, MemoryProfile, Target};
@@ -45,13 +45,13 @@ let profile = ClientProfile::from_toml_str_with_absolute_key(&client_toml, &key_
 
 | Item | Contract |
 | --- | --- |
-| `API_VERSION: u32` | `4`. See §9. |
+| `API_VERSION: u32` | `6`. See §9. |
 | `ClientProfile::from_toml_str(&str)` | Parses a Standard or Fortress client profile. The regular PSK must be inline. `file`/`env`/`sealed` references for it are rejected (`ConfigError::EmbeddedSecretReference`). `client.listen` may be omitted. `client.pq_mode` defaults to `standard` and accepts `fortress`. The aliases `legacy` and `frodo` map to those tiers. The server must use the same tier. Accessors are `server_addr()`, `sni()`, and `max_concurrent_streams()`. `Debug` never renders secrets. |
 | `ClientProfile::from_toml_str_with_absolute_key(toml: &str, key_toml: &str)` | Parses an Absolute client profile (`absolute` or `high`) and the separately provisioned in-memory package produced by `plx import-absolute-key`. `toml` contains the inline 32-byte regular PSK and may omit `crypto.absolute_key` or keep the file-reference placeholder from `plx init`. `key_toml` contains the `entropy_source = "physical-trng"` declaration and the base64 `absolute_key` entry. The parser reads only the two supplied strings and performs no filesystem I/O. It rejects a package supplied for another tier, an unmarked package, and weak or identical inputs. The declaration records the operator's assertion about the source. |
 | `ClientOptions` | `memory: MemoryProfile` (§4) and `cert_verifier: Option<Arc<dyn ServerCertVerifier>>` (§5). Builders: `with_memory`, `with_cert_verifier`. `#[non_exhaustive]`. |
 | `Client::start(profile, options)` | Synchronous, no I/O. Must run inside a Tokio runtime (`EmbedError::NoRuntime` otherwise); any flavor. Spawns one parked warm-keeper task. |
 | `Client::relay_tcp(target, read, write)` | Relays one stream until both directions end. Returns `RelayReport { bytes_up, bytes_down }`. Cancel-safe (§6). |
-| `Client::open_udp(target)` | Opens a datagram stream (§7). |
+| `Client::open_udp(target)` | Opens a datagram stream over an authenticated TCP mux, including with QUIC enabled (§7). |
 | `Client::network_changed()` | Retires every session built on the previous network (§6). Any thread. |
 | `Client::shutdown()` / `is_shut_down()` | Ends every task the client started; later calls fail with `EmbedError::Shutdown`. Any thread, idempotent. Dropping the last `Client` clone does the same. |
 | `LocalReader` | `AsyncRead + Send + Unpin + 'static` plus `drain_ready(&mut self, buf, filled) -> io::Result<usize>`: append bytes readable *now* without waiting. The default (no-op) is correct; implementing it lets a burst seal as one batch, as the CLI does for sockets. |
@@ -78,9 +78,10 @@ relay is a change to both.
 - `network_changed` and `shutdown` may be called from any thread, including
   threads outside the runtime (an iOS path-monitor queue); they signal
   synchronously and finish their cleanup on the client's runtime.
-- No timer fires while the client is idle. The warm-keeper polls (every 5 s, as
-  in the CLI) only during the 90 s after a new stream; then it parks on an event
-  until the next stream. Each idle session keeps one idle-timeout timer.
+- The warm-keeper polls every 5 s during the 90 s following demand. New byte
+  streams activate this window. In a TCP-only profile, new datagram associations
+  activate it as well. Outside the window, the keeper parks. A slot release
+  can wake it for local pruning. Established sessions keep their own timers.
 
 ## 3. What the embedding path never does
 
@@ -110,9 +111,9 @@ exactly as the CLI does; pass a verifier to avoid that read.
 
 ## 4. Memory profiles
 
-`MemoryProfile::budget()` returns the bounds as data; the numbers below are its
-output with the default record size. They cover buffers this crate owns; socket
-buffers in the OS and the host's own halves are extra.
+`MemoryProfile::budget()` returns the record and relay buffer bounds as data.
+The numbers below use the default record size. QUIC transport buffers, socket
+buffers in the OS, and the host's own halves are accounted for separately.
 
 | Bound | `Standard` (CLI) | `Constrained` (iOS) |
 | --- | --- | --- |
@@ -125,10 +126,16 @@ buffers in the OS and the host's own halves are extra.
 `Constrained` shrinks the local read buffer to one record, the per-stream
 download queue to 4 frames, the upload queue to 2 frames per stream, writer
 batches to 4 frames, reader batches to 64 KiB, the session record reader to
-32 KiB, and the recycled-buffer pool to 8. None of this changes record sizes,
-padding, or any byte on the wire. A session still carries
+32 KiB, and the recycled-buffer pool to 8. Record sizes and padding are the same
+for both profiles. A session still carries
 `max_concurrent_streams` streams; the pool opens more sessions under load and
 keeps at most one idle.
+
+With opt-in QUIC, both profiles start with a 2 MiB receive window per stream.
+`Constrained` keeps the 2 MiB receive window and send backlog limit. After
+authentication and a measured long RTT, `Standard` may raise the send backlog
+and receive window to 4 MiB on one eligible relay stream in each direction per
+connection. The transport's connection-wide byte limits still apply.
 
 ## 5. Certificate verification
 
@@ -162,7 +169,9 @@ generic-Unix path finds no certificate files in the sandbox), so an iOS embedder
   applications reconnect instead of waiting for a watchdog. The next build
   re-resolves the server name, clears the UDP circuit breaker, and ignores a
   failure backoff earned on the old network. A build that was in flight is
-  abandoned. Local application flows owned by the host are unaffected.
+  abandoned. An abandoned DNS lookup leaves the refresh pending, and an answer
+  from an earlier network cannot replace the current cache. Local application
+  flows owned by the host are unaffected.
 - **Shutdown.** `shutdown()` retires everything, stops the keeper, abandons
   builds, and fails later calls with `EmbedError::Shutdown`.
 - **IPv6-only networks (NAT64).** On Apple platforms an IPv4-literal
@@ -174,17 +183,22 @@ generic-Unix path finds no certificate files in the sandbox), so an iOS embedder
 
 ## 7. UDP (`PX1A`)
 
-`open_udp` opens a datagram stream on a TCP-plane mux session (wire format and
-server rules: SPEC §6.7). Each datagram is one mux DATA frame; neither side ever
-waits on a full queue, so a busy association cannot stall the session's TCP
-streams. `send` never blocks: `Ok(false)` means the datagram was dropped (the
-session's send queue is full, or it was empty), `DatagramTooLarge` means it
-exceeds `max_datagram_len()` (16370 bytes with default padding).
+`open_udp` uses an authenticated TCP mux with an available slot or establishes
+one when needed (SPEC §6.7). The pool can carry datagrams over TCP while QUIC
+carries byte streams. Byte-stream activity drives QUIC negotiation. The client
+sends each association's `OPEN` request once.
 
-- `EmbedError::UdpUnsupported`: the server answered with a `RESET` and no status
-  (it predates `PX1A`, or relays only to an operator-fixed `data_target`), or
-  the session runs on the QUIC plane. The client remembers this for the session
-  and fails later attempts on it without a round trip.
+Each datagram is one mux DATA frame. Both sides drop datagrams when their queue
+fills so a busy association cannot stall the session's byte streams.
+`send` returns `Ok(false)` when it drops an empty datagram or has a full send
+queue. `DatagramTooLarge` means the datagram exceeded `max_datagram_len()`
+(16370 bytes with default padding).
+
+- `EmbedError::UdpUnsupported` means the TCP peer returned a `RESET` without an
+  association status on a live session or sent bytes that failed status
+  decoding. The peer may predate `PX1A` or relay only to an operator-fixed
+  `data_target`. The client remembers the result for that session and fails
+  later attempts on it without a round trip.
 - `EmbedError::UdpRefused`: the server refused this target (resolution, egress
   policy).
 - The server ends an association after 60 s of silence (30 s for port 53);
@@ -227,11 +241,11 @@ mismatch. The Apple client does this at compile time.
 | 2 | Added the FrodoKEM-1344-AES hybrid and the optional SLH-DSA-SHA2-256f server identity proof. |
 | 3 | Client profiles use the Standard, Fortress, and Absolute names. `ClientProfile::from_toml_str_with_absolute_key` loads Absolute with the independent offline key supplied in memory. Absolute requires the combined ML-DSA-87 and SLH-DSA pin produced by `plx init --pq-mode absolute --inline-secrets`. |
 | 4 | `ClientProfile::from_toml_str_with_absolute_key` takes the Absolute key package as an in-memory TOML string. Absolute requires a `physical-trng` declaration and a 32-byte key captured from a trusted external physical TRNG. Deploy a freshly imported package to both peers when replacing a version 3 key and use a new server replay journal. |
+| 5 | The opt-in QUIC carrier uses one RTT-aware deadline for negotiation. A probe that times out reports `Unreachable` over TCP. An established QUIC mux schedules eligible business streams in rotation and, with cover traffic disabled, can send one bounded upload batch before response headers arrive. `Standard` can use larger QUIC relay windows on long-RTT paths. A detected QUIC path stall returns a relay error and directs new work to TCP. During recent use the mux pool can recover QUIC for new byte streams without closing existing TCP streams. |
+| 6 | `Client::open_udp` can establish a TCP mux for `PX1A` datagrams when the pool has only QUIC sessions. Byte-stream activity can establish or recover QUIC alongside a TCP datagram carrier. |
 
 ## 10. Known limits
 
-- `PX1A` is TCP-plane only. With the experimental QUIC fast plane enabled, UDP
-  associations report `UdpUnsupported`.
 - A zero-length datagram cannot be carried (empty DATA is control in the mux).
 - Each `DATA` frame for a datagram is copied once into the per-stream queue; the
   byte-stream path keeps the CLI's copy count.

@@ -35,8 +35,9 @@ SCOPES = {
     "extra": ("peer_ack_delay_for_pto", {"return": 2}),
     "receive": ("process_packet", {"apply": 1, "prevalidate": 1}),
     "rtt": ("recv_ack", {"delay": 1, "update": 1}),
-    "pto": ("pto_duration", {"extra": 1}),
-    "drain": ("drain_duration", {"extra": 1}),
+    "pto": ("pto_duration", {"base": 1}),
+    "base": ("base_pto_duration", {"extra": 1}),
+    "drain": ("drain_duration", {"base": 1}),
     "next": ("next_timeout", {"eligible": 1}),
     "timeout": ("handle_timeout", {"eligible": 1}),
     "probe": ("queue_probe", {"eligible": 1}),
@@ -260,8 +261,9 @@ def mutations(semgrep):
     add("wrapper_uses_local_maximum", "wrapper", "space, confirmed, peer_max", "space, confirmed, MAX_ACK_DELAY", "parallax-peer-ack-recovery-delay-policy")
     add("missing_handshake_apply", "receive", "        self.apply_authenticated_peer_ack_params()?;\n", "", "parallax-peer-ack-handshake-apply-connected")
     add("swallowed_handshake_error", "receive", "self.apply_authenticated_peer_ack_params()?;", "let _ = self.apply_authenticated_peer_ack_params();", "parallax-peer-ack-handshake-apply-connected")
-    for scope in ("pto", "drain"):
-        add(scope + "_local_maximum", scope, "self.peer_max_ack_delay", "MAX_ACK_DELAY", "parallax-peer-ack-pto-drain-connected")
+    add("base_pto_local_maximum", "base", "self.peer_max_ack_delay", "MAX_ACK_DELAY", "parallax-peer-ack-pto-drain-connected")
+    add("pto_wrong_space", "pto", "self.base_pto_duration(space)", "self.base_pto_duration(SPACE_DATA)", "parallax-peer-ack-pto-drain-connected")
+    add("drain_wrong_space", "drain", "self.base_pto_duration(SPACE_DATA)", "self.base_pto_duration(SPACE_INITIAL)", "parallax-peer-ack-pto-drain-connected")
     add("arming_data_pto", "next", "            if !pto_space_eligible(space, self.handshake_confirmed) {\n                continue;\n            }\n", "", "parallax-peer-ack-pto-qualification-connected")
     add("firing_data_pto", "timeout", "pto_space_eligible(space, self.handshake_confirmed)", "true", "parallax-peer-ack-pto-qualification-connected")
     add("selecting_data_probe", "probe", "!pto_space_eligible(space, self.handshake_confirmed)", "false", "parallax-peer-ack-pto-qualification-connected")

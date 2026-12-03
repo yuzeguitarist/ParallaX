@@ -21,7 +21,7 @@ use crate::{
     PROTOCOL_NAME, PROTOCOL_VERSION,
 };
 
-const REPORT_SCHEMA: &str = "parallax.speed.evidence.v1";
+const REPORT_SCHEMA: &str = "parallax.speed.evidence.v2";
 const DEFAULT_WARMUP_BYTES: u64 = 1024 * 1024;
 const DEFAULT_SAMPLE_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_SAMPLE_COUNT: u16 = 3;
@@ -622,9 +622,8 @@ where
             }
             continue;
         }
-        // Start the clock at the first real data byte, not before the request RTT,
-        // so the download window measures transfer time only (comparable to the
-        // upload window, which stops before its trailing ack RTT).
+        // Start the download clock when the first nonempty record arrives to
+        // exclude the wait for the server to start the phase.
         start.get_or_insert_with(Instant::now);
         let len = payload.len() as u64;
         if received + len > expected_bytes {
@@ -674,17 +673,13 @@ where
         writer.write_records(&sealed).await?;
         remaining -= len as u64;
     }
-    // Stop the upload clock as soon as the last byte is on the wire — BEFORE the
-    // ack round-trip, which would otherwise count one RTT + ack decrypt as upload
-    // time and understate throughput. (`write_records` folds in the flush for TCP;
-    // the QUIC leg writes into the stream buffer the driver flushes.)
-    let elapsed = start.elapsed();
-
+    // Both legs can return while data is still buffered locally. Time through
+    // the authenticated byte-count ACK to measure a confirmed upload.
     read_ack_from_records(reader, data_session, expected_ack, expected_bytes).await?;
 
     Ok(PhaseMeasurement {
         bytes: expected_bytes,
-        elapsed,
+        elapsed: start.elapsed(),
     })
 }
 
@@ -1157,7 +1152,7 @@ mod tests {
         let text = report().to_text();
 
         assert!(text.contains("ParallaX speed evidence report"));
-        assert!(text.contains("schema: parallax.speed.evidence.v1"));
+        assert!(text.contains("schema: parallax.speed.evidence.v2"));
         assert!(text.contains("config_fingerprint: abc123"));
         assert!(text.contains("[transport=tcp]"));
         assert!(text.contains("tcp.download_summary: samples=3"));
@@ -1168,7 +1163,7 @@ mod tests {
     fn speed_report_formats_evidence_json() {
         let json = report().to_json();
 
-        assert!(json.contains("\"schema\": \"parallax.speed.evidence.v1\""));
+        assert!(json.contains("\"schema\": \"parallax.speed.evidence.v2\""));
         assert!(json.contains("\"generated_unix_ms\": 1762000000000"));
         assert!(json.contains("\"config_fingerprint\": \"abc123\""));
         assert!(json.contains("\"median_mbps\": 40.000000"));
@@ -1356,6 +1351,62 @@ mod tests {
 
         assert!(batch_len > chunk_len);
         assert_eq!(batch_len, crate::protocol::data::RELAY_READ_BUFFER_TARGET);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speed_upload_includes_wait_for_peer_byte_count() {
+        struct BufferedWriter(Vec<u8>);
+
+        impl LegWriter for BufferedWriter {
+            async fn write_records(&mut self, bytes: &[u8]) -> io::Result<()> {
+                self.0.extend_from_slice(bytes);
+                Ok(())
+            }
+
+            async fn shutdown(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let bytes = 1024;
+        let ack_delay = Duration::from_millis(100);
+        let traffic = TrafficConfig::default();
+        let keys =
+            crate::crypto::session::derive_client_keys_from_shared(&[1; 32], &[2; 32], &[3; 32])
+                .unwrap();
+        let (_, mut server_seal) = crate::handshake::client::data_codecs(&keys, traffic).unwrap();
+        let ack = server_seal
+            .seal(&SpeedTestAck::upload_done(bytes).encode(), &mut OsRng)
+            .unwrap();
+        let mut session = ClientDataSession::new(keys, traffic).unwrap();
+        let (client, mut peer) = tokio::io::duplex(16 * 1024);
+        let mut reader = TcpLegReader::buffered(client);
+        let mut writer = BufferedWriter(Vec::new());
+
+        let (result, ()) = tokio::join!(
+            write_upload_phase(
+                &mut writer,
+                &mut reader,
+                &mut session,
+                SpeedTestAckKind::UploadDone,
+                bytes,
+            ),
+            async {
+                tokio::time::sleep(ack_delay).await;
+                tokio::io::AsyncWriteExt::write_all(&mut peer, &ack)
+                    .await
+                    .unwrap();
+            },
+        );
+
+        assert!(!writer.0.is_empty());
+        assert_eq!(
+            result.unwrap(),
+            PhaseMeasurement {
+                bytes,
+                elapsed: ack_delay,
+            }
+        );
     }
 
     // The summary stat helpers are pure; only the odd-length / non-empty path is

@@ -244,7 +244,8 @@ where
             authority,
             accept_language.as_deref(),
             cid,
-            mux_pool.limits,
+            mux_pool,
+            mux.epoch,
         )
         .await;
     }

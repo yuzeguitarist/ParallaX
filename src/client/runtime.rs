@@ -3,7 +3,7 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -201,9 +201,9 @@ const CLIENT_MUX_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// [`ClientRelayLimits::STANDARD`] is the CLI's tuning, value for value the
 /// constants above. [`ClientRelayLimits::CONSTRAINED`] bounds per-stream and
 /// per-session memory for hosts with a hard memory ceiling (an iOS packet tunnel
-/// extension) and keeps all AEAD work on the calling task. Neither changes a byte
-/// on the wire: records stay capped at the codec's plaintext limit and frames
-/// never span records; only how much is read, queued, or sealed per cycle moves.
+/// extension) and keeps all AEAD work on the calling task. Both profiles use the
+/// same record codec and framing. The standard profile also allows larger bulk
+/// QUIC windows on high-RTT paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClientRelayLimits {
     /// Target size of one local read; never below one record's plaintext.
@@ -302,6 +302,20 @@ pub enum ClientRuntimeError {
     BlockingTask(#[from] tokio::task::JoinError),
 }
 
+/// Install the CLI client's process-wide buffer settings before dialing.
+pub(crate) fn configure_cli_socket_buffers(config: &Config) {
+    crate::transport::tcp::configure_socket_buffers(
+        config.transport.tcp_send_buffer_bytes,
+        config.transport.tcp_recv_buffer_bytes,
+    );
+    if config.udp.enabled {
+        crate::transport::udp::quic::endpoint::configure_udp_socket_buffers(
+            config.udp.send_buffer_bytes,
+            config.udp.recv_buffer_bytes,
+        );
+    }
+}
+
 pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
     if config.mode != Mode::Client {
         return Err(ClientRuntimeError::WrongMode);
@@ -326,21 +340,7 @@ pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
         }
     }
 
-    // Process-wide socket-buffer sizing (wire-invisible kernel tuning), installed
-    // before any relay socket is created. First call wins (run() is one-per-process).
-    crate::transport::tcp::configure_socket_buffers(
-        config.transport.tcp_send_buffer_bytes,
-        config.transport.tcp_recv_buffer_bytes,
-    );
-    // Same idea for the UDP carrier socket (wire-invisible: UDP has no advertised
-    // window). Installed only when the fast plane is on; a no-op unless an operator
-    // set the buffers, and the override is read at endpoint bind time.
-    if udp.enabled {
-        crate::transport::udp::quic::endpoint::configure_udp_socket_buffers(
-            udp.send_buffer_bytes,
-            udp.recv_buffer_bytes,
-        );
-    }
+    configure_cli_socket_buffers(&config);
 
     let client = config
         .client
@@ -499,72 +499,152 @@ const UDP_BLACKHOLE_TTL: Duration = Duration::from_secs(30);
 /// runtime). It removes the probe from the connection critical path once UDP is
 /// known-unusable: while tripped, the client skips PX1G negotiation entirely, so
 /// the session is byte-identical to a TCP-only one (the server only ever reacts
-/// to PX1G being present, so suppressing it cannot desync). A Verified probe
-/// clears it; after [`UDP_BLACKHOLE_TTL`] it permits one more attempt.
+/// to PX1G being present, so suppressing it cannot desync). After
+/// [`UDP_BLACKHOLE_TTL`] it permits one recovery attempt.
 pub(crate) struct UdpReachability {
     ttl: Duration,
-    /// `None` = not tripped; `Some(t)` = last marked unusable at `t`.
-    blocked_since: std::sync::Mutex<Option<std::time::Instant>>,
+    state: std::sync::Mutex<UdpPathState>,
+}
+
+#[derive(Clone, Copy)]
+enum UdpPathState {
+    Reachable,
+    Blocked(std::time::Instant),
+    Probing(std::time::Instant),
+}
+
+impl UdpPathState {
+    fn recovery_due(self, now: std::time::Instant, ttl: Duration) -> bool {
+        match self {
+            Self::Reachable => false,
+            Self::Blocked(since) | Self::Probing(since) => {
+                now.saturating_duration_since(since) >= ttl
+            }
+        }
+    }
+
+    fn matches_attempt(self, attempt: UdpProbeAttempt) -> bool {
+        match (self, attempt) {
+            (Self::Reachable, UdpProbeAttempt::Ordinary) => true,
+            (Self::Probing(since), UdpProbeAttempt::HalfOpen(claim)) => since == claim,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UdpProbeAttempt {
+    Ordinary,
+    HalfOpen(std::time::Instant),
 }
 
 impl UdpReachability {
     pub(crate) fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            blocked_since: std::sync::Mutex::new(None),
+            state: std::sync::Mutex::new(UdpPathState::Reachable),
         }
     }
 
-    /// Whether this connection should attempt UDP negotiation — and, at the
-    /// half-open boundary, CLAIM the single trial probe. This mutates state: when
-    /// a tripped breaker's TTL has expired, the first caller re-stamps
-    /// `blocked_since` to now and returns `true`, so concurrent callers in the
-    /// same window see it as still tripped and skip. That keeps the trial to one
-    /// connection per TTL instead of a thundering herd of re-probes. If that
-    /// claiming connection dies without recording an outcome, the next TTL lets
-    /// another connection reclaim (self-healing); a Verified outcome clears the
-    /// breaker via `record_usable`, a failure re-trips it via `record_unusable`.
-    fn should_attempt_at(&self, now: std::time::Instant) -> bool {
+    /// Allow unrestricted probes on a healthy path and one recovery probe per
+    /// cooldown during an outage. An abandoned trial expires after the same TTL.
+    fn claim_attempt_at(
+        &self,
+        now: std::time::Instant,
+        recovery_only: bool,
+    ) -> Option<UdpProbeAttempt> {
         let mut guard = self
-            .blocked_since
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match *guard {
-            // Usable (or never tripped): every connection negotiates so they all
-            // use the fast plane while it works — no claim, no state change.
-            None => true,
-            Some(t) => {
-                if now.saturating_duration_since(t) >= self.ttl {
-                    *guard = Some(now);
-                    true
-                } else {
-                    false
-                }
+            UdpPathState::Reachable => (!recovery_only).then_some(UdpProbeAttempt::Ordinary),
+            state if state.recovery_due(now, self.ttl) => {
+                *guard = UdpPathState::Probing(now);
+                Some(UdpProbeAttempt::HalfOpen(now))
             }
+            _ => None,
         }
     }
 
-    /// Whether to attempt UDP negotiation on a new connection (see
-    /// [`Self::should_attempt_at`] — this claims the half-open trial slot).
-    pub(crate) fn should_attempt(&self) -> bool {
-        self.should_attempt_at(std::time::Instant::now())
+    fn is_current_attempt(&self, attempt: UdpProbeAttempt) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .matches_attempt(attempt)
     }
 
-    /// Record that the UDP path is unusable (probe Unreachable or Failed): trip
-    /// the breaker so subsequent connections skip negotiation for the TTL.
-    pub(crate) fn record_unusable(&self) {
-        *self
-            .blocked_since
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::time::Instant::now());
+    fn recovery_due(&self) -> bool {
+        self.recovery_due_at(std::time::Instant::now())
     }
 
-    /// Record that the UDP path works (probe Verified): clear the breaker.
-    pub(crate) fn record_usable(&self) {
-        *self
-            .blocked_since
+    fn recovery_due_at(&self, now: std::time::Instant) -> bool {
+        self.state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recovery_due(now, self.ttl)
+    }
+
+    fn finish_probe(&self, attempt: UdpProbeAttempt, usable: bool) -> bool {
+        self.finish_probe_at(attempt, usable, std::time::Instant::now())
+    }
+
+    fn finish_probe_at(
+        &self,
+        attempt: UdpProbeAttempt,
+        usable: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.matches_attempt(attempt) {
+            return false;
+        }
+        *guard = if usable {
+            UdpPathState::Reachable
+        } else {
+            UdpPathState::Blocked(now)
+        };
+        true
+    }
+
+    fn record_established_stall(&self) {
+        self.record_established_stall_at(std::time::Instant::now());
+    }
+
+    fn record_established_stall_at(&self, now: std::time::Instant) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(*guard, UdpPathState::Blocked(_)) {
+            *guard = UdpPathState::Blocked(now);
+        }
+    }
+
+    fn allows_quic_reuse(&self) -> bool {
+        self.is_current_attempt(UdpProbeAttempt::Ordinary)
+    }
+
+    fn on_current_path<T>(
+        &self,
+        path: Option<(&MuxPoolSignals, u64)>,
+        update: impl FnOnce(&Self) -> T,
+    ) -> Option<T> {
+        if let Some((signals, birth)) = path {
+            let epoch = signals.epoch.borrow();
+            return (*epoch == birth).then(|| update(self));
+        }
+        Some(update(self))
+    }
+
+    fn reset(&self) {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = UdpPathState::Reachable;
     }
 }
 
@@ -577,6 +657,20 @@ struct ClientConnectionContext<'a> {
     psk: &'a [u8],
     server_public: &'a [u8; 32],
     server_identity_public: Arc<[u8]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuxBuildMode {
+    Auto,
+    TcpOnly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuxWarmAction {
+    Ready,
+    Refill,
+    RecoverQuic,
+    PromoteQuic,
 }
 
 /// Live sessions in the mux pool plus the single-flight build coordinator.
@@ -595,10 +689,8 @@ struct ClientConnectionContext<'a> {
 /// up-to-15s handshake). Up to [`MUX_MAX_CONCURRENT_SESSION_BUILDS`] builds may be
 /// in flight at once so the pool grows in PARALLEL under a burst instead of
 /// serializing one handshake after another (the multi-second "new tab never
-/// loads" latency). A connection that finds every session saturated starts a new
-/// build only while the in-flight count is under the cap; otherwise it parks on
-/// `build_notify` and, when any build lands, re-checks — usually grabbing a slot
-/// freed by a session that just landed rather than building its own (coalescing).
+/// loads" latency). When existing sessions are full, a request starts another
+/// build only if the expected slots from those builds cannot cover all waiters.
 #[derive(Default)]
 struct MuxPoolState {
     /// Established sessions. Dead sessions are pruned on access; fully-idle
@@ -608,9 +700,10 @@ struct MuxPoolState {
     /// Number of session builds currently in flight (bounded by
     /// [`MUX_MAX_CONCURRENT_SESSION_BUILDS`]).
     builds_in_flight: usize,
-    /// Fired whenever a build finishes (success or failure) so parked waiters
-    /// re-check the pool. Lazily created; shared by all current waiters.
-    build_notify: Option<Arc<Notify>>,
+    /// Slots in builds in flight that are not reserved for a build's caller.
+    unreserved_build_slots: usize,
+    /// The subset of projected slots guaranteed usable by PX1A datagrams.
+    unreserved_tcp_build_slots: usize,
     consecutive_failures: u32,
     retry_at: Option<Instant>,
     /// Network epoch whose build failures set `retry_at`; a cooldown earned on
@@ -620,6 +713,19 @@ struct MuxPoolState {
 }
 
 impl MuxPoolState {
+    fn insert_session(&mut self, handle: ClientMuxHandle) {
+        // Put verified QUIC ahead of TCP both for byte-stream selection and
+        // for retaining the preferred carrier within the idle budget.
+        if matches!(handle.carrier, MuxCarrier::Quic { .. }) {
+            let first_tcp = self
+                .sessions
+                .partition_point(|existing| matches!(existing.carrier, MuxCarrier::Quic { .. }));
+            self.sessions.insert(first_tcp, handle);
+        } else {
+            self.sessions.push(handle);
+        }
+    }
+
     fn record_build_result(&mut self, succeeded: bool) {
         if succeeded {
             self.consecutive_failures = 0;
@@ -632,22 +738,45 @@ impl MuxPoolState {
         }
     }
 
-    /// Returns the shared build-completion `Notify`, creating it on first use.
-    fn build_wakeup(&mut self) -> Arc<Notify> {
-        Arc::clone(
-            self.build_notify
-                .get_or_insert_with(|| Arc::new(Notify::new())),
-        )
+    fn start_build(&mut self, mode: MuxBuildMode, unreserved_slots: usize) {
+        self.builds_in_flight += 1;
+        self.unreserved_build_slots += unreserved_slots;
+        if mode == MuxBuildMode::TcpOnly {
+            self.unreserved_tcp_build_slots += unreserved_slots;
+        }
+    }
+
+    fn finish_build(
+        &mut self,
+        mode: MuxBuildMode,
+        unreserved_slots: usize,
+        birth: u64,
+        epoch: u64,
+        succeeded: bool,
+    ) {
+        self.builds_in_flight -= 1;
+        self.unreserved_build_slots -= unreserved_slots;
+        if mode == MuxBuildMode::TcpOnly {
+            self.unreserved_tcp_build_slots -= unreserved_slots;
+        }
+        // A build canceled by a path change still returns its capacity, but
+        // only results from this network can set its retry cooldown.
+        if birth == epoch {
+            if self.retry_epoch != birth {
+                self.consecutive_failures = 0;
+            }
+            self.retry_epoch = birth;
+            self.record_build_result(succeeded);
+        }
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct ClientMuxPool {
     inner: Arc<Mutex<MuxPoolState>>,
-    /// Monotonic ms + 1 of the last validated local connection. Zero means the
-    /// client has never served one, including at clock epoch zero. The warm-
-    /// keeper consults it to refill a dead tunnel only during active-use windows
-    /// (so an idle client never re-handshakes on a 24/7 timer).
+    /// Monotonic ms + 1 of the last request eligible to warm a carrier, or zero
+    /// before the first. With QUIC enabled, only byte-stream requests activate
+    /// warming. The keeper refills only within the recent activity window.
     last_activity: Arc<AtomicU64>,
     config: Arc<ClientConfig>,
     server_addr: ServerAddrResolver,
@@ -671,14 +800,30 @@ struct MuxPoolSignals {
     /// bumping the epoch (a network path change) retires every older session, and
     /// [`MUX_POOL_SHUT_DOWN`] retires everything and stops the pool.
     epoch: watch::Sender<u64>,
-    /// Wakes a parked warm-keeper when local activity resumes.
+    /// Acquisitions that still need a session slot, excluding build owners.
+    waiting_for_slot: AtomicUsize,
+    /// Acquisitions that need a TCP slot in a pool configured for QUIC.
+    waiting_for_tcp_slot: AtomicUsize,
+    /// Wakes acquisitions after a build, slot release, or network change.
+    pool_changed: Notify,
+    /// Wakes a parked keeper after byte activity or a slot release.
     keeper_wake: Notify,
+}
+
+struct MuxBuildPath<'a> {
+    signals: &'a MuxPoolSignals,
+    birth: u64,
+    recovery_claim: Option<UdpProbeAttempt>,
+    verified_probe: Option<UdpProbeAttempt>,
 }
 
 impl MuxPoolSignals {
     fn new() -> Self {
         Self {
             epoch: watch::channel(0).0,
+            waiting_for_slot: AtomicUsize::new(0),
+            waiting_for_tcp_slot: AtomicUsize::new(0),
+            pool_changed: Notify::new(),
             keeper_wake: Notify::new(),
         }
     }
@@ -689,6 +834,43 @@ impl MuxPoolSignals {
 
     fn is_shut_down(&self) -> bool {
         self.current_epoch() == MUX_POOL_SHUT_DOWN
+    }
+}
+
+struct WaitingMuxAcquire<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingMuxAcquire<'a> {
+    fn new(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::Relaxed);
+        Self(waiters)
+    }
+}
+
+impl Drop for WaitingMuxAcquire<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct MuxStreamPermit {
+    slot: Option<OwnedSemaphorePermit>,
+    signals: Arc<MuxPoolSignals>,
+}
+
+impl MuxStreamPermit {
+    fn new(slot: OwnedSemaphorePermit, signals: &Arc<MuxPoolSignals>) -> Self {
+        Self {
+            slot: Some(slot),
+            signals: Arc::clone(signals),
+        }
+    }
+}
+
+impl Drop for MuxStreamPermit {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+        self.signals.pool_changed.notify_waiters();
+        self.signals.keeper_wake.notify_one();
     }
 }
 
@@ -762,6 +944,9 @@ struct ClientMuxHandle {
     health: Arc<MuxCarrierHealth>,
     /// Network epoch this session was built in (see [`MuxPoolSignals`]).
     epoch: u64,
+    /// A datagram build skipped QUIC on purpose. The first byte demand can
+    /// warm QUIC alongside it even without an outage in the circuit breaker.
+    quic_deferred: bool,
     /// Set once the server refused a UDP association on this session without a
     /// PX1A status, i.e. it predates PX1A: later associations fail fast.
     udp_unsupported: Arc<AtomicBool>,
@@ -917,12 +1102,9 @@ enum MuxCarrier {
         /// streams must outlive every substream (RFC 9114 §6.2.1).
         _endpoint: Arc<crate::transport::udp::quic::endpoint::Endpoint>,
         _h3_control: Arc<crate::transport::udp::h3::H3ControlStreams>,
-        /// The parked outer TCP connection halves. Held (never read/written after
-        /// the mux-mode signal) so the authenticated TCP channel stays open for the
-        /// session's life — its close is the server's session-end signal. Dropping
-        /// the last carrier clone closes the TCP connection, ending the session.
-        _tcp_read: Arc<OwnedReadHalf>,
-        _tcp_write: Arc<OwnedWriteHalf>,
+        /// The watchdog owns both parked TCP halves. Dropping the last carrier
+        /// clone cancels the watchdog and closes the TCP connection.
+        _control_lifetime: Arc<oneshot::Sender<()>>,
     },
 }
 
@@ -955,7 +1137,7 @@ impl ClientMuxHandle {
     /// supervisor, so close its connection here (ending every substream on it).
     fn retire(&self) {
         if let MuxCarrier::Quic { conn, .. } = &self.carrier {
-            conn.close(0u32.into(), b"client-retire");
+            conn.retire_relay();
         }
     }
 }
@@ -969,6 +1151,7 @@ struct ClientStreamRegistration {
     stream_id: u32,
     local_write: Box<dyn LocalWriter>,
     outcome_tx: oneshot::Sender<DownloadOutcome>,
+    epoch: Option<(watch::Receiver<u64>, u64)>,
 }
 
 /// A datagram stream's receive side, handed to the reader. Unlike a byte
@@ -1072,11 +1255,16 @@ impl StreamTerminal {
 /// Reserves one substream slot on the first pooled session that still has a free
 /// slot, returning that session's handle plus the owning permit. `None` when every
 /// session is saturated or suspect (the caller then opens a new session).
-fn reserve_slot(sessions: &[ClientMuxHandle]) -> Option<(ClientMuxHandle, OwnedSemaphorePermit)> {
+fn reserve_slot(
+    sessions: &[ClientMuxHandle],
+    reuse_quic: bool,
+) -> Option<(ClientMuxHandle, OwnedSemaphorePermit)> {
     for handle in sessions {
         // A carrier gone silent on an unanswered Open gets no new substreams until
         // it proves alive again: they would most likely never be answered either.
-        if handle.health.is_suspect() {
+        if handle.health.is_suspect()
+            || (!reuse_quic && matches!(handle.carrier, MuxCarrier::Quic { .. }))
+        {
             continue;
         }
         if let Ok(permit) = Arc::clone(&handle.stream_slots).try_acquire_owned() {
@@ -1156,10 +1344,11 @@ impl ClientMuxPool {
         self.signals.epoch.send_modify(|epoch| {
             if *epoch != MUX_POOL_SHUT_DOWN {
                 *epoch += 1;
+                self.server_addr.mark_stale();
+                self.reachability.reset();
             }
         });
-        self.server_addr.mark_stale();
-        self.reachability.record_usable();
+        self.signals.pool_changed.notify_waiters();
         let pool = self.clone();
         async move {
             let mut state = pool.inner.lock().await;
@@ -1174,20 +1363,38 @@ impl ClientMuxPool {
     pub(crate) fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         self.signals.epoch.send_replace(MUX_POOL_SHUT_DOWN);
         self.signals.keeper_wake.notify_one();
+        self.signals.pool_changed.notify_waiters();
         let pool = self.clone();
         async move {
             let mut state = pool.inner.lock().await;
             pool.reap_sessions(&mut state);
-            let notify = state.build_notify.clone();
-            drop(state);
-            if let Some(notify) = notify {
-                notify.notify_waiters();
-            }
         }
     }
 
     pub(crate) fn is_shut_down(&self) -> bool {
         self.signals.is_shut_down()
+    }
+
+    fn record_stalled_quic(&self, birth: u64) {
+        // Serialize the decision with a host path change. A late observation
+        // from an old carrier cannot suppress UDP on the replacement path.
+        let _ = self
+            .reachability
+            .on_current_path(Some((&self.signals, birth)), |path| {
+                path.record_established_stall();
+                tracing::warn!("QUIC mux carrier stalled; using TCP for new sessions");
+            });
+        self.signals.pool_changed.notify_waiters();
+    }
+
+    fn observe_relay_path_stall(
+        &self,
+        conn: &crate::transport::udp::quic::endpoint::Connection,
+        birth: u64,
+    ) {
+        if conn.take_relay_path_stall() {
+            self.record_stalled_quic(birth);
+        }
     }
 
     /// Records activity (so the warm-keeper keeps a tunnel ready during active
@@ -1206,31 +1413,67 @@ impl ClientMuxPool {
     /// (an embedder cancelling a flow) can never strand the count and wedge the
     /// empty-pool single-flight case; the session it was building still joins the
     /// pool for the next caller.
-    async fn acquire(&self) -> Result<(ClientMuxHandle, OwnedSemaphorePermit), ClientRuntimeError> {
-        self.last_activity
-            .store(relay_now_millis().saturating_add(1), Ordering::Relaxed);
-        // A keeper parked through an idle stretch resumes its watch now.
-        self.signals.keeper_wake.notify_one();
+    async fn acquire(&self) -> Result<(ClientMuxHandle, MuxStreamPermit), ClientRuntimeError> {
+        self.acquire_slot(false).await
+    }
+
+    async fn acquire_slot(
+        &self,
+        require_tcp: bool,
+    ) -> Result<(ClientMuxHandle, MuxStreamPermit), ClientRuntimeError> {
+        let datagram_only = require_tcp && self.udp.enabled;
+        if !datagram_only {
+            self.last_activity
+                .store(relay_now_millis().saturating_add(1), Ordering::Relaxed);
+            // A keeper parked through an idle stretch resumes its watch now.
+            self.signals.keeper_wake.notify_one();
+        }
+        let mode = if require_tcp || !self.udp.enabled {
+            MuxBuildMode::TcpOnly
+        } else {
+            MuxBuildMode::Auto
+        };
+        let waiters = if datagram_only {
+            &self.signals.waiting_for_tcp_slot
+        } else {
+            &self.signals.waiting_for_slot
+        };
         let mut build_attempts = 0u32;
+        let mut waiting = None;
         loop {
+            // `notify_waiters` also wakes futures created but not yet polled.
+            // Create this before checking for room because permits may release
+            // outside the pool lock.
+            let changed = self.signals.pool_changed.notified();
             if self.is_shut_down() {
                 return Err(shut_down_error());
             }
             let mut state = self.inner.lock().await;
-            // Prune dead and surplus-idle sessions, then take a free slot on any
-            // live session (reuse before build, so steady-state traffic amortizes
-            // onto existing sessions instead of opening new ones).
-            self.reap_sessions(&mut state);
-            if let Some(reserved) = reserve_slot(&state.sessions) {
-                return Ok(reserved);
-            }
             let epoch = self.signals.current_epoch();
+            if epoch == MUX_POOL_SHUT_DOWN {
+                return Err(shut_down_error());
+            }
+            // Reserve compatible work before trimming the idle budget. An idle
+            // TCP carrier can be reused by a datagram even when QUIC sorts first.
+            self.reap_retired_sessions(&mut state);
+            let reuse_quic = self.reachability.allows_quic_reuse();
+            let reserved = reserve_slot(&state.sessions, reuse_quic && !require_tcp);
+            self.prune_idle_sessions(&mut state);
+            if let Some((handle, permit)) = reserved {
+                drop(waiting.take());
+                let slot = MuxStreamPermit::new(permit, &self.signals);
+                return Ok((handle, slot));
+            }
+            waiting.get_or_insert_with(|| WaitingMuxAcquire::new(waiters));
             if let Some(retry_at) = state
                 .retry_at
                 .filter(|until| *until > Instant::now() && state.retry_epoch == epoch)
             {
                 drop(state);
-                sleep_until(retry_at).await;
+                tokio::select! {
+                    _ = sleep_until(retry_at) => {}
+                    _ = changed => {}
+                }
                 continue;
             }
             // No free slot. While the pool is EMPTY, single-flight the first
@@ -1244,13 +1487,29 @@ impl ClientMuxPool {
             } else {
                 MUX_MAX_CONCURRENT_SESSION_BUILDS
             };
-            if state.builds_in_flight < max_builds {
-                state.builds_in_flight += 1;
+            let projected_slots = if datagram_only {
+                state.unreserved_tcp_build_slots
+            } else {
+                // Account for TCP-only waiters before counting shared capacity.
+                let reserved_for_tcp = self
+                    .signals
+                    .waiting_for_tcp_slot
+                    .load(Ordering::Relaxed)
+                    .min(state.unreserved_tcp_build_slots);
+                state.unreserved_build_slots - reserved_for_tcp
+            };
+            if state.builds_in_flight < max_builds
+                && waiters.load(Ordering::Relaxed) > projected_slots
+            {
+                // This acquisition owns the first slot of its new session.
+                let unreserved_slots = self.stream_limit() - 1;
+                state.start_build(mode, unreserved_slots);
+                drop(waiting.take());
                 drop(state);
                 // Establish OFF-LOCK, add the new session, take its first substream
                 // slot, and wake parked waiters (which re-check and grab the new
                 // session's remaining slots).
-                match self.build_and_reserve().await {
+                match self.build_and_reserve(epoch, mode, unreserved_slots).await {
                     Ok(reserved) => return Ok(reserved),
                     Err(err) => {
                         // A transient establishment failure (handshake loss/reorder
@@ -1276,17 +1535,8 @@ impl ClientMuxPool {
                     }
                 }
             }
-            // At the build-concurrency cap: park until an in-flight build lands,
-            // then retry (usually grabbing a slot it freed). The `Notified` future
-            // is created AND enabled WHILE THE LOCK IS STILL HELD, so a
-            // `notify_waiters()` from a build that completes as we unlock cannot be
-            // missed (lost-wakeup safety) — only then is the lock dropped.
-            let notify = state.build_wakeup();
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             drop(state);
-            notified.await;
+            changed.await;
         }
     }
 
@@ -1297,7 +1547,10 @@ impl ClientMuxPool {
     /// so the `builds_in_flight` decrement always pairs with that increment.
     async fn build_and_reserve(
         &self,
-    ) -> Result<(ClientMuxHandle, OwnedSemaphorePermit), ClientRuntimeError> {
+        birth: u64,
+        mode: MuxBuildMode,
+        unreserved_slots: usize,
+    ) -> Result<(ClientMuxHandle, MuxStreamPermit), ClientRuntimeError> {
         // The build, its accounting, and the first-slot reservation run in ONE
         // detached task, spawned in the same poll as the caller's increment. A
         // caller dropped mid-build therefore never strands `builds_in_flight`;
@@ -1305,13 +1558,12 @@ impl ClientMuxPool {
         // with the task's unclaimed output.
         let pool = self.clone();
         let accounted = tokio::spawn(async move {
-            let result = pool.spawn_build().await;
+            let result = pool.spawn_build(birth, mode, None).await;
             let mut state = pool.inner.lock().await;
-            state.builds_in_flight -= 1;
-            state.record_build_result(result.is_ok());
-            state.retry_epoch = pool.signals.current_epoch();
+            let epoch = pool.signals.current_epoch();
+            state.finish_build(mode, unreserved_slots, birth, epoch, result.is_ok());
             let outcome = match result {
-                Ok(handle) if handle.epoch != pool.signals.current_epoch() => {
+                Ok(handle) if handle.epoch != epoch => {
                     // Built on a network the host has since left (or after
                     // shutdown): never hand it out.
                     handle.retire();
@@ -1324,23 +1576,34 @@ impl ClientMuxPool {
                         ))
                     })
                 }
+                Ok(handle)
+                    if matches!(handle.carrier, MuxCarrier::Quic { .. })
+                        && !pool.reachability.allows_quic_reuse() =>
+                {
+                    // This build finished just as a sibling confirmed the stall.
+                    // The acquisition has not read its application's bytes yet.
+                    handle.retire();
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "QUIC mux build completed on a stalled path",
+                    )
+                    .into())
+                }
                 Ok(handle) => {
                     // A fresh session always has free slots, so this cannot fail.
                     let permit = Arc::clone(&handle.stream_slots)
                         .try_acquire_owned()
                         .expect("a freshly built mux session has free substream slots");
-                    state.sessions.push(handle.clone());
-                    Ok((handle, permit))
+                    let slot = MuxStreamPermit::new(permit, &pool.signals);
+                    state.insert_session(handle.clone());
+                    Ok((handle, slot))
                 }
                 // Leave the pool without this session so a waiter re-loops and one
                 // becomes the next builder (preserves retry-on-failure).
                 Err(err) => Err(err),
             };
-            let notify = state.build_notify.clone();
             drop(state);
-            if let Some(notify) = notify {
-                notify.notify_waiters();
-            }
+            pool.signals.pool_changed.notify_waiters();
             outcome
         });
         match accounted.await {
@@ -1351,13 +1614,39 @@ impl ClientMuxPool {
         }
     }
 
-    /// Ensures at least one reusable session exists WITHOUT reserving a slot, for
-    /// the warm-keeper. Only builds when the pool is empty AND no build is already
-    /// in flight, so a warm rebuild never races a connection into an extra session.
+    fn warm_action(&self, state: &MuxPoolState) -> MuxWarmAction {
+        let reuse_quic = self.reachability.allows_quic_reuse();
+        let has_reusable = state
+            .sessions
+            .iter()
+            .any(|handle| reuse_quic || matches!(handle.carrier, MuxCarrier::Tcp { .. }));
+        if !has_reusable {
+            return MuxWarmAction::Refill;
+        }
+        if self.udp.enabled && self.reachability.recovery_due() {
+            return MuxWarmAction::RecoverQuic;
+        }
+        if self.udp.enabled && reuse_quic {
+            let mut healthy = state
+                .sessions
+                .iter()
+                .filter(|handle| !handle.health.is_suspect());
+            if healthy.next().is_some_and(|handle| handle.quic_deferred)
+                && healthy.all(|handle| handle.quic_deferred)
+            {
+                return MuxWarmAction::PromoteQuic;
+            }
+        }
+        MuxWarmAction::Ready
+    }
+
+    /// Warms a reusable session, or probes QUIC alongside a working TCP session.
+    /// There is only one proactive build in flight.
     /// Cancel-safe like `acquire`: the build and its `builds_in_flight` decrement
     /// run in one detached task spawned in the same poll as the increment.
     async fn ensure_warm(&self) -> Result<(), ClientRuntimeError> {
         loop {
+            let changed = self.signals.pool_changed.notified();
             if self.is_shut_down() {
                 return Err(shut_down_error());
             }
@@ -1368,45 +1657,106 @@ impl ClientMuxPool {
                 return Ok(());
             }
             let mut state = self.inner.lock().await;
-            self.reap_sessions(&mut state);
-            if !state.sessions.is_empty() {
+            let epoch = self.signals.current_epoch();
+            if epoch == MUX_POOL_SHUT_DOWN {
                 return Ok(());
             }
-            let epoch = self.signals.current_epoch();
+            self.reap_sessions(&mut state);
+            let action = self.warm_action(&state);
+            if action == MuxWarmAction::Ready
+                || (action != MuxWarmAction::Refill && state.builds_in_flight != 0)
+            {
+                return Ok(());
+            }
             if let Some(retry_at) = state
                 .retry_at
                 .filter(|until| *until > Instant::now() && state.retry_epoch == epoch)
             {
                 drop(state);
-                sleep_until(retry_at).await;
+                tokio::select! {
+                    _ = sleep_until(retry_at) => {}
+                    _ = changed => {}
+                }
                 continue;
             }
             if state.builds_in_flight == 0 {
-                state.builds_in_flight += 1;
+                let recovery_claim = if action == MuxWarmAction::RecoverQuic {
+                    let Some(attempt) = self
+                        .reachability
+                        .on_current_path(Some((&self.signals, epoch)), |path| {
+                            path.claim_attempt_at(std::time::Instant::now(), true)
+                        })
+                        .flatten()
+                    else {
+                        return Ok(());
+                    };
+                    Some(attempt)
+                } else {
+                    None
+                };
+                // A warm build makes all of its slots available to acquisitions.
+                let unreserved_slots = self.stream_limit();
+                let mode = if self.udp.enabled {
+                    MuxBuildMode::Auto
+                } else {
+                    MuxBuildMode::TcpOnly
+                };
+                state.start_build(mode, unreserved_slots);
                 drop(state);
                 let pool = self.clone();
+                let probing_quic = matches!(
+                    action,
+                    MuxWarmAction::RecoverQuic | MuxWarmAction::PromoteQuic
+                );
                 let accounted = tokio::spawn(async move {
-                    let result = pool.spawn_build().await;
+                    let result = pool.spawn_build(epoch, mode, recovery_claim).await;
                     let mut state = pool.inner.lock().await;
-                    state.builds_in_flight -= 1;
-                    state.record_build_result(result.is_ok());
-                    state.retry_epoch = pool.signals.current_epoch();
+                    let current_epoch = pool.signals.current_epoch();
+                    state.finish_build(
+                        mode,
+                        unreserved_slots,
+                        epoch,
+                        current_epoch,
+                        result.is_ok(),
+                    );
+                    let has_waiters = pool.signals.waiting_for_slot.load(Ordering::Relaxed) > 0
+                        || pool.signals.waiting_for_tcp_slot.load(Ordering::Relaxed) > 0;
                     let outcome = match result {
-                        Ok(handle) if handle.epoch != pool.signals.current_epoch() => {
+                        Ok(handle) if handle.epoch != current_epoch => {
+                            handle.retire();
+                            Ok(())
+                        }
+                        Ok(handle)
+                            if probing_quic
+                                && matches!(handle.carrier, MuxCarrier::Tcp { .. })
+                                && !has_waiters
+                                && state.sessions.iter().any(|existing| {
+                                    existing.epoch == current_epoch
+                                        && existing.is_reusable()
+                                        && !existing.health.is_suspect()
+                                        && matches!(existing.carrier, MuxCarrier::Tcp { .. })
+                                }) =>
+                        {
+                            // The probe could not add QUIC, and the original TCP
+                            // carrier still works. Drop only the unused trial.
+                            Ok(())
+                        }
+                        Ok(handle)
+                            if matches!(handle.carrier, MuxCarrier::Quic { .. })
+                                && !pool.reachability.allows_quic_reuse() =>
+                        {
                             handle.retire();
                             Ok(())
                         }
                         Ok(handle) => {
-                            state.sessions.push(handle);
+                            state.insert_session(handle);
                             Ok(())
                         }
+                        Err(_) if epoch != current_epoch => Ok(()),
                         Err(err) => Err(err),
                     };
-                    let notify = state.build_notify.clone();
                     drop(state);
-                    if let Some(notify) = notify {
-                        notify.notify_waiters();
-                    }
+                    pool.signals.pool_changed.notify_waiters();
                     outcome
                 });
                 return match accounted.await {
@@ -1416,15 +1766,8 @@ impl ClientMuxPool {
                     )))),
                 };
             }
-            // A build is already in flight. Enable the wakeup under the lock (as in
-            // `acquire`) so the completing build's notify is never missed, then
-            // park and re-check.
-            let notify = state.build_wakeup();
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             drop(state);
-            notified.await;
+            changed.await;
         }
     }
 
@@ -1434,19 +1777,24 @@ impl ClientMuxPool {
     /// accounting and stranding every waiter on a Notify that never fires. The
     /// (up to CLIENT_ESTABLISH_TIMEOUT) handshake runs OFF-LOCK so a slow or
     /// stalling server never blocks other local connections behind the pool mutex.
-    async fn spawn_build(&self) -> Result<ClientMuxHandle, ClientRuntimeError> {
+    async fn spawn_build(
+        &self,
+        birth: u64,
+        mode: MuxBuildMode,
+        recovery_claim: Option<UdpProbeAttempt>,
+    ) -> Result<ClientMuxHandle, ClientRuntimeError> {
         let pool = self.clone();
         let mut epoch = self.signals.epoch.subscribe();
-        let birth = *epoch.borrow_and_update();
         let build = async move {
             // A network change or shutdown abandons the handshake at once instead
             // of finishing a session that would be retired on arrival.
             tokio::select! {
-                result = pool.start_session(birth) => result,
+                biased;
                 _ = epoch_left(&mut epoch, birth) => Err(ClientRuntimeError::Io(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "client mux build abandoned: network changed or client shut down",
                 ))),
+                result = pool.start_session(birth, mode, recovery_claim) => result,
             }
         };
         match tokio::spawn(build).await {
@@ -1470,28 +1818,45 @@ impl ClientMuxPool {
     /// default), so the pool does not hoard idle carriers after a burst. A current
     /// session with any substream slot in use is always kept.
     fn reap_sessions(&self, state: &mut MuxPoolState) {
-        let full_slots = self.traffic.max_concurrent_streams as usize;
+        self.reap_retired_sessions(state);
+        self.prune_idle_sessions(state);
+    }
+
+    fn reap_retired_sessions(&self, state: &mut MuxPoolState) {
+        let full_slots = self.stream_limit();
         let epoch = self.signals.current_epoch();
-        let mut idle_kept = 0;
+        let reuse_quic = self.reachability.allows_quic_reuse();
         state.sessions.retain(|handle| {
             if handle.epoch != epoch {
                 handle.retire();
                 return false;
             }
             if !handle.is_reusable() {
+                if let MuxCarrier::Quic { conn, .. } = &handle.carrier {
+                    self.observe_relay_path_stall(conn, handle.epoch);
+                }
                 return false;
             }
-            // Fully idle == every substream slot free (no active connection).
-            if handle.stream_slots.available_permits() >= full_slots {
-                if idle_kept < self.limits.max_idle_sessions {
-                    idle_kept += 1;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
+            if !reuse_quic
+                && matches!(handle.carrier, MuxCarrier::Quic { .. })
+                && handle.stream_slots.available_permits() >= full_slots
+            {
+                handle.retire();
+                return false;
             }
+            true
+        });
+    }
+
+    fn prune_idle_sessions(&self, state: &mut MuxPoolState) {
+        let full_slots = self.stream_limit();
+        let mut idle_kept = 0;
+        state.sessions.retain(|handle| {
+            if handle.stream_slots.available_permits() < full_slots {
+                return true;
+            }
+            idle_kept += 1;
+            idle_kept <= self.limits.max_idle_sessions
         });
     }
 
@@ -1514,8 +1879,8 @@ impl ClientMuxPool {
             //
             // The poll runs only inside an active-use window. Outside it there is
             // nothing to keep warm, so the keeper parks on `keeper_wake` (fired by
-            // `acquire`) with no timer armed: a long-idle client, such as a mobile
-            // tunnel with no new flows, gets no wakeups from it at all.
+            // byte acquisition or slot release) with no timer armed. A slot
+            // release can prune idle sessions without driving negotiation.
             let mut failures: u32 = 0;
             let mut next_rebuild_at: u64 = 0;
             // last_activity value at which we gave up; stay dormant until it advances.
@@ -1533,12 +1898,12 @@ impl ClientMuxPool {
                 if pool.is_shut_down() {
                     return;
                 }
-                let alive = {
+                let action = {
                     let mut state = pool.inner.lock().await;
                     pool.reap_sessions(&mut state);
-                    !state.sessions.is_empty()
+                    pool.warm_action(&state)
                 };
-                if alive {
+                if action == MuxWarmAction::Ready {
                     failures = 0;
                     next_rebuild_at = 0;
                     dormant_after = None;
@@ -1553,7 +1918,7 @@ impl ClientMuxPool {
                     dormant_after = None;
                     continue;
                 }
-                // Dead + recently active. If we already gave up after repeated
+                // Dead or ready to recheck UDP, and recently active. After repeated
                 // failures, stay dormant until a NEW local connection arrives
                 // (last_activity advances past the point we gave up).
                 if let Some(gave_up_at) = dormant_after {
@@ -1605,26 +1970,41 @@ impl ClientMuxPool {
         });
     }
 
-    async fn start_session(&self, birth: u64) -> Result<ClientMuxHandle, ClientRuntimeError> {
+    fn stream_limit(&self) -> usize {
+        // A programmatically built profile may bypass TrafficConfig::validate.
+        // Admission must offer the same number of slots a session will have.
+        usize::from(self.traffic.max_concurrent_streams).max(1)
+    }
+
+    async fn start_session(
+        &self,
+        birth: u64,
+        mode: MuxBuildMode,
+        recovery_claim: Option<UdpProbeAttempt>,
+    ) -> Result<ClientMuxHandle, ClientRuntimeError> {
+        let mut build_path = MuxBuildPath {
+            signals: &self.signals,
+            birth,
+            recovery_claim,
+            verified_probe: None,
+        };
+        let tcp_udp = (mode == MuxBuildMode::TcpOnly && self.udp.enabled).then(UdpConfig::default);
+        let udp = tcp_udp.as_ref().unwrap_or(self.udp.as_ref());
         let (server, data_session, retained_quic) =
             establish_authenticated_data_session_with_resolver(
                 &self.server_addr,
                 self.config.as_ref(),
                 self.traffic,
-                &self.udp,
+                udp,
                 &self.reachability,
                 self.psk.as_ref().as_slice(),
                 &self.server_public,
                 Arc::clone(&self.server_identity_public),
                 self.cert_verifier.as_ref(),
+                Some(&mut build_path),
             )
             .await?;
-        // `TrafficConfig::validate` rejects 0, but clamp anyway: a programmatically
-        // built config never runs that check, and a zero-permit semaphore would turn
-        // `build_and_reserve`'s "a fresh session always has a free slot" expect into
-        // a panic that aborts the acquiring task. The mux channel capacities below
-        // already clamp the same way.
-        let stream_limit = (self.traffic.max_concurrent_streams as usize).max(1);
+        let stream_limit = self.stream_limit();
         let chunk_size = max_plaintext_len(self.traffic.max_padding);
 
         // Mux-over-QUIC fast plane: the UDP probe Verified, so multiplex each
@@ -1662,13 +2042,51 @@ impl ClientMuxPool {
             // carries no substream, so it is a pure "enter mux mode" marker. The
             // server, seeing mux magic AND holding its own retained QUIC, runs the
             // QUIC accept loop; the substreams themselves then flow over QUIC bidis.
-            let (server_read_half, mut server_write_half) = server.into_split();
+            let (mut server_read_half, mut server_write_half) = server.into_split();
             let (mut seal_to_server, _open_from_server) = data_session.into_data_codecs();
             let signal = MuxFrame::encode_borrowed(0, MuxFrameKind::Cover, &[])?;
             let signal_record = seal_to_server
                 .seal(&signal, &mut OsRng)
                 .map_err(|err| io::Error::other(err.to_string()))?;
             server_write_half.write_all(&signal_record).await?;
+            // A Verified probe may clear only its own claim, after mux setup.
+            let attempt = build_path
+                .verified_probe
+                .expect("retained QUIC has a Verified probe");
+            if self
+                .reachability
+                .on_current_path(Some((&self.signals, birth)), |path| {
+                    path.finish_probe(attempt, true)
+                })
+                != Some(true)
+            {
+                return Err(ClientRuntimeError::Io(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "client QUIC mux verification superseded by a path change",
+                )));
+            }
+            conn.enable_mux_stream_fairness(relay_send.id());
+            conn.watch_relay_path(relay_send.id() + 4);
+            if self.limits == ClientRelayLimits::STANDARD {
+                conn.enable_large_stream_windows(relay_send.id() + 4);
+            }
+            let (control_lifetime, control_dropped) = oneshot::channel();
+            let control_conn = conn.clone();
+            let signals = Arc::clone(&self.signals);
+            tokio::spawn(async move {
+                let _server_write_half = server_write_half;
+                let mut byte = [0];
+                tokio::select! {
+                    biased;
+                    _ = control_dropped => {}
+                    _ = server_read_half.read(&mut byte) => {
+                        // Mux sends no further TCP bytes. The peer can close
+                        // TCP even when its QUIC close cannot reach us.
+                        control_conn.close_for_relay_control_failure();
+                        signals.pool_changed.notify_waiters();
+                    }
+                }
+            });
 
             return Ok(ClientMuxHandle {
                 next_stream_id: Arc::new(AtomicU32::new(1)),
@@ -1682,14 +2100,12 @@ impl ClientMuxPool {
                     accept_language: self.config.accept_language.as_deref().map(Arc::from),
                     _endpoint: Arc::new(endpoint),
                     _h3_control: Arc::new(h3_control),
-                    // Keep the outer TCP connection alive for the session's duration
-                    // (its close is the server's session-end signal).
-                    _tcp_read: Arc::new(server_read_half),
-                    _tcp_write: Arc::new(server_write_half),
+                    _control_lifetime: Arc::new(control_lifetime),
                 },
                 // QUIC carries its own liveness (idle timeout); never marked.
                 health: Arc::new(MuxCarrierHealth::new()),
                 epoch: birth,
+                quic_deferred: false,
                 udp_unsupported: Arc::new(AtomicBool::new(false)),
             });
         }
@@ -1760,6 +2176,7 @@ impl ClientMuxPool {
             },
             health,
             epoch: birth,
+            quic_deferred: tcp_udp.is_some(),
             udp_unsupported: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -1881,7 +2298,8 @@ where
             authority,
             accept_language.as_deref(),
             cid,
-            mux_pool.limits,
+            mux_pool,
+            mux.epoch,
         )
         .await;
     }
@@ -1919,6 +2337,7 @@ where
             stream_id,
             local_write: Box::new(local_write),
             outcome_tx,
+            epoch: Some((mux_pool.signals.epoch.subscribe(), mux.epoch)),
         }))
         .await
         .is_err()
@@ -1964,7 +2383,16 @@ where
     // only on a Reset/error (DownloadOutcome::Reset -> Err), which the teardown
     // below turns into an upstream Reset. Cancelling the upload here would
     // silently drop in-flight client->server bytes and break half-close.
-    let result = tokio::try_join!(upload, download).map(|_| ());
+    let mut epoch = mux_pool.signals.epoch.subscribe();
+    let result = tokio::select! {
+        biased;
+        // After a clean download FIN there is no writer task left to report
+        // retirement. The remaining upload can be parked on the local reader.
+        () = epoch_left(&mut epoch, mux.epoch) => {
+            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "TCP mux carrier retired").into());
+        }
+        joined = async { tokio::try_join!(upload, download) } => joined.map(|_| ()),
+    };
     teardown.disarm();
 
     // Tear the stream down on both ends so it cannot leak when it ended without a
@@ -2085,7 +2513,7 @@ pub(crate) fn next_client_connection_id() -> u64 {
 #[derive(Debug)]
 pub(crate) enum UdpOpenError {
     /// The server does not relay UDP: it predates `PX1A`, relays only to an
-    /// operator-fixed target, or the session runs on the QUIC plane.
+    /// operator-fixed target, or returned no usable association status.
     Unsupported,
     /// The server refused this target (resolution, egress policy, socket).
     Refused,
@@ -2119,7 +2547,7 @@ pub(crate) struct ClientUdpAssociation {
     dropped_inbound: Arc<AtomicU64>,
     dropped_outbound: AtomicU64,
     /// Bounds the session's streams like any CONNECT stream.
-    _slot: OwnedSemaphorePermit,
+    _slot: MuxStreamPermit,
     finished: bool,
 }
 
@@ -2136,7 +2564,8 @@ impl ClientMuxPool {
         let request = UdpAssociateRequest { host, port }
             .encode()
             .map_err(|err| ClientRuntimeError::Io(io::Error::other(err.to_string())))?;
-        let (mux, slot) = self.acquire().await?;
+        // PX1A needs an authenticated TCP mux, even while QUIC handles bytes.
+        let (mux, slot) = self.acquire_slot(true).await?;
         if mux.udp_unsupported.load(Ordering::Relaxed) {
             return Err(UdpOpenError::Unsupported);
         }
@@ -2146,7 +2575,6 @@ impl ClientMuxPool {
             payload_pool,
         } = &mux.carrier
         else {
-            // PX1A is a TCP-plane construct; the QUIC plane resets it.
             return Err(UdpOpenError::Unsupported);
         };
         let stream_id = next_mux_stream_id(&mux.next_stream_id);
@@ -2318,6 +2746,20 @@ impl Drop for ClientUdpAssociation {
     }
 }
 
+struct QuicMuxStreamTeardown<'a> {
+    conn: &'a crate::transport::udp::quic::endpoint::Connection,
+    stream_id: u64,
+    armed: bool,
+}
+
+impl Drop for QuicMuxStreamTeardown<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.conn.abort_stream(self.stream_id, 0u32.into());
+        }
+    }
+}
+
 /// Relays one mux substream over its OWN QUIC bidi (native multiplexing). Opens a
 /// fresh bidi on the shared connection, derives a per-substream record codec keyed
 /// by the bidi's wire stream id (so the server derives the matching codec from the
@@ -2336,7 +2778,8 @@ async fn client_mux_quic_substream<L, W>(
     authority: &str,
     accept_language: Option<&str>,
     cid: u64,
-    limits: ClientRelayLimits,
+    mux_pool: &ClientMuxPool,
+    birth: u64,
 ) -> Result<(), ClientRuntimeError>
 where
     L: LocalReader,
@@ -2345,157 +2788,157 @@ where
     use crate::transport::udp::h3::{
         read_business_response_headers, write_business_request_headers,
     };
-    use crate::transport::udp::quic::endpoint::VarInt;
     use crate::transport::udp::quic::mux::client_substream_codecs;
 
     // Open the dedicated bidi and derive its per-substream codecs from the wire
     // stream id (both ends observe the same id for this bidi).
-    let (mut send, mut recv) = conn.open_bi();
+    let (send, mut recv) = conn.open_bi();
     let stream_id = send.id();
+    let mut teardown = QuicMuxStreamTeardown {
+        conn: &conn,
+        stream_id,
+        armed: true,
+    };
     let (mut seal_to_server, open_from_server) =
         client_substream_codecs(session_keys, traffic, stream_id)
             .map_err(|err| io::Error::other(err.to_string()))?;
     let chunk_size = max_plaintext_len(traffic.max_padding);
 
-    // Open the bidi with a Safari-26 request HEADERS frame so it presents a
-    // browser-plausible HTTP/3 request lifecycle (HEADERS then DATA) instead of
-    // starting directly with a DATA frame — the encrypted records ride the DATA
-    // frames that follow, exactly like the probe bidi.
-    //
-    // BOUNDED by CLIENT_ESTABLISH_TIMEOUT, matching the response-HEADERS read
-    // below: this write and the ConnectRequest write below both precede the relay
-    // idle watchdog, so without a bound a peer that accepts the bidi but grants no
-    // stream flow-control credit would block here forever, pinning this SOCKS
-    // connection's stream permit and local fd for the process lifetime.
-    match tokio::time::timeout(
-        CLIENT_ESTABLISH_TIMEOUT,
-        write_business_request_headers(&mut send, authority, accept_language),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            send.reset(VarInt::from_u32(0));
-            return Err(ClientRuntimeError::Io(err));
-        }
-        Err(_) => {
-            send.reset(VarInt::from_u32(0));
-            return Err(ClientRuntimeError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "mux-over-QUIC substream request HEADERS write timed out",
-            )));
-        }
-    }
-
     let mut server_write = H3DataFrameLegWriter(send);
-    // First record on the substream: the ConnectRequest, sealed under the
-    // substream codec and DATA-framed (the server reads it as the substream's
-    // opening command, mirroring MuxFrame::Open on the TCP path). BOUNDED by
-    // CLIENT_ESTABLISH_TIMEOUT for the same flow-control-credit reason as the
-    // HEADERS write above.
     let connect_payload = connect_request.encode()?;
     let connect_record = seal_to_server
         .seal(&connect_payload, &mut OsRng)
         .map_err(|err| io::Error::other(err.to_string()))?;
-    match tokio::time::timeout(
-        CLIENT_ESTABLISH_TIMEOUT,
-        server_write.write_records(&connect_record),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            server_write.0.reset(VarInt::from_u32(0));
-            return Err(ClientRuntimeError::Io(err));
-        }
-        Err(_) => {
-            server_write.0.reset(VarInt::from_u32(0));
-            return Err(ClientRuntimeError::Io(io::Error::new(
+    // Both request writes and the response read share one deadline, including
+    // time spent waiting for stream credit and for the target to connect.
+    let open_deadline = tokio::time::Instant::now() + CLIENT_ESTABLISH_TIMEOUT;
+    let check_open = |outcome: Result<io::Result<()>, tokio::time::error::Elapsed>| {
+        outcome.map_err(|_| {
+            io::Error::new(
                 io::ErrorKind::TimedOut,
-                "mux-over-QUIC substream ConnectRequest write timed out",
-            )));
-        }
-    }
+                "mux-over-QUIC substream Open timed out",
+            )
+        })?
+    };
 
-    // Read the server's `:status 200` response HEADERS frame before the download
-    // DATA frames, completing the request/response lifecycle. A failure here means
-    // the server diverged from the agreed shape (or the bidi was lost): reset and
-    // surface it. BOUNDED by CLIENT_ESTABLISH_TIMEOUT (mirroring the server's
-    // symmetric request-HEADERS read under PX1_CONTROL_READ_TIMEOUT): this await
-    // precedes the relay idle watchdog, so without a bound a server that accepts
-    // the bidi but withholds response HEADERS would pin this SOCKS connection and
-    // its stream permit until the whole QUIC connection idles out.
-    match tokio::time::timeout(
-        CLIENT_ESTABLISH_TIMEOUT,
-        read_business_response_headers(&mut recv),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            conn.reset_stream(stream_id, VarInt::from_u32(0));
-            return Err(ClientRuntimeError::Io(err));
-        }
-        Err(_) => {
-            conn.reset_stream(stream_id, VarInt::from_u32(0));
-            return Err(ClientRuntimeError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "mux-over-QUIC substream response HEADERS read timed out",
-            )));
-        }
-    }
-
-    let local_buf = vec![0_u8; limits.read_buffer_len(chunk_size)];
+    let limits = mux_pool.limits;
     let activity: ClientRelayActivity = Arc::new(AtomicU64::new(relay_now_millis()));
     // Cover profile from config, exactly like the single-Connect QUIC path: when
     // cover is disabled (the default) the upload loop is a plain copy; when enabled
     // each substream shapes its own upload, consistent with per-bidi independence.
     let cover = CoverTrafficProfile::from_config(traffic);
+    let mut local_write = Some(local_write);
+    let relay = async {
+        check_open(
+            tokio::time::timeout_at(open_deadline, async {
+                write_business_request_headers(&mut server_write.0, authority, accept_language)
+                    .await?;
+                server_write.write_records(&connect_record).await
+            })
+            .await,
+        )?;
 
-    let upload = client_upload_loop(
-        local_read,
-        server_write,
-        seal_to_server,
-        local_buf,
-        cover,
-        activity.clone(),
-        cid,
-        limits,
-    );
-    let download = client_download_loop(
-        H3DataFrameLegReader::buffered(recv),
-        local_write,
-        open_from_server,
-        activity.clone(),
-        cid,
-        limits,
-    );
-    let relay = async { tokio::try_join!(upload, download) };
+        let (response_ready, mut wait_response) = oneshot::channel();
+        let upload_activity = activity.clone();
+        let upload = async move {
+            let mut local_read = local_read;
+            let mut local_buf = vec![0_u8; limits.read_buffer_len(chunk_size)];
+            if cover.is_enabled() {
+                wait_response.await.map_err(io::Error::other)?;
+            } else {
+                // Open is already on this authenticated bidi. Let one request
+                // batch follow it while the response travels independently.
+                // Cap bytes taken from the app before response validation.
+                const MAX_UPLOAD_BEFORE_RESPONSE: usize = 32 * 1024;
+                let cap = local_buf.len().min(MAX_UPLOAD_BEFORE_RESPONSE);
+                let early_read = tokio::select! {
+                    biased;
+                    ready = &mut wait_response => {
+                        ready.map_err(io::Error::other)?;
+                        None
+                    }
+                    read = local_read.read(&mut local_buf[..cap]) => Some(read?),
+                };
+                if let Some(n) = early_read {
+                    if n > 0 {
+                        bump_client_relay_activity(&upload_activity);
+                        let n = local_read.drain_ready(&mut local_buf[..cap], n)?;
+                        for chunk in local_buf[..n].chunks(chunk_size) {
+                            let record = seal_to_server
+                                .seal(chunk, &mut OsRng)
+                                .map_err(|err| io::Error::other(err.to_string()))?;
+                            server_write.write_records(&record).await?;
+                        }
+                    }
+                    wait_response.await.map_err(io::Error::other)?;
+                    if n == 0 {
+                        // The early read already observed EOF. Finish this half
+                        // without polling the local reader again.
+                        let _ = server_write.shutdown().await;
+                        return Ok(seal_to_server);
+                    }
+                }
+            }
+            client_upload_loop(
+                local_read,
+                server_write,
+                seal_to_server,
+                local_buf,
+                cover,
+                upload_activity,
+                cid,
+                limits,
+            )
+            .await
+        };
+        let download = async {
+            check_open(
+                tokio::time::timeout_at(open_deadline, read_business_response_headers(&mut recv))
+                    .await,
+            )?;
+            let _ = response_ready.send(());
+            client_download_loop(
+                H3DataFrameLegReader::buffered(recv),
+                &mut local_write,
+                open_from_server,
+                activity.clone(),
+                cid,
+                limits,
+            )
+            .await
+        };
+        tokio::try_join!(upload, download)
+    };
     let outcome = tokio::select! {
+        () = conn.wait_relay_failure() => None,
         joined = relay => Some(joined),
-        _ = client_relay_idle_watchdog(activity, client_relay_idle_timeout()) => {
+        _ = client_relay_idle_watchdog(activity.clone(), client_relay_idle_timeout()) => {
             tracing::debug!(cid, stream_id, "client mux-over-QUIC substream idle backstop reached");
             None
         }
     };
+    if conn.relay_failed() {
+        mux_pool.observe_relay_path_stall(&conn, birth);
+        abort_local_writer(&mut local_write);
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "QUIC mux carrier failed during relay",
+        )
+        .into());
+    }
     match outcome {
-        // Both directions finished cleanly: the upload loop already finished the
-        // send half (shutdown on local EOF), and the download saw the server's
-        // clean stream finish. The bidi quiesces; no reset needed.
-        Some(Ok(_)) => Ok(()),
-        // Idle teardown or a relay error: RESET_STREAM the SEND half so the
-        // server's substream task recovers promptly instead of waiting on the
-        // connection idle-timeout. (The send half was moved into the relay writer,
-        // so reset by id via the connection.) This resets only the send half; there
-        // is no STOP_SENDING API here, so the recv half is left to be dropped.
-        None => {
-            conn.reset_stream(stream_id, VarInt::from_u32(0));
+        Some(Ok(_)) => {
+            // Both relay halves exchanged clean FINs. Every other exit, including
+            // cancellation, drops the guard and aborts both halves of the bidi.
+            teardown.armed = false;
             Ok(())
         }
         Some(Err(err)) => {
-            conn.reset_stream(stream_id, VarInt::from_u32(0));
+            // Open or application bytes may already have reached the target.
+            abort_local_writer(&mut local_write);
             Err(err)
         }
+        None => Ok(()),
     }
 }
 
@@ -2547,6 +2990,7 @@ async fn handle_local_connection_with_cid(
                 speculative_psk.as_slice(),
                 &speculative_server_public,
                 speculative_server_identity_public,
+                None,
                 None,
             )
             .await
@@ -2612,6 +3056,7 @@ async fn handle_local_connection_with_cid(
         chunk_size,
         cover: CoverTrafficProfile::from_config(traffic),
         retained_quic,
+        reachability,
         cid,
     }
     .run()
@@ -2642,6 +3087,7 @@ pub(crate) async fn establish_authenticated_data_session(
         server_public,
         server_identity_public,
         None,
+        None,
     )
     .await?;
     // The speed test measures TCP always (over `server`), and QUIC additionally
@@ -2657,6 +3103,7 @@ pub(crate) async fn establish_authenticated_data_session(
             relay_send,
             relay_recv,
         } = retained;
+        conn.enable_large_stream_windows(relay_send.id());
         SpeedQuicCarrier {
             endpoint,
             conn,
@@ -2787,20 +3234,6 @@ fn client_quic_ticket_slot() -> &'static std::sync::Mutex<Option<crate::tls::qui
     SLOT.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// Probe the offered UDP fast plane over a fresh QUIC connection to the server's
-/// IP and the offered port. Never errors — failures map to Unreachable/Failed so
-/// the caller can always report a PX1P and keep the control stream aligned. On a
-/// Verified probe the connection, its endpoint, and the established HTTP/3 stream
-/// set are RETAINED (returned to the caller) so the data relay continues on the
-/// SAME request bidi; on any other outcome they are dropped here.
-///
-/// The probe rides an HTTP/3 request bidi (RFC 9114): after opening the control
-/// stream (SETTINGS), the client opens the request bidi and writes HEADERS + a
-/// DATA frame carrying the probe request, reads the server's HEADERS + DATA(probe
-/// response), then opens the QPACK encoder stream — matching Safari's control ->
-/// request -> encoder stream order. The exporter-bound auth is unchanged; only the
-/// carrier is H3 framing.
-///
 /// How many path round-trips the UDP probe needs end to end: a QUIC handshake plus
 /// the H3 control/request/encoder stream setup and the bidi probe round-trip add up
 /// to several RTTs, so the budget must be a healthy multiple of one path RTT — a
@@ -2814,11 +3247,9 @@ const UDP_PROBE_RTT_MULTIPLE: u32 = 6;
 /// and growing to cover the multi-RTT probe on a high-RTT link — but NEVER exceeds the
 /// server's offer-hold contract.
 ///
-/// The server bounds its own wait for the client's PX1P ack at `2 × probe_timeout_ms`
-/// (see `run_authenticated_data_mode` in `src/handshake/server.rs`), its clock starting
-/// one offer-propagation earlier than the client's. Capping the client at `1.75 × floor`
-/// keeps it strictly under that `2×` wait (a 0.25×-floor propagation margin) so the
-/// server outlasts the client and the probe does not desync.
+/// The server budgets `2 × probe_timeout_ms` for the carrier handoff and H3
+/// exchange, starting when it sends the offer. Capping the client at
+/// `1.75 × floor` leaves slack for offer propagation with paired configs.
 ///
 /// NOTE: both budgets derive from each side's OWN `probe_timeout_ms`. The
 /// server-outlasts-client property therefore holds whenever the two ends use the same
@@ -2839,11 +3270,38 @@ fn udp_probe_budget(config_ms: u16, control_rtt: std::time::Duration) -> std::ti
     rtt_based.clamp(floor, ceiling)
 }
 
+/// Probe the offered UDP fast plane within one budget covering the QUIC handshake
+/// and all HTTP/3 setup. On timeout, dropping the probe future drops its endpoint
+/// and stops its driver. Every failure returns a status for the PX1P response so
+/// the control stream stays aligned and the relay can continue on TCP.
+///
+/// On verification, retain the endpoint and H3 streams so the relay continues on
+/// the request bidi that carried the authenticated probe.
+///
 /// `sni` is the camouflage front domain (the client's REALITY SNI), used as both
 /// the QUIC ClientHello server name AND the request's `:authority`; it is never
 /// the literal "localhost", which would be a zero-false-positive censorship
 /// signature on the wire.
 async fn run_client_udp_probe(
+    server: &TcpStream,
+    offer: &crate::protocol::command::UdpOffer,
+    psk: &[u8],
+    server_public: &[u8; 32],
+    sni: &str,
+    probe_timeout: std::time::Duration,
+) -> ClientProbeResult {
+    timeout(
+        probe_timeout,
+        run_client_udp_probe_inner(server, offer, psk, server_public, sni, probe_timeout),
+    )
+    .await
+    .unwrap_or(ClientProbeResult {
+        outcome: crate::transport::udp::probe::ProbeOutcome::Unreachable,
+        retained: None,
+    })
+}
+
+async fn run_client_udp_probe_inner(
     server: &TcpStream,
     offer: &crate::protocol::command::UdpOffer,
     psk: &[u8],
@@ -2905,9 +3363,8 @@ async fn run_client_udp_probe(
         .take();
     let (conn, control_send, relay_send, relay_recv, outcome) = if let Some(ticket) = stored_ticket
     {
-        let conn = match tokio::time::timeout(
-            probe_timeout,
-            endpoint.connect_resumption_0rtt_with_dcid(
+        let Ok(conn) = endpoint
+            .connect_resumption_0rtt_with_dcid(
                 udp_addr,
                 sni,
                 ticket,
@@ -2915,22 +3372,15 @@ async fn run_client_udp_probe(
                 crate::transport::udp::quic::packet::ConnectionId::new(
                     &crate::transport::udp::stable::offer_dcid(&offer.offer_id),
                 ),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(conn)) => conn,
-            _ => return unreachable(),
+            )
+            .await
+        else {
+            return unreachable();
         };
         // Control SETTINGS as 0-RTT early data (same stream order as cold start).
-        let control_send = match tokio::time::timeout(
-            probe_timeout,
-            crate::transport::udp::h3::open_h3_control_stream(&conn),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            _ => return unreachable(),
+        let Ok(control_send) = crate::transport::udp::h3::open_h3_control_stream(&conn).await
+        else {
+            return unreachable();
         };
         crate::transport::udp::h3::cancel_empty_request_stream(&conn);
         let (mut relay_send, mut relay_recv) = conn.open_bi();
@@ -2950,9 +3400,8 @@ async fn run_client_udp_probe(
         // Await the 1-RTT handshake, then verify under the exporter token. If the
         // server rejected 0-RTT, the early data was retransmitted under 1-RTT by loss
         // recovery, so the server still has the request.
-        match tokio::time::timeout(probe_timeout, conn.wait_established()).await {
-            Ok(Ok(())) => {}
-            _ => return unreachable(),
+        if conn.wait_established().await.is_err() {
+            return unreachable();
         }
         let outcome = crate::transport::udp::probe::probe_client_read_and_verify(
             &conn,
@@ -2966,38 +3415,23 @@ async fn run_client_udp_probe(
         .unwrap_or(ProbeOutcome::Failed);
         (conn, control_send, relay_send, relay_recv, outcome)
     } else {
-        let conn = match tokio::time::timeout(
-            probe_timeout,
-            endpoint.connect_with_dcid(
+        let Ok(conn) = endpoint
+            .connect_with_dcid(
                 udp_addr,
                 sni,
                 crate::transport::udp::quic::packet::ConnectionId::new(
                     &crate::transport::udp::stable::offer_dcid(&offer.offer_id),
                 ),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(conn)) => conn,
-            _ => return unreachable(),
+            )
+            .await
+        else {
+            return unreachable();
         };
 
         // H3 stream order: control (SETTINGS) -> request bidi (probe) -> encoder.
-        // Timeout-bounded like the other post-connect H3 steps (open_bi/encoder
-        // open/SETTINGS read below): the client accepts any server cert during the
-        // probe handshake (AcceptAnyServerCert), so an on-path peer that completes the
-        // unauthenticated QUIC handshake but advertises `initial_max_streams_uni=0`
-        // and never sends MAX_STREAMS would otherwise stall this `open_uni` forever —
-        // the probe would never return, never write PX1P, never fall back to TCP. On
-        // timeout/error treat as Unreachable (stay on TCP).
-        let control_send = match tokio::time::timeout(
-            probe_timeout,
-            crate::transport::udp::h3::open_h3_control_stream(&conn),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            _ => return unreachable(),
+        let Ok(control_send) = crate::transport::udp::h3::open_h3_control_stream(&conn).await
+        else {
+            return unreachable();
         };
         // The hand-rolled `open_bi` is synchronous and infallible (it allocates the
         // stream id locally; flow-control is enforced when bytes are transmitted), so
@@ -3022,22 +3456,9 @@ async fn run_client_udp_probe(
         ProbeOutcome::Verified { .. } => {
             // Probe Verified: open the QPACK encoder stream (last in Safari's
             // stream order), then retain everything for the relay on the SAME bidi.
-            // Timeout-bounded like the other post-connect H3 steps: a non-
-            // cooperative peer that grants bidi/control credit but withholds uni
-            // credit (`initial_max_streams_uni`) could otherwise stall `open_uni`
-            // here indefinitely. On timeout/error treat as Unreachable (stay on TCP).
-            let encoder_send = match tokio::time::timeout(
-                probe_timeout,
-                crate::transport::udp::h3::open_h3_encoder_stream(&conn),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                // The connection died right after a Verified probe (or the peer
-                // withheld uni credit past the deadline); treat as Unreachable so
-                // the client stays on TCP rather than reporting a Verified path it
-                // can no longer use.
-                _ => return unreachable(),
+            let Ok(encoder_send) = crate::transport::udp::h3::open_h3_encoder_stream(&conn).await
+            else {
+                return unreachable();
             };
             // Read + verify the server's H3 SETTINGS off its control stream (the
             // server opened its control stream before serving the bidi probe, so it
@@ -3052,13 +3473,8 @@ async fn run_client_udp_probe(
             // the real origin, so this SETTINGS exchange happens only between our own
             // client and server (a prober sees the TRUE origin's SETTINGS via the
             // splice). Both sides just have to agree on the Safari-26 shape — they do.
-            match tokio::time::timeout(
-                probe_timeout,
-                crate::transport::udp::h3::read_peer_h3_settings(&conn),
-            )
-            .await
-            {
-                Ok(Ok(settings)) if crate::fingerprint::http3::is_safari26_settings(&settings) => {}
+            match crate::transport::udp::h3::read_peer_h3_settings(&conn).await {
+                Ok(settings) if crate::fingerprint::http3::is_safari26_settings(&settings) => {}
                 _ => return unreachable(),
             }
             // Deposit a fresh single-use resumption ticket for the next session's
@@ -3104,6 +3520,7 @@ async fn establish_authenticated_data_session_with_resolver(
     server_public: &[u8; 32],
     server_identity_public: Arc<[u8]>,
     cert_verifier: Option<&Arc<dyn ServerCertVerifier>>,
+    build_path: Option<&mut MuxBuildPath<'_>>,
 ) -> Result<(TcpStream, ClientDataSession, Option<RetainedClientQuic>), ClientRuntimeError> {
     // Bound the entire post-connect establishment (camouflage TLS .complete(),
     // PQ-rekey read, server-identity read/verify, AND the fail-soft UDP
@@ -3128,6 +3545,7 @@ async fn establish_authenticated_data_session_with_resolver(
             server_public,
             server_identity_public,
             cert_verifier,
+            build_path,
         ),
     )
     .await
@@ -3151,6 +3569,7 @@ async fn establish_authenticated_data_session_inner(
     server_public: &[u8; 32],
     server_identity_public: Arc<[u8]>,
     cert_verifier: Option<&Arc<dyn ServerCertVerifier>>,
+    build_path: Option<&mut MuxBuildPath<'_>>,
 ) -> Result<(TcpStream, ClientDataSession, Option<RetainedClientQuic>), ClientRuntimeError> {
     let connect = connect_and_establish_data_session(
         server_addr,
@@ -3203,12 +3622,28 @@ async fn establish_authenticated_data_session_inner(
     // run, it occupies record #1 in each AEAD direction before the first
     // Connect/Mux command, with no reordering risk; an error here fails the
     // connection (the record stream would be desynced), which is correct.
-    if udp.enabled && reachability.should_attempt() {
+    let recovery_claim = build_path.as_ref().and_then(|path| path.recovery_claim);
+    let pool_path = build_path.as_ref().map(|path| (path.signals, path.birth));
+    let attempt = if udp.enabled {
+        reachability
+            .on_current_path(pool_path, |path| match recovery_claim {
+                Some(attempt) => path.is_current_attempt(attempt).then_some(attempt),
+                None => path.claim_attempt_at(std::time::Instant::now(), false),
+            })
+            .flatten()
+    } else {
+        None
+    };
+    if let Some(attempt) = attempt {
         use crate::protocol::command::{
             UdpDecline, UdpOffer, UdpProbeAck, UdpProbeStatus, UdpRequest, UDP_NEGOTIATION_VERSION,
         };
         use crate::transport::udp::probe::ProbeOutcome;
 
+        let record_unusable = || {
+            let _ =
+                reachability.on_current_path(pool_path, |path| path.finish_probe(attempt, false));
+        };
         let request = UdpRequest {
             version: UDP_NEGOTIATION_VERSION,
         }
@@ -3276,12 +3711,8 @@ async fn establish_authenticated_data_session_inner(
                 _ => 0,
             };
             tracing::info!(?status, "UDP fast-plane probe outcome");
-            // Drive the circuit breaker: a Verified path clears it; any unusable
-            // outcome trips it so subsequent connections skip negotiation for the
-            // TTL (removing the probe stall + the negotiation tell).
-            match outcome {
-                ProbeOutcome::Verified { .. } => reachability.record_usable(),
-                ProbeOutcome::Unreachable | ProbeOutcome::Failed => reachability.record_unusable(),
+            if retained.is_none() {
+                record_unusable();
             }
             let ack = UdpProbeAck {
                 offer_id,
@@ -3295,15 +3726,22 @@ async fn establish_authenticated_data_session_inner(
             // Retain the connection (Verified only) for the data relay. The server
             // retains on the SAME signal (the PX1P status just sent), so both ends
             // agree on whether the relay will use the QUIC stream.
+            if retained.is_some() {
+                if let Some(path) = build_path {
+                    path.verified_probe = Some(attempt);
+                } else {
+                    reachability.finish_probe(attempt, true);
+                }
+            }
             retained_quic = retained;
         } else if UdpDecline::has_magic(&response) {
             // The server declines UDP (config asymmetry): trip the breaker so we
             // stop emitting the PX1G/PX1N pair on every connection to a server that
             // will keep declining.
-            reachability.record_unusable();
+            record_unusable();
             tracing::info!("UDP fast plane declined by server; continuing on TCP");
         } else {
-            reachability.record_unusable();
+            record_unusable();
             tracing::info!("UDP negotiation: unrecognized response; continuing on TCP");
         }
     }
@@ -3314,12 +3752,28 @@ async fn establish_authenticated_data_session_inner(
 #[derive(Clone)]
 struct ServerAddrResolver {
     original: Arc<str>,
-    cached: Arc<Mutex<Vec<SocketAddr>>>,
+    cached: Arc<std::sync::Mutex<ServerAddrCache>>,
     literal: bool,
-    /// Set when the host's network changed: the cached answers may belong to the
-    /// old network (another resolver, NAT64 prefix, or address family), so the
-    /// next connect resolves afresh before trying them.
-    stale: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct ServerAddrCache {
+    addresses: Vec<SocketAddr>,
+    generation: u64,
+    needs_refresh: bool,
+}
+
+impl ServerAddrCache {
+    fn check_generation(&self, generation: u64) -> io::Result<()> {
+        if self.generation == generation {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "server address lookup outlived its network",
+            ))
+        }
+    }
 }
 
 // Leave room for the authenticated handshake inside CLIENT_ESTABLISH_TIMEOUT.
@@ -3334,12 +3788,12 @@ impl ServerAddrResolver {
             Some(addr) if literal => vec![addr],
             _ => resolve_client_server_addr(server_addr).await?,
         };
-        Ok(Self {
-            original: Arc::<str>::from(server_addr),
-            cached: Arc::new(Mutex::new(initial)),
+        Ok(Self::with_initial_addrs(
+            server_addr,
             literal,
-            stale: Arc::new(AtomicBool::new(false)),
-        })
+            initial,
+            false,
+        ))
     }
 
     /// A resolver that performs no I/O until its first connect, so a client can
@@ -3347,29 +3801,43 @@ impl ServerAddrResolver {
     fn deferred(server_addr: &str) -> Self {
         let parsed = server_addr.parse::<SocketAddr>().ok();
         let literal = parsed.is_some_and(|addr| !needs_nat64_synthesis(&addr));
+        Self::with_initial_addrs(server_addr, literal, parsed.into_iter().collect(), !literal)
+    }
+
+    fn with_initial_addrs(
+        server_addr: &str,
+        literal: bool,
+        addresses: Vec<SocketAddr>,
+        needs_refresh: bool,
+    ) -> Self {
         Self {
-            original: Arc::<str>::from(server_addr),
-            cached: Arc::new(Mutex::new(parsed.into_iter().collect())),
+            original: Arc::from(server_addr),
+            cached: Arc::new(std::sync::Mutex::new(ServerAddrCache {
+                addresses,
+                generation: 0,
+                needs_refresh,
+            })),
             literal,
-            stale: Arc::new(AtomicBool::new(!literal)),
         }
     }
 
     fn mark_stale(&self) {
         if !self.literal {
-            self.stale.store(true, Ordering::Relaxed);
+            let mut cached = self.cached.lock().unwrap();
+            cached.generation += 1;
+            cached.needs_refresh = true;
         }
     }
 
+    fn cache_addresses(&self, generation: u64, addresses: &[SocketAddr]) -> io::Result<()> {
+        let mut cached = self.cached.lock().unwrap();
+        cached.check_generation(generation)?;
+        cached.addresses = addresses.to_vec();
+        cached.needs_refresh = false;
+        Ok(())
+    }
+
     async fn connect(&self) -> Result<TcpStream, ClientRuntimeError> {
-        if self.stale.swap(false, Ordering::Relaxed) {
-            // Refresh first; on failure keep the previous answers and let the
-            // normal path below retry resolution once they fail too.
-            match resolve_client_server_addr(self.original.as_ref()).await {
-                Ok(refreshed) => *self.cached.lock().await = refreshed,
-                Err(_) => self.stale.store(true, Ordering::Relaxed),
-            }
-        }
         self.connect_with_resolver(|| resolve_client_server_addr(self.original.as_ref()))
             .await
     }
@@ -3379,36 +3847,54 @@ impl ServerAddrResolver {
         resolve: F,
     ) -> Result<TcpStream, ClientRuntimeError>
     where
-        F: FnOnce() -> Fut,
+        F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<Vec<SocketAddr>, ClientRuntimeError>>,
     {
         let deadline = Instant::now() + CLIENT_CONNECT_TIMEOUT;
         timeout(CLIENT_CONNECT_TIMEOUT, async {
-            let cached = self.cached.lock().await.clone();
+            let ServerAddrCache {
+                mut addresses,
+                generation,
+                needs_refresh,
+            } = self.cached.lock().unwrap().clone();
+            if needs_refresh {
+                // Leave the refresh pending until it succeeds. A cancelled
+                // lookup must not let another build skip DNS on this network.
+                match resolve().await {
+                    Ok(refreshed) => {
+                        self.cache_addresses(generation, &refreshed)?;
+                        addresses = refreshed;
+                    }
+                    Err(_) => self.cached.lock().unwrap().check_generation(generation)?,
+                }
+            }
             let cached_deadline = if self.literal {
                 deadline
             } else {
-                deadline - CLIENT_CONNECT_TIMEOUT / 2
+                let now = Instant::now();
+                now + deadline.saturating_duration_since(now) / 2
             };
-            match connect_client_server_addrs(&cached, cached_deadline).await {
-                Ok(stream) => Ok(stream),
-                Err(err) if self.literal => Err(err.into()),
+            let stream = match connect_client_server_addrs(&addresses, cached_deadline).await {
+                Ok(stream) => stream,
+                Err(err) if self.literal => return Err(err.into()),
                 Err(first_err) => {
                     let refreshed = resolve().await?;
-                    *self.cached.lock().await = refreshed.clone();
+                    self.cache_addresses(generation, &refreshed)?;
                     // An unchanged first answer must not hide usable later A/AAAA
                     // answers. Each cached address already failed in this call,
                     // so only newly resolved addresses need another attempt.
                     let untried: Vec<_> = refreshed
                         .into_iter()
-                        .filter(|addr| !cached.contains(addr))
+                        .filter(|addr| !addresses.contains(addr))
                         .collect();
                     if untried.is_empty() {
                         return Err(first_err.into());
                     }
-                    Ok(connect_client_server_addrs(&untried, deadline).await?)
+                    connect_client_server_addrs(&untried, deadline).await?
                 }
-            }
+            };
+            self.cached.lock().unwrap().check_generation(generation)?;
+            Ok(stream)
         })
         .await
         .map_err(|_| {
@@ -3736,6 +4222,7 @@ struct ClientRelay {
     /// bidi opener); `None` => the relay stays on the TCP record legs exactly as
     /// before this slice.
     retained_quic: Option<RetainedClientQuic>,
+    reachability: Arc<UdpReachability>,
     cid: u64,
 }
 
@@ -3770,8 +4257,10 @@ impl ClientRelay {
             chunk_size,
             cover,
             retained_quic,
+            reachability,
             cid,
         } = self;
+        let mut local_write = Some(local_write);
         let local_buf = vec![0_u8; relay_read_buffer_len(chunk_size)];
         let (seal_to_server, open_from_server) = data_session.into_data_codecs();
 
@@ -3797,6 +4286,8 @@ impl ClientRelay {
                 relay_send,
                 relay_recv,
             } = retained;
+            conn.enable_large_stream_windows(relay_send.id());
+            conn.watch_relay_path(relay_send.id());
             // Hold the endpoint + connection + H3 control streams alive for the
             // relay's whole duration. The control/encoder uni streams must stay
             // open per RFC 9114 §6.2.1; `_endpoint` must not drop early.
@@ -3810,6 +4301,7 @@ impl ClientRelay {
             // safe, truncation-free teardown after the QUIC relay finishes.
             // `server_read` is consumed by the DONE handshake; `server_write`
             // needs `mut` to write our DONE marker.
+            let mut server_read = server_read;
             let mut server_write = server_write;
 
             // The HTTP/3 control set and the request bidi were established during
@@ -3835,7 +4327,7 @@ impl ClientRelay {
             // the upload direction -- read-until-close apps depend on this).
             let download = client_download_loop(
                 H3DataFrameLegReader::buffered(relay_recv),
-                local_write,
+                &mut local_write,
                 open_from_server,
                 activity.clone(),
                 cid,
@@ -3861,8 +4353,27 @@ impl ClientRelay {
             // DONE handshake (a forced teardown of a genuinely-idle relay). A live-
             // but-slow drain keeps bumping `activity`, so the backstop never cuts it.
             let relay = async { tokio::try_join!(upload, download) };
+            let control_closed = async {
+                match server_read.peek(&mut [0]).await {
+                    Ok(0) => io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "QUIC relay TCP control closed",
+                    ),
+                    Err(err) => err,
+                    // The peer can send its authenticated DONE before we
+                    // finish. Leave it queued for the normal teardown read.
+                    Ok(_) => std::future::pending().await,
+                }
+            };
             let relay_outcome = tokio::select! {
                 joined = relay => Some(joined),
+                _ = conn.wait_relay_failure() => {
+                    Some(Err(io::Error::new(io::ErrorKind::ConnectionReset, "QUIC relay failed").into()))
+                }
+                err = control_closed => {
+                    conn.close_for_relay_control_failure();
+                    Some(Err(err.into()))
+                }
                 _ = client_relay_idle_watchdog(activity, client_relay_idle_timeout()) => {
                     tracing::debug!(
                         cid,
@@ -3871,6 +4382,16 @@ impl ClientRelay {
                     None
                 }
             };
+            if conn.take_relay_path_stall() {
+                reachability.record_established_stall();
+                tracing::warn!(cid, "QUIC carrier stalled; using TCP for new sessions");
+                abort_local_writer(&mut local_write);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "QUIC carrier stalled during relay",
+                )
+                .into());
+            }
             match relay_outcome {
                 None => {
                     conn.close(RELAY_IDLE_CLOSE_CODE.into(), b"relay-idle");
@@ -3886,6 +4407,10 @@ impl ClientRelay {
                         cid,
                     )
                     .await;
+                    if conn.take_relay_path_stall() {
+                        reachability.record_established_stall();
+                        tracing::warn!(cid, "QUIC carrier stalled; using TCP for new sessions");
+                    }
                     conn.close(0u32.into(), b"relay-done");
                     result
                 }
@@ -3899,6 +4424,7 @@ impl ClientRelay {
                         conn.close(RELAY_IDLE_CLOSE_CODE.into(), b"relay-idle");
                         return Ok(());
                     }
+                    abort_local_writer(&mut local_write);
                     conn.close(0u32.into(), b"relay-error");
                     Err(err)
                 }
@@ -3924,7 +4450,7 @@ impl ClientRelay {
             );
             let download = client_download_loop(
                 TcpLegReader::buffered(server_read),
-                local_write,
+                &mut local_write,
                 open_from_server,
                 activity.clone(),
                 cid,
@@ -4314,9 +4840,15 @@ where
     (record_count, deferred_read_error)
 }
 
+fn abort_local_writer<W: LocalWriter>(local_write: &mut Option<W>) {
+    if let Some(writer) = local_write.take() {
+        Box::new(writer).abort();
+    }
+}
+
 async fn client_download_loop<R, W>(
     mut server_records: R,
-    mut local_write: W,
+    local_write: &mut Option<W>,
     mut open_from_server: DataRecordCodec,
     activity: ClientRelayActivity,
     cid: u64,
@@ -4336,27 +4868,20 @@ where
     let mut deferred_read_error: Option<io::Error> = None;
 
     loop {
-        match deferred_read_error.take() {
-            Some(err) if server_records.is_clean_close(&err) => {
-                let _ = local_write.shutdown().await;
+        let record = match deferred_read_error.take() {
+            Some(err) => Err(err),
+            None => server_records.read_record_into(&mut server_record).await,
+        };
+        if let Err(err) = record {
+            if server_records.is_clean_close(&err) {
+                let mut writer = local_write.take().expect("download writer is present");
+                let _ = writer.shutdown().await;
                 return Ok(open_from_server);
             }
-            Some(err) => {
-                Box::new(local_write).abort();
-                return Err(ClientRuntimeError::Io(err));
-            }
-            None => match server_records.read_record_into(&mut server_record).await {
-                Ok(()) => {}
-                Err(err) if server_records.is_clean_close(&err) => {
-                    let _ = local_write.shutdown().await;
-                    return Ok(open_from_server);
-                }
-                Err(err) => {
-                    Box::new(local_write).abort();
-                    return Err(ClientRuntimeError::Io(err));
-                }
-            },
+            abort_local_writer(local_write);
+            return Err(ClientRuntimeError::Io(err));
         }
+        let local_write = local_write.as_mut().expect("download writer is present");
         log_record_read(cid, "server->client", "client-outer-reader", &server_record);
 
         // Opportunistically grab any records already buffered so a bulk burst is
@@ -4647,6 +5172,7 @@ async fn client_mux_download_loop(
     terminal: StreamTerminal,
     outcome_tx: oneshot::Sender<DownloadOutcome>,
     idle: Duration,
+    epoch: Option<(watch::Receiver<u64>, u64)>,
 ) {
     // Drain queued data to the local socket. The channel closes (recv -> None)
     // once the reader has dropped its sender, which it does AFTER stamping the
@@ -4661,29 +5187,36 @@ async fn client_mux_download_loop(
     // timeout reaps it, reporting a reset just like a dead local socket. A
     // live-but-slow app keeps making progress well inside the window, so it is
     // never falsely reset.
-    let mut local_write_failed = false;
-    while let Some(DownloadEvent(payload)) = events.recv().await {
-        if !payload.is_empty()
-            && !matches!(
-                timeout(idle, local_write.write_all(&payload)).await,
-                Ok(Ok(()))
-            )
-        {
-            // Local app went away or wedged its socket for the whole idle window:
-            // stop draining. Report a reset so the per-connection task tears the
-            // server side down.
-            local_write_failed = true;
-            break;
+    let drain = async {
+        while let Some(DownloadEvent(payload)) = events.recv().await {
+            if !payload.is_empty()
+                && !matches!(
+                    timeout(idle, local_write.write_all(&payload)).await,
+                    Ok(Ok(()))
+                )
+            {
+                return DownloadOutcome::Reset;
+            }
         }
-    }
-    let outcome = if local_write_failed {
-        DownloadOutcome::Reset
-    } else {
-        terminal.outcome()
+        let outcome = terminal.outcome();
+        if matches!(outcome, DownloadOutcome::Fin) {
+            let _ = local_write.shutdown().await;
+        }
+        outcome
     };
-    if matches!(outcome, DownloadOutcome::Fin) {
-        let _ = local_write.shutdown().await;
-    } else {
+    // Retiring the carrier also interrupts a download already on local I/O.
+    let retired = async {
+        match epoch {
+            Some((mut epoch, birth)) => epoch_left(&mut epoch, birth).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let outcome = tokio::select! {
+        biased;
+        () = retired => DownloadOutcome::Reset,
+        outcome = drain => outcome,
+    };
+    if matches!(outcome, DownloadOutcome::Reset) {
         // For a socket: SO_LINGER(0) + no FIN, i.e. an abortive close (RST).
         local_write.abort();
     }
@@ -4728,6 +5261,7 @@ fn apply_client_stream_control(
                 terminal.clone(),
                 reg.outcome_tx,
                 idle,
+                reg.epoch,
             ));
             local_writes.insert(
                 reg.stream_id,
@@ -5909,12 +6443,12 @@ mod tests {
                 server_identity_public_key: String::new(),
                 accept_language: None,
             }),
-            ServerAddrResolver {
-                original: Arc::from("127.0.0.1:9"),
-                cached: Arc::new(Mutex::new(vec!["127.0.0.1:9".parse().unwrap()])),
-                literal: true,
-                stale: Arc::new(AtomicBool::new(false)),
-            },
+            ServerAddrResolver::with_initial_addrs(
+                "127.0.0.1:9",
+                true,
+                vec!["127.0.0.1:9".parse().unwrap()],
+                false,
+            ),
             TrafficConfig::default(),
             Arc::new(UdpConfig::default()),
             Arc::new(UdpReachability::new(UDP_BLACKHOLE_TTL)),
@@ -6021,12 +6555,7 @@ mod tests {
     }
 
     fn cached_server_addr_resolver(addrs: Vec<SocketAddr>) -> ServerAddrResolver {
-        ServerAddrResolver {
-            original: Arc::from("server.invalid:443"),
-            cached: Arc::new(Mutex::new(addrs)),
-            literal: false,
-            stale: Arc::new(AtomicBool::new(false)),
-        }
+        ServerAddrResolver::with_initial_addrs("server.invalid:443", false, addrs, false)
     }
 
     #[tokio::test]
@@ -6044,7 +6573,91 @@ mod tests {
             .unwrap();
 
         assert_eq!(stream.peer_addr().unwrap(), second);
-        assert_eq!(*resolver.cached.lock().await, vec![first, second]);
+        assert_eq!(
+            resolver.cached.lock().unwrap().addresses,
+            vec![first, second]
+        );
+    }
+
+    #[tokio::test]
+    async fn server_addr_resolver_cancelled_refresh_still_resolves_the_new_network() {
+        let old_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_listener.local_addr().unwrap();
+        let new_addr = new_listener.local_addr().unwrap();
+        let resolver = cached_server_addr_resolver(vec![old_addr]);
+        resolver.mark_stale();
+        let started = Arc::new(Notify::new());
+        let cancelled = tokio::spawn({
+            let resolver = resolver.clone();
+            let started = Arc::clone(&started);
+            async move {
+                resolver
+                    .connect_with_resolver(|| async {
+                        started.notify_one();
+                        std::future::pending().await
+                    })
+                    .await
+            }
+        });
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("stale resolver must start DNS before dialing");
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+
+        let stream = resolver
+            .connect_with_resolver(|| async { Ok(vec![new_addr]) })
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), new_addr);
+    }
+
+    #[tokio::test]
+    async fn server_addr_resolver_old_lookup_cannot_replace_the_new_network_answer() {
+        let old_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_listener.local_addr().unwrap();
+        let new_addr = new_listener.local_addr().unwrap();
+        let resolver = cached_server_addr_resolver(vec![old_addr]);
+        resolver.mark_stale();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let old = tokio::spawn({
+            let resolver = resolver.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            async move {
+                resolver
+                    .connect_with_resolver(|| async {
+                        started.notify_one();
+                        release.notified().await;
+                        Ok(vec![old_addr])
+                    })
+                    .await
+            }
+        });
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("first network's DNS must be in flight");
+
+        resolver.mark_stale();
+        let new = resolver
+            .connect_with_resolver(|| async { Ok(vec![new_addr]) })
+            .await
+            .unwrap();
+        assert_eq!(new.peer_addr().unwrap(), new_addr);
+        release.notify_one();
+        let old_result = timeout(Duration::from_secs(2), old).await.unwrap().unwrap();
+        let reused = resolver
+            .connect_with_resolver(|| async { panic!("replacement answer must remain cached") })
+            .await
+            .unwrap();
+        assert_eq!(reused.peer_addr().unwrap(), new_addr);
+        assert!(matches!(
+            old_result,
+            Err(ClientRuntimeError::Io(err)) if err.kind() == io::ErrorKind::ConnectionAborted
+        ));
     }
 
     #[tokio::test]
@@ -6067,7 +6680,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), reachable);
-        assert_eq!(*resolver.cached.lock().await, addrs);
+        assert_eq!(resolver.cached.lock().unwrap().addresses, addrs);
     }
 
     #[tokio::test]
@@ -6084,7 +6697,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), second);
-        assert_eq!(*resolver.cached.lock().await, vec![first, second]);
+        assert_eq!(
+            resolver.cached.lock().unwrap().addresses,
+            vec![first, second]
+        );
         drop(stream);
 
         let stream = resolver
@@ -6110,7 +6726,10 @@ mod tests {
         assert!(
             matches!(error, ClientRuntimeError::Io(err) if err.kind() == io::ErrorKind::ConnectionRefused)
         );
-        assert_eq!(*resolver.cached.lock().await, vec![first, second]);
+        assert_eq!(
+            resolver.cached.lock().unwrap().addresses,
+            vec![first, second]
+        );
 
         let refreshed = AtomicBool::new(false);
         let error = resolver
@@ -6138,7 +6757,7 @@ mod tests {
         let available = TcpListener::bind(bind).await.unwrap();
         let addr = available.local_addr().unwrap();
         let resolver = ServerAddrResolver::new(&addr.to_string()).await.unwrap();
-        assert_eq!(*resolver.cached.lock().await, vec![addr]);
+        assert_eq!(resolver.cached.lock().unwrap().addresses, vec![addr]);
         let stream = resolver
             .connect_with_resolver(|| async { panic!("literal address must not resolve DNS") })
             .await
@@ -6159,9 +6778,11 @@ mod tests {
     async fn server_addr_resolver_resynthesizes_ipv4_literals_on_apple() {
         let resolver = ServerAddrResolver::deferred("192.0.2.1:443");
         assert!(!resolver.literal);
-        assert!(resolver.stale.load(Ordering::Relaxed));
+        assert!(resolver.cached.lock().unwrap().needs_refresh);
         resolver.mark_stale();
-        assert!(resolver.stale.load(Ordering::Relaxed));
+        let cached = resolver.cached.lock().unwrap();
+        assert!(cached.needs_refresh);
+        assert_eq!(cached.generation, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -6170,15 +6791,18 @@ mod tests {
         let first = unavailable.local_addr().unwrap();
         drop(unavailable);
         let resolver = cached_server_addr_resolver(vec![first]);
-        let started = Instant::now();
-        let error = resolver
-            .connect_with_resolver(std::future::pending)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, ClientRuntimeError::Io(err) if err.kind() == io::ErrorKind::TimedOut)
-        );
-        assert_eq!(started.elapsed(), CLIENT_CONNECT_TIMEOUT);
+        for _ in 0..2 {
+            let started = Instant::now();
+            let error = resolver
+                .connect_with_resolver(std::future::pending)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ClientRuntimeError::Io(err) if err.kind() == io::ErrorKind::TimedOut)
+            );
+            assert_eq!(started.elapsed(), CLIENT_CONNECT_TIMEOUT);
+            resolver.mark_stale();
+        }
     }
 
     #[test]
@@ -6970,30 +7594,102 @@ mod tests {
         let t0 = std::time::Instant::now();
 
         // Closed initially: every connection may attempt UDP (no claim, repeatable).
-        assert!(breaker.should_attempt_at(t0));
-        assert!(breaker.should_attempt_at(t0));
+        assert_eq!(
+            breaker.claim_attempt_at(t0, false),
+            Some(UdpProbeAttempt::Ordinary)
+        );
+        let ordinary = breaker.claim_attempt_at(t0, false).unwrap();
+        assert!(!breaker.recovery_due_at(t0));
+        assert!(breaker.claim_attempt_at(t0, true).is_none());
 
         // Trip it (probe found UDP unusable): suppressed for the whole TTL window.
-        breaker.record_unusable();
-        let tripped_at = std::time::Instant::now();
-        assert!(!breaker.should_attempt_at(tripped_at));
-        assert!(!breaker.should_attempt_at(tripped_at + ttl - Duration::from_millis(1)));
+        assert!(breaker.finish_probe_at(ordinary, false, t0));
+        assert!(breaker.claim_attempt_at(t0, false).is_none());
+        assert!(breaker
+            .claim_attempt_at(t0 + ttl - Duration::from_millis(1), false)
+            .is_none());
 
         // Half-open: the FIRST caller at/after the TTL claims the single trial...
-        let claim_at = tripped_at + ttl;
-        assert!(breaker.should_attempt_at(claim_at));
+        let claim_at = t0 + ttl;
+        assert!(breaker.recovery_due_at(claim_at));
+        assert_eq!(
+            breaker.claim_attempt_at(claim_at, true),
+            Some(UdpProbeAttempt::HalfOpen(claim_at))
+        );
         // ...and concurrent callers in the same window now see it as re-stamped
         // (still tripped) and skip — no thundering-herd re-probe.
-        assert!(!breaker.should_attempt_at(claim_at));
-        assert!(!breaker.should_attempt_at(claim_at + ttl - Duration::from_millis(1)));
+        assert!(!breaker.recovery_due_at(claim_at));
+        assert!(breaker.claim_attempt_at(claim_at, false).is_none());
+        assert!(breaker.claim_attempt_at(claim_at, true).is_none());
+        assert!(breaker
+            .claim_attempt_at(claim_at + ttl - Duration::from_millis(1), false)
+            .is_none());
 
         // If the trial connection died without recording, the next TTL (measured
         // from the claim) lets another connection reclaim — self-healing.
-        assert!(breaker.should_attempt_at(claim_at + ttl));
+        let retry = breaker.claim_attempt_at(claim_at + ttl, false).unwrap();
 
         // A Verified outcome clears it immediately: back to attempting freely.
-        breaker.record_usable();
-        assert!(breaker.should_attempt_at(std::time::Instant::now()));
+        assert!(breaker.finish_probe_at(retry, true, claim_at + ttl));
+        assert!(breaker.allows_quic_reuse());
+    }
+
+    #[test]
+    fn udp_reachability_rejects_probe_success_superseded_by_stall() {
+        let ttl = Duration::from_secs(30);
+        let breaker = UdpReachability::new(ttl);
+        let now = std::time::Instant::now();
+        let ordinary = breaker.claim_attempt_at(now, false).unwrap();
+        breaker.record_established_stall_at(now);
+        assert!(!breaker.finish_probe_at(ordinary, true, now));
+        assert!(!breaker.allows_quic_reuse());
+
+        let claim_at = now + ttl;
+        let stale = breaker.claim_attempt_at(claim_at, true).unwrap();
+        assert!(!breaker.finish_probe_at(ordinary, true, claim_at));
+        breaker.record_established_stall_at(claim_at);
+        assert!(!breaker.is_current_attempt(stale));
+        assert!(!breaker.finish_probe_at(stale, true, claim_at));
+        assert!(!breaker.allows_quic_reuse());
+
+        let retry_at = claim_at + ttl;
+        let current = breaker.claim_attempt_at(retry_at, true).unwrap();
+        assert!(!breaker.finish_probe_at(stale, true, retry_at));
+        assert!(!breaker.allows_quic_reuse());
+        assert!(breaker.finish_probe_at(current, true, retry_at));
+        assert!(breaker.allows_quic_reuse());
+    }
+
+    #[test]
+    fn retired_network_cannot_change_udp_reachability() {
+        let ttl = UDP_BLACKHOLE_TTL;
+        let breaker = UdpReachability::new(ttl);
+        let signals = MuxPoolSignals::new();
+        let now = std::time::Instant::now();
+        let ordinary = breaker.claim_attempt_at(now, false).unwrap();
+        let previous = Some((&signals, signals.current_epoch()));
+        signals.epoch.send_modify(|epoch| *epoch += 1);
+        let current = Some((&signals, signals.current_epoch()));
+
+        assert_eq!(
+            breaker.on_current_path(previous, |path| path.finish_probe_at(ordinary, false, now)),
+            None
+        );
+        assert!(breaker.allows_quic_reuse());
+        assert_eq!(
+            breaker.on_current_path(current, |path| path.record_established_stall_at(now)),
+            Some(())
+        );
+        let claim = breaker.claim_attempt_at(now + ttl, true).unwrap();
+        assert_eq!(
+            breaker.on_current_path(previous, |path| path.finish_probe_at(
+                claim,
+                true,
+                now + ttl
+            )),
+            None
+        );
+        assert!(!breaker.allows_quic_reuse());
     }
 
     /// Serializes the QUIC fast-plane e2e tests that share the process-global
@@ -7026,9 +7722,330 @@ mod tests {
             },
             health: Arc::new(MuxCarrierHealth::new()),
             epoch: 0,
+            quic_deferred: false,
             udp_unsupported: Arc::new(AtomicBool::new(false)),
         };
         (handle, frame_rx, register_rx)
+    }
+
+    fn mux_admission_test_pool() -> ClientMuxPool {
+        embedded_mux_pool(
+            ClientConfig {
+                pq_mode: Default::default(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_addr: "127.0.0.1:0".to_owned(),
+                sni: "localhost".to_owned(),
+                server_public_key: String::new(),
+                server_identity_public_key: String::new(),
+                accept_language: None,
+            },
+            TrafficConfig {
+                max_concurrent_streams: 4,
+                ..TrafficConfig::default()
+            },
+            UdpConfig::default(),
+            Zeroizing::new(PSK.to_vec()),
+            [0; 32],
+            Arc::from([]),
+            ClientRelayLimits::STANDARD,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn mux_quic_early_eof_finishes_upload_after_response() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        use crate::transport::udp::{
+            h3::{read_business_request_headers, write_business_response_headers},
+            quic::mux::server_substream_codecs,
+            test_support::loopback_pair,
+        };
+
+        struct EofOnce(Option<oneshot::Sender<()>>);
+
+        impl AsyncRead for EofOnce {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let Some(eof) = self.0.take() else {
+                    return Poll::Ready(Err(io::Error::other("local reader polled after EOF")));
+                };
+                eof.send(()).unwrap();
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl LocalReader for EofOnce {}
+
+        let _serial = quic_e2e_guard().await;
+        timeout(Duration::from_secs(5), async {
+            let (_server_endpoint, _client_endpoint, client, server) = loopback_pair().await;
+            let keys = derive_client_keys(
+                PSK,
+                &X25519KeyPair::generate().private,
+                &X25519KeyPair::generate().public,
+                &[7; 32],
+            )
+            .unwrap();
+            let traffic = TrafficConfig::default();
+            let pool = mux_admission_test_pool();
+            let request = ConnectRequest {
+                host: "localhost".to_owned(),
+                port: 443,
+                initial_payload: b"request body".to_vec(),
+            };
+            let (eof, wait_eof) = oneshot::channel();
+            let (local_write, _local_peer) = tokio::io::duplex(64);
+            let server_relay = async {
+                let (mut send, mut recv) = server.accept_bi().await.unwrap();
+                let (mut open, _) = server_substream_codecs(&keys, traffic, recv.id()).unwrap();
+                read_business_request_headers(&mut recv).await.unwrap();
+                let mut reader = H3DataFrameLegReader::buffered(recv);
+                let mut record = Vec::new();
+                reader.read_record_into(&mut record).await.unwrap();
+                assert_eq!(
+                    ConnectRequest::decode(&open.open(&record).unwrap()).unwrap(),
+                    request
+                );
+
+                wait_eof.await.unwrap();
+                write_business_response_headers(&mut send).await.unwrap();
+                send.finish();
+                reader.read_record_into(&mut record).await.unwrap_err()
+            };
+            let (client_result, upload_close) = tokio::join!(
+                client_mux_quic_substream(
+                    EofOnce(Some(eof)),
+                    local_write,
+                    client,
+                    &keys,
+                    traffic,
+                    request.clone(),
+                    "localhost",
+                    None,
+                    0,
+                    &pool,
+                    0,
+                ),
+                server_relay,
+            );
+            client_result.unwrap();
+            assert_eq!(upload_close.kind(), io::ErrorKind::UnexpectedEof);
+        })
+        .await
+        .expect("QUIC upload and download FINs must both arrive");
+    }
+
+    #[tokio::test]
+    async fn mux_recovery_waits_for_activity_and_leaves_tcp_available() {
+        use std::{future::Future, task::Context, task::Waker};
+
+        let mut pool = mux_admission_test_pool();
+        pool.udp = Arc::new(UdpConfig {
+            enabled: true,
+            ..UdpConfig::default()
+        });
+        pool.reachability
+            .record_established_stall_at(std::time::Instant::now() - UDP_BLACKHOLE_TTL);
+        let (original, _frame_rx, _register_rx) = dummy_mux_handle();
+        pool.inner
+            .try_lock()
+            .unwrap()
+            .sessions
+            .push(original.clone());
+
+        pool.ensure_warm().await.unwrap();
+        assert_eq!(pool.inner.try_lock().unwrap().builds_in_flight, 0);
+        assert!(pool.reachability.recovery_due());
+
+        // A live TCP request makes recovery eligible without losing its slot.
+        let (active, _active_slot) = pool.acquire().await.unwrap();
+        assert!(Arc::ptr_eq(&active.stream_slots, &original.stream_slots));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut recovery = Box::pin(pool.ensure_warm());
+        assert!(recovery.as_mut().poll(&mut cx).is_pending());
+        assert!(!pool.reachability.recovery_due());
+        pool.ensure_warm().await.unwrap();
+        assert_eq!(pool.inner.try_lock().unwrap().builds_in_flight, 1);
+        let (available_tcp, _slot) = pool.acquire_slot(true).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &available_tcp.stream_slots,
+            &original.stream_slots
+        ));
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mux_overflow_builds_only_for_uncovered_waiters() {
+        use std::{future::Future, task::Context, task::Waker};
+
+        let pool = mux_admission_test_pool();
+        let (handle, _frame_rx, _register_rx) = dummy_mux_handle();
+        let _active = Arc::clone(&handle.stream_slots)
+            .try_acquire_many_owned(4)
+            .unwrap();
+        pool.inner.try_lock().unwrap().sessions.push(handle);
+
+        // Poll the callers on this runtime thread before the detached builds
+        // can run. Four overflow requests need just one four-slot session.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut acquires = Vec::new();
+        for _ in 0..4 {
+            let mut acquire = Box::pin(pool.acquire());
+            assert!(acquire.as_mut().poll(&mut cx).is_pending());
+            acquires.push(acquire);
+        }
+        assert_eq!(pool.inner.try_lock().unwrap().builds_in_flight, 1);
+
+        // Replacing a canceled waiter does not grow demand. A larger burst
+        // still needs another build while the first is in flight.
+        drop(acquires.pop());
+        let mut replacement = Box::pin(pool.acquire());
+        assert!(replacement.as_mut().poll(&mut cx).is_pending());
+        acquires.push(replacement);
+        assert_eq!(pool.inner.try_lock().unwrap().builds_in_flight, 1);
+        for _ in 0..4 {
+            let mut acquire = Box::pin(pool.acquire());
+            assert!(acquire.as_mut().poll(&mut cx).is_pending());
+            acquires.push(acquire);
+        }
+        assert_eq!(pool.inner.try_lock().unwrap().builds_in_flight, 2);
+    }
+
+    #[tokio::test]
+    async fn mux_released_slot_wakes_waiter_before_in_flight_build_finishes() {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Wake, Waker},
+        };
+
+        #[derive(Default)]
+        struct WakeFlag(AtomicBool);
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let pool = mux_admission_test_pool();
+        let (handle, _frame_rx, _register_rx) = dummy_mux_handle();
+        let _active = Arc::clone(&handle.stream_slots)
+            .try_acquire_many_owned(3)
+            .unwrap();
+        pool.inner.try_lock().unwrap().sessions.push(handle.clone());
+        let (_, slot) = pool.acquire().await.unwrap();
+
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut builder = Box::pin(pool.acquire());
+        let mut waiter = Box::pin(pool.acquire());
+        assert!(builder.as_mut().poll(&mut cx).is_pending());
+        assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        drop(slot);
+        assert!(flag.0.load(Ordering::Relaxed));
+
+        let Poll::Ready(Ok((reused, _slot))) = waiter.as_mut().poll(&mut cx) else {
+            panic!("released slot must be reusable before the build finishes");
+        };
+        assert!(Arc::ptr_eq(&reused.stream_slots, &handle.stream_slots));
+        assert_eq!(pool.inner.try_lock().unwrap().builds_in_flight, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mux_reaps_idle_carriers_when_an_old_byte_slot_closes() {
+        let mut pool = mux_admission_test_pool();
+        pool.limits = ClientRelayLimits::CONSTRAINED;
+        pool.udp = Arc::new(UdpConfig {
+            enabled: true,
+            ..UdpConfig::default()
+        });
+        let (active, _active_frames, _active_registrations) = dummy_mux_handle();
+        let (idle, _idle_frames, _idle_registrations) = dummy_mux_handle();
+        pool.inner.lock().await.sessions.extend([active, idle]);
+
+        let (_, byte_slot) = pool.acquire().await.unwrap();
+        pool.signals.keeper_wake.notified().await;
+        tokio::time::advance(MUX_WARM_KEEPER_ACTIVE_WINDOW + Duration::from_secs(1)).await;
+        assert!(!mux_activity_is_recent(
+            pool.last_activity.load(Ordering::Relaxed),
+            relay_now_millis(),
+        ));
+        assert_eq!(pool.inner.lock().await.sessions.len(), 2);
+
+        pool.start_keeper();
+        drop(byte_slot);
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let state = pool.inner.lock().await;
+                assert_eq!(state.builds_in_flight, 0);
+                if state.sessions.len() == 1 {
+                    break;
+                }
+                drop(state);
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("release must reap the surplus idle carrier after the activity window");
+        pool.shutdown().await;
+    }
+
+    #[test]
+    fn mux_retired_build_returns_capacity_without_delaying_the_new_network() {
+        let mut state = MuxPoolState::default();
+        state.start_build(MuxBuildMode::TcpOnly, 3);
+        state.start_build(MuxBuildMode::Auto, 3);
+        assert_eq!(state.unreserved_tcp_build_slots, 3);
+        state.finish_build(MuxBuildMode::TcpOnly, 3, 0, 1, false);
+        assert_eq!(state.builds_in_flight, 1);
+        assert_eq!(state.unreserved_build_slots, 3);
+        assert_eq!(state.unreserved_tcp_build_slots, 0);
+        assert!(state.retry_at.is_none());
+
+        state.finish_build(MuxBuildMode::Auto, 3, 1, 1, false);
+        let retry_at = state.retry_at;
+        assert_eq!(state.retry_epoch, 1);
+        assert!(retry_at.is_some());
+        assert_eq!(state.consecutive_failures, 1);
+        assert_eq!(state.builds_in_flight, 0);
+        assert_eq!(state.unreserved_build_slots, 0);
+    }
+
+    #[tokio::test]
+    async fn network_change_ends_tcp_mux_upload_after_the_download_half_closes() {
+        let pool = mux_admission_test_pool();
+        let (handle, mut frames, mut controls) = dummy_mux_handle();
+        pool.inner.lock().await.sessions.push(handle);
+        let (app, local) = tokio::io::duplex(64);
+        let (read, write) = tokio::io::split(local);
+        let mut relay = tokio::spawn({
+            let pool = pool.clone();
+            async move { relay_mux_stream("target.invalid".into(), 80, read, write, &pool, 1).await }
+        });
+        let Some(ClientStreamControl::Register(registration)) = controls.recv().await else {
+            panic!("expected the TCP download to be registered");
+        };
+        assert_eq!(frames.recv().await.unwrap().kind, MuxFrameKind::Open);
+        assert!(registration.outcome_tx.send(DownloadOutcome::Fin).is_ok());
+        pool.network_changed().await;
+
+        let result = timeout(Duration::from_secs(2), &mut relay).await;
+        if result.is_err() {
+            relay.abort();
+            let _ = relay.await;
+        }
+        assert!(matches!(
+            result.expect("network change must wake the remaining upload").unwrap(),
+            Err(ClientRuntimeError::Io(err)) if err.kind() == io::ErrorKind::ConnectionReset
+        ));
+        drop(app);
     }
 
     /// A carrier the watchdog has flagged as silent gets no new substreams, so a
@@ -7038,16 +8055,16 @@ mod tests {
     fn reserve_slot_skips_a_suspect_carrier_until_it_proves_alive() {
         let (handle, _frame_rx, _register_rx) = dummy_mux_handle();
         let sessions = vec![handle.clone()];
-        assert!(reserve_slot(&sessions).is_some());
+        assert!(reserve_slot(&sessions, true).is_some());
 
         handle.health.mark_suspect();
         assert!(
-            reserve_slot(&sessions).is_none(),
+            reserve_slot(&sessions, true).is_none(),
             "a suspect carrier must not be given a new substream"
         );
 
         handle.health.mark_alive();
-        assert!(reserve_slot(&sessions).is_some());
+        assert!(reserve_slot(&sessions, true).is_some());
     }
 
     #[test]
@@ -7282,6 +8299,7 @@ mod tests {
                 stream_id: 1,
                 local_write: Box::new(local_write),
                 outcome_tx,
+                epoch: None,
             }))
             .await
             .unwrap();
@@ -7352,6 +8370,7 @@ mod tests {
                 stream_id: 1,
                 local_write: Box::new(local_write),
                 outcome_tx,
+                epoch: None,
             }))
             .await
             .unwrap();
@@ -7458,6 +8477,7 @@ mod tests {
                     stream_id,
                     local_write: Box::new(local_write),
                     outcome_tx,
+                    epoch: None,
                 }))
                 .await
                 .unwrap();
@@ -7844,6 +8864,7 @@ mod tests {
             terminal,
             outcome_tx,
             idle,
+            None,
         ));
 
         // Continuously feed download data. The app never reads, so `write_all`
@@ -7890,6 +8911,7 @@ mod tests {
                 terminal.clone(),
                 outcome_tx,
                 Duration::from_secs(5),
+                None,
             ));
             events_tx
                 .send(DownloadEvent(b"tail".to_vec()))
@@ -9130,6 +10152,7 @@ mod tests {
         server_keys: &X25519KeyPair,
         server_identity_keys: &identity::MlDsaKeyPair,
         traffic: TrafficConfig,
+        udp: UdpConfig,
         limits: ClientRelayLimits,
     ) -> ClientMuxPool {
         let pool = embedded_mux_pool(
@@ -9143,7 +10166,7 @@ mod tests {
                 accept_language: None,
             },
             traffic,
-            UdpConfig::default(),
+            udp,
             Zeroizing::new(PSK.to_vec()),
             server_keys.public,
             Arc::from(server_identity_keys.public.clone().into_boxed_slice()),
@@ -9196,6 +10219,7 @@ mod tests {
             &server_keys,
             &server_identity_keys,
             traffic,
+            UdpConfig::default(),
             ClientRelayLimits::CONSTRAINED,
         );
 
@@ -9231,6 +10255,226 @@ mod tests {
         }
     }
 
+    struct EmbeddedMixedFixture {
+        pool: ClientMuxPool,
+        echo: SocketAddr,
+        tasks: [tokio::task::JoinHandle<()>; 3],
+        _replay_dir: tempfile::TempDir,
+    }
+
+    impl Drop for EmbeddedMixedFixture {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+            server::set_quic_carrier_for_test(None);
+        }
+    }
+
+    async fn embedded_mixed_fixture() -> EmbeddedMixedFixture {
+        let (fallback_addr, fallback_task) = spawn_camouflage_fallback_multi().await;
+        let (echo, echo_task) = spawn_allowed_udp_echo().await;
+        let server_keys = X25519KeyPair::generate();
+        let identity_keys = identity::keypair();
+        let replay_dir = tempfile::tempdir().unwrap();
+        let mut server_config = large_payload_server_config(
+            fallback_addr,
+            echo,
+            &server_keys,
+            &identity_keys,
+            replay_dir.path().join("parallax-replay.cache"),
+        );
+        server_config.data_target = None;
+        let traffic = TrafficConfig {
+            max_concurrent_streams: 4,
+            ..TrafficConfig::default()
+        };
+        let udp = UdpConfig {
+            enabled: true,
+            ..UdpConfig::default()
+        };
+        let (addr, server_task) =
+            spawn_parallax_server_multi_with_udp(server_config, traffic, udp.clone()).await;
+        EmbeddedMixedFixture {
+            pool: embedded_test_pool(
+                addr,
+                &server_keys,
+                &identity_keys,
+                traffic,
+                udp,
+                ClientRelayLimits::CONSTRAINED,
+            ),
+            echo,
+            tasks: [server_task, fallback_task, echo_task],
+            _replay_dir: replay_dir,
+        }
+    }
+
+    async fn expect_datagram_echo(association: &mut ClientUdpAssociation, datagram: &[u8]) {
+        assert_eq!(association.send(datagram), Ok(true));
+        let mut buf = [0; 2048];
+        let len = timeout(Duration::from_secs(5), association.recv(&mut buf))
+            .await
+            .expect("echoed datagram")
+            .expect("association open");
+        assert_eq!(&buf[..len], datagram);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback TCP and UDP sockets"]
+    async fn embedded_mixed_quic_first_shares_one_tcp_datagram_carrier() {
+        let _serial = quic_e2e_guard().await;
+        let fixture = embedded_mixed_fixture().await;
+        let pool = &fixture.pool;
+        let (original, byte_slot) = pool.acquire().await.unwrap();
+        assert!(matches!(original.carrier, MuxCarrier::Quic { .. }));
+        assert_eq!(pool.inner.lock().await.sessions.len(), 1);
+
+        let echo = fixture.echo;
+        let (mut first, mut second) = tokio::try_join!(
+            pool.open_udp(echo.ip().to_string(), echo.port(), 16),
+            pool.open_udp(echo.ip().to_string(), echo.port(), 16),
+        )
+        .expect("concurrent datagram requests open a TCP mux beside the QUIC mux");
+        tokio::join!(
+            expect_datagram_echo(&mut first, b"first association"),
+            expect_datagram_echo(&mut second, &[0x5C; 1350]),
+        );
+        let tcp_slots = {
+            let state = pool.inner.lock().await;
+            assert_eq!(state.sessions.len(), 2);
+            assert_eq!(state.builds_in_flight, 0);
+            let tcp = state
+                .sessions
+                .iter()
+                .find(|handle| matches!(handle.carrier, MuxCarrier::Tcp { .. }))
+                .expect("a shared TCP carrier");
+            assert_eq!(
+                tcp.stream_slots.available_permits(),
+                pool.stream_limit() - 2
+            );
+            Arc::clone(&tcp.stream_slots)
+        };
+        let (next, next_slot) = pool.acquire().await.unwrap();
+        assert!(Arc::ptr_eq(&original.stream_slots, &next.stream_slots));
+
+        first.close().await;
+        second.close().await;
+        drop((byte_slot, next_slot));
+        let mut next_datagram = pool
+            .open_udp(echo.ip().to_string(), echo.port(), 16)
+            .await
+            .expect("a later datagram request reuses the idle TCP mux");
+        expect_datagram_echo(&mut next_datagram, b"back-to-back association").await;
+        assert_eq!(tcp_slots.available_permits(), pool.stream_limit() - 1);
+        next_datagram.close().await;
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback TCP and UDP sockets"]
+    async fn embedded_mixed_datagram_first_promotes_byte_traffic_to_quic() {
+        let _serial = quic_e2e_guard().await;
+        let fixture = embedded_mixed_fixture().await;
+        let pool = &fixture.pool;
+        let echo = fixture.echo;
+        let mut association = pool
+            .open_udp(echo.ip().to_string(), echo.port(), 16)
+            .await
+            .expect("a cold datagram request opens a TCP mux");
+        expect_datagram_echo(&mut association, b"datagram before byte traffic").await;
+        assert_eq!(pool.last_activity.load(Ordering::Relaxed), 0);
+        let initial_tcp_slots = {
+            let state = pool.inner.lock().await;
+            assert_eq!(state.builds_in_flight, 0);
+            assert_eq!(state.sessions.len(), 1);
+            let handle = &state.sessions[0];
+            assert!(matches!(handle.carrier, MuxCarrier::Tcp { .. }));
+            Arc::clone(&handle.stream_slots)
+        };
+
+        let (first_byte, _byte_slot) = pool.acquire().await.unwrap();
+        assert!(Arc::ptr_eq(&initial_tcp_slots, &first_byte.stream_slots));
+        let quic_slots = timeout(Duration::from_secs(10), async {
+            loop {
+                let changed = pool.signals.pool_changed.notified();
+                {
+                    let state = pool.inner.lock().await;
+                    if let Some(quic) = state
+                        .sessions
+                        .iter()
+                        .find(|handle| matches!(handle.carrier, MuxCarrier::Quic { .. }))
+                    {
+                        assert_eq!(state.sessions.len(), 2);
+                        break Arc::clone(&quic.stream_slots);
+                    }
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("byte demand warms a verified QUIC carrier in the background");
+        let (next_byte, _next_slot) = pool.acquire().await.unwrap();
+        assert!(Arc::ptr_eq(&quic_slots, &next_byte.stream_slots));
+        expect_datagram_echo(&mut association, b"datagram after QUIC promotion").await;
+
+        association.close().await;
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback TCP and UDP sockets"]
+    async fn embedded_mixed_datagram_only_prunes_idle_tcp_carriers() {
+        let _serial = quic_e2e_guard().await;
+        let fixture = embedded_mixed_fixture().await;
+        let pool = &fixture.pool;
+        let echo = fixture.echo;
+        let count = 2 * pool.stream_limit();
+        let mut associations = Vec::with_capacity(count);
+        for id in 0..count {
+            let mut association = pool
+                .open_udp(echo.ip().to_string(), echo.port(), 16)
+                .await
+                .expect("a datagram request obtains a TCP slot");
+            expect_datagram_echo(&mut association, &id.to_le_bytes()).await;
+            associations.push(association);
+        }
+        {
+            let state = pool.inner.lock().await;
+            assert_eq!(state.builds_in_flight, 0);
+            assert_eq!(state.sessions.len(), 2);
+            for handle in &state.sessions {
+                assert!(matches!(handle.carrier, MuxCarrier::Tcp { .. }));
+                assert_eq!(handle.stream_slots.available_permits(), 0);
+            }
+        }
+
+        // Cover explicit close and drop. No byte or datagram acquisition follows.
+        associations.pop().unwrap().close().await;
+        drop(associations);
+        timeout(Duration::from_secs(2), async {
+            loop {
+                {
+                    let state = pool.inner.lock().await;
+                    assert_eq!(pool.last_activity.load(Ordering::Relaxed), 0);
+                    assert_eq!(state.builds_in_flight, 0);
+                    assert!(state
+                        .sessions
+                        .iter()
+                        .all(|handle| matches!(handle.carrier, MuxCarrier::Tcp { .. })));
+                    if let [tcp] = state.sessions.as_slice() {
+                        assert_eq!(tcp.stream_slots.available_permits(), pool.stream_limit());
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the idle keeper prunes excess TCP mux carriers without a new request");
+        pool.shutdown().await;
+    }
+
     /// A server that relays only to an operator-fixed target answers PX1A with a
     /// statusless Reset — what a pre-PX1A server does too. The client reports
     /// Unsupported, remembers it for the session (the next attempt needs no round
@@ -9261,6 +10505,7 @@ mod tests {
             &server_keys,
             &server_identity_keys,
             traffic,
+            UdpConfig::default(),
             ClientRelayLimits::STANDARD,
         );
 
@@ -10336,9 +11581,25 @@ mod tests {
         server_config: ServerConfig,
         traffic: TrafficConfig,
     ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        spawn_parallax_server_multi_with_udp(server_config, traffic, UdpConfig::default()).await
+    }
+
+    async fn spawn_parallax_server_multi_with_udp(
+        mut server_config: ServerConfig,
+        traffic: TrafficConfig,
+        udp: UdpConfig,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        if udp.enabled {
+            server_config.listen = addr;
+            let carrier = server::build_quic_carrier_for_test(&server_config, PSK)
+                .await
+                .expect("bind the test server's stable QUIC carrier");
+            server::set_quic_carrier_for_test(Some(carrier));
+        }
         let server_config = Arc::new(server_config);
+        let udp = Arc::new(udp);
         let task = tokio::spawn(async move {
             loop {
                 let (stream, _) = match listener.accept().await {
@@ -10346,15 +11607,10 @@ mod tests {
                     Err(_) => break,
                 };
                 let server_config = Arc::clone(&server_config);
+                let udp = Arc::clone(&udp);
                 tokio::spawn(async move {
-                    let _ = server::handle_connection(
-                        stream,
-                        &server_config,
-                        traffic,
-                        &UdpConfig::default(),
-                        PSK,
-                    )
-                    .await;
+                    let _ =
+                        server::handle_connection(stream, &server_config, traffic, &udp, PSK).await;
                 });
             }
         });
@@ -10842,14 +12098,72 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn run_client_udp_probe_uses_one_budget_for_response_and_settings() {
+        use crate::protocol::command::UdpOffer;
+        use crate::transport::udp::{
+            endpoint::bind_server_endpoint,
+            h3::{open_h3_control_stream, read_peer_h3_settings},
+            probe::{serve_probe_over_bidi, ProbeOutcome},
+        };
+
+        let _serial = quic_e2e_guard().await;
+        let psk = [0x51; 32];
+        let sni = "localhost";
+        let budget = Duration::from_secs(1);
+        let stage_delay = Duration::from_millis(650);
+        let udp_server = bind_server_endpoint("127.0.0.1:0".parse().unwrap(), sni)
+            .await
+            .unwrap();
+        let offer = UdpOffer {
+            offer_id: [0x35; 16],
+            udp_port: udp_server.local_addr().unwrap().port(),
+            port_hop_seed: 0,
+            cc: 0,
+            fec_profile: 0,
+            ignore_client_bandwidth: false,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_accepted_tcp, _) = listener.accept().await.unwrap();
+
+        let serve = async {
+            let conn = udp_server.accept().await.unwrap();
+            read_peer_h3_settings(&conn).await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            sleep(stage_delay).await;
+            serve_probe_over_bidi(&conn, &mut send, &mut recv, &psk, &offer.offer_id)
+                .await
+                .unwrap();
+            // The client opens its encoder only after authenticating the response.
+            // Keeping each delay shorter than the budget used to let this probe
+            // verify even though their sum already exceeded the whole budget.
+            let _encoder = conn.accept_uni().await.unwrap();
+            sleep(stage_delay).await;
+            let _control = open_h3_control_stream(&conn).await.unwrap();
+        };
+        let (_, probe) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                serve,
+                run_client_udp_probe(&tcp, &offer, &psk, &[0x55; 32], sni, budget),
+            )
+        })
+        .await
+        .expect("client completed the authenticated probe's setup stages");
+
+        assert_eq!(probe.outcome, ProbeOutcome::Unreachable);
+        assert!(probe.retained.is_none());
+    }
+
     /// Drives the REAL `run_client_udp_probe` (the production client probe function,
     /// including its process-wide ticket cache and the resumption branch) over
     /// loopback against a real 0-RTT server: the FIRST call is cold (the cache is
     /// empty) and deposits a ticket; the SECOND call picks that ticket up and resumes
     /// with 0-RTT, which the server ACCEPTS. This is the most faithful reproduction
     /// of the runtime 0-RTT path short of the full TCP/SOCKS control wrapper (which
-    /// is orthogonal to 0-RTT). No other test calls `run_client_udp_probe`, so the
-    /// process-wide ticket slot is exercised in isolation here.
+    /// is orthogonal to 0-RTT).
     #[tokio::test]
     async fn run_client_udp_probe_resumes_with_0rtt_on_the_second_session() {
         use crate::crypto::replay::ReplayCache;
@@ -10860,6 +12174,12 @@ mod tests {
         use crate::transport::udp::probe::{serve_probe_over_bidi, ProbeOutcome};
         use crate::transport::udp::quic::endpoint::Endpoint;
         use crate::transport::udp::zero_rtt::ReplayCacheGuard;
+
+        let _serial = quic_e2e_guard().await;
+        client_quic_ticket_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
 
         const PSK: &[u8] = b"run-client-udp-probe-0rtt-test-ps";
         // The ephemeral test server sets no marker key, so it ignores the client's

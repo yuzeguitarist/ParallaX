@@ -49,20 +49,21 @@ all-in-one configs instead. All files are created with mode `0600` on Unix and
 
 | Command | Purpose | Notes |
 |---|---|---|
-| `plx check [-c FILE]` | Validate TOML, keys, traffic bounds, client bind address, server SNI allowlist, and Unix secret-file permissions. | Defaults to `parallax.toml`. |
+| `plx check [-c FILE]` | Validate TOML, keys, traffic bounds, client bind address, server SNI allowlist, and Unix secret-file permissions. | Defaults to `parallax.toml`. For server configs, `--server-listener` prints the validated bind address followed by the UDP-enabled boolean. |
 | `plx keygen` | Print a fresh X25519 key pair. | Useful for manual config work. |
 | `plx crypto-self-test` | Run a local AEAD derivation/seal/open sanity check. | Does not contact the network. |
 | `plx serve [-c FILE]` | Start the server listener. | Long-lived process hardening runs before config use. |
 | `plx client [-c FILE]` | Start the loopback SOCKS5 client. | Uses a runtime guard to avoid conflicts with `plx speed`. |
 | `plx speed [-c FILE] [--json]` | Run one network speed evidence test against the configured server. | Fixed warmup + three samples per direction; JSON contains `runs[]` with TCP first and optional QUIC second. |
-| `plx netmatrix [-c FILE] [--json]` | Run a reproducible controlled-network RTT/bandwidth speed matrix against the configured server. | Uses an emulated loopback shaper, not a live-network test. |
+| `plx netmatrix [-c FILE] [--json]` | Run a reproducible TCP RTT/bandwidth speed matrix against the configured server. | Controls the measured link with a loopback shaper. |
 | `plx bench [--quick] [--json]` | Run the fixed CPU benchmark suite. | `--quick` is a smoke profile, not a custom benchmark knob. |
 | `plx config-template ...` | Print paired server/client TOML templates to stdout. | Advanced mode; no file writes. |
 | `plx probe [DEST] [-c FILE]` | Probe an explicit or config-derived camouflage target. | Accepts `domain`, `domain:port`, or `https://domain`. |
 | `plx init <DEST> ...` | Generate paired config files with fresh key material. | Secrets go into 0600 sidecar files by default; `--inline-secrets` writes the legacy all-in-one config. Use `-o DIR` to choose the output directory. |
 | `plx seal [-c FILE] [--output BUNDLE] [--host-key PATH]` | Encrypt a config's secrets into a machine-bound sealed bundle and rewrite the config to reference it. | Default bundle `<config-path>.secrets.enc`; entries are scoped to the config, including with a shared `--output`. See [Secret Store & Sealed Configs](Secret-Store-&-Sealed-Configs.md) for re-sealing and migration. |
 
-There is no `--quic` CLI flag; the experimental UDP/QUIC fast plane is enabled via `[udp].enabled` in config, not the CLI.
+The UDP/QUIC fast plane is enabled via `[udp].enabled` in the server and client
+configs. `plx init --enable-quic` sets this field on both profiles it generates.
 
 ## Important options
 
@@ -75,6 +76,7 @@ plx init <DEST>
   --client-listen <ADDR:PORT>    local SOCKS address, default 127.0.0.1:1080
   -o, --output <DIR>             output directory, default .
   --inline-secrets               write secrets inline (legacy) instead of 0600 sidecars
+  --enable-quic                  enable UDP/QUIC in both generated profiles
 ```
 
 ### `plx probe`
@@ -91,9 +93,11 @@ When `DEST` is omitted, `probe` infers a target from config:
 ### `plx speed`
 
 `plx speed` reads a client config, performs a real ParallaX handshake, and emits
-either text or JSON. The JSON schema is `parallax.speed.evidence.v1`; `runs[]`
-always starts with TCP and includes a second QUIC transport run only when
-`[udp].enabled` is on and the UDP probe verifies.
+either text or JSON. The JSON schema is `parallax.speed.evidence.v2`. The
+`runs[]` array starts with TCP and includes QUIC when `[udp].enabled` is on and
+the UDP probe verifies. Upload timing includes the authenticated server
+confirmation of the received byte count. With `--json`, diagnostic logs go to
+standard error.
 
 ## Verification commands
 

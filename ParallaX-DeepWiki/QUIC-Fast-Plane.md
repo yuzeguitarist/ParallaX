@@ -65,6 +65,12 @@ config-selectable `"brutal"` controller (Hysteria-style fixed-rate) and the FEC
 profiles are **RESERVED** (Phase 3) — parsed and validated but not yet honored;
 see the `[udp]` table in [Configuration Reference](Configuration-Reference.md).
 
+During Startup, acknowledgments for the tail of a flight can raise an existing
+bandwidth estimate even after the send queue empties. The controller caps these
+samples by the previous pacing rate and the highest normal Startup sample times
+the Startup gain. Only normal samples advance the bandwidth rounds or raise the
+independent cap.
+
 ### Mux over QUIC
 
 When the mux relay is active, it is multiplexed over native QUIC streams rather
@@ -73,20 +79,59 @@ QUIC streams carrying H3 request HEADERS, so the stream-open pattern stays
 H3-shaped rather than exposing a ParallaX-specific framing. Because every
 connection first opens and cancels an unused request stream (see
 [HTTP/3 Fingerprint Façade](HTTP-3-Fingerprint-Facade.md)), the server grants the
-client two bidi streams and the first business stream is stream 4.
+client two bidi streams. The probe uses stream 4. After the authenticated mux
+starts, the sender rotates among business streams with data or a FIN ready.
+HTTP/3 control and negotiation streams keep priority.
 
 Flow-control credit is released for every byte charged to the connection window,
 including bytes of a stream that was reset (counted once) or a receive half dropped
 unread (e.g. a substream rejected at the per-connection cap); otherwise a few
 rejected or reset streams could fill the 16 MiB window and wedge the session.
+The receive side replenishes credit in 256 KiB increments. With a measured RTT
+of at least 100 ms, an authenticated endpoint can grow the receive window from
+2 MiB to 4 MiB on one eligible stream per connection after consuming 1 MiB of
+its data. One eligible send stream can buffer up to 4 MiB within the connection
+backlog cap. Its larger allocation is returned on full acknowledgment, reset or
+retirement. The embedded `Constrained` client keeps 2 MiB limits in both
+directions. The sender releases write capacity as soon as ACKs cover the
+buffered prefix.
+
+A mux Open has one deadline for request HEADERS, the first sealed record and
+response HEADERS. After queuing Open on the authenticated bidi, a client with
+cover traffic disabled can send one batch of up to 32 KiB while waiting for
+response HEADERS. Normal upload resumes once the response is accepted, so short
+requests can reach the target without waiting for a separate return trip.
+
+After the authenticated mux send queue drains, the pacer can bank up to ten
+packet intervals for the next burst. Queued work blocked by flow control or
+by the congestion window does not count as idle. The congestion window
+still applies to every data packet.
+
+The connection timer can end an authenticated QUIC relay
+when a business stream has data outstanding, three PTOs have gone unanswered,
+and both the backlog and authenticated receive silence are at least three
+seconds old. The timer also gives the first acknowledgment-eliciting
+transmission after two seconds of silence a full base PTO to get a response.
+If transport backoff leaves no fresh transmission and the next regular PTO
+would miss the stall deadline, the connection can send one PING within its
+congestion window after the grace plus one base PTO.
+If the peer ends the parked TCP control connection, the receiving side can end
+its affected relay too. Affected requests fail without replay.
+
+A confirmed local UDP stall sends new sessions to TCP during the 30-second
+circuit-breaker interval. With recent client activity, the mux pool can try one
+authenticated QUIC recovery while a TCP session is available. The recovered
+QUIC session takes new byte streams and existing TCP streams continue.
 
 ## Connection lifecycle
 
 1. **Probe (client).** The client runs a Happy-Eyeballs UDP reachability probe
-   (`probe.rs`). The probe budget is RTT-aware: the effective timeout is
-   `max(probe_timeout_ms, 6 × observed control-plane RTT)`, so a slow link is not
-   prematurely abandoned. If UDP is unreachable within the budget, the client
-   commits to TCP-only and the QUIC plane is never used for that session.
+   (`probe.rs`). One deadline covers the QUIC handshake, probe exchange, and
+   HTTP/3 setup. The client clamps six times the observed TCP control-plane RTT
+   between `probe_timeout_ms` and `1.75 × probe_timeout_ms`. On failure the
+   client sends the authenticated outcome on TCP, and the server can start the
+   TCP relay immediately. The entire client establishment, including TCP
+   authentication, has a separate 15-second deadline.
 2. **Carrier (server).** A process-wide shared QUIC endpoint listens on the
    stable `:443` carrier (`stable.rs`). The very first Initial decides the
    connection's fate: an authenticated ParallaX client (valid + fresh origin-splice
@@ -138,6 +183,10 @@ receivable.
   `src/transport/udp/quic/` (each module carries its own RFC KAT / round-trip
   tests).
 - Deterministic loss/reorder behavior: the `netsim.rs` simulator.
+- Matched TCP and QUIC throughput with Linux packet-layer impairment:
+  `sudo RTT_MS=150 RATE_MBIT=100 LOSS_PERCENT=0.5 bash scripts/netem-bdp-bench.sh`.
+  The report requires both transport runs and records the router queue and
+  endpoint UDP counters.
 - Origin-splice and marker behavior:
   [QUIC Origin-Splice & Active-Probing Resistance](QUIC-Origin-Splice-&-Active-Probing-Resistance.md).
 - Adversary / detector context:

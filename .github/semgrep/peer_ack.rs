@@ -132,24 +132,34 @@ mod rtt_bad {
 mod pto_good {
     // ok: parallax-peer-ack-pto-drain-connected
     fn pto_duration(&self) {
-        let extra = peer_ack_delay_for_pto(space, self.handshake_confirmed, self.peer_max_ack_delay);
-        (self.rtt.pto_base() + extra) * 2u32.pow(self.pto_count.min(MAX_PTO_BACKOFF))
+        self.base_pto_duration(space) * 2u32.pow(self.pto_count.min(MAX_PTO_BACKOFF))
     }
 }
 mod pto_bad {
     // ruleid: parallax-peer-ack-pto-drain-connected
     fn pto_duration(&self) {
-        let extra = MAX_ACK_DELAY;
-        (self.rtt.pto_base() + extra) * 2u32.pow(self.pto_count.min(MAX_PTO_BACKOFF))
+        self.base_pto_duration(SPACE_DATA) * 2u32.pow(self.pto_count.min(MAX_PTO_BACKOFF))
+    }
+}
+mod base_pto_good {
+    // ok: parallax-peer-ack-pto-drain-connected
+    fn base_pto_duration(&self) {
+        self.rtt.pto_base() + peer_ack_delay_for_pto(space, self.handshake_confirmed, self.peer_max_ack_delay)
+    }
+}
+mod base_pto_bad {
+    // ruleid: parallax-peer-ack-pto-drain-connected
+    fn base_pto_duration(&self) {
+        self.rtt.pto_base() + peer_ack_delay_for_pto(space, self.handshake_confirmed, MAX_ACK_DELAY)
     }
 }
 mod drain_good {
     // ok: parallax-peer-ack-pto-drain-connected
-    fn drain_duration(&self) { 3 * (self.rtt.pto_base() + peer_ack_delay_for_pto(SPACE_DATA, self.handshake_confirmed, self.peer_max_ack_delay)) }
+    fn drain_duration(&self) { 3 * self.base_pto_duration(SPACE_DATA) }
 }
 mod drain_bad {
     // ruleid: parallax-peer-ack-pto-drain-connected
-    fn drain_duration(&self) { 3 * (self.rtt.pto_base() + MAX_ACK_DELAY) }
+    fn drain_duration(&self) { 3 * self.base_pto_duration(SPACE_INITIAL) }
 }
 mod timers_good {
     // ok: parallax-peer-ack-pto-qualification-connected

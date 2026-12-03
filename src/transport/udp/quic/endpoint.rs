@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 
 use super::conn::{CloseReason, Connection as Core};
 use super::packet::{first_packet_space, ConnectionId, PacketSpace};
@@ -450,6 +450,8 @@ struct ConnShared {
     /// Fired whenever the connection state advances (handshake progress, new
     /// readable data, a newly-accepted stream, or teardown).
     event: Notify,
+    /// A relay fault interrupts even tasks that are parked on local I/O.
+    relay_failure: watch::Sender<bool>,
     /// Nudge the driver after a handle queues outbound work (a write / open / FIN).
     wake: Arc<Notify>,
     dirty: Arc<Mutex<HashSet<SocketAddr>>>,
@@ -477,6 +479,11 @@ impl ConnShared {
     fn nudge(&self) {
         self.dirty.lock().unwrap().insert(self.peer);
         self.wake.notify_one();
+    }
+
+    fn signal_relay_failure(&self) {
+        self.relay_failure
+            .send_if_modified(|failed| !std::mem::replace(failed, true));
     }
 
     /// Register a `poll_read` waker (deduplicated). Called while holding the core
@@ -940,7 +947,13 @@ impl Driver {
             self.deadlines.remove(&(deadline, peer));
             self.conn_deadlines.remove(&peer);
             if let Some(c) = self.conns.get(&peer) {
-                c.core.lock().unwrap().handle_timeout(now);
+                let mut core = c.core.lock().unwrap();
+                let was_open = !core.is_closed();
+                core.handle_timeout(now);
+                if was_open && core.relay_path_stalled() {
+                    c.signal_relay_failure();
+                }
+                drop(core);
                 self.dirty.lock().unwrap().insert(peer);
             }
         }
@@ -1132,6 +1145,7 @@ impl Driver {
             peer,
             initial_dcid,
             event: Notify::new(),
+            relay_failure: watch::Sender::new(false),
             wake: self.wake.clone(),
             dirty: self.dirty.clone(),
             read_wakers: Mutex::new(Vec::new()),
@@ -1407,6 +1421,7 @@ impl Driver {
             peer: req.addr,
             initial_dcid: dcid,
             event: Notify::new(),
+            relay_failure: watch::Sender::new(false),
             wake: self.wake.clone(),
             dirty: self.dirty.clone(),
             read_wakers: Mutex::new(Vec::new()),
@@ -1543,6 +1558,7 @@ fn close_datagram_error(core: &mut Core, error: QuicTlsError) {
         QuicTlsError::Alert { description, .. } => (0x100 + u64::from(*description), 0x06),
         _ => (0x0a, 0), // PROTOCOL_VIOLATION.
     };
+    tracing::debug!(code, frame_type, %error, "closing QUIC connection after packet processing error");
     core.close_transport(code, frame_type, error.to_string().as_bytes());
 }
 
@@ -1725,6 +1741,17 @@ impl Connection {
         self.shared.nudge();
     }
 
+    /// End both halves of a relay bidi, including a request canceled before
+    /// its first bytes went out. The peer can then replenish its stream credit.
+    pub(crate) fn abort_stream(&self, id: u64, error_code: VarInt) {
+        self.shared
+            .core
+            .lock()
+            .unwrap()
+            .abort_stream(id, error_code.into_inner());
+        self.shared.nudge();
+    }
+
     /// Open an outgoing bidirectional stream and immediately cancel it in both
     /// directions with `error_code` (STOP_SENDING + RESET_STREAM, no data), as
     /// Safari does with an HTTP/3 request stream it never uses.
@@ -1735,6 +1762,70 @@ impl Connection {
             core.cancel_stream(id, error_code.into_inner());
         }
         self.shared.nudge();
+    }
+
+    /// Schedule business bidis fairly after the authenticated H3 probe stream.
+    pub(crate) fn enable_mux_stream_fairness(&self, probe_stream_id: u64) {
+        self.shared
+            .core
+            .lock()
+            .unwrap()
+            .enable_mux_stream_fairness(probe_stream_id);
+    }
+
+    /// Allow bounded window growth on long-RTT bidis of an authenticated relay.
+    pub(crate) fn enable_large_stream_windows(&self, first_bidi_id: u64) {
+        self.shared
+            .core
+            .lock()
+            .unwrap()
+            .enable_large_stream_windows(first_bidi_id);
+    }
+
+    /// Opt in after authentication for outgoing work on relay bidis.
+    pub(crate) fn watch_relay_path(&self, first_bidi_id: u64) {
+        self.shared
+            .core
+            .lock()
+            .unwrap()
+            .watch_relay_path(first_bidi_id);
+    }
+
+    /// Claim the carrier's stall verdict once so sibling relays report it once.
+    pub(crate) fn take_relay_path_stall(&self) -> bool {
+        self.shared.core.lock().unwrap().take_relay_path_stall()
+    }
+
+    /// Wake all business relays if the carrier's parked TCP control leg fails.
+    pub(crate) fn close_for_relay_control_failure(&self) {
+        let mut core = self.shared.core.lock().unwrap();
+        let closed = core.close_for_relay_control_failure(Instant::now());
+        // The peer's QUIC close can precede TCP EOF while a relay is on local I/O.
+        self.shared.signal_relay_failure();
+        drop(core);
+        if closed {
+            self.shared.nudge();
+        }
+    }
+
+    /// Retire the carrier after a network change and wake its business relays.
+    pub(crate) fn retire_relay(&self) {
+        let mut core = self.shared.core.lock().unwrap();
+        core.close(0, b"client-retire");
+        self.shared.signal_relay_failure();
+        drop(core);
+        self.shared.nudge();
+    }
+
+    /// Persistent result for relays whose I/O returns before the notification.
+    pub(crate) fn relay_failed(&self) -> bool {
+        *self.shared.relay_failure.borrow()
+    }
+
+    /// Resolves on a relay failure, including when it predates this waiter.
+    pub(crate) async fn wait_relay_failure(&self) {
+        let mut failure = self.shared.relay_failure.subscribe();
+        let _ = failure.wait_for(|failed| *failed).await;
     }
 
     /// Open an outgoing bidirectional stream (RFC 9000 §2.1).
@@ -1754,7 +1845,8 @@ impl Connection {
         SendStream::new(self.shared.clone(), id)
     }
 
-    /// Accept the next peer-initiated bidirectional stream.
+    /// Accept the next peer-initiated bidirectional stream with readable data or
+    /// a terminal receive result. Empty cancelled streams are skipped.
     pub async fn accept_bi(&self) -> Option<(SendStream, RecvStream)> {
         let id = self.await_accept(false).await?;
         Some((
@@ -2817,7 +2909,85 @@ mod tests {
             io::ErrorKind::BrokenPipe,
             "a surviving handle cannot recreate a finished stream"
         );
+        conn.close(0u32.into(), b"finished");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), conn.wait_relay_failure())
+                .await
+                .is_err(),
+            "normal QUIC FIN and close must not signal a relay failure"
+        );
+        assert!(!conn.relay_failed());
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_control_failure_notifies_all_waiters_without_a_udp_stall() {
+        use std::future::Future;
+
+        let loop_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = Endpoint::server(loop_addr, server_config()).await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = Endpoint::client(loop_addr).await.unwrap();
+        client.set_default_client_config(client_config());
+        let (conn, accepted) =
+            tokio::join!(client.connect(server_addr, "example.com"), server.accept());
+        let conn = conn.unwrap();
+        let _server_conn = accepted.unwrap();
+
+        let first = conn.wait_relay_failure();
+        let second = conn.wait_relay_failure();
+        tokio::pin!(first, second);
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(second.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        conn.close_for_relay_control_failure();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(first, second, conn.wait_relay_failure());
+        })
+        .await
+        .expect("existing and late waiters must all see the relay failure");
+        assert!(conn.is_closed());
+        assert!(conn.relay_failed());
+        assert!(!conn.take_relay_path_stall());
+        assert!(conn
+            .shared
+            .core
+            .lock()
+            .unwrap()
+            .poll_transmit(Instant::now())
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn relay_control_failure_notifies_after_peer_quic_close() {
+        let loop_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = Endpoint::server(loop_addr, server_config()).await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = Endpoint::client(loop_addr).await.unwrap();
+        client.set_default_client_config(client_config());
+        let (conn, accepted) =
+            tokio::join!(client.connect(server_addr, "example.com"), server.accept());
+        let conn = conn.unwrap();
+        accepted.unwrap().close(0u32.into(), b"finished");
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::transport::udp::endpoint::conn_closed(&conn),
+        )
+        .await
+        .expect("peer QUIC close must arrive before the test reports TCP EOF");
+        assert!(!conn.relay_failed());
+
+        conn.close_for_relay_control_failure();
+        assert!(conn.relay_failed());
+        assert!(!conn.take_relay_path_stall());
+        assert!(matches!(
+            conn.close_reason(),
+            Some(ConnectionError::ApplicationClosed(close)) if close.reason == b"finished"
+        ));
     }
 
     #[tokio::test]

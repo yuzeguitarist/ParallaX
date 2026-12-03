@@ -164,6 +164,21 @@ fn assert_same_config(actual: &Config, expected: &Config) {
 }
 
 #[test]
+fn server_listener_check_keeps_tracing_off_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = fixture(dir.path(), "127.0.0.1:9443");
+    let result = Command::new(env!("CARGO_BIN_EXE_plx"))
+        .args(["check", "--server-listener", "-c"])
+        .arg(config)
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"0.0.0.0:443 false\n");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("configured outbound target"));
+}
+
+#[test]
 fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
     let dir = tempfile::tempdir().unwrap();
     // macOS places tempfiles below /var, which is a host symlink. The payload
@@ -210,7 +225,7 @@ fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
     let source = include_str!("../scripts/deploy-vps.sh");
     let generator = format!(
         "{}\nDRY_RUN=1\nENABLE_BBR=0\nSEAL_SECRETS=1\nREMOTE_SUDO=''\nSSH_TARGET=root@sandbox.invalid\nREUSE_CONFIG=0\n\
-         trap 'rm -rf \"$SSH_CONTROL_DIR\"' EXIT\n\
+         trap cleanup_on_exit EXIT\n\
          run() {{ if [[ \"${{!#}}\" == $'set -Eeuo pipefail\\n'* ]]; then printf 'REMOTE_SCRIPT\\n%s\\nEND_REMOTE_SCRIPT\\n' \"${{!#}}\"; fi; }}\n\
          install_remote /unused /unused/server.toml /unused/parallax.service\n",
         source.split("\nORIGINAL_ARGS=").next().unwrap()

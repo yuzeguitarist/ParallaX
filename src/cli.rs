@@ -16,7 +16,9 @@ use zeroize::Zeroizing;
 use crate::{
     bench::{self, BenchmarkOptions},
     client::runtime,
-    config::{same_file, Config, ReplayCacheWritability, SecretSource, DEFAULT_REPLAY_CACHE_PATH},
+    config::{
+        same_file, Config, Mode, ReplayCacheWritability, SecretSource, DEFAULT_REPLAY_CACHE_PATH,
+    },
     crypto::{
         identity,
         pq::PqMode,
@@ -47,6 +49,9 @@ enum Command {
     Check {
         #[arg(short, long, default_value = "parallax.toml")]
         config: PathBuf,
+        /// On success, print only the server bind address and whether UDP is enabled.
+        #[arg(long)]
+        server_listener: bool,
     },
     /// Generate an X25519 key pair for the ParallaX control plane.
     Keygen,
@@ -81,7 +86,7 @@ enum Command {
         json: bool,
     },
     /// Run a reproducible controlled-network (RTT/bandwidth) speed matrix
-    /// against the configured server, via an emulated loopback shaper.
+    /// against the configured server, via an emulated TCP loopback shaper.
     #[command(name = "netmatrix")]
     NetMatrix {
         #[arg(short, long, default_value = "parallax.toml")]
@@ -143,6 +148,9 @@ enum Command {
         /// only references, so a leaked config alone is not a bearer credential.
         #[arg(long)]
         inline_secrets: bool,
+        /// Enable QUIC in both generated configurations.
+        #[arg(long)]
+        enable_quic: bool,
         /// Post-quantum mode for both profiles. Absolute requires a separate physical-entropy key.
         #[arg(long, value_enum, default_value = "standard", ignore_case = true)]
         pq_mode: PqMode,
@@ -163,11 +171,24 @@ enum Command {
 }
 
 pub async fn run() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
+    let command = Cli::parse().command;
+    let tracing = tracing_subscriber::fmt().with_env_filter(EnvFilter::from_default_env());
+    if matches!(
+        command,
+        Command::Speed { json: true, .. }
+            | Command::NetMatrix { json: true, .. }
+            | Command::Benchmark { json: true, .. }
+            | Command::Check {
+                server_listener: true,
+                ..
+            }
+    ) {
+        tracing.with_writer(std::io::stderr).init();
+    } else {
+        tracing.init();
+    }
 
-    handle_command(Cli::parse().command).await
+    handle_command(command).await
 }
 
 async fn handle_command(command: Command) -> anyhow::Result<()> {
@@ -178,7 +199,10 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
     // harden via prepare_long_lived_process() are unaffected.
     process_hardening::harden_current_process();
     match command {
-        Command::Check { config } => check_config(config)?,
+        Command::Check {
+            config,
+            server_listener,
+        } => check_config(config, server_listener)?,
         Command::Keygen => print_keypair(),
         Command::ImportAbsoluteKey {
             entropy_file,
@@ -211,6 +235,7 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
             client_listen,
             output,
             inline_secrets,
+            enable_quic,
             pq_mode,
         } => write_init_config(
             &dest,
@@ -218,8 +243,11 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
             &server_listen,
             &client_listen,
             &output,
-            inline_secrets,
-            pq_mode,
+            InitOptions {
+                inline_secrets,
+                enable_quic,
+                pq_mode,
+            },
         )?,
         Command::Seal {
             config,
@@ -230,11 +258,18 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check_config(config: PathBuf) -> anyhow::Result<()> {
+fn check_config(config: PathBuf, server_listener: bool) -> anyhow::Result<()> {
     // load_for_check enforces permissions + TOML structure + all non-secret
     // fields, and additionally validates the secret bytes when they resolve.
     let (cfg, secrets_validated) = Config::load_for_check(&config)
         .with_context(|| format!("failed to load {}", config.display()))?;
+    if server_listener {
+        let Some(server) = cfg.server.as_ref().filter(|_| cfg.mode == Mode::Server) else {
+            anyhow::bail!("--server-listener requires a server configuration");
+        };
+        println!("{} {}", server.listen, cfg.udp.enabled);
+        return Ok(());
+    }
     println!(
         "ok: {} mode config is valid ({})",
         cfg.mode,
@@ -354,6 +389,7 @@ async fn run_speed(config: PathBuf, json: bool) -> anyhow::Result<()> {
     let cfg = load_config(&config)?;
     cfg.protect_secret_memory();
     let _guard = RuntimeGuard::acquire_speed(&cfg)?;
+    runtime::configure_cli_socket_buffers(&cfg);
     let report = speed::run(cfg).await?;
     if json {
         print!("{}", report.to_json());
@@ -368,6 +404,7 @@ async fn run_netmatrix(config: PathBuf, json: bool) -> anyhow::Result<()> {
     let cfg = load_config(&config)?;
     cfg.protect_secret_memory();
     let _guard = RuntimeGuard::acquire_speed(&cfg)?;
+    runtime::configure_cli_socket_buffers(&cfg);
     netmatrix::run(cfg, json).await?;
     Ok(())
 }
@@ -404,15 +441,26 @@ async fn run_probe(dest: Option<String>, config: PathBuf) -> anyhow::Result<()> 
     Ok(())
 }
 
+#[derive(Default)]
+struct InitOptions {
+    inline_secrets: bool,
+    enable_quic: bool,
+    pq_mode: PqMode,
+}
+
 fn write_init_config(
     dest: &str,
     server_addr: &str,
     server_listen: &str,
     client_listen: &str,
     output: &Path,
-    inline_secrets: bool,
-    pq_mode: PqMode,
+    options: InitOptions,
 ) -> anyhow::Result<()> {
+    let InitOptions {
+        inline_secrets,
+        enable_quic,
+        pq_mode,
+    } = options;
     let target = probe::ProbeTarget::parse(dest)?;
     let slh_keys = (pq_mode == PqMode::High)
         .then(slh::keypair)
@@ -420,7 +468,7 @@ fn write_init_config(
         .context("generate SLH-DSA server identity")?;
     let km = generate_init_key_material(slh_keys)?;
     if inline_secrets {
-        let generated = render_inline_config(
+        let mut generated = render_inline_config(
             server_listen,
             client_listen,
             server_addr,
@@ -429,9 +477,12 @@ fn write_init_config(
             &km,
             pq_mode,
         );
+        if enable_quic {
+            enable_quic_for_pair(&mut generated.server, &mut generated.client);
+        }
         write_init_files(output, &generated)?;
     } else {
-        let generated = generate_referenced_config(
+        let mut generated = generate_referenced_config(
             server_listen,
             client_listen,
             server_addr,
@@ -440,6 +491,9 @@ fn write_init_config(
             &km,
             pq_mode,
         );
+        if enable_quic {
+            enable_quic_for_pair(&mut generated.server, &mut generated.client);
+        }
         write_referenced_init_files(output, &generated)?;
     }
     if pq_mode == PqMode::High {
@@ -451,6 +505,12 @@ fn write_init_config(
         );
     }
     Ok(())
+}
+
+fn enable_quic_for_pair(server: &mut String, client: &mut String) {
+    for config in [server, client] {
+        config.push_str("\n[udp]\nenabled = true\n");
+    }
 }
 
 fn import_absolute_key(entropy_file: &Path, output: &Path) -> anyhow::Result<()> {
@@ -1376,8 +1436,11 @@ mod tests {
                 "127.0.0.1:0",
                 "127.0.0.1:1080",
                 dir.path(),
-                inline_secrets,
-                PqMode::High,
+                InitOptions {
+                    inline_secrets,
+                    pq_mode: PqMode::High,
+                    ..InitOptions::default()
+                },
             )
             .unwrap();
             assert!(!dir.path().join(ABSOLUTE_SECRETS_FILE).exists());
@@ -1502,7 +1565,7 @@ mod tests {
     fn check_config_returns_error_for_invalid_config_file() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.toml");
-        let err = check_config(missing.clone()).unwrap_err();
+        let err = check_config(missing.clone(), false).unwrap_err();
         let chain = format!("{:?}", err);
         assert!(chain.contains("failed to load"));
     }
@@ -1525,7 +1588,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&server_path, fs::Permissions::from_mode(0o600)).unwrap();
         }
-        check_config(server_path).unwrap();
+        check_config(server_path, false).unwrap();
     }
 
     #[test]
@@ -1570,7 +1633,7 @@ mod tests {
         fs::set_permissions(&server_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         // The unwritable replay dir is a warning, not a hard failure.
-        check_config(server_path).unwrap();
+        check_config(server_path, false).unwrap();
 
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -1632,8 +1695,11 @@ mod tests {
             "0.0.0.0:443",
             "127.0.0.1:1080",
             dir.path(),
-            true,
-            PqMode::Frodo,
+            InitOptions {
+                inline_secrets: true,
+                pq_mode: PqMode::Frodo,
+                ..InitOptions::default()
+            },
         )
         .unwrap();
         let server_path = dir.path().join("parallax.server.toml");
@@ -1647,12 +1713,43 @@ mod tests {
         server.validate().unwrap();
         let client: Config = toml::from_str(&fs::read_to_string(&client_path).unwrap()).unwrap();
         client.validate().unwrap();
+        assert!(!server.udp.enabled && !client.udp.enabled);
         let client = client.client.unwrap();
         let server = server.server.unwrap();
         assert_eq!(client.server_addr, "203.0.113.10:443");
         assert_eq!(client.pq_mode, PqMode::Frodo);
         assert_eq!(server.authorized_sni, vec![String::from("example.com")]);
         assert_eq!(server.pq_mode, PqMode::Frodo);
+    }
+
+    #[test]
+    fn write_init_config_enables_quic_on_both_profiles() {
+        for inline_secrets in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_init_config(
+                "example.com",
+                "example.com:8443",
+                "[::]:8443",
+                "127.0.0.1:1080",
+                dir.path(),
+                InitOptions {
+                    inline_secrets,
+                    enable_quic: true,
+                    ..InitOptions::default()
+                },
+            )
+            .unwrap();
+
+            let server_path = dir.path().join("parallax.server.toml");
+            let client_path = dir.path().join("parallax.client.toml");
+            assert!(Config::load(&server_path).unwrap().udp.enabled);
+            assert!(Config::load(&client_path).unwrap().udp.enabled);
+            check_config(server_path, true).unwrap();
+            let error = check_config(client_path, true).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("requires a server configuration"));
+        }
     }
 
     #[test]
@@ -1664,8 +1761,10 @@ mod tests {
             "0.0.0.0:443",
             "127.0.0.1:1080",
             dir.path(),
-            true,
-            PqMode::Legacy,
+            InitOptions {
+                inline_secrets: true,
+                ..InitOptions::default()
+            },
         )
         .unwrap_err();
         assert!(format!("{err:?}").contains("target cannot be empty"));
@@ -1728,8 +1827,7 @@ mod tests {
             "0.0.0.0:443",
             "127.0.0.1:1080",
             dir.path(),
-            false,
-            PqMode::Legacy,
+            InitOptions::default(),
         )
         .unwrap();
 
@@ -2076,8 +2174,10 @@ mod tests {
             "127.0.0.1:0",
             "127.0.0.1:1080",
             dir.path(),
-            false,
-            PqMode::High,
+            InitOptions {
+                pq_mode: PqMode::High,
+                ..InitOptions::default()
+            },
         )
         .unwrap();
         let config = dir.path().join("parallax.server.toml");
@@ -2182,8 +2282,10 @@ mod tests {
             "0.0.0.0:443",
             "127.0.0.1:1080",
             dir.path(),
-            false,
-            PqMode::High,
+            InitOptions {
+                pq_mode: PqMode::High,
+                ..InitOptions::default()
+            },
         )
         .unwrap();
 
@@ -2270,8 +2372,7 @@ mod tests {
             "0.0.0.0:443",
             "127.0.0.1:1080",
             dir.path(),
-            false,
-            PqMode::Legacy,
+            InitOptions::default(),
         )
         .unwrap();
         let host_key = dir.path().join("host.key");
@@ -2353,7 +2454,7 @@ mod tests {
             Config::load_for_check(&server_path),
             Err(crate::config::ConfigError::SecretHostKeyPermissions { .. })
         ));
-        assert!(check_config(server_path.clone()).is_err());
+        assert!(check_config(server_path.clone(), false).is_err());
         std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
     }
 }

@@ -142,7 +142,14 @@ const EXPECTED_UNTIMED_SERVER: usize = 14;
 /// +1: `client_mux_reader_loop`'s `server_records.read_record_into(&mut server_record)`
 /// now shares business activity with the writer; its priority sibling
 /// `client_relay_idle_watchdog` replaces the per-read timeout and excludes Cover.
-const EXPECTED_UNTIMED_RUNTIME: usize = 10;
+///
+/// +1: a single read observes the parked QUIC mux control socket. Its sibling
+/// `control_dropped` future races the read and ends the task when the last
+/// carrier handle drops. It uses the existing socket and occupies no substream.
+///
+/// +1: a single local app read races QUIC mux response readiness. The sibling
+/// response reader enforces the shared Open deadline inside the same try_join.
+const EXPECTED_UNTIMED_RUNTIME: usize = 12;
 
 /// One classified inbound-read call site.
 struct ReadSite {
@@ -324,7 +331,7 @@ fn combined_inbound_read_census_is_pinned() {
     let untimed = total - timed;
 
     // Total inbound-read call sites across both production files today: 28
-    // (server) + 13 (runtime) = 41. This catches a *removed* read site too,
+    // (server) + 15 (runtime) = 43. This catches a *removed* read site too,
     // which would otherwise slip past the per-file untimed-only assertions.
     // (+2 server vs the mux-over-QUIC baseline of 28: the speed QUIC-run request
     // read and the speed QUIC-run TCP DONE read — both TIMED. +5 for the
@@ -348,7 +355,9 @@ fn combined_inbound_read_census_is_pinned() {
     // (+1 server vs 40: completing an already-started origin record before PQ
     // cutover reads under the existing absolute pre-PQ deadline. The untimed
     // baselines remain unchanged.)
-    const EXPECTED_TOTAL_SITES: usize = 41;
+    // (+1 runtime vs 41: the lifetime-canceled QUIC mux control observer.)
+    // (+1 runtime vs 42: one bounded pre-response read from the local app.)
+    const EXPECTED_TOTAL_SITES: usize = 43;
     // Timed sites: 14 (server) + 3 (runtime) = 17. The three existing TCP mux
     // reads moved from per-read timeouts to shared idle watchdogs, not new reads;
     // `mux_structural_idle_bounds_are_pinned` guards their enclosing boundaries.

@@ -26,7 +26,7 @@
     {"id": "decode_ref_with_suite", "path": "src/protocol/command.rs", "function": "decode_ref_with_suite", "sha256": "72af50bf169fe0b22bcbb01a4b0e8e916cb947b8d4f4a08bf67aea815e11d951"},
     {"id": "apply_server_key_exchange_record_blocking", "path": "src/client/runtime.rs", "function": "apply_server_key_exchange_record_blocking", "sha256": "9dd37c3908d49ad696f80ce4b8a0b9933a4d5bb693ddb5629e1ae67d36bfb1ce"},
     {"id": "verify_server_identity_payload_blocking", "path": "src/client/runtime.rs", "function": "verify_server_identity_payload_blocking", "sha256": "df74301ca47a837b43e9548b38b498524dfeb757960ca2be2189263b74d3da74"},
-    {"id": "establish_authenticated_data_session_inner", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "2e9f1fbc1757fbddb74cbe9dbf0a3145135e33a6664a50e4318ba56627a7d751"},
+    {"id": "establish_authenticated_data_session_inner", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "ecb15b4a1d90e092f4a1c0f7ed6e9760cea1cc88351954f15b16420d30c55ea0"},
     {"id": "server_pq_wire_binding", "path": "src/handshake/server.rs", "function": "encapsulate_pq_blocking", "sha256": "383d9b82067ab0f0ba78145a2267add463d0ea38dc750a1df0e856296d4c0309"},
     {"id": "server_identity_call_fields", "path": "src/handshake/server.rs", "start": "let identity_signature = sign_server_identity_blocking(", "end": "let identity_payload = ServerIdentityProof {", "sha256": "0df0b39639c6bc013a02d35af4fd69c7b502c998676962c32795fc602f87fe46"},
     {"id": "sign_server_identity_blocking", "path": "src/handshake/server.rs", "function": "sign_server_identity_blocking", "sha256": "407994823131e464a9d3a172e97617a57922e689584588778620b45e9d2df342"},

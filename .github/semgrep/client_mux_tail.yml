@@ -106,7 +106,7 @@ rules:
             let (mux, _stream_permit) = mux_pool.acquire().await?;
             ...
             if let MuxCarrier::Quic { conn, session_keys, traffic, authority, accept_language, .. } = &mux.carrier {
-              return client_mux_quic_substream(local_read, local_write, conn.clone(), session_keys, *traffic, connect_request, authority, accept_language.as_deref(), cid, mux_pool.limits).await;
+              return client_mux_quic_substream(local_read, local_write, conn.clone(), session_keys, *traffic, connect_request, authority, accept_language.as_deref(), cid, mux_pool, mux.epoch).await;
             }
             let MuxCarrier::Tcp { frame_tx, register_tx, payload_pool } = &mux.carrier else { unreachable!("QUIC carrier handled above"); };
             ...

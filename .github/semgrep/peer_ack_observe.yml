@@ -225,25 +225,37 @@ rules:
     severity: INFO
     message: Complete reviewed function scope.
     pattern: 'fn pto_duration(...) { ... }'
-  - id: observe-peer-ack-pto-extra
+  - id: observe-peer-ack-pto-base
     languages: [rust]
     severity: INFO
     message: Direct reviewed effect, including nested scopes.
     patterns:
       - pattern-inside: 'fn pto_duration(...) { ... }'
+      - pattern: 'self.base_pto_duration(...)'
+  - id: observe-peer-ack-base-definition
+    languages: [rust]
+    severity: INFO
+    message: Complete reviewed function scope.
+    pattern: 'fn base_pto_duration(...) { ... }'
+  - id: observe-peer-ack-base-extra
+    languages: [rust]
+    severity: INFO
+    message: Direct reviewed effect, including nested scopes.
+    patterns:
+      - pattern-inside: 'fn base_pto_duration(...) { ... }'
       - pattern: 'peer_ack_delay_for_pto(...)'
   - id: observe-peer-ack-drain-definition
     languages: [rust]
     severity: INFO
     message: Complete reviewed function scope.
     pattern: 'fn drain_duration(...) { ... }'
-  - id: observe-peer-ack-drain-extra
+  - id: observe-peer-ack-drain-base
     languages: [rust]
     severity: INFO
     message: Direct reviewed effect, including nested scopes.
     patterns:
       - pattern-inside: 'fn drain_duration(...) { ... }'
-      - pattern: 'peer_ack_delay_for_pto(...)'
+      - pattern: 'self.base_pto_duration(...)'
   - id: observe-peer-ack-next-definition
     languages: [rust]
     severity: INFO
@@ -359,6 +371,9 @@ rules:
             write_level: $INIT_WRITE_LEVEL,
             zero_rtt_keys: $INIT_ZERO_RTT_KEYS,
             streams: $INIT_STREAMS,
+            mux_stream_schedule: $INIT_MUX_STREAM_SCHEDULE,
+            large_stream_windows: $INIT_LARGE_STREAM_WINDOWS,
+            relay_path_watch: $INIT_RELAY_PATH_WATCH,
             next_bidi: $INIT_NEXT_BIDI,
             next_uni: $INIT_NEXT_UNI,
             peer_streams_opened: $INIT_PEER_STREAMS_OPENED,

@@ -79,7 +79,7 @@ rules:
                 &speculative_server_addr, &speculative_config, traffic,
                 &speculative_udp, &speculative_reachability,
                 speculative_psk.as_slice(), &speculative_server_public,
-                speculative_server_identity_public, None,
+                speculative_server_identity_public, None, None,
               ).await
             })
           };
@@ -115,6 +115,7 @@ rules:
       - pattern-not-inside: |
           async fn ensure_warm(...) {
             loop {
+              let $CHANGED = self.signals.pool_changed.notified();
               if self.is_shut_down() {
                 return Err(shut_down_error());
               }

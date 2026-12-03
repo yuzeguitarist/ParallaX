@@ -45,7 +45,7 @@ pub use crate::tls::safari26::ServerCertVerifier;
 /// Version of this module's public contract. An embedder pins the value it was
 /// written against and fails its build on a mismatch; see `EMBEDDING.md` for the
 /// bump policy and changelog.
-pub const API_VERSION: u32 = 4;
+pub const API_VERSION: u32 = 6;
 
 /// Datagrams an association buffers toward the embedder before dropping.
 const UDP_ASSOCIATION_QUEUE: usize = 64;
@@ -62,8 +62,8 @@ pub enum EmbedError {
     /// [`Client::shutdown`] has run; the client accepts no more work.
     #[error("the ParallaX client is shut down")]
     Shutdown,
-    /// The server does not relay UDP (it predates `PX1A`, relays only to an
-    /// operator-fixed target, or the session runs on the QUIC plane).
+    /// The TCP peer lacks `PX1A` support or relays only to an operator-fixed
+    /// target.
     #[error("the ParallaX server does not relay UDP")]
     UdpUnsupported,
     /// The server refused this UDP target (resolution or egress policy).
@@ -159,8 +159,8 @@ impl fmt::Debug for ClientProfile {
     }
 }
 
-/// How much memory the client data path may use. Neither profile changes a
-/// byte on the wire.
+/// How much memory the client data path may use. Both profiles use the same
+/// record framing. The opt-in QUIC carrier can use larger windows in Standard.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MemoryProfile {
@@ -174,9 +174,9 @@ pub enum MemoryProfile {
     Constrained,
 }
 
-/// Upper bounds of the buffers the client keeps, per [`MemoryProfile`]. Bytes
-/// held by the operating system (socket buffers), by the embedder's own halves,
-/// and transient handshake state are not included.
+/// Upper bounds for client record and relay buffers, per [`MemoryProfile`].
+/// QUIC transport, OS socket buffers, the embedder's own halves, and transient
+/// handshake state use separate memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MemoryBudget {
@@ -387,6 +387,9 @@ impl Client {
     }
 
     /// Opens a UDP association toward `target` (SPEC §6.7).
+    ///
+    /// Reuses an authenticated TCP mux session or establishes one as needed,
+    /// including when QUIC carries byte streams.
     pub async fn open_udp(&self, target: Target) -> Result<UdpAssociation, EmbedError> {
         let (host, port) = target.into_host_port();
         match self
@@ -405,7 +408,8 @@ impl Client {
     /// Tells the client the host's network path changed (for example Wi-Fi to
     /// cellular). Sessions built on the old path end at once — their streams
     /// fail so applications reconnect — and the next session re-resolves the
-    /// server and re-probes UDP. Callable from any thread.
+    /// server. Byte-stream activity can probe QUIC on the new path. Callable
+    /// from any thread.
     pub fn network_changed(&self) {
         let reap = self.inner.pool.network_changed();
         self.inner.runtime.spawn(reap);
@@ -432,7 +436,7 @@ impl Client {
     }
 }
 
-/// One UDP flow relayed over a mux session (SPEC §6.7). Dropping it without
+/// One UDP flow relayed over a TCP mux session (SPEC §6.7). Dropping it without
 /// [`UdpAssociation::close`] resets the association on the server.
 pub struct UdpAssociation {
     inner: ClientUdpAssociation,

@@ -101,13 +101,17 @@ fn main() -> Result<()> {
     };
 
     // Pass policy — ALL must hold (each is a hard, non-vacuous requirement):
-    //   * at least one scenario ran and every scenario completed (ok == true),
+    //   * at least one scenario ran and every required scenario completed,
     //   * the passive middle-box actually analysed ParallaX flows AND flagged
     //     ZERO of them as a proxy (across ALL profiles),
     //   * the active differential prober ran and found NO distinguisher, AND
     //   * the negative control proved the detector has teeth on BOTH paths.
-    let scenarios_ran = !scenarios.is_empty();
-    let scenarios_ok = scenarios_ran && scenarios.iter().all(|s| s.ok);
+    let skipped = scenarios
+        .iter()
+        .filter(|s| s.ok && s.detail.starts_with("skipped:"))
+        .count();
+    let ran = scenarios.len() - skipped;
+    let scenarios_ok = ran > 0 && scenarios.iter().all(|s| s.ok);
     let failed_scenarios: Vec<&str> = scenarios
         .iter()
         .filter(|s| !s.ok)
@@ -124,10 +128,10 @@ fn main() -> Result<()> {
     let pass = scenarios_ok && passive_ok && probe_ok && control_ok;
 
     let summary = format!(
-        "transport={} scenarios={}/{} passed{} | passive: {} ParallaX flows, {} flagged (across {} profile report(s)) | control: {} known-bad flows flagged (detector {}) | active probe: {} | verdict={}",
+        "transport={} scenarios={}/{} passed ({skipped} skipped){} | passive: {} ParallaX flows, {} flagged (across {} profile report(s)) | control: {} known-bad flows flagged (detector {}) | active probe: {} | verdict={}",
         cli.transport,
-        scenarios.iter().filter(|s| s.ok).count(),
-        scenarios.len(),
+        scenarios.iter().filter(|s| s.ok).count() - skipped,
+        ran,
         if failed_scenarios.is_empty() {
             String::new()
         } else {

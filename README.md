@@ -225,7 +225,7 @@ plx speed [-c parallax.toml] [--json]
 
 plx netmatrix [-c parallax.toml] [--json]
     Run a reproducible controlled-network RTT/bandwidth speed matrix against the
-    configured server via an emulated loopback shaper.
+    configured server via an emulated TCP loopback shaper.
 
 plx bench [--quick] [--json]
     Run the fixed-parameter CPU benchmark suite.
@@ -537,8 +537,10 @@ plx speed -c parallax.client.toml --json
 runs a fixed warmup plus three upload/download samples, and emits a structured
 report with config fingerprint, server address, SNI, traffic profile, payload
 sizes, handshake timing, warmup timing, per-sample throughput, and summary
-statistics. JSON evidence has a `runs[]` array: TCP is always first, and a QUIC
-second run is included only when `[udp].enabled` is on and the UDP probe verifies.
+statistics. Upload timing includes the authenticated server confirmation of
+the received byte count. The `parallax.speed.evidence.v2` JSON report contains a
+`runs[]` array with TCP first and a QUIC run when `[udp].enabled` is on and the
+UDP probe verifies.
 
 `plx client` and `plx speed` use a runtime guard so a normal client process and
 a speed run do not accidentally compete against the same configured server.

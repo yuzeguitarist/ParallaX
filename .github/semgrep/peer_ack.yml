@@ -140,14 +140,19 @@ rules:
               - pattern: 'fn pto_duration(...) { ... }'
               - pattern-not: |
                   fn pto_duration(...) {
-                    let extra = peer_ack_delay_for_pto(space, self.handshake_confirmed, self.peer_max_ack_delay);
-                    (self.rtt.pto_base() + extra) * 2u32.pow(self.pto_count.min(MAX_PTO_BACKOFF))
+                    self.base_pto_duration(space) * 2u32.pow(self.pto_count.min(MAX_PTO_BACKOFF))
+                  }
+          - patterns:
+              - pattern: 'fn base_pto_duration(...) { ... }'
+              - pattern-not: |
+                  fn base_pto_duration(...) {
+                    self.rtt.pto_base() + peer_ack_delay_for_pto(space, self.handshake_confirmed, self.peer_max_ack_delay)
                   }
           - patterns:
               - pattern: 'fn drain_duration(...) { ... }'
               - pattern-not: |
                   fn drain_duration(...) {
-                    3 * (self.rtt.pto_base() + peer_ack_delay_for_pto(SPACE_DATA, self.handshake_confirmed, self.peer_max_ack_delay))
+                    3 * self.base_pto_duration(SPACE_DATA)
                   }
 
   - id: parallax-peer-ack-pto-qualification-connected
