@@ -1,0 +1,21 @@
+.github/workflows/ci-pr.yml
+  s_452d2abbff7815::t_d626b32c99fbf2 34
+.github/workflows/kani.yml
+  s_452d2abbff7815::t_3a956b9151a38b 47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "381199821f7a363476191be63f28de08c5b23895",
+  "prompts": {},
+  "sessions": {
+    "s_452d2abbff7815": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a245f0-d2be-7173-8bb3-3a40ed24af85",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
