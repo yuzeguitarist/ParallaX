@@ -7,6 +7,7 @@ cover TLS, AEAD, loss and reordering. No PCS or full protocol theorem is claimed
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import tempfile
@@ -415,19 +416,22 @@ def mutations(semgrep):
     with tempfile.TemporaryDirectory(prefix="parallax-quic-phase-") as temporary:
         batches = []
         for index, (name, (mutated, _)) in enumerate(variants.items()):
-            directory = Path(temporary) / f"batch-{index // 8:03d}"
+            directory = Path(temporary) / f"batch-{index // 4:03d}"
             if directory not in batches:
                 directory.mkdir()
                 batches.append(directory)
             (directory / name).write_text(mutated)
         found, cardinality = {}, {}
-        # Bound scan work per subprocess, not its checks. Every complete source
-        # mutant is scanned by both rule and observation configs and checked by
-        # name below; errors/timeouts still fail rather than skip a batch.
-        for directory in batches:
-            for finding in scan(semgrep, directory):
-                found.setdefault(Path(finding["path"]).name, set()).add(finding["check_id"].split(".")[-1])
-            cardinality.update(effect_cardinality(semgrep, directory))
+        # Smaller batches keep each single-worker scan within the subprocess
+        # deadline. Both configs still examine every complete source sample.
+        def scan_batch(directory):
+            return scan(semgrep, directory), effect_cardinality(semgrep, directory)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for findings, effects in pool.map(scan_batch, batches):
+                for finding in findings:
+                    found.setdefault(Path(finding["path"]).name, set()).add(finding["check_id"].split(".")[-1])
+                cardinality.update(effects)
         cardinality_only = sum(expected in cardinality.get(name, set()) and expected not in found.get(name, set())
                                for name, (_, expected) in variants.items())
         for name, policies in cardinality.items():
