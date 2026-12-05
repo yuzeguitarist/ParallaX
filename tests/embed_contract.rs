@@ -214,7 +214,7 @@ fn profiles_accept_inline_secrets_without_a_listener() {
     let debug = format!("{profile:?}");
     assert!(
         !debug.contains(&STANDARD.encode(PSK)),
-        "Debug must not render secrets: {debug}"
+        "profile debug output must redact the PSK"
     );
 
     let with_listen = profile_toml("198.51.100.7:443", &keys, 4)
@@ -241,16 +241,20 @@ fn profiles_reject_secret_references_and_non_client_configs() {
     let keys = ServerKeys::generate();
     let base = profile_toml("198.51.100.7:443", &keys, 4);
     let psk_line = format!("psk = \"{}\"", STANDARD.encode(PSK));
-    for reference in [
-        "psk = { file = \"secrets.toml#psk\" }",
-        "psk = { env = \"PARALLAX_PSK\" }",
-        "psk = { sealed = \"bundle.enc#psk\" }",
+    for (kind, reference) in [
+        ("file", "psk = { file = \"secrets.toml#psk\" }"),
+        ("environment", "psk = { env = \"PARALLAX_PSK\" }"),
+        ("sealed", "psk = { sealed = \"bundle.enc#psk\" }"),
     ] {
         let text = base.replace(&psk_line, reference);
-        let err = ClientProfile::from_toml_str(&text).unwrap_err();
         assert!(
-            err.to_string().contains("inline"),
-            "{reference} must be rejected as a secret reference: {err}"
+            matches!(
+                ClientProfile::from_toml_str(&text),
+                Err(EmbedError::Profile(ConfigError::EmbeddedSecretReference {
+                    field: "crypto.psk"
+                }))
+            ),
+            "embedded profiles must reject {kind} PSK references"
         );
     }
 
