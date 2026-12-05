@@ -125,7 +125,7 @@ jobs:
 
       - name: Rust toolchain
         if: steps.surv.outputs.found == '1'
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -139,7 +139,7 @@ jobs:
 
       - name: Claude opens a test-strengthening PR
         if: steps.surv.outputs.found == '1'
-        uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
+        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
         env:
           ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
         with:
