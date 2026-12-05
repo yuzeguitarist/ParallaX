@@ -622,6 +622,7 @@ mod tests {
             transport: Default::default(),
             client: Some(ClientConfig {
                 pq_mode: Default::default(),
+                data_aead: Default::default(),
                 listen: "127.0.0.1:1080".parse::<SocketAddr>().unwrap(),
                 server_addr: server_addr.to_owned(),
                 sni: "example.com".to_owned(),

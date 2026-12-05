@@ -6,10 +6,9 @@
 //! opaque `ticket` is an AEAD-sealed [`TicketState`] (the resumption PSK plus the
 //! parameters needed to resume), sealed under a Session-Ticket Encryption Key
 //! (STEK). The server validates a resumed (0-RTT) ClientHello with no session
-//! database. The STEK is derived per-server from the host key, so a ticket sealed
-//! by one server never opens on another — cross-server 0-RTT replay fails closed
-//! at unseal (RFC 8446 §8.1, the user's "GFW replays elsewhere" concern). Each
-//! sealed ticket is padded to a per-ticket-random length inside Safari 26.4's
+//! database. The managed server starts with a fresh STEK paired with its
+//! replay guard, so tickets presented to another server run fail to open
+//! (RFC 8446 §8.1). Each sealed ticket is padded to a random length inside Safari 26.4's
 //! observed resumption-ticket range (157–160 B) so the wire `pre_shared_key`
 //! identity length varies the way a real browser's does, rather than pinning a
 //! single ParallaX-constant length.
@@ -18,11 +17,11 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     Key, XChaCha20Poly1305, XNonce,
 };
-use hkdf::Hkdf;
 use rand::{rngs::OsRng, RngCore};
-use sha2::Sha256;
 use std::fmt;
 use zeroize::Zeroizing;
+#[cfg(test)]
+use {hkdf::Hkdf, sha2::Sha256};
 
 use super::server::TICKET_LIFETIME_SECS;
 use super::{QuicTlsError, ALERT_DECODE_ERROR, ALERT_ILLEGAL_PARAMETER};
@@ -48,7 +47,8 @@ const MIN_PLAINTEXT_LEN: usize = MIN_SEALED_TICKET_LEN - STEK_NONCE_LEN - TAG_LE
 /// AAD binding the sealed blob to its purpose so a ticket cannot be confused with
 /// any other STEK-sealed object.
 const TICKET_AAD: &[u8] = b"ParallaX v1 QUIC 0-RTT ticket";
-/// HKDF-SHA256 info for deriving the STEK from the host key.
+/// HKDF-SHA256 info for deriving deterministic fixture STEKs.
+#[cfg(test)]
 const STEK_HKDF_INFO: &[u8] = b"parallax-quic-0rtt-stek-v1";
 /// Ticket plaintext format version.
 const TICKET_VERSION: u8 = 1;
@@ -63,9 +63,8 @@ pub(crate) const EXT_EARLY_DATA: u16 = 0x002a;
 /// connection, not this value.
 pub(crate) const QUIC_MAX_EARLY_DATA: u32 = 0xFFFF_FFFF;
 
-/// Derive the per-server STEK from the 32-byte host key (see
-/// [`crate::secret_store`]). Distinct HKDF info keeps it independent of the
-/// config-sealing KEKs.
+/// Derive a repeatable STEK from a synthetic fixture seed.
+#[cfg(test)]
 pub(crate) fn derive_stek(host_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let hkdf = Hkdf::<Sha256>::new(None, host_key);
     let mut out = Zeroizing::new([0_u8; 32]);

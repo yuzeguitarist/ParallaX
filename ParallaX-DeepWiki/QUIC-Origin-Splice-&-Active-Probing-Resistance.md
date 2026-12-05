@@ -18,8 +18,8 @@ For the TCP-side equivalent see
 ## The marker (`src/crypto/quic_marker.rs`)
 
 A 32-byte authentication marker is hidden in the `ClientHello.random` field of the
-client's QUIC Initial. Only a client holding **both** the PSK and the server's
-static X25519 key can mint a valid one.
+client's QUIC Initial. A legitimate client computes it using the effective PSK,
+its ephemeral X25519 secret, and the configured server X25519 public key.
 
 | Property | Value / source |
 |---|---|
@@ -27,7 +27,7 @@ static X25519 key can mint a valid one.
 | Tag | 96-bit HMAC-SHA256 over a domain-separated `(version, sni, dcid, nonce, timestamp)` input — binds the marker to this Initial's Destination Connection ID and SNI. The `dcid` is the on-wire 8-byte first-Initial DCID (`offer_id[0..8]`), not the full 16-byte `offer_id`. |
 | Key derivation | `HKDF-SHA256(salt = psk, ikm = X25519 shared secret)` expands a keystream key and an auth key under distinct info labels. PSK is the **salt** so a leaked server static key alone cannot derive either key. |
 | Freshness | Accepted when `timestamp <= now + 5s` (clock skew) and `now <= timestamp + window`. `FUTURE_SKEW_SECS = 5`. |
-| Constant work | `open()` always runs HKDF + HMAC + a constant-time tag comparison, with no early exit — so a forged or stale marker is not distinguishable by timing. |
+| Authentication work | `open()` runs HKDF, HMAC, and a constant-time tag comparison before the result is known. End-to-end timing still depends on the carrier's termination and splice paths. |
 
 `seal()` mints a marker (client); `open()` verifies and returns the
 `(nonce, timestamp)` on success or `None` on any failure. A `None` result is never
@@ -35,10 +35,10 @@ surfaced as an error — it routes to the splice.
 
 ## Single-use replay guard (`src/transport/udp/marker_replay.rs`)
 
-A valid marker captured off the wire and replayed within its freshness window must
-**not** open a second local termination. A persistent, crash-safe replay cache
-records each `(nonce, timestamp)` on first sighting; a later sighting of the same
-marker is treated as a replay and spliced to the origin instead of terminated.
+The guard records each `(nonce, timestamp)` in memory on its first sighting.
+A later sighting in the same process is spliced to the origin. Persistence
+happens in the background. A crash before it finishes can lose the latest
+marker observation.
 
 - Retention window `MARKER_WINDOW_SECS = 3600` (`MARKER_REPLAY_TTL = 3600s`),
   sized `>=` the marker freshness window so a marker stays detectable for as long
@@ -87,8 +87,8 @@ buffer-decide design** — splicing datagram-0 before the marker is visible coul
 terminate a marked client — and is an accepted, documented tradeoff. The 50ms value
 is a deliberate reliability choice: a smaller value (toward `max_ack_delay`) tightens
 the timing match but risks force-splicing a genuine client whose second Initial is
-merely reordered under load (which then fails closed on the origin cert and self-heals
-by redialing). Do not silently re-characterize this as "fully closed."
+merely reordered under load. A spliced connection must still pass the client's
+exporter-bound probe before the client can use the QUIC relay.
 
 ## Validation
 

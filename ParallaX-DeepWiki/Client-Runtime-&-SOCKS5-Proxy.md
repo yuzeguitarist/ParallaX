@@ -60,7 +60,8 @@ client runtime
   │ receive fallback-origin TLS records as camouflage
   │ send PQ rekey request
   │ receive server key exchange
-  │ verify ML-DSA identity chunks
+  │ check configured data-AEAD policy
+  │ verify the profile's pinned identity proof
   ▼
 encrypted relay loop
 ```
@@ -144,7 +145,8 @@ probe-resistance behavior. Common failure classes:
 - unsafe client listen address
 - SOCKS protocol error
 - server key exchange not seen within the residual-record budget
-- ML-DSA server identity verification failure
+- server-selected cipher rejected by the client's profile or `data_aead` pin
+- required ML-DSA or SLH-DSA server identity verification failure
 - AEAD/data-record failure during relay
 
 Related pages: [ClientHello Authentication](<ClientHello-Authentication-(PSK-+-X25519).md>),

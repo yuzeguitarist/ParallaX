@@ -3,18 +3,12 @@
 //! pass around.
 //!
 //! These are ParallaX-owned types with inherent methods used directly by the
-//! hand-written transport's packet/header protection. Packet AEAD reuses the
-//! AWS-LC key context for the lifetime of each direction's packet key.
-//! Header-protection masks use a raw single-block AES-ECB (`aes`) or a ChaCha20
-//! keystream (`chacha20`).
+//! hand-written transport's packet/header protection. Packet AEAD and header
+//! protection each reuse an AWS-LC key context for the lifetime of the key.
 
-use aes::{Aes128Enc, Aes256Enc};
 use aws_lc_rs::aead::{
-    Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
+    quic, Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
 };
-use chacha20::ChaCha20;
-use cipher::generic_array::GenericArray;
-use cipher::{BlockEncrypt, KeyInit, KeyIvInit, StreamCipher, StreamCipherSeek};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::suite::CipherSuite;
@@ -201,20 +195,28 @@ impl Drop for PacketKey {
 
 /// Header-protection key for one direction of one packet-number space.
 ///
-/// Holds the raw `quic hp` key; the mask cipher is built per packet. AES suites
-/// use a single 16-byte ECB block; ChaCha20 uses a keystream block seeded from
-/// the sample (RFC 9001 §5.4.3 / §5.4.4). The header-protection key is NOT rotated
-/// on a 1-RTT key update (RFC 9001 §6).
+/// Holds the AWS-LC mask cipher at a stable heap address so its expanded key
+/// does not enlarge the connection's inline state. The header-protection key
+/// persists through 1-RTT key updates (RFC 9001 §6).
 pub struct HeaderProtectionKey {
-    suite: CipherSuite,
-    key: Zeroizing<Vec<u8>>,
+    cipher: Box<quic::HeaderProtectionKey>,
 }
 
 impl HeaderProtectionKey {
     pub(crate) fn from_secret(suite: CipherSuite, secret: &[u8]) -> Result<Self, QuicTlsError> {
         let key =
             Zeroizing::new(suite.hkdf_expand_label(secret, "quic hp", &[], suite.key_len())?);
-        Ok(Self { suite, key })
+        let algorithm = match suite {
+            CipherSuite::Aes128GcmSha256 => &quic::AES_128,
+            CipherSuite::Aes256GcmSha384 => &quic::AES_256,
+            CipherSuite::ChaCha20Poly1305Sha256 => &quic::CHACHA20,
+        };
+        let cipher = quic::HeaderProtectionKey::new(algorithm, &key).map_err(|_| {
+            QuicTlsError::Crypto("failed to initialize QUIC header protection".into())
+        })?;
+        Ok(Self {
+            cipher: Box::new(cipher),
+        })
     }
 
     /// Header-protection sample length (16 for every supported suite).
@@ -223,33 +225,10 @@ impl HeaderProtectionKey {
     }
 
     /// Compute the 5-byte header-protection mask from the 16-byte `sample`.
-    fn mask(&self, sample: &[u8]) -> [u8; MASK_LEN] {
-        let mut mask = [0_u8; MASK_LEN];
-        match self.suite {
-            CipherSuite::Aes128GcmSha256 => {
-                let cipher = Aes128Enc::new(GenericArray::from_slice(&self.key));
-                let mut block = *GenericArray::from_slice(sample);
-                cipher.encrypt_block(&mut block);
-                mask.copy_from_slice(&block[..MASK_LEN]);
-            }
-            CipherSuite::Aes256GcmSha384 => {
-                let cipher = Aes256Enc::new(GenericArray::from_slice(&self.key));
-                let mut block = *GenericArray::from_slice(sample);
-                cipher.encrypt_block(&mut block);
-                mask.copy_from_slice(&block[..MASK_LEN]);
-            }
-            CipherSuite::ChaCha20Poly1305Sha256 => {
-                // RFC 9001 §5.4.4: counter = sample[0..4] little-endian,
-                // nonce = sample[4..16]; mask = first 5 keystream bytes.
-                let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
-                let nonce = GenericArray::from_slice(&sample[4..16]);
-                let mut cipher = ChaCha20::new(GenericArray::from_slice(&self.key), nonce);
-                // Seek to block `counter` (64 bytes/block) within the keystream.
-                cipher.seek(u64::from(counter) * 64);
-                cipher.apply_keystream(&mut mask);
-            }
-        }
-        mask
+    fn mask(&self, sample: &[u8]) -> Result<[u8; MASK_LEN], QuicTlsError> {
+        self.cipher.new_mask(sample).map_err(|_| {
+            QuicTlsError::Crypto("failed to compute QUIC header-protection mask".into())
+        })
     }
 
     /// Apply header protection to an outbound packet (RFC 9001 §5.4.1). `pn_offset`
@@ -287,15 +266,16 @@ impl HeaderProtectionKey {
         pn_offset: usize,
         packet: &[u8],
     ) -> Result<(u8, [u8; 4], u8), QuicTlsError> {
-        let sample_start = pn_offset + 4;
-        let sample_end = sample_start + SAMPLE_LEN;
-        if sample_end > packet.len() {
-            return Err(QuicTlsError::alert(
-                super::ALERT_DECODE_ERROR,
-                "packet too short for header-protection sample",
-            ));
-        }
-        let mask = self.mask(&packet[sample_start..sample_end]);
+        let sample = packet
+            .get(pn_offset..)
+            .and_then(|tail| tail.get(4..4 + SAMPLE_LEN))
+            .ok_or_else(|| {
+                QuicTlsError::alert(
+                    super::ALERT_DECODE_ERROR,
+                    "packet too short for header-protection sample",
+                )
+            })?;
+        let mask = self.mask(sample)?;
         let first_bits = if packet[0] & 0x80 != 0 { 0x0f } else { 0x1f };
         let pn_mask = [mask[1], mask[2], mask[3], mask[4]];
         Ok((mask[0], pn_mask, first_bits))
@@ -304,8 +284,13 @@ impl HeaderProtectionKey {
 
 #[cfg(test)]
 mod tests {
+    use chacha20::ChaChaCore;
     use chacha20poly1305::aead::AeadInPlace;
     use chacha20poly1305::ChaCha20Poly1305;
+    use cipher::{
+        consts::U10, generic_array::GenericArray, BlockEncrypt, KeyInit, KeyIvInit,
+        StreamCipherCore, StreamCipherSeekCore,
+    };
 
     use super::*;
 
@@ -425,27 +410,29 @@ mod tests {
             .map(|plaintext| plaintext.len())
     }
 
-    fn legacy_mask(key: &HeaderProtectionKey, sample: &[u8]) -> [u8; MASK_LEN] {
+    fn reference_mask(suite: CipherSuite, key: &[u8], sample: &[u8]) -> [u8; MASK_LEN] {
         let mut mask = [0; MASK_LEN];
-        match key.suite {
+        match suite {
             CipherSuite::Aes128GcmSha256 => {
-                let cipher = aes::Aes128::new(GenericArray::from_slice(&key.key));
+                let cipher = aes::Aes128::new(GenericArray::from_slice(key));
                 let mut block = *GenericArray::from_slice(sample);
                 cipher.encrypt_block(&mut block);
                 mask.copy_from_slice(&block[..MASK_LEN]);
             }
             CipherSuite::Aes256GcmSha384 => {
-                let cipher = aes::Aes256::new(GenericArray::from_slice(&key.key));
+                let cipher = aes::Aes256::new(GenericArray::from_slice(key));
                 let mut block = *GenericArray::from_slice(sample);
                 cipher.encrypt_block(&mut block);
                 mask.copy_from_slice(&block[..MASK_LEN]);
             }
             CipherSuite::ChaCha20Poly1305Sha256 => {
-                let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                let counter = u32::from_le_bytes(sample[..4].try_into().unwrap());
                 let nonce = GenericArray::from_slice(&sample[4..16]);
-                let mut cipher = ChaCha20::new(GenericArray::from_slice(&key.key), nonce);
-                cipher.seek(u64::from(counter) * 64);
-                cipher.apply_keystream(&mut mask);
+                let mut cipher = ChaChaCore::<U10>::new(GenericArray::from_slice(key), nonce);
+                let mut block = cipher::Block::<ChaChaCore<U10>>::default();
+                cipher.set_block_pos(counter);
+                cipher.write_keystream_block(&mut block);
+                mask.copy_from_slice(&block[..MASK_LEN]);
             }
         }
         mask
@@ -533,11 +520,39 @@ mod tests {
                 }
             }
             let hp = HeaderProtectionKey::from_secret(suite, &secret).unwrap();
+            let hp_key = Zeroizing::new(
+                suite
+                    .hkdf_expand_label(&secret, "quic hp", &[], suite.key_len())
+                    .unwrap(),
+            );
             for seed in 0..64u8 {
                 let sample: [u8; SAMPLE_LEN] =
                     std::array::from_fn(|index| seed.wrapping_add((index * 17) as u8));
-                assert_eq!(hp.mask(&sample), legacy_mask(&hp, &sample));
+                assert_eq!(
+                    hp.mask(&sample).unwrap(),
+                    reference_mask(suite, &hp_key, &sample)
+                );
             }
+        }
+    }
+
+    #[test]
+    fn chacha_header_protection_covers_counter_boundaries() {
+        let suite = CipherSuite::ChaCha20Poly1305Sha256;
+        let secret = [0x42; 32];
+        let hp = HeaderProtectionKey::from_secret(suite, &secret).unwrap();
+        let key = Zeroizing::new(
+            suite
+                .hkdf_expand_label(&secret, "quic hp", &[], suite.key_len())
+                .unwrap(),
+        );
+        let mut sample = [0x5a; SAMPLE_LEN];
+        for counter in [0, 1, u32::MAX - 1, u32::MAX] {
+            sample[..4].copy_from_slice(&counter.to_le_bytes());
+            assert_eq!(
+                hp.mask(&sample).unwrap(),
+                reference_mask(suite, &key, &sample)
+            );
         }
     }
 
@@ -618,9 +633,12 @@ mod tests {
                     );
                 }
             }
-            type MaskOperation = fn(&HeaderProtectionKey, &[u8]) -> [u8; MASK_LEN];
             let hp = HeaderProtectionKey::from_secret(suite, &secret).unwrap();
-            let masks: [MaskOperation; 2] = [HeaderProtectionKey::mask, legacy_mask];
+            let hp_key = Zeroizing::new(
+                suite
+                    .hkdf_expand_label(&secret, "quic hp", &[], suite.key_len())
+                    .unwrap(),
+            );
             let mut samples = [Vec::with_capacity(SAMPLES), Vec::with_capacity(SAMPLES)];
             let mut sample_bytes = [0x5a; SAMPLE_LEN];
             for sample in 0..=SAMPLES {
@@ -629,7 +647,12 @@ mod tests {
                     let start = Instant::now();
                     for counter in 0..ITERATIONS {
                         sample_bytes[..4].copy_from_slice(&(counter as u32).to_le_bytes());
-                        black_box(black_box(masks[index])(&hp, &sample_bytes));
+                        let mask = if index == 0 {
+                            black_box(HeaderProtectionKey::mask)(&hp, &sample_bytes).unwrap()
+                        } else {
+                            black_box(reference_mask)(suite, &hp_key, &sample_bytes)
+                        };
+                        black_box(mask);
                     }
                     let elapsed = start.elapsed().as_secs_f64() * 1e9 / ITERATIONS as f64;
                     if sample != 0 {
@@ -645,7 +668,6 @@ mod tests {
     // RFC 9001 Appendix A.2/A.3 client Initial vectors. DCID 8394c8f03e515708.
     const CLIENT_KEY: &str = "1f369613dd76d5467730efcbe3b1a22d";
     const CLIENT_IV: &str = "fa044b2f42a3fd3b46fb255c";
-    const CLIENT_HP: &str = "9f50449e04a0e810283a1e9933adedd2";
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -678,7 +700,8 @@ mod tests {
             iv: unhex(CLIENT_IV).try_into().unwrap(),
         };
         assert_eq!(pk.iv, expected_key.iv);
-        assert_eq!(hp.key.to_vec(), unhex(CLIENT_HP));
+        let sample = unhex("d1b1c98dd7689fb8ec11d242b123dc9b");
+        assert_eq!(hp.mask(&sample).unwrap().as_slice(), unhex("437b9aec36"));
         let mut actual = [0x5a; 32 + AEAD_TAG_LEN];
         let mut expected = actual;
         pk.encrypt_in_place(2, b"initial-header", &mut actual)

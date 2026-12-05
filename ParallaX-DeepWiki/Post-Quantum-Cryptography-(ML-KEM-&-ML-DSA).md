@@ -29,6 +29,14 @@ and Absolute, respectively. `high` requires the same independent key package.
 See [Linux runtime policy](Systemd-Service-&-Security-Hardening.md#in-process-hardening)
 for the process controls applied alongside these cryptographic profiles.
 
+With `data_aead = "auto"` the server chooses a permitted data suite using CPU
+capabilities. Operators can pin `aes-256-gcm` or `chacha20-poly1305` on both ends
+for new sessions. The client rejects a different selection before installing
+data keys. Absolute always selects ChaCha20-Poly1305. Native QUIC mux substreams
+use ChaCha20-Poly1305, so enabling QUIC rejects an explicit AES pin on either
+endpoint. Auto and ChaCha20-Poly1305 remain available with QUIC. The camouflage
+handshake, epoch-zero cipher and outer QUIC packets use independent policies.
+
 ## Standard PQ rekey flow
 
 ```text
@@ -66,9 +74,10 @@ The server signs an identity message that includes:
 - server X25519 public key
 - PQ rekey binding hash
 
-The PQ rekey binding hashes both the client PQ rekey request and the server key
-exchange payload. This prevents replaying a valid identity proof across a
-different rekey exchange.
+The PQ rekey binding hashes the request and response, including the selected
+cipher tag. In Absolute both pinned signature verifiers must accept the same
+message. All profiles currently require ML-KEM-1024 and ML-DSA-87, so switching
+profiles adds cryptographic inputs and checks without removing either dependency.
 
 ## Absolute key provisioning
 
@@ -99,7 +108,7 @@ directory in the path must be a real directory owned by root or the running
 user. The process must be able to traverse those directories. Each directory
 must deny group and other writes unless it has the sticky bit. The file must
 have one hard link and remain separate from the config and ordinary key files.
-Run `plx check -c <config>` as the running account on each endpoint.
+Run `plx check --require-secrets -c <config>` as the running account on each endpoint.
 
 The public and private identity configuration fields contain the concatenation
 of the ML-DSA and SLH-DSA key bytes, in that order. When either PSK input changes,

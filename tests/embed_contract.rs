@@ -31,9 +31,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use parallax::client::runtime::ClientRuntimeError;
 use parallax::config::{
-    decode_base64_bytes, decode_base64_secret, Config, ConfigError, ServerConfig, TrafficConfig,
-    UdpConfig,
+    decode_base64_bytes, decode_base64_secret, Config, ConfigError, DataAeadPolicy, ServerConfig,
+    TrafficConfig, UdpConfig,
 };
 use parallax::crypto::session::X25519KeyPair;
 use parallax::crypto::{identity, mldsa, pq::PqMode};
@@ -41,7 +42,7 @@ use parallax::embed::{
     Client, ClientOptions, ClientProfile, EmbedError, LocalWriter, MemoryProfile, RelayReport,
     ServerCertVerifier, Target, API_VERSION,
 };
-use parallax::handshake::server;
+use parallax::handshake::{client::ClientHandshakeError, server};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose,
@@ -197,7 +198,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) {
 #[test]
 fn api_version_is_pinned() {
     assert_eq!(
-        API_VERSION, 6,
+        API_VERSION, 7,
         "bump EMBEDDING.md's changelog with this value"
     );
 }
@@ -219,6 +220,20 @@ fn profiles_accept_inline_secrets_without_a_listener() {
     let with_listen = profile_toml("198.51.100.7:443", &keys, 4)
         .replace("[client]\n", "[client]\nlisten = \"127.0.0.1:1080\"\n");
     ClientProfile::from_toml_str(&with_listen).expect("the CLI's own client file also parses");
+}
+
+#[test]
+fn absolute_profile_rejects_an_aes_pin() {
+    let keys = ServerKeys::generate_for(PqMode::High);
+    let text = profile_toml("198.51.100.7:443", &keys, 4)
+        .replace("[client]\n", "[client]\ndata_aead = \"aes-256-gcm\"\n");
+    assert!(matches!(
+        ClientProfile::from_toml_str_with_absolute_key(
+            &text,
+            &physical_key_toml(ABSOLUTE_TEST_KEY)
+        ),
+        Err(EmbedError::Profile(ConfigError::AbsoluteDataAead))
+    ));
 }
 
 #[test]
@@ -559,6 +574,10 @@ impl Fixture {
     }
 
     fn start_with_pq_mode(pq_mode: PqMode) -> Self {
+        Self::start_with_crypto(pq_mode, DataAeadPolicy::Auto)
+    }
+
+    fn start_with_crypto(pq_mode: PqMode, data_aead: DataAeadPolicy) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -570,7 +589,8 @@ impl Fixture {
         let (server_addr, gate_addr, gate_seen, gate_release) = runtime.block_on(async {
             let origin = spawn_origin(rustls_config(&pki)).await;
             let echo = spawn_echo().await;
-            let config = server_config(origin, echo, &keys, replay_dir.path().to_path_buf());
+            let mut config = server_config(origin, echo, &keys, replay_dir.path().to_path_buf());
+            config.data_aead = data_aead;
             let server_addr = spawn_parallax_server(config, keys.effective_psk.clone()).await;
             let gate_seen = Arc::new(Notify::new());
             let gate_release = Arc::new(Notify::new());
@@ -688,6 +708,7 @@ fn server_config(
 ) -> ServerConfig {
     ServerConfig {
         pq_mode: keys.pq_mode,
+        data_aead: DataAeadPolicy::Auto,
         listen: "127.0.0.1:0".parse().unwrap(),
         fallback_addr: origin.to_string(),
         // Every stream reaches the loopback echo whatever target it names.
@@ -1160,6 +1181,55 @@ fn constrained_client_relays_in_both_hardened_pq_modes() {
             let (echoed, report) = echo_through(&client, sent.clone()).await;
             assert_eq!(echoed, sent, "{mode:?}");
             assert_eq!(report.bytes_down, sent.len() as u64, "{mode:?}");
+            client.shutdown();
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires loopback TCP sockets"]
+fn tcp_data_aead_pin_accepts_the_selected_cipher_and_rejects_the_other() {
+    for (selected, other) in [
+        (DataAeadPolicy::Aes256Gcm, DataAeadPolicy::ChaCha20Poly1305),
+        (DataAeadPolicy::ChaCha20Poly1305, DataAeadPolicy::Aes256Gcm),
+    ] {
+        let fixture = Fixture::start_with_crypto(PqMode::Legacy, selected);
+        let text = profile_toml(&fixture.server_addr.to_string(), &fixture.keys, 4);
+        client_runtime().block_on(async {
+            let start_client = |data_aead: DataAeadPolicy| {
+                let pinned = text.replace(
+                    "[client]\n",
+                    &format!("[client]\ndata_aead = \"{}\"\n", data_aead.as_str()),
+                );
+                Client::start(
+                    ClientProfile::from_toml_str(&pinned).unwrap(),
+                    ClientOptions::default().with_cert_verifier(fixture.verifier()),
+                )
+                .unwrap()
+            };
+
+            let client = start_client(selected);
+            let sent = payload(32 * 1024, 0x54);
+            let (echoed, report) = echo_through(&client, sent.clone()).await;
+            assert_eq!(echoed, sent);
+            assert_eq!(report.bytes_down, sent.len() as u64);
+            client.shutdown();
+
+            let client = start_client(other);
+            let (_app, relay_side) = tokio::io::duplex(1024);
+            let (read, write) = tokio::io::split(relay_side);
+            let result = timeout(
+                Duration::from_secs(30),
+                client.relay_tcp(Target::Domain("echo.invalid".to_owned(), 7), read, write),
+            )
+            .await
+            .expect("an AEAD policy mismatch must fail promptly");
+            assert!(matches!(
+                result,
+                Err(EmbedError::Relay(ClientRuntimeError::Handshake(
+                    ClientHandshakeError::DataAeadPolicy { selected: actual, required },
+                ))) if Some(actual) == selected.pinned_suite() && Some(required) == other.pinned_suite()
+            ), "{result:?}");
             client.shutdown();
         });
     }

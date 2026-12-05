@@ -8,6 +8,7 @@
 camouflage handshake. Inputs include:
 
 - client/server X25519 shared secret
+- effective PSK
 - transcript hash
 - protocol labels
 
@@ -29,13 +30,16 @@ ParallaX uses an AEAD codec with:
 
 The data session tracks an epoch. Rekeying:
 
-1. computes a new chain secret from old chain secret + X25519 + ML-KEM + PSK
+1. computes a new chain secret from the previous chain secret, fresh X25519,
+   the configured KEM contribution and effective PSK
 2. expands new directional AEAD keys/nonces
 3. increments the epoch
 4. updates both send and receive codecs
 
-The server identity proof is bound to the same PQ rekey exchange so a signature
-from one rekey cannot be replayed onto another.
+The server identity proof binds the PQ rekey exchange and its suite tag. The
+post-rekey cipher uses the configured `data_aead` policy and the negotiated
+profile. The client checks its pin before installing the new keys.
+[Post-quantum cryptographic profiles](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md#security-profiles>)
 
 ## Record lifecycle
 
@@ -52,6 +56,7 @@ Open path:
 ```text
 TLS ApplicationData record
   ├─ validate header and length
+  ├─ check remaining per-key record budget
   ├─ split ciphertext/tag
   ├─ AEAD open in place
   ├─ remove padding trailer
@@ -63,6 +68,16 @@ TLS ApplicationData record
 Large relay payloads are split so each encrypted TLS record stays within the
 outer TLS payload limit. The maximum plaintext chunk size depends on the
 configured maximum padding length.
+
+Within one direction and key epoch, each nonce XORs the 64-bit big-endian
+sequence into the low eight bytes of the 96-bit base. The counter fails on
+overflow. Sending and receiving AES-256-GCM each permit up to `2^23` records per
+key, including cover records. The record and AAD bounds permit at most `2^12`
+authenticated 16-byte blocks per record. The sender checks a whole batch before
+encryption. The AES-GCM receiver rejects inner record payloads above 16401
+bytes and checks the same budget before each serial open or parallel batch.
+A budget violation ends the session.
+[Protocol specification](../SPEC.md#55-aead-record-sealing-and-nonce)
 
 ## Multi-core AEAD fan-out
 

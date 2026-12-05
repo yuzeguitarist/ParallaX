@@ -1,0 +1,109 @@
+{
+  "record_nonce": {
+    "model": "Records.lean",
+    "theorems": [
+      "recordNonce_byte",
+      "recordNonce_prefix",
+      "recordNonce_injective"
+    ],
+    "regions": [
+      {"id": "nonce_width", "path": "src/crypto/session.rs", "start": "pub const NONCE_LEN:", "end": "pub const AEAD_TAG_LEN:", "sha256": "5a0700176664d468315cc3016deb5149847ea6487021f5f5c90f985da34e5e6a"},
+      {"id": "nonce_xor", "path": "src/crypto/session.rs", "function": "record_nonce_from", "sha256": "da4628840a497a2f07f0f917e1e6a4f6b8a0c7035240e9f9f6194cbefe80b4ab"},
+      {"id": "nonce_seal_application", "path": "src/crypto/session.rs", "function": "seal_in_place_detached_with", "sha256": "e5cbcfea83f6ba9bdfbfee21922964f478d1af909b41fe65531f62e829b5f54e"},
+      {"id": "nonce_open_application", "path": "src/crypto/session.rs", "function": "open_in_place_split_with", "sha256": "bcea014e9a9e0954160fcdd7a3622a92b9f9f8bc77c52665d5e63f0e05f4f5c7"}
+    ]
+  },
+  "record_reservations": {
+    "model": "Records.lean",
+    "theorems": [
+      "overflow_preserves_counter",
+      "poison_survives_rekey",
+      "no_nonce_reuse_within_range",
+      "no_nonce_reuse_across_ranges"
+    ],
+    "regions": [
+      {"id": "sequence_state", "path": "src/crypto/session.rs", "start": "struct RecordSequence {", "end": "pub struct AeadCodec {", "sha256": "cff53ddc3392aa2a781132e6415d239abc70678b048dc34bb723f74828d719f2"},
+      {"id": "sequence_rekey", "path": "src/crypto/session.rs", "function": "rekey_with_suite", "sha256": "7d93c3366a562495e99b2c07de4b11a799d3b52466a1d443d94e7fb3db9df0c0"},
+      {"id": "sequence_advance", "path": "src/crypto/session.rs", "function": "advance_sequence", "sha256": "4ed304f131bc37026bd914e0d38c8ffcf281d259d5e3a6fca9975c64b0abf8ef"},
+      {"id": "sequence_reserve", "path": "src/crypto/session.rs", "function": "reserve_sequence", "sha256": "43ab84b94d37059103fcb5ac85b863e4ecec17334f4a73ecc7d38d6a45975748"},
+      {"id": "sequence_serial_seal", "path": "src/crypto/session.rs", "function": "seal_in_place_detached", "sha256": "9c34ac7c13df06857f84d54a32bb5c042e414d04d6c354bfa9119ab9b4104a91"},
+      {"id": "sequence_serial_open", "path": "src/crypto/session.rs", "function": "open_in_place_split", "sha256": "a6dce6ef998bedd9acb4fa66f0c8f83bcd76d582f7280771ebb2974e8f879b06"},
+      {"id": "sequence_batch_reservation", "path": "src/protocol/data.rs", "function": "seal_records_into_parallel", "sha256": "49b22fa776343f1cc651be5d13245e72a1b8a6932c3adf5027389fb8aa9ad2c0"},
+      {"id": "sequence_batch_assignment", "path": "src/protocol/data.rs", "function": "seal_records_segment", "sha256": "5cb840c8b2e19b6bc579fcb78652c2d2a8119827ade464c4c7f70c3a0e22ed60"},
+      {"id": "sequence_batch_seal_application", "path": "src/protocol/data.rs", "function": "seal_worker_payload", "sha256": "15ed8ed18a8afba99387158bfd40aa6d1a3210eb5064c49101f1defcebd567aa"}
+    ]
+  },
+  "aes_record_budget": {
+    "model": "Records.lean",
+    "theorems": [
+      "nonempty_aes_preflight_bounds",
+      "nonempty_aes_preflight_reserves"
+    ],
+    "regions": [
+      {"id": "aes_record_limits", "path": "src/protocol/data.rs", "start": "const AES_GCM_RECORD_LIMIT:", "end": "#[derive(Debug, Error)]", "sha256": "928ad1a124b82986a935d11ec750d6014d65064a273636f15ac2a3cd519634b8"},
+      {"id": "aes_record_preflight", "path": "src/protocol/data.rs", "function": "checked_seal_end", "sha256": "7d5e1740ec0e4a1a1ab04bae1a8ec439d548a0ee0549a7eb88b107cb8e0895c6"},
+      {"id": "aes_record_send_size", "path": "src/protocol/data.rs", "function": "check_padded_len", "sha256": "75d6f20fab5a6e661c6333969ed590e871d962f7328a5af3a095bd5334abe472"},
+      {"id": "aes_record_receive_size", "path": "src/protocol/data.rs", "function": "validate_record_header", "sha256": "3f9097eca7221f6e4ed6cf29868145863ef68c989a68356b3aee42113ade8148"},
+      {"id": "aes_record_send_guard", "path": "src/protocol/data.rs", "function": "ensure_seal_budget", "sha256": "1f582e629f330063ecee8937e433b3baae7e966ae1459a8d2b2d328a1fa2644e"},
+      {"id": "aes_record_send_application", "path": "src/protocol/data.rs", "function": "seal_padded_payload", "sha256": "c373eac09e81188fc49c5567c5a4ff049561344b0a4be717c98c4584c4a3db94"},
+      {"id": "aes_record_receive_guard", "path": "src/protocol/data.rs", "function": "ensure_open_budget", "sha256": "bd41744dadd8f935da01c7ca9a0ba3a23a1480a4e53cbb7599d33b2bc4a6c00b"},
+      {"id": "aes_record_receive_copy", "path": "src/protocol/data.rs", "function": "open", "sha256": "0bc18e517e523c271eb6229bf22469b464a7e8f801c720d98c10d542de2675c3"},
+      {"id": "aes_record_receive_owned", "path": "src/protocol/data.rs", "function": "open_owned", "sha256": "1f0b0d6ba44a11edf624a5b3eb192ecbacc27229514615a3966a53b99a599da7"},
+      {"id": "aes_record_receive_in_place", "path": "src/protocol/data.rs", "function": "open_in_place", "sha256": "5b61238f1b10b36df55ce326306144ee28ef71636383d81b016daf79324a0dd1"},
+      {"id": "aes_record_receive_range", "path": "src/protocol/data.rs", "function": "open_in_place_payload_range", "sha256": "4bf2b49ab70d22af829d5a72c81a5d7a83d2cf249de336eac3bbb7d47333b010"},
+      {"id": "aes_record_receive_serial", "path": "src/protocol/data.rs", "function": "open_concat_records_inner", "sha256": "24306850e6b07d872292d403ac1b41dc2bd76dec0e433ef964cf941acec5e439"},
+      {"id": "aes_record_receive_parallel", "path": "src/protocol/data.rs", "function": "open_concat_records_parallel_inner", "sha256": "2c1bb2646552d7725f4446219f449fac57e6058b82dd808ab301d99051487528"}
+    ]
+  },
+  "data_aead_policy": {
+    "model": "Policy.lean",
+    "theorems": [
+      "permitDecision_iff",
+      "selected_is_permitted",
+      "unknown_tag_rejected",
+      "incompatible_pins_rejected",
+      "absolute_requires_chacha"
+    ],
+    "regions": [
+      {"id": "wire_cipher_tag", "path": "src/crypto/session.rs", "start": "impl CipherSuite {", "end": "fn make_cipher(", "sha256": "9fc937f4f0b431a1688e26a400461eeaaa42becd925324c4cb130527d2c49be5"},
+      {"id": "wire_exchange_decode", "path": "src/protocol/command.rs", "function": "decode_ref_with_suite", "sha256": "72af50bf169fe0b22bcbb01a4b0e8e916cb947b8d4f4a08bf67aea815e11d951"},
+      {"id": "data_aead_config_policy", "path": "src/config.rs", "start": "pub enum DataAeadPolicy {", "end": "pub struct ClientConfig {", "sha256": "c7db8288a8353513f8b9a36afa7dab7888d62b53d20e93534d60f23908389b18"},
+      {"id": "data_aead_absolute_policy", "path": "src/crypto/pq.rs", "function": "check_data_cipher_suite", "sha256": "3d833ca6cf0b827a10a8a471ec2ef290c0f8f870d5ae7e9a74277f40095d7214"},
+      {"id": "data_aead_server_selection", "path": "src/handshake/server.rs", "function": "server_data_cipher_suite", "sha256": "d75499f664da8500090625fe8cbf1b189ca8f6eeca00a0024321a8748ca6f6d0"},
+      {"id": "data_aead_server_use", "path": "src/handshake/server.rs", "start": "let cipher_suite = server_data_cipher_suite(", "end": "crate::process_hardening::protect_secret_bytes(", "sha256": "cdf634570348e7c1294b7628d827a798780e75e96b916c869595cbfb586d8e35"},
+      {"id": "data_aead_server_encode", "path": "src/handshake/server.rs", "function": "encapsulate_pq_blocking", "sha256": "383d9b82067ab0f0ba78145a2267add463d0ea38dc750a1df0e856296d4c0309"},
+      {"id": "data_aead_client_creation", "path": "src/client/runtime.rs", "function": "connect_and_establish_data_session", "sha256": "bed6a2724ca7a88c4f88d0c20d67326e00d69ef28ac410a2feb63d3cd9037b71"},
+      {"id": "data_aead_client_install_pin", "path": "src/handshake/client.rs", "function": "new_with_data_aead", "sha256": "2f10706cdd8cfe45832dfdaec7594033e3208739bc65d3bc087c84792641d2f4"},
+      {"id": "data_aead_client_policy", "path": "src/handshake/client.rs", "function": "check_data_cipher_suite", "sha256": "738446398fbbde084446902b60e6fd90384ad425756ec3b9240949d7099ced4b"},
+      {"id": "data_aead_server_rekey_call", "path": "src/handshake/server.rs", "start": "write_all_with_handshake_timeout(&mut client_write, &key_exchange_record)", "end": "rekeyed_keys.protect_secret_memory()", "sha256": "1ee1f1cb7a01b49b54b1c2de9c0dccb2329d80d474ee0f564e0d556c40edffad"},
+      {"id": "data_aead_server_rekey", "path": "src/handshake/server.rs", "function": "apply_server_pq_rekey", "sha256": "31516abdeb91ef532097813eb4277a9e73e30436875be7fadbd6094955119887"},
+      {"id": "data_aead_client_runtime_rekey_call", "path": "src/client/runtime.rs", "start": "data_session.apply_pq_rekey_shared_with_identity_binding(", "end": "Ok(true)\n}", "sha256": "0b40e8204b37aa42669a1033a620d25a262946be59353d25de8777d0ce5b600e"},
+      {"id": "data_aead_client_rekey_bound", "path": "src/handshake/client.rs", "function": "apply_pq_rekey_shared_with_identity_binding", "sha256": "46fbe70e4e762253fe6065e566da3981c2ef9ad13a9c97f17d1b327ce8cda3b2"},
+      {"id": "data_aead_client_rekey", "path": "src/handshake/client.rs", "function": "apply_pq_rekey_shared", "sha256": "dfa4001ab4f8f8b803ae2b07e9d86a939d5eb2db73b28ea78ca832c2f5dc1689"},
+      {"id": "data_aead_codec_rekey", "path": "src/protocol/data.rs", "function": "rekey_with_suite", "sha256": "06e30723d2c884cf3ebca44b12cbf54c75cf1f21dbe696a2391ba8cf7487c058"},
+      {"id": "data_aead_provider_selection", "path": "src/crypto/session.rs", "function": "make_cipher", "sha256": "53f93cb1e50e31389e9e1b3d3525b2e3c61b2952bdb96731e967988f57c1c1e4"}
+    ]
+  },
+  "authenticated_exchange": {
+    "model": "Policy.lean",
+    "theorems": [
+      "ready_requires_authenticated_exchange_and_identity"
+    ],
+    "regions": [
+      {"id": "client_exchange_checks", "path": "src/handshake/client.rs", "function": "apply_server_key_exchange_record", "sha256": "5a74e279e3b6adda47b767f54fe29871a50e90df0cda5260c5c29155bb1b35e3"},
+      {"id": "client_runtime_exchange_checks", "path": "src/client/runtime.rs", "function": "apply_server_key_exchange_record_blocking", "sha256": "a54bd59b7855d30d5c7111aaf50246467232f7c0a93731406ab979d858dba9c3"},
+      {"id": "client_runtime_identity_check", "path": "src/client/runtime.rs", "function": "verify_server_identity_payload_blocking", "sha256": "df74301ca47a837b43e9548b38b498524dfeb757960ca2be2189263b74d3da74"},
+      {"id": "client_runtime_authentication_gate", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "4107df8fbb20f211d56c621e7799f8c361b4bb5a0ab46b212af22b212cf0d21b"}
+    ]
+  },
+  "absolute_identity": {
+    "model": "Policy.lean",
+    "theorems": [
+      "absolute_identity_from_either_sound_verifier"
+    ],
+    "regions": [
+      {"id": "absolute_signers", "path": "src/crypto/identity.rs", "function": "sign_server_identity_for", "sha256": "a42048e525cb8371dd9769486eefcdf9386f41c71b0ff9b3648ef31dfd5fbf9a"},
+      {"id": "absolute_verifiers", "path": "src/crypto/identity.rs", "function": "verify_server_identity_for", "sha256": "36da6e22693b27cba9ba6d93481f136a37b2a0eda6c44fdfdd4c9c005652cb1a"}
+    ]
+  }
+}

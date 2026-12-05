@@ -1629,6 +1629,7 @@ pub mod fuzz {
 mod tests {
     use super::*;
     use crate::tls::quic::AcceptAnyServerCert;
+    use crate::transport::udp::zero_rtt::test_replay_guard;
 
     fn handshake() -> ClientHandshake {
         let config = Arc::new(ClientConfig::new(
@@ -1700,6 +1701,7 @@ mod tests {
                 .unwrap();
         let cert_chain = Arc::new(vec![vec![0x30, 3, 2, 1, 0]]);
         let stek = Zeroizing::new([0x5c; 32]);
+        let guard = test_replay_guard();
         let mut client = handshake();
         let config = client.config.clone();
         let mut server = super::super::ServerHandshake::new(
@@ -1710,6 +1712,7 @@ mod tests {
             Some(stek.clone()),
         )
         .unwrap();
+        server.set_zero_rtt_guard(guard.clone());
         server
             .read_handshake(&drain(|bytes| client.write_handshake(bytes)))
             .unwrap();
@@ -1744,6 +1747,7 @@ mod tests {
                 accept_psk.then(|| stek.clone()),
             )
             .unwrap();
+            server.set_zero_rtt_guard(guard.clone());
             server
                 .read_handshake(&drain(|bytes| resumed.write_handshake(bytes)))
                 .unwrap();
@@ -2700,14 +2704,16 @@ mod tests {
         let signing =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
                 .unwrap();
-        super::super::ServerHandshake::new(
+        let mut server = super::super::ServerHandshake::new(
             Arc::new(vec![vec![0x30, 3, 2, 1, 0]]),
             signing.as_ref(),
             vec![b"h3".to_vec()],
             vec![0x0f, 0],
             Some(Zeroizing::new([0x55; 32])),
         )
-        .unwrap()
+        .unwrap();
+        server.set_zero_rtt_guard(test_replay_guard());
+        server
     }
 
     // Drive the actual cold handshake up to, but not including, a selected

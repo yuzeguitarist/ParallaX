@@ -81,6 +81,7 @@
 | "Where is the transport documented (TCP default, experimental UDP/QUIC)?" | `product path`, `TCP/TLS`, `no --quic`, `[udp].enabled`, `experimental QUIC` | [ParallaX Overview](ParallaX-Overview.md), [Transport Layer](Transport-Layer.md) |
 | "Where are config validation rules documented?" | `authorized_sni`, `strict_tls13`, `replay_cache_path`, `loopback` | [Configuration Reference](Configuration-Reference.md) |
 | "What proves this still works?" | `plx check`, `plx speed`, `plx bench`, `gfw_simulator` | [Probing & Benchmarking](<Probing-&-Benchmarking.md>) |
+| "How do the proofs track Rust behavior?" | `Lean`, `correspondence`, `mutation tests`, `nonce`, `data_aead` | [Formal verification](Cryptographic-Subsystems.md#formal-verification) |
 
 ## Complete page index
 

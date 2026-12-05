@@ -487,6 +487,7 @@ async fn local_client(
     let address = listener.local_addr().unwrap();
     let config = ClientConfig {
         pq_mode: Default::default(),
+        data_aead: Default::default(),
         listen: address,
         server_addr: upstream.to_string(),
         sni: SNI.to_owned(),

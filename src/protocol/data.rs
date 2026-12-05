@@ -57,7 +57,7 @@ pub const RELAY_READ_BUFFER_TARGET: usize = 256 * 1024;
 
 const PADDING_LEN_FIELD: usize = 2;
 
-// Conservative outbound AES-GCM retirement policy for these bounded records.
+// Conservative AES-GCM retirement policy for these bounded records.
 // RFC 9001 Appendix B gives q <= 2^35 / l, where l is plaintext + AAD blocks.
 // Limit l to 2^12 and q to 2^23; check AAD too because the constructor is public.
 const AES_GCM_RECORD_LIMIT: u64 = 1 << 23;
@@ -109,15 +109,18 @@ pub struct RecordBuilder {
 /// Parse and validate the prologue of one sealed application-data record at
 /// `buf[offset..]`: it must parse as a TLS record header, be application-data,
 /// have its full body present within `buf`, and carry at least an AEAD tag.
-/// Shared by every `open*` path; the returned header bounds the ciphertext the
-/// caller then decrypts in place. Errors are identical to the inlined checks.
+/// AES-GCM also requires the inner record size limit used in its key budget.
 fn validate_record_header(
     buf: &[u8],
     offset: usize,
+    suite: CipherSuite,
 ) -> Result<record::TlsRecordHeader, DataRecordError> {
     let header = record::parse_header(&buf[offset..])?;
     if header.content_type != TLS_CONTENT_APPLICATION_DATA {
         return Err(DataRecordError::NotApplicationData);
+    }
+    if suite == CipherSuite::Aes256Gcm && header.payload_len > OUTER_TLS_RECORD_LIMIT {
+        return Err(record::TlsRecordError::PayloadTooLarge(header.payload_len).into());
     }
     if buf.len() < offset + header.total_len {
         return Err(record::TlsRecordError::IncompletePayload.into());
@@ -187,7 +190,7 @@ fn validate_exact_padded_record_lens(
         })
 }
 
-/// Outbound policy for the bounded record layer, shared with its Kani proofs.
+/// Key usage policy for the bounded record layer, shared with its Kani proofs.
 fn checked_seal_end(
     usable: Result<(), SessionError>,
     suite: CipherSuite,
@@ -353,6 +356,11 @@ impl DataRecordCodec {
             self.aad.len(),
         )
         .map(|_| ())
+    }
+
+    fn ensure_open_budget(&self, record_count: usize) -> Result<(), DataRecordError> {
+        // Enforce the sender's per-key record and AAD bounds against the peer.
+        self.ensure_seal_budget(record_count)
     }
 
     fn seal_padded_payload(
@@ -755,7 +763,8 @@ impl DataRecordCodec {
     }
 
     pub fn open(&mut self, record: &[u8]) -> Result<Vec<u8>, DataRecordError> {
-        let header = validate_record_header(record, 0)?;
+        let header = validate_record_header(record, 0, self.aead.suite())?;
+        self.ensure_open_budget(1)?;
 
         let payload = &record[record::TLS_HEADER_LEN..header.total_len];
         let mut padded = payload.to_vec();
@@ -793,7 +802,8 @@ impl DataRecordCodec {
         &mut self,
         record: &mut Vec<u8>,
     ) -> Result<std::ops::Range<usize>, DataRecordError> {
-        let header = validate_record_header(record, 0)?;
+        let header = validate_record_header(record, 0, self.aead.suite())?;
+        self.ensure_open_budget(1)?;
 
         record.truncate(header.total_len);
         let ciphertext_start = record::TLS_HEADER_LEN;
@@ -1127,7 +1137,8 @@ impl DataRecordCodec {
         out.reserve(records.len());
         let mut offset = 0;
         while offset < records.len() {
-            let header = validate_record_header(records, offset)?;
+            let header = validate_record_header(records, offset, self.aead.suite())?;
+            self.ensure_open_budget(1)?;
             let ciphertext =
                 &mut records[offset + record::TLS_HEADER_LEN..offset + header.total_len];
             crate::process_hardening::exclude_transient_from_core_dump(
@@ -1183,7 +1194,7 @@ impl DataRecordCodec {
         let mut bounds: Vec<(usize, usize)> = Vec::new();
         let mut offset = 0;
         while offset < records.len() {
-            let header = validate_record_header(records, offset)?;
+            let header = validate_record_header(records, offset, self.aead.suite())?;
             bounds.push((offset, header.total_len));
             offset += header.total_len;
         }
@@ -1192,16 +1203,12 @@ impl DataRecordCodec {
         if record_count == 0 {
             return Ok(());
         }
+        self.ensure_open_budget(record_count)?;
         let group_count = pool.width().max(1).min(record_count);
 
         let cipher = self.aead.cipher();
         let nonce_base = self.aead.nonce_base();
         let base_sequence = self.aead.sequence();
-        // Defense in depth: reject a batch that would wrap the per-direction
-        // sequence counter past u64::MAX before any record is opened.
-        if base_sequence.checked_add(record_count as u64).is_none() {
-            return Err(SessionError::NonceExhausted.into());
-        }
         let aad = self.aad;
 
         let mut jobs = Vec::with_capacity(group_count);
@@ -1582,6 +1589,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aes_receive_size_uses_the_inner_record_limit() {
+        let mut frame = vec![0; record::TLS_HEADER_LEN + OUTER_TLS_RECORD_LIMIT + 1];
+        frame[0] = TLS_CONTENT_APPLICATION_DATA;
+        frame[1..3].copy_from_slice(&TLS_LEGACY_VERSION);
+        frame[3..5].copy_from_slice(&(OUTER_TLS_RECORD_LIMIT as u16).to_be_bytes());
+        let exact_frame = &frame[..frame.len() - 1];
+        assert_eq!(
+            validate_record_header(exact_frame, 0, CipherSuite::Aes256Gcm)
+                .unwrap()
+                .payload_len,
+            OUTER_TLS_RECORD_LIMIT
+        );
+
+        let over_limit = OUTER_TLS_RECORD_LIMIT + 1;
+        frame[3..5].copy_from_slice(&(over_limit as u16).to_be_bytes());
+        assert!(matches!(
+            validate_record_header(&frame, 0, CipherSuite::Aes256Gcm),
+            Err(DataRecordError::TlsRecord(record::TlsRecordError::PayloadTooLarge(size)))
+                if size == over_limit
+        ));
+        // Epoch zero classifies residual camouflage with the generic TLS limit.
+        assert_eq!(
+            validate_record_header(&frame, 0, CipherSuite::ChaCha20Poly1305)
+                .unwrap()
+                .payload_len,
+            over_limit
+        );
+    }
+
+    #[test]
+    fn lean_records_correspondence_aes_preflight() {
+        let mut checked = 0;
+        for line in include_str!("../../formal/lean/records.tsv").lines() {
+            let Some(row) = line.strip_prefix("aes\t") else {
+                continue;
+            };
+            let fields: Vec<_> = row.split('\t').collect();
+            let [sequence, count, aad, poisoned, expected] = fields.as_slice() else {
+                panic!("invalid Lean AES preflight row: {line}");
+            };
+            let usable = if poisoned.parse::<bool>().unwrap() {
+                Err(SessionError::Aead)
+            } else {
+                Ok(())
+            };
+            let actual = checked_seal_end(
+                usable,
+                CipherSuite::Aes256Gcm,
+                sequence.parse().unwrap(),
+                count.parse().unwrap(),
+                aad.parse().unwrap(),
+            );
+            if *expected == "-" {
+                assert!(actual.is_err(), "Lean AES preflight row: {line}");
+            } else {
+                assert_eq!(
+                    actual.unwrap(),
+                    expected.parse::<u64>().unwrap(),
+                    "Lean AES preflight row: {line}"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 13);
+    }
+
+    #[test]
     fn exact_padded_batch_has_exact_wire_lengths_and_one_nonce_per_record() {
         for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
             let mut enc = DataRecordCodec::new(
@@ -1682,6 +1756,59 @@ mod tests {
             .unwrap();
         assert_eq!(enc.aead.sequence(), AES_GCM_RECORD_LIMIT);
     }
+
+    #[test]
+    fn aes_receive_budget_covers_single_and_batched_open_paths() {
+        let codec = |sequence| {
+            let mut codec = DataRecordCodec::new(
+                AeadCodec::new_with_suite(CipherSuite::Aes256Gcm, [1; KEY_LEN], [2; NONCE_LEN]),
+                PaddingProfile::new(0, 0).unwrap(),
+                SERVER_TO_CLIENT_AAD,
+            );
+            codec.aead.advance_sequence(sequence);
+            codec
+        };
+        let mut rng = StdRng::seed_from_u64(134);
+        let last = codec(AES_GCM_RECORD_LIMIT - 1)
+            .seal(b"last", &mut rng)
+            .unwrap();
+        let mut single = codec(AES_GCM_RECORD_LIMIT - 1);
+        assert_eq!(single.open(&last).unwrap(), b"last");
+        assert!(matches!(
+            single.open(&last),
+            Err(DataRecordError::KeyUsageLimit)
+        ));
+        let mut in_place = last.clone();
+        assert!(matches!(
+            single.open_in_place(&mut in_place),
+            Err(DataRecordError::KeyUsageLimit)
+        ));
+        assert_eq!(in_place, last);
+        assert_eq!(single.aead.sequence(), AES_GCM_RECORD_LIMIT);
+
+        let mut batch = [last.as_slice(), last.as_slice()].concat();
+        let mut out = b"prefix".to_vec();
+        let mut serial = codec(AES_GCM_RECORD_LIMIT - 1);
+        assert!(matches!(
+            serial.open_concat_records(&mut batch, &mut out),
+            Err(DataRecordError::KeyUsageLimit)
+        ));
+        assert_eq!(out, b"prefix");
+        assert!(batch.iter().all(|byte| *byte == 0));
+        assert!(serial.aead.ensure_usable().is_err());
+
+        let pool = CryptoPool::new(2);
+        let batch = [last.as_slice(), last.as_slice()].concat();
+        let mut parallel = codec(AES_GCM_RECORD_LIMIT - 1);
+        assert!(matches!(
+            parallel.open_concat_records_parallel(&pool, &batch, &mut out),
+            Err(DataRecordError::KeyUsageLimit)
+        ));
+        assert_eq!(out, b"prefix");
+        assert_eq!(parallel.aead.sequence(), AES_GCM_RECORD_LIMIT - 1);
+        assert!(parallel.aead.ensure_usable().is_err());
+    }
+
     #[test]
     fn data_record_round_trip() {
         let key = [1_u8; KEY_LEN];

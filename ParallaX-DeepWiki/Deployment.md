@@ -84,8 +84,9 @@ See [installer checks](VPS-Deployment-Script.md#safety-checks).
 
 Absolute's independent key package is provisioned separately on both endpoints.
 On the server, place it in the dedicated config directory or on a separate
-read-only mount visible to the service, and verify it as `parallax` before
-starting the profile. [Absolute key provisioning](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md#absolute-key-provisioning>)
+read-only mount visible to the service. Run `plx check --require-secrets -c PATH`
+as `parallax` with the service's secret-related environment before starting the
+profile. [Absolute key provisioning](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md#absolute-key-provisioning>)
 
 ## Post-deploy client
 

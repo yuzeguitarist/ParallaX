@@ -14,7 +14,10 @@ use std::{
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{
+    rngs::{OsRng, StdRng},
+    Rng, RngCore, SeedableRng,
+};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{
@@ -35,8 +38,8 @@ use crate::protocol::command::MUX_CARRIER_SUSPECT_AFTER;
 
 use crate::{
     config::{
-        decode_base64_secret, decode_key32_secret, Config, ConfigError, Mode, Nat64Prefix,
-        SecretSource, ServerConfig, TcpMuxRecordProfile, TrafficConfig, UdpConfig,
+        decode_base64_secret, decode_key32_secret, Config, ConfigError, DataAeadPolicy, Mode,
+        Nat64Prefix, SecretSource, ServerConfig, TcpMuxRecordProfile, TrafficConfig, UdpConfig,
     },
     crypto::{
         auth::{
@@ -92,6 +95,7 @@ use crate::{
             is_fd_exhaustion_error, is_transient_accept_error, resolve_tcp_host,
             server_relay_connection_limit, tune_tcp_stream,
         },
+        udp::{quic::endpoint::ZeroRttKeys, zero_rtt::ReplayCacheGuard},
     },
 };
 
@@ -638,24 +642,6 @@ enum FirstClientRead {
     FallbackPrefix(Vec<u8>),
 }
 
-/// Process-global 0-RTT enablement for the UDP fast plane, built once in [`run`]
-/// when `udp.enabled` (otherwise the plane stays cold-start / 1-RTT only). `run`
-/// is one-per-process, so a `OnceLock` is the right home — the same shape as
-/// [`TIMEOUT_TUNING`].
-///
-/// `stek` is derived from the server's stable static private key: server-only (a
-/// client cannot forge a ticket) and stable, so a ticket issued by one per-session
-/// ephemeral QUIC endpoint still opens at the next one. `guard` is the shared,
-/// persistent single-use anti-replay cache, so a replayed ticket's early data is
-/// rejected — including across a server restart — and that connection falls back
-/// to a full 1-RTT handshake.
-struct ServerZeroRtt {
-    stek: zeroize::Zeroizing<[u8; 32]>,
-    guard: Arc<crate::transport::udp::zero_rtt::ReplayCacheGuard>,
-}
-
-static SERVER_ZERO_RTT: OnceLock<ServerZeroRtt> = OnceLock::new();
-
 /// Process-global stable origin-splice carrier (the shared QUIC `:server.listen`
 /// endpoint), built once in [`run`] when `udp.enabled`. `None` (never set) leaves
 /// the UDP fast plane on the per-session ephemeral path. A `Mutex` (not a `OnceLock`)
@@ -713,13 +699,14 @@ impl Drop for SessionQuicCloseGuard {
 /// Bind the stable origin-splice carrier: marker key = the shared PSK + the server's
 /// static X25519 private key (the same REALITY static key the TCP plane authenticates
 /// with), splice origin = the camouflage origin's UDP `:443` (resolved from
-/// `fallback_addr`), reusing the [`SERVER_ZERO_RTT`] STEK + guard if 0-RTT is enabled.
+/// `fallback_addr`), and the supplied ticket key and replay guard if 0-RTT is enabled.
 /// The carrier binds UDP on `server.listen` so the QUIC port is the same stable port
 /// as the TCP face (an HTTP/3 origin shape), not a per-session ephemeral port.
 async fn build_quic_carrier(
     server: &crate::config::ServerConfig,
     psk: &[u8],
     private_key: &[u8; 32],
+    zero_rtt: Option<ZeroRttKeys>,
     max_udp_payload: usize,
 ) -> Result<Arc<crate::transport::udp::stable::QuicCarrier>, crate::transport::udp::UdpTransportError>
 {
@@ -750,15 +737,6 @@ async fn build_quic_carrier(
         zeroize::Zeroizing::new(psk.to_vec()),
         zeroize::Zeroizing::new(*private_key),
     );
-    // STEK and anti-replay guard travel as one inseparable pair, so the carrier can
-    // never accept 0-RTT without anti-replay.
-    let zero_rtt =
-        SERVER_ZERO_RTT
-            .get()
-            .map(|zr| crate::transport::udp::quic::endpoint::ZeroRttKeys {
-                stek: zr.stek.clone(),
-                guard: zr.guard.clone() as Arc<dyn crate::tls::quic::ZeroRttGuard>,
-            });
     // Persistent single-use anti-replay for accepted origin-splice markers (issue
     // #74): a sibling `.marker` of the auth-handshake replay cache, keyed by the same
     // PSK, with a window >= the marker freshness window so a captured marker stays
@@ -798,6 +776,12 @@ async fn build_quic_carrier(
         server.authorized_sni.clone(),
         max_udp_payload,
     )?;
+    if let Some(keys) = &config.zero_rtt {
+        crate::process_hardening::protect_secret_bytes(
+            "server.quic_ticket_key",
+            keys.stek.as_slice(),
+        );
+    }
     Ok(crate::transport::udp::stable::QuicCarrier::bind(server.listen, config).await?)
 }
 
@@ -812,8 +796,8 @@ pub(crate) async fn build_quic_carrier_for_test(
 {
     let private_key = decode_key32_secret("server.private_key", server.private_key.as_b64())
         .map_err(|e| crate::transport::udp::UdpTransportError::TlsConfig(e.to_string()))?;
-    // Tests exercise the default recv cap (0 => built-in default).
-    build_quic_carrier(server, psk, &private_key, 0).await
+    // This helper binds a cold-start carrier with the default receive cap.
+    build_quic_carrier(server, psk, &private_key, None, 0).await
 }
 
 /// 0-RTT resumption-ticket lifetime (RFC 8446 §4.6.1): 7 days, matching the
@@ -843,6 +827,28 @@ fn zero_rtt_replay_cache_path(auth_cache_path: &std::path::Path) -> std::path::P
         .unwrap_or_else(|| std::ffi::OsString::from("parallax-replay.cache"));
     name.push(".0rtt");
     auth_cache_path.with_file_name(name)
+}
+
+fn load_quic_zero_rtt_keys(
+    server: &ServerConfig,
+    psk: &[u8],
+) -> Result<ZeroRttKeys, HandshakeServerError> {
+    let cache = ReplayCache::load_or_create_authenticated_with_window(
+        zero_rtt_replay_cache_path(&server.replay_cache_path),
+        server.replay_cache_capacity,
+        psk,
+        ZERO_RTT_TICKET_LIFETIME_SECS,
+    )?;
+    // Bind tickets to this replay guard's lifetime. Its disk writes are deferred,
+    // so another process cannot rely on having observed all of its admissions.
+    let mut stek = Zeroizing::new([0_u8; 32]);
+    OsRng
+        .try_fill_bytes(stek.as_mut_slice())
+        .map_err(io::Error::other)?;
+    Ok(ZeroRttKeys {
+        stek,
+        guard: Arc::new(ReplayCacheGuard::new(cache)),
+    })
 }
 
 /// Retention window for the persistent origin-splice marker replay cache (issue #74).
@@ -876,6 +882,12 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         return Err(HandshakeServerError::WrongMode);
     }
     let psk = config.effective_psk()?;
+    let mut server = config
+        .server
+        .take()
+        .ok_or(HandshakeServerError::MissingServer)?;
+    server.data_aead.validate_for(server.pq_mode)?;
+    server.data_aead.validate_transport(config.udp.enabled)?;
     // Server UDP-offer parameters, read in run_authenticated_data_mode to decide
     // whether to offer the UDP fast plane (vs decline) and how long to wait on the
     // probe. Threaded as a cheap-to-clone Arc, mirroring how `traffic` flows down
@@ -896,10 +908,6 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         }
     }
 
-    let mut server = config
-        .server
-        .take()
-        .ok_or(HandshakeServerError::MissingServer)?;
     // Install deployment-wide tuning before accepting any connection. First call
     // wins (run() is one-per-process); log if a second run somehow re-sets it.
     if TIMEOUT_TUNING
@@ -955,45 +963,21 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
     // continues on an old kernel or a blocking container) and never touches the
     // wire, so it cannot introduce an externally observable behavior change.
     crate::process_hardening::install_runtime_sandbox(server.pq_mode == PqMode::High);
-    // Enable 0-RTT on the experimental UDP fast plane: a STEK derived from the
-    // server's stable static private key (server-only, and stable across the
-    // per-session ephemeral QUIC endpoints) lets the server issue + accept
-    // resumption tickets, and a persistent single-use guard rejects a replayed
-    // ticket's early data (that connection then falls back to 1-RTT). Proxied
-    // outbound stays gated on the exporter-bound auth token (commit-late), so a
-    // replayed 0-RTT flight — which cannot complete 1-RTT and therefore cannot
-    // produce a valid token — never opens an outbound connection. Built only when
-    // udp is enabled; the plane stays behind the experimental-UDP gate (active
-    // probing is handled by the stable carrier's origin splice). A cache-load
-    // failure degrades to cold-start (1-RTT only) rather than failing the server.
     if udp.enabled {
-        let zr_path = zero_rtt_replay_cache_path(&server.replay_cache_path);
-        match ReplayCache::load_or_create_authenticated_with_window(
-            &zr_path,
-            server.replay_cache_capacity,
-            &psk,
-            ZERO_RTT_TICKET_LIFETIME_SECS,
-        ) {
-            Ok(cache) => {
-                let guard = Arc::new(crate::transport::udp::zero_rtt::ReplayCacheGuard::new(
-                    cache,
-                ));
-                let stek = crate::tls::quic::derive_stek(secrets.private_key());
-                if SERVER_ZERO_RTT.set(ServerZeroRtt { stek, guard }).is_err() {
-                    tracing::debug!(
-                        "0-RTT enablement already set; keeping the first configuration"
-                    );
-                }
-            }
+        // A single carrier shares the key and guard across connections. After a
+        // restart, tickets from the previous carrier fall back to a full handshake.
+        let zero_rtt = match load_quic_zero_rtt_keys(&server, &psk) {
+            Ok(keys) => Some(keys),
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "0-RTT replay cache unavailable; UDP fast plane stays cold-start (1-RTT only)"
+                    "0-RTT ticket key or replay cache unavailable; UDP fast plane stays cold-start (1-RTT only)"
                 );
+                None
             }
-        }
+        };
         // Bind the process-wide stable origin-splice carrier on the server's listen
-        // address (UDP), now that any 0-RTT STEK/guard above is set. It marker-
+        // address (UDP), with the ticket key and replay guard if available. It marker-
         // terminates authenticated clients and splices every other Initial verbatim
         // to the camouflage origin's UDP :443, so the stable QUIC port mirrors the
         // real origin to an active prober. A resolve/bind failure degrades to no
@@ -1003,6 +987,7 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
             &server,
             psk.as_slice(),
             secrets.private_key(),
+            zero_rtt,
             udp.effective_max_udp_payload(),
         )
         .await
@@ -1382,6 +1367,7 @@ async fn handle_connection_inner(
                 &config.nat64_prefixes,
                 secrets.identity_secret_key(),
                 config.pq_mode,
+                config.data_aead,
                 psk,
                 traffic,
                 udp,
@@ -2773,6 +2759,7 @@ async fn run_authenticated_data_mode(
     nat64_prefixes: &[Nat64Prefix],
     identity_secret_key: Arc<crate::process_hardening::MaskedSecret>,
     pq_mode: PqMode,
+    data_aead: DataAeadPolicy,
     sandwich_secret: &[u8],
     traffic: TrafficConfig,
     udp: &UdpConfig,
@@ -3036,7 +3023,7 @@ async fn run_authenticated_data_mode(
                             &server_ephemeral.private,
                             &client_x25519_public,
                         ));
-                        let cipher_suite = server_data_cipher_suite(pq_mode);
+                        let cipher_suite = server_data_cipher_suite(pq_mode, data_aead)?;
                         let (key_exchange_payload, pq_shared_secret, pq_identity_binding) =
                             encapsulate_pq_blocking(
                                 pq_mode,
@@ -4274,26 +4261,32 @@ fn apply_server_pq_rekey(
     Ok(next_keys)
 }
 
-/// High mode requires ChaCha20-Poly1305 for the inner records. Other modes
-/// prefer AES-256-GCM on CPUs with hardware AES and use ChaCha20-Poly1305
-/// elsewhere. The AEAD-sealed ServerKeyExchange carries the selected suite.
-fn server_data_cipher_suite(pq_mode: PqMode) -> CipherSuite {
+/// A configured pin selects the authenticated response suite. Automatic mode
+/// prefers hardware AES except where Absolute requires ChaCha20-Poly1305.
+fn server_data_cipher_suite(
+    pq_mode: PqMode,
+    data_aead: DataAeadPolicy,
+) -> Result<CipherSuite, ConfigError> {
+    data_aead.validate_for(pq_mode)?;
+    if let Some(suite) = data_aead.pinned_suite() {
+        return Ok(suite);
+    }
     if pq_mode == PqMode::High {
-        return CipherSuite::ChaCha20Poly1305;
+        return Ok(CipherSuite::ChaCha20Poly1305);
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         if std::arch::is_x86_feature_detected!("aes") {
-            return CipherSuite::Aes256Gcm;
+            return Ok(CipherSuite::Aes256Gcm);
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("aes") {
-            return CipherSuite::Aes256Gcm;
+            return Ok(CipherSuite::Aes256Gcm);
         }
     }
-    CipherSuite::ChaCha20Poly1305
+    Ok(CipherSuite::ChaCha20Poly1305)
 }
 
 fn server_identity_chunk_delay<R>(timing: TimingProfile, rng: &mut R) -> Duration
@@ -8611,11 +8604,102 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lean_policy_correspondence_server() {
+        use crate::handshake::client::lean_policy_witness::{
+            assert_record_cipher, fixture_codec, rows, suite_code, REKEY_PQ, REKEY_SANDWICH,
+            REKEY_X25519,
+        };
+
+        // Lean computes both feature outcomes. The production selector uses
+        // this process's native feature detection rather than a test override.
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        let prefer_aes = std::arch::is_x86_feature_detected!("aes");
+        #[cfg(target_arch = "aarch64")]
+        let prefer_aes = std::arch::is_aarch64_feature_detected!("aes");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+        let prefer_aes = false;
+
+        rows(|mode, pin, [no_aes, with_aes, _, _]| {
+            let expected = if prefer_aes { with_aes } else { no_aes };
+            let selected = match server_data_cipher_suite(mode, pin) {
+                Ok(suite) => Some(suite),
+                Err(ConfigError::AbsoluteDataAead) => None,
+                Err(other) => panic!("unexpected cipher selection error: {other}"),
+            };
+            assert_eq!(
+                &[suite_code(selected)],
+                expected.as_bytes(),
+                "server profile {mode:?}, pin {pin:?}, AES support {prefer_aes} differs from Lean"
+            );
+            if let Some(suite) = selected {
+                let bootstrap = CipherSuite::ChaCha20Poly1305;
+                let keys = derive_server_keys_from_shared(&[0x11; 32], &[0x22; 32], &[0x33; 32])
+                    .expect("derive fixture keys");
+                let mut client_open = fixture_codec(
+                    bootstrap,
+                    keys.client_key,
+                    keys.client_nonce,
+                    CLIENT_TO_SERVER_AAD,
+                );
+                let mut server_seal = fixture_codec(
+                    bootstrap,
+                    keys.server_key,
+                    keys.server_nonce,
+                    SERVER_TO_CLIENT_AAD,
+                );
+                let next_keys = apply_server_pq_rekey(
+                    suite,
+                    &mut client_open,
+                    &mut server_seal,
+                    &keys,
+                    &REKEY_X25519,
+                    &REKEY_PQ,
+                    &REKEY_SANDWICH,
+                )
+                .unwrap();
+                assert_eq!(next_keys.epoch, 1);
+                assert_record_cipher(
+                    &mut client_open,
+                    suite,
+                    next_keys.client_key,
+                    next_keys.client_nonce,
+                    CLIENT_TO_SERVER_AAD,
+                );
+                assert_record_cipher(
+                    &mut server_seal,
+                    suite,
+                    next_keys.server_key,
+                    next_keys.server_nonce,
+                    SERVER_TO_CLIENT_AAD,
+                );
+            }
+        });
+    }
+
+    #[test]
     fn high_mode_uses_chacha20_poly1305() {
         assert_eq!(
-            server_data_cipher_suite(PqMode::High),
+            server_data_cipher_suite(PqMode::High, DataAeadPolicy::Auto).unwrap(),
             CipherSuite::ChaCha20Poly1305
         );
+        assert!(matches!(
+            server_data_cipher_suite(PqMode::High, DataAeadPolicy::Aes256Gcm),
+            Err(ConfigError::AbsoluteDataAead)
+        ));
+    }
+
+    #[test]
+    fn configured_tcp_data_aead_overrides_automatic_selection() {
+        for mode in [PqMode::Legacy, PqMode::Frodo] {
+            assert_eq!(
+                server_data_cipher_suite(mode, DataAeadPolicy::Aes256Gcm).unwrap(),
+                CipherSuite::Aes256Gcm,
+            );
+            assert_eq!(
+                server_data_cipher_suite(mode, DataAeadPolicy::ChaCha20Poly1305).unwrap(),
+                CipherSuite::ChaCha20Poly1305,
+            );
+        }
     }
 
     #[tokio::test]
@@ -9901,6 +9985,7 @@ mod tests {
                 &[],
                 Arc::new(crate::process_hardening::MaskedSecret::new(&[1; 32])),
                 PqMode::Legacy,
+                DataAeadPolicy::Auto,
                 PSK,
                 TrafficConfig::default(),
                 &UdpConfig::default(),
@@ -10021,6 +10106,7 @@ mod tests {
                     &[],
                     identity_secret,
                     PqMode::Legacy,
+                    DataAeadPolicy::Auto,
                     PSK,
                     traffic,
                     &UdpConfig::default(),
@@ -15741,6 +15827,7 @@ mod tests {
             private_key: STANDARD.encode(server_keys.private).into(),
             identity_secret_key: STANDARD.encode(&server_identity_keys.secret).into(),
             pq_mode: PqMode::Legacy,
+            data_aead: DataAeadPolicy::Auto,
             replay_cache_path,
             replay_cache_capacity: crate::config::DEFAULT_REPLAY_CACHE_CAPACITY,
             authorized_sni: vec![String::from("example.com")],
@@ -15902,6 +15989,21 @@ mod tests {
         assert!(fallback
             .to_string_lossy()
             .ends_with("parallax-replay.cache.0rtt"));
+    }
+
+    #[test]
+    fn quic_ticket_key_rotates_with_the_guard_even_when_credentials_are_reused() {
+        let state = tempfile::tempdir().unwrap();
+        let server = authenticated_server_config(
+            "127.0.0.1:443".parse().unwrap(),
+            &X25519KeyPair::generate(),
+            &identity::keypair(),
+            state.path().join("replay.cache"),
+        );
+        let psk = [0x93; 32];
+        let first = load_quic_zero_rtt_keys(&server, &psk).unwrap();
+        let restarted = load_quic_zero_rtt_keys(&server, &psk).unwrap();
+        assert!(first.stek.as_slice() != restarted.stek.as_slice());
     }
 
     #[test]

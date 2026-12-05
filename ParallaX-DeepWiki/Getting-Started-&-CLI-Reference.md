@@ -4,8 +4,7 @@
 
 ## Requirements
 
-- A recent stable Rust toolchain (the pinned `Cargo.lock` needs Cargo ≥ 1.85; the `rust-version = 1.80` in `Cargo.toml` is nominal)
-- `cargo`
+- A recent stable Rust toolchain with Cargo. `Cargo.toml` declares Rust 1.89 as its minimum.
 - A fallback TLS origin that is reachable from the VPS
 - A VPS that can listen on the configured TCP port, usually `443`
 
@@ -49,7 +48,7 @@ all-in-one configs instead. All files are created with mode `0600` on Unix and
 
 | Command | Purpose | Notes |
 |---|---|---|
-| `plx check [-c FILE]` | Validate TOML, keys, traffic bounds, client bind address, server SNI allowlist, and Unix secret-file permissions. | Defaults to `parallax.toml`. For server configs, `--server-listener` prints the validated bind address followed by the UDP-enabled boolean. |
+| `plx check [-c FILE] [--require-secrets]` | Validate TOML, traffic bounds, client bind address, server SNI allowlist, file permissions, and available secrets. | `--require-secrets` fails if a secret cannot be resolved. Ordinary output includes `pq_mode`, `data_aead`, and whether experimental QUIC is enabled. On success, `--server-listener` prints only the server bind address and UDP-enabled boolean. |
 | `plx keygen` | Print a fresh X25519 key pair. | Useful for manual config work. |
 | `plx crypto-self-test` | Run a local AEAD derivation/seal/open sanity check. | Does not contact the network. |
 | `plx serve [-c FILE]` | Start the server listener. | Long-lived process hardening runs before config use. |
@@ -77,6 +76,7 @@ plx init <DEST>
   -o, --output <DIR>             output directory, default .
   --inline-secrets               write secrets inline (legacy) instead of 0600 sidecars
   --enable-quic                  enable UDP/QUIC in both generated profiles
+  --pq-mode <MODE>               standard (default), fortress, or absolute
 ```
 
 ### `plx probe`
@@ -112,3 +112,6 @@ cargo test --locked --test gfw_simulator
 Use [Protocol Benchmarks](Protocol-Benchmarks.md) for local CPU timing and
 [Camouflage Target Probe](Camouflage-Target-Probe.md) for fallback-origin
 selection details.
+
+The protocol proofs and their Rust correspondence checks run in the `formal`
+workflow. See [Formal verification](Cryptographic-Subsystems.md#formal-verification).

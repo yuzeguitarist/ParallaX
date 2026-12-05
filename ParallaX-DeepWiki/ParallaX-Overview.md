@@ -18,7 +18,7 @@ hybrid post-quantum exchange.
 | Safari-shaped TLS 1.3 camouflage | Generic "random bytes" obfuscation |
 | Local unauthenticated SOCKS5 bound to loopback | Public SOCKS5 listener |
 | Fallback passthrough for unauthenticated/probe traffic | Dropping scanners with proxy-shaped errors |
-| ML-KEM-1024 rekey and ML-DSA-87 server identity | CA-based server authentication for the ParallaX identity |
+| Profile-specific hybrid KEMs and pinned server identity signatures | CA-based server authentication for the ParallaX identity |
 | Source-level GFW simulator tests | Claiming the simulator proves universal bypass |
 
 There is no `--quic` CLI flag. An **experimental** UDP/QUIC fast plane *is* wired
@@ -42,10 +42,10 @@ context in the simulator; see
 | Client runtime | Loopback SOCKS5, server dial, TLS camouflage, PQ rekey, identity check, relay. | `src/client/runtime.rs` |
 | Server runtime | First-record classification, replay check, fallback passthrough, authenticated relay. | `src/handshake/server.rs` |
 | TLS camouflage | Handwritten Safari 26 TLS 1.3 state machine with Safari-shaped ClientHello and HTTP/2 preface support. | `src/tls/safari26.rs`, `src/fingerprint/http2.rs` |
-| Cryptography | PSK/X25519 auth, AEAD session keys, ML-KEM, ML-DSA, replay cache. | `src/crypto/` |
+| Cryptography | PSK/X25519 auth, configurable data AEAD, profile-specific ML-KEM/FrodoKEM and ML-DSA/SLH-DSA, replay cache. | `src/crypto/` |
 | Wire protocol | Binary control commands and encrypted TLS ApplicationData records. | `src/protocol/` |
 | Operations | Local-build VPS deploy/uninstall, systemd hardening, BBR/fq setup. | `scripts/` |
-| Validation | Unit tests, integration tests, simulator, fixtures, benchmark suite. | `tests/`, `src/bench.rs` |
+| Validation | Unit and integration tests, protocol proofs and correspondence tests, simulator, fixtures, and benchmarks. | `tests/`, `formal/`, `src/bench.rs` |
 
 ## Data flow at a glance
 
@@ -57,8 +57,8 @@ plx client
   ├─ accepts loopback SOCKS5 CONNECT
   ├─ starts Safari-shaped TLS camouflage to server_addr
   ├─ sends authenticated ClientHello fields
-  ├─ performs ML-KEM/X25519/PSK rekey
-  ├─ verifies ML-DSA server identity proof
+  ├─ performs the configured profile's hybrid rekey
+  ├─ verifies the configured profile's pinned identity proof
   └─ relays encrypted data records
         │
         ▼

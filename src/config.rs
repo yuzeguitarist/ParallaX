@@ -7,6 +7,7 @@ use std::{
 use crate::crypto::{
     identity,
     pq::{self, PqMode},
+    session::CipherSuite,
 };
 use crate::util::fs::{open_file_for_reading, require_regular_file};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -73,6 +74,10 @@ pub enum ConfigError {
     MissingAbsoluteKey,
     #[error("crypto.absolute_key is only accepted in Absolute mode")]
     UnexpectedAbsoluteKey,
+    #[error("Absolute mode requires ChaCha20-Poly1305 for inner TCP data")]
+    AbsoluteDataAead,
+    #[error("set udp.enabled = false when data_aead = \"aes-256-gcm\" because experimental QUIC substreams use ChaCha20-Poly1305")]
+    AesDataAeadWithQuic,
     #[error("crypto.absolute_key must be a separate {{ file = \"...\" }} reference")]
     AbsoluteKeyFileRequired,
     #[error("the Absolute key package must contain entropy_source = \"physical-trng\" and an absolute_key entry")]
@@ -552,6 +557,51 @@ fn resolve_env_secret(name: &str, field: &'static str) -> Result<Zeroizing<Strin
     Ok(Zeroizing::new(value.trim().to_owned()))
 }
 
+/// Local policy for the algorithm carried in the authenticated TCP rekey response.
+#[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DataAeadPolicy {
+    #[default]
+    Auto,
+    #[serde(rename = "aes-256-gcm")]
+    Aes256Gcm,
+    #[serde(rename = "chacha20-poly1305")]
+    ChaCha20Poly1305,
+}
+
+impl DataAeadPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Aes256Gcm => "aes-256-gcm",
+            Self::ChaCha20Poly1305 => "chacha20-poly1305",
+        }
+    }
+
+    pub const fn pinned_suite(self) -> Option<CipherSuite> {
+        match self {
+            Self::Auto => None,
+            Self::Aes256Gcm => Some(CipherSuite::Aes256Gcm),
+            Self::ChaCha20Poly1305 => Some(CipherSuite::ChaCha20Poly1305),
+        }
+    }
+
+    pub(crate) fn validate_for(self, mode: PqMode) -> Result<(), ConfigError> {
+        if let Some(suite) = self.pinned_suite() {
+            mode.check_data_cipher_suite(suite)
+                .map_err(|_| ConfigError::AbsoluteDataAead)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_transport(self, udp_enabled: bool) -> Result<(), ConfigError> {
+        if self == Self::Aes256Gcm && udp_enabled {
+            return Err(ConfigError::AesDataAeadWithQuic);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
@@ -563,6 +613,9 @@ pub struct ClientConfig {
     /// Post-quantum handshake mode. Must match the server's configuration.
     #[serde(default)]
     pub pq_mode: PqMode,
+    /// Accepted inner TCP data cipher. `auto` allows every cipher in the PQ mode.
+    #[serde(default)]
+    pub data_aead: DataAeadPolicy,
     /// Optional `accept-language` header value advertised in the camouflage H2/H3
     /// request. Defaults (when unset) to the Safari en-US string
     /// [`crate::fingerprint::http2::SAFARI26_ACCEPT_LANGUAGE`]. Operators in a
@@ -645,6 +698,9 @@ pub struct ServerConfig {
     /// Post-quantum handshake mode. Must match the client's configuration.
     #[serde(default)]
     pub pq_mode: PqMode,
+    /// Inner TCP data cipher. `auto` selects a cipher for the PQ mode and CPU.
+    #[serde(default)]
+    pub data_aead: DataAeadPolicy,
     #[serde(default = "default_replay_cache_path")]
     pub replay_cache_path: PathBuf,
     #[serde(default = "default_replay_cache_capacity")]
@@ -1375,6 +1431,11 @@ impl Config {
         self.validate_secret_bytes()
     }
 
+    fn validate_data_aead(&self, policy: DataAeadPolicy, mode: PqMode) -> Result<(), ConfigError> {
+        policy.validate_for(mode)?;
+        policy.validate_transport(self.udp.enabled)
+    }
+
     /// Validate everything that does NOT require the resolved secret bytes:
     /// traffic/udp parameters, addresses, public keys, and mode invariants.
     /// `plx check` runs only this layer when the host key/sidecar is unavailable,
@@ -1395,6 +1456,7 @@ impl Config {
         match self.mode {
             Mode::Client => {
                 let client = self.client.as_ref().ok_or(ConfigError::MissingClient)?;
+                self.validate_data_aead(client.data_aead, client.pq_mode)?;
                 if !client.listen.ip().is_loopback() {
                     return Err(ConfigError::UnsafeClientListen(client.listen));
                 }
@@ -1421,6 +1483,7 @@ impl Config {
             }
             Mode::Server => {
                 let server = self.server.as_ref().ok_or(ConfigError::MissingServer)?;
+                self.validate_data_aead(server.data_aead, server.pq_mode)?;
                 require_host_port("server.fallback_addr", &server.fallback_addr)?;
                 warn_if_outbound_literal_is_internal("server.fallback_addr", &server.fallback_addr);
                 if let Some(data_target) = &server.data_target {
@@ -2296,7 +2359,59 @@ server_identity_public_key = "{server_identity_public_key}"
 "#
         );
         let cfg = toml::from_str::<Config>(&raw).unwrap();
+        assert_eq!(cfg.client.as_ref().unwrap().data_aead, DataAeadPolicy::Auto);
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn tcp_data_aead_config_uses_explicit_names_and_rejects_absolute_aes() {
+        for policy in [
+            DataAeadPolicy::Auto,
+            DataAeadPolicy::Aes256Gcm,
+            DataAeadPolicy::ChaCha20Poly1305,
+        ] {
+            let raw = format!(
+                r#"mode = "client"
+[crypto]
+psk = "{STRONG_PSK}"
+[client]
+listen = "127.0.0.1:1080"
+server_addr = "example.com:443"
+sni = "example.com"
+server_public_key = "{KEY}"
+server_identity_public_key = "{}"
+data_aead = "{}"
+"#,
+                STANDARD.encode(vec![0_u8; identity::public_key_bytes_for(PqMode::Legacy)]),
+                policy.as_str(),
+            );
+            let config = toml::from_str::<Config>(&raw).unwrap();
+            assert_eq!(config.client.as_ref().unwrap().data_aead, policy);
+            config.validate().unwrap();
+            assert!(toml::from_str::<Config>(&raw.replace(policy.as_str(), "unknown")).is_err());
+        }
+
+        let server_raw = format!(
+            r#"mode = "server"
+[crypto]
+psk = "{STRONG_PSK}"
+absolute_key = {{ file = "absolute.toml#absolute_key" }}
+[server]
+listen = "127.0.0.1:443"
+fallback_addr = "example.com:443"
+private_key = "{KEY}"
+identity_secret_key = "{}"
+authorized_sni = ["example.com"]
+pq_mode = "absolute"
+data_aead = "aes-256-gcm"
+"#,
+            STANDARD.encode(vec![0_u8; identity::secret_key_bytes_for(PqMode::High)]),
+        );
+        let config = toml::from_str::<Config>(&server_raw).unwrap();
+        assert!(matches!(
+            config.validate_structure(),
+            Err(ConfigError::AbsoluteDataAead)
+        ));
     }
 
     #[test]
@@ -2318,11 +2433,6 @@ server_public_key = "{KEY}"
 server_identity_public_key = "{identity_public_key}"
 "#
         );
-        toml::from_str::<Config>(&client_raw)
-            .unwrap()
-            .validate()
-            .unwrap();
-
         let server_raw = format!(
             r#"
 mode = "server"
@@ -2338,10 +2448,31 @@ identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
 "#
         );
-        toml::from_str::<Config>(&server_raw)
-            .unwrap()
-            .validate()
-            .unwrap();
+        for (section, raw) in [("client", client_raw), ("server", server_raw)] {
+            toml::from_str::<Config>(&raw).unwrap().validate().unwrap();
+            let header = format!("[{section}]");
+            for policy in [
+                DataAeadPolicy::Auto,
+                DataAeadPolicy::Aes256Gcm,
+                DataAeadPolicy::ChaCha20Poly1305,
+            ] {
+                let with_policy = raw.replace(
+                    &header,
+                    &format!("{header}\ndata_aead = \"{}\"", policy.as_str()),
+                );
+                let mut config = toml::from_str::<Config>(&with_policy).unwrap();
+                config.validate().unwrap();
+                config.udp.enabled = true;
+                if policy == DataAeadPolicy::Aes256Gcm {
+                    assert!(matches!(
+                        config.validate_structure(),
+                        Err(ConfigError::AesDataAeadWithQuic)
+                    ));
+                } else {
+                    config.validate().unwrap();
+                }
+            }
+        }
     }
 
     #[test]

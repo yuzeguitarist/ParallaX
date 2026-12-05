@@ -16,6 +16,10 @@ on:
     branches: [main, master]
     paths:
       - 'formal/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'verification/proverif/run.py'
+      - 'src/config.rs'
       - 'src/handshake/**'
       - 'src/client/runtime.rs'
       - 'src/tls/quic/**'
@@ -35,6 +39,10 @@ on:
     branches: [main, master]
     paths:
       - 'formal/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'verification/proverif/run.py'
+      - 'src/config.rs'
       - 'src/handshake/**'
       - 'src/client/runtime.rs'
       - 'src/tls/quic/**'
@@ -62,6 +70,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lean:
+    name: Lean proofs and Rust correspondence
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Install checksum-verified Lean 4
+        working-directory: formal/lean
+        run: |
+          test "$(cat lean-toolchain)" = 'leanprover/lean4:v4.36.0'
+          archive="$RUNNER_TEMP/lean-4.36.0-linux.tar.zst"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$archive" https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst
+          echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  $archive" | sha256sum --check --strict
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+
+      - name: Check mapped Rust source and source mutations
+        run: |
+          python3 -B formal/lean/check_correspondence.py
+          python3 -B -m unittest discover -s formal -p 'test_lean_correspondence.py' -v
+
+      - name: Verify Lean proofs, Rust witnesses and behavioral mutations
+        run: python3 -B formal/lean/check_witnesses.py --lean "$RUNNER_TEMP/lean-4.36.0-linux/bin/lean" --mutations
+
   formal:
     name: protocol state machines (model + TLC)
     runs-on: ubuntu-latest

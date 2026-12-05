@@ -528,7 +528,7 @@ mod zero_rtt_resumption {
     }
 
     /// Accept one connection and serve one H3 probe round-trip on it, returning the
-    /// server connection (so the caller can query `zero_rtt_keys_installed`) plus the
+    /// server connection (so the caller can query `accepted_early_data`) plus the
     /// probe streams (held so the queued reply flushes before they drop).
     async fn accept_and_serve_probe(server: &Endpoint) -> (Connection, SendStream, RecvStream) {
         let conn = server.accept().await.expect("server accepts");
@@ -616,7 +616,7 @@ mod zero_rtt_resumption {
             outcome
         };
         let ((server_conn, _s, _r), outcome) = tokio::join!(srv, cli);
-        (server_conn.zero_rtt_keys_installed(), outcome)
+        (server_conn.accepted_early_data(), outcome)
     }
 
     async fn in_memory_server(stek_seed: [u8; 32]) -> (Endpoint, SocketAddr) {
@@ -651,6 +651,21 @@ mod zero_rtt_resumption {
         assert!(
             accepted,
             "server must ACCEPT a fresh ticket's 0-RTT early data"
+        );
+    }
+
+    #[tokio::test]
+    async fn ticket_from_previous_server_run_falls_back_to_full_handshake() {
+        let (previous, addr) = in_memory_server([0x5a; 32]).await;
+        let ticket = cold_session_take_ticket(&client().await, &previous, addr).await;
+        drop(previous);
+
+        let (restarted, addr) = in_memory_server([0x5c; 32]).await;
+        let (accepted, outcome) = resume_session(&client().await, &restarted, addr, ticket).await;
+        assert!(!accepted, "the restarted server must reject early data");
+        assert!(
+            matches!(outcome, ProbeOutcome::Verified { .. }),
+            "the 1-RTT fallback must complete the probe, got {outcome:?}"
         );
     }
 

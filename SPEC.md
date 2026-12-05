@@ -677,15 +677,14 @@ The server selects the post-rekey TCP AEAD and signals it in
 ChaCha20-Poly1305 or AES-256-GCM. In `absolute` the server MUST send the
 ChaCha20-Poly1305 tag (`0x00`) and the client MUST reject any other tag.
 
-The reference sender limits AES-256-GCM to `2^23` encrypted records per key and
-direction, including cover records. Its bounded padded plaintext plus AAD may
-occupy at most `2^12` 16-byte blocks in total, using the conservative
-confidentiality bound in [RFC 9001 Appendix B](https://www.rfc-editor.org/rfc/rfc9001.html#appendix-B).
-The sender rejects a batch before encryption if it would exceed this budget.
-Exhaustion closes the session; subsequent connections use a fresh handshake,
-without replaying partially sent application data. This is an outbound policy:
-the receiver does not impose the same record limit. No on-wire key update is
-introduced, and ChaCha20-Poly1305 retains the nonce-exhaustion limit above.
+Each AES-256-GCM codec limits a direction to `2^23` encrypted records per key,
+including cover records. Its bounded padded plaintext plus AAD may occupy at
+most `2^12` 16-byte blocks in total. The sender checks a whole batch before
+encryption. The AES-GCM receiver rejects inner record payloads above 16401
+bytes and checks the same budget before opening each serial record or
+dispatching a parallel batch. Exhaustion closes the session.
+Subsequent connections use a fresh handshake. ChaCha20-Poly1305 retains the
+nonce-exhaustion limit above. [RFC 9001 Appendix B](https://www.rfc-editor.org/rfc/rfc9001.html#appendix-B)
 
 ### 5.6 Server identity proof (Phase B authentication)
 
@@ -1993,32 +1992,35 @@ MAY omit it (always do a full 1-RTT handshake).
 - **NewSessionTicket.** After a QUIC handshake the server MAY issue a standard
   `NewSessionTicket` (handshake type `0x04`) whose `early_data` extension body is
   `max_early_data_size = 0xFFFFFFFF` (RFC 9001 §4.6.1 requires this exact value
-  for QUIC).
+  for QUIC). Ticket issuance and early-data acceptance require a configured
+  server ticket key and an active replay guard.
 - **Opaque ticket.** The ticket's `ticket` field is **opaque to the client** — it
-  is an AEAD-sealed server-side state (a Server Ticket Encryption Key, derived
-  per-server, seals: negotiated suite, ALPN, the resumption PSK, issue time, and
-  lifetime). The client simply stores and replays it as the
-  `pre_shared_key` identity. The sealed ticket is padded to a per-ticket random
+  is an AEAD-sealed server-side state (negotiated suite, ALPN, resumption PSK,
+  issue time, and lifetime). The server creates the ticket key from OS randomness
+  for each running carrier and couples it to that carrier's replay guard. On
+  restart or connection to another instance, a ticket from the old key falls
+  back to a full handshake. The client stores a ticket in its current runtime
+  profile, discards it at expiry, and consumes it on one `pre_shared_key` offer.
+  The sealed ticket is padded to a per-ticket random
   length from `MIN_SEALED_TICKET_LEN = 157` through
   `MAX_SEALED_TICKET_LEN = 160` bytes, inclusive, on the wire
   (Safari 26.4's observed resumption-ticket range)
   so the `pre_shared_key` identity length is not a ParallaX tell. Ticket
   `lifetime_secs` is capped at 604800 (7 days) per RFC 8446.
 - **Anti-replay.** 0-RTT early data is **single-use**: the server keeps a
-  resumption-ticket replay cache (optionally file-backed across restarts) and
-  rejects a re-presented ticket, falling back to 1-RTT. (Reference internal
-  labels: ticket AAD `b"ParallaX v1 QUIC 0-RTT ticket"`, STEK HKDF info
-  `b"parallax-quic-0rtt-stek-v1"`, ticket version 1 — these are server-internal
-  and not required for client interop, since the ticket is opaque.)
+  resumption-ticket replay cache and rejects a re-presented ticket, falling back
+  to 1-RTT. The server discards its early receive keys on the first authenticated
+  and newly accepted 1-RTT packet (RFC 9001 §4.9.3).
 - **early_data echo is gated on the accepted PSK.** A client MUST accept an
   `early_data` extension in EncryptedExtensions only if the ServerHello actually
   selected its `pre_shared_key` (RFC 8446 §4.2.10): a server that answers a
   ticket-bearing ClientHello with no `pre_shared_key` has rejected 0-RTT and may
   not echo `early_data`. (The TCP-plane client applies the same strict
   EncryptedExtensions validation.)
-- **Early data.** When resuming, the client MAY attach early application bytes
-  (the same 0-RTT idea as the `CONNECT` initial payload, §15.1) in QUIC 0-RTT
-  packets; they share the 0-RTT/1-RTT packet-number space per RFC 9001.
+- **Early data.** The ParallaX runtime sends H3 control setup and a probe
+  challenge as early data. The relay waits for the 1-RTT exporter-based probe
+  check and authenticated TCP control authorization. QUIC 0-RTT and 1-RTT packets
+  share a packet-number space per RFC 9001.
 
 ---
 
@@ -2451,8 +2453,10 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
   `PARALLAX_DISABLE_SECCOMP` is truthy (logged, never silent). It is a denylist, not
   an allowlist: `open`+`pread` on `/proc/<pid>/mem` is not blocked, so hosts should
   also set `kernel.yama.ptrace_scope >= 1`. ML-KEM decapsulation returns its secret
-  in a self-scrubbing wrapper, and the in-tree ML-DSA signing path is branchless on
-  secret-derived values (`make_hint`). The runtime state directory
+  in a self-scrubbing wrapper. ML-DSA uses branchless arithmetic for `make_hint`.
+  The signer also uses rejection sampling and returns early from coefficient
+  norm checks, so timing assurance for the complete signing path remains open.
+  The runtime state directory
   (`/tmp/parallax-<euid>/…`) is validated component-wise: the leaf AND its parent
   must be euid-owned directories opened `O_NOFOLLOW|O_DIRECTORY`, so a co-tenant
   cannot pre-create the predictable parent.
@@ -2494,7 +2498,7 @@ attacks on deployed ML-KEM and ML-DSA parameters ahead of the announced method.
 | ML-KEM-1024 shared-secret recovery | `standard` loses its sole post-quantum KEM contribution. `fortress` and `absolute` bind a separate unstructured-LWE KEM secret into the rekey. Migrate new sessions before decommissioning Standard listeners. |
 | ML-DSA-87 signature forgery | `standard` and `fortress` lose their independent server signature assurance. `absolute` also verifies the pinned hash-based SLH-DSA-SHA2-256f signature before allowing commands. A trusted profile update supplies the additional pin. |
 | AES-256 or AES-256-GCM break | Affected sessions that selected AES-256-GCM lose the guarantee of their inner record protection. `absolute` requires ChaCha20-Poly1305 for the inner TCP data, and QUIC substream inner codecs already use ChaCha20-Poly1305. If the origin cannot complete outer TLS with a viable cipher, the separate carrier failure applies. |
-| RSA, X25519, outer TLS confidentiality, ML-KEM-1024, ML-DSA-87, and AES-256 all fail | For a new, usable `absolute` session, the remaining ingredients are the combined PSK, FrodoKEM-1344-AES, SLH-DSA-SHA2-256f, ChaCha20-Poly1305 and the hash/KDF assumptions. Loss of the carrier itself prevents setup. Previously recorded sessions retain their original protection. |
+| RSA, X25519, outer TLS confidentiality, ML-KEM-1024, ML-DSA-87, and AES-256 all fail | For a new, usable `absolute` session, the remaining ingredients are the combined PSK, FrodoKEM-1344-AES, SLH-DSA-SHA2-256f, ChaCha20-Poly1305 and the hash/KDF assumptions. Loss of the carrier itself prevents setup. A later policy change cannot retroactively protect recorded traffic, which depends on what that session used and what failed. |
 | PSK disclosure | A party holding the effective PSK can attempt new client authentication using that credential. In Absolute, exposing one independently provisioned input leaves derivation dependent on the other input under the HKDF assumption. Scope the incident by affected profiles, replace the exposed credentials through a trusted channel, and close sessions on the revoked endpoint. |
 | Break in a shared hash or KDF assumption | All profiles share SHA-256 for transcript binding, HMAC, and HKDF. A break that defeats a property these uses require can cut across profiles. Recovery requires a new profile with an unaffected binding and key schedule. |
 
@@ -2523,13 +2527,26 @@ disables one of those APIs or the implementation cannot run, handshake setup
 fails in every current mode. Recovery from that operational failure requires a
 new protocol profile that can omit the unavailable operation.
 
+**Inner TCP data AEAD policy.** Set `data_aead` in `[client]` and `[server]`
+to `auto` (the default), `aes-256-gcm`, or `chacha20-poly1305`. `auto` allows
+the server to choose an existing suite based on its profile and CPU. A server
+pin selects that suite and a client pin rejects a different suite in the
+authenticated `PX1K` response before installing data keys. Absolute allows
+ChaCha20-Poly1305. The policy controls the post-rekey session record cipher.
+The explicit AES pin requires experimental QUIC to be disabled because native
+QUIC mux substreams use ChaCha20-Poly1305. The camouflage handshake, epoch-zero
+record cipher and outer QUIC packet cipher have independent policies.
+AES-GCM record codecs enforce `2^23` records per key in each direction for
+sending and receiving. A deployment that changes the pin should validate both
+ends before retiring existing sessions.
+
 **Credential isolation and future profiles.** One running server profile uses
 one PSK. To rotate or revoke one client independently today, give it a unique
 PSK and a dedicated endpoint, rotate that pair through the trusted channel,
 and close the revoked endpoint's active sessions. Give each endpoint its own
 replay journal. Independent credential slots
-and revocation on a shared listener are future work. So are a general
-emergency AEAD policy, a bootstrap independent of TLS, and support for the
+and revocation on a shared listener are future work. So are replacement policies
+for the bootstrap and outer carrier, a bootstrap independent of TLS, and support for the
 code-based HQC KEM following NIST standardization. The table describes the
 design's intended separation of assumptions. The Standard-profile symbolic models do
 not establish compositional security for the new profiles or simultaneous

@@ -19,9 +19,9 @@ codec lives in `src/protocol/data.rs`.
 | Magic | Command | Direction | Purpose |
 |---|---|---|---|
 | `PX1C` | `ConnectRequest` | client to server | Target host/port plus optional initial payload. |
-| `PX1Q` | `PqRekeyRequest` | client to server | Client X25519 public key plus ML-KEM public key. |
-| `PX1K` | `ServerKeyExchange` | server to client | Server X25519 public key plus ML-KEM ciphertext. |
-| `PX1S` | `ServerIdentityProof` | server to client | ML-DSA-87 signature payload. |
+| `PX1Q` | `PqRekeyRequest` | client to server | Client X25519 and ML-KEM-1024 public keys. Fortress and Absolute include a FrodoKEM key and profile marker. |
+| `PX1K` | `ServerKeyExchange` | server to client | Server X25519 public key, configured KEM ciphertexts, and an authenticated data-AEAD tag (`0` for ChaCha20-Poly1305, `1` for AES-256-GCM). |
+| `PX1S` | `ServerIdentityProof` | server to client | ML-DSA-87 signature. Absolute also requires an SLH-DSA-SHA2-256f signature. |
 | `PX1I` | `ServerIdentityChunk` | server to client | Chunked identity-proof transport. |
 | `PX1T` | `SpeedTestRequest` | client to server | Fixed warmup/sample byte counts for `plx speed`. |
 | `PX1W` | speed ack | server to client | Warmup download done. |
@@ -40,8 +40,9 @@ codec lives in `src/protocol/data.rs`.
 plane negotiation over the TCP control plane. The `PX1Z...` done markers are
 fixed AEAD-sealed payloads, not standalone decoded `Command` variants.
 
-All decoders fail on truncation, bad magic, malformed lengths, empty required
-fields, and port `0` where a target port is present.
+Command decoders validate magic, required lengths and fields, and nonzero
+target ports where applicable. The key-exchange decoder rejects unknown suite
+tags. The client also checks the configured profile and cipher pin before rekey.
 
 ## Data record format
 

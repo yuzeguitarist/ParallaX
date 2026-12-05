@@ -52,6 +52,9 @@ enum Command {
         /// On success, print only the server bind address and whether UDP is enabled.
         #[arg(long)]
         server_listener: bool,
+        /// Require every secret source to resolve using the current user's privileges.
+        #[arg(long)]
+        require_secrets: bool,
     },
     /// Generate an X25519 key pair for the ParallaX control plane.
     Keygen,
@@ -202,7 +205,8 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
         Command::Check {
             config,
             server_listener,
-        } => check_config(config, server_listener)?,
+            require_secrets,
+        } => check_config(config, server_listener, require_secrets)?,
         Command::Keygen => print_keypair(),
         Command::ImportAbsoluteKey {
             entropy_file,
@@ -258,11 +262,18 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check_config(config: PathBuf, server_listener: bool) -> anyhow::Result<()> {
-    // load_for_check enforces permissions + TOML structure + all non-secret
-    // fields, and additionally validates the secret bytes when they resolve.
-    let (cfg, secrets_validated) = Config::load_for_check(&config)
-        .with_context(|| format!("failed to load {}", config.display()))?;
+fn check_config(
+    config: PathBuf,
+    server_listener: bool,
+    require_secrets: bool,
+) -> anyhow::Result<()> {
+    let result = if require_secrets {
+        Config::load(&config).map(|config| (config, true))
+    } else {
+        Config::load_for_check(&config)
+    };
+    let (cfg, secrets_validated) =
+        result.with_context(|| format!("failed to load {}", config.display()))?;
     if server_listener {
         let Some(server) = cfg.server.as_ref().filter(|_| cfg.mode == Mode::Server) else {
             anyhow::bail!("--server-listener requires a server configuration");
@@ -270,15 +281,34 @@ fn check_config(config: PathBuf, server_listener: bool) -> anyhow::Result<()> {
         println!("{} {}", server.listen, cfg.udp.enabled);
         return Ok(());
     }
-    println!(
-        "ok: {} mode config is valid ({})",
-        cfg.mode,
-        config.display()
-    );
-    if !secrets_validated {
+    if secrets_validated {
         println!(
-            "warning: one or more secret sources are unavailable. Validated structure and \
-             permissions only."
+            "ok: {} mode config and secrets validated ({})",
+            cfg.mode,
+            config.display()
+        );
+    } else {
+        println!(
+            "warning: {} mode config structure and permissions validated ({}). \
+             One or more secret sources are unavailable.",
+            cfg.mode,
+            config.display()
+        );
+    }
+    let profile = match cfg.mode {
+        Mode::Client => cfg.client.as_ref().map(|c| (c.pq_mode, c.data_aead)),
+        Mode::Server => cfg.server.as_ref().map(|s| (s.pq_mode, s.data_aead)),
+    };
+    if let Some((pq_mode, data_aead)) = profile {
+        let mode_name = match pq_mode {
+            PqMode::Legacy => "standard",
+            PqMode::Frodo => "fortress",
+            PqMode::High => "absolute",
+        };
+        println!(
+            "crypto profile: pq_mode={mode_name}, data_aead={}, experimental_quic={}",
+            data_aead.as_str(),
+            cfg.udp.enabled
         );
     }
     if secrets_validated && cfg.has_low_entropy_psk() {
@@ -1565,7 +1595,7 @@ mod tests {
     fn check_config_returns_error_for_invalid_config_file() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.toml");
-        let err = check_config(missing.clone(), false).unwrap_err();
+        let err = check_config(missing.clone(), false, false).unwrap_err();
         let chain = format!("{:?}", err);
         assert!(chain.contains("failed to load"));
     }
@@ -1588,7 +1618,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&server_path, fs::Permissions::from_mode(0o600)).unwrap();
         }
-        check_config(server_path, false).unwrap();
+        check_config(server_path, false, true).unwrap();
     }
 
     #[test]
@@ -1633,7 +1663,7 @@ mod tests {
         fs::set_permissions(&server_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         // The unwritable replay dir is a warning, not a hard failure.
-        check_config(server_path, false).unwrap();
+        check_config(server_path, false, false).unwrap();
 
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -1744,8 +1774,8 @@ mod tests {
             let client_path = dir.path().join("parallax.client.toml");
             assert!(Config::load(&server_path).unwrap().udp.enabled);
             assert!(Config::load(&client_path).unwrap().udp.enabled);
-            check_config(server_path, true).unwrap();
-            let error = check_config(client_path, true).unwrap_err();
+            check_config(server_path, true, true).unwrap();
+            let error = check_config(client_path, true, false).unwrap_err();
             assert!(error
                 .to_string()
                 .contains("requires a server configuration"));
@@ -2441,6 +2471,8 @@ mod tests {
             "without the host key, secrets must not be validated"
         );
         assert!(cfg.inline_secret_fields().is_empty());
+        check_config(server_path.clone(), false, false).unwrap();
+        assert!(check_config(server_path.clone(), true, true).is_err());
 
         // Host key available: the full check resolves and validates the secrets.
         std::env::set_var(crate::secret_store::HOST_KEY_ENV, &host_key);
@@ -2449,12 +2481,13 @@ mod tests {
             secrets_validated,
             "with the host key, secrets must be validated"
         );
+        check_config(server_path.clone(), false, true).unwrap();
         fs::set_permissions(&host_key, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
             Config::load_for_check(&server_path),
             Err(crate::config::ConfigError::SecretHostKeyPermissions { .. })
         ));
-        assert!(check_config(server_path.clone(), false).is_err());
+        assert!(check_config(server_path.clone(), false, false).is_err());
         std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
     }
 }

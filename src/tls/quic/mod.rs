@@ -188,6 +188,7 @@ mod handshake;
 
 pub(crate) use schedule::initial_keys;
 pub(crate) use server::ServerHandshake;
+#[cfg(test)]
 pub(crate) use ticket::derive_stek;
 pub use ticket::ClientTicket;
 
@@ -215,6 +216,10 @@ pub(crate) trait TlsSession: Send {
     /// Derive the next 1-RTT packet-key generation (RFC 9001 §6).
     fn next_1rtt_keys(&mut self) -> Result<KeyPair<PacketKey>, QuicTlsError>;
     fn is_handshaking(&self) -> bool;
+    #[cfg(test)]
+    fn accepted_early_data(&self) -> bool {
+        false
+    }
     /// The peer's raw `quic_transport_parameters` blob, once available.
     fn peer_transport_parameters(&self) -> Option<&[u8]>;
     /// RFC 5705 exporter (byte-identical on both ends; backs the auth token).
@@ -304,6 +309,10 @@ impl TlsSession for ServerHandshake {
     }
     fn is_handshaking(&self) -> bool {
         ServerHandshake::is_handshaking(self)
+    }
+    #[cfg(test)]
+    fn accepted_early_data(&self) -> bool {
+        self.is_early_data_accepted()
     }
     fn peer_transport_parameters(&self) -> Option<&[u8]> {
         ServerHandshake::peer_transport_parameters(self)

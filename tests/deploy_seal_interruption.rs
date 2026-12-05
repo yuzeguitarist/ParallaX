@@ -370,9 +370,10 @@ fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
         .output()
         .unwrap();
     assert!(local_check.status.success(), "{:?}", local_check);
-    assert!(String::from_utf8(local_check.stdout)
-        .unwrap()
-        .contains("structure and permissions only"));
+    let local_summary = String::from_utf8(local_check.stdout).unwrap();
+    assert!(local_summary.contains("config structure and permissions validated"));
+    assert!(local_summary.contains("One or more secret sources are unavailable"));
+    assert!(!local_summary.contains("config and secrets validated"));
 
     let reuse_generator = generator.replace("\nREUSE_CONFIG=0\n", "\nREUSE_CONFIG=1\n");
     assert_ne!(reuse_generator, generator);

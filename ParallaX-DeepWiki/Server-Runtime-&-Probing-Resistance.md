@@ -45,10 +45,10 @@ flow alive long enough to preserve a browser-like transition. During this phase:
 1. Client camouflage records may be forwarded to the fallback origin.
 2. A bounded number of fallback records may be forwarded back before PQ rekey.
 3. The client sends `PqRekeyRequest`.
-4. The server encapsulates ML-KEM-1024, computes the hybrid chain secret, and
-   sends `ServerKeyExchange`.
-5. The server signs an ML-DSA-87 identity proof bound to the transcript and the
-   PQ rekey exchange.
+4. The server commits replay state, encapsulates ML-KEM-1024 and any required
+   FrodoKEM key, and sends `ServerKeyExchange` with the selected data AEAD.
+5. The server signs a proof bound to the transcript and exchange with ML-DSA-87
+   and, for Absolute, SLH-DSA-SHA2-256f.
 6. Identity proof chunks are sealed and sent as data-plane records.
 
 The fallback forward limit (`PRE_PQ_FALLBACK_FORWARD_RECORD_LIMIT`, 64 records)
@@ -68,11 +68,10 @@ rejected.
 
 ## Replay protection
 
-Replay is not a first-record check. The authenticated handshake is committed to a
-persistent `ReplayCache` only after the client proves the data stream (the
-post-PQ-rekey commit point). A replayed (or stale / cache-full) handshake is
-gracefully drained and FIN-closed at that point — it is not relayed to the
-fallback origin. The default path is:
+The server checks pending replay admission after ClientHello authentication and
+sends rejected attempts to fallback. After a valid client PQ rekey request,
+the server commits persistent replay state before rekeying. Commit rejection
+closes the admitted connection. The default journal path is shown below.
 
 ```text
 /var/lib/parallax/parallax-replay.cache

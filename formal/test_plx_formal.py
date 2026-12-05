@@ -31,7 +31,7 @@ class FormalModelTests(unittest.TestCase):
                 "ParallaXReplay": 26,
                 "ParallaXProbe": 224,
                 "ParallaXInbound": 32,
-                "ParallaXKeys": 125,
+                "ParallaXKeys": 141,
                 "ParallaXClose": 21,
                 "ParallaXBbr": 56,
                 "ParallaXPacket": 14,
@@ -725,6 +725,8 @@ EXPECTED_INVARIANTS = {
         "FullHandshakeSkipsZeroRtt": "~offer => (~c_zrtt /\\ ~s_zrtt)",
         "TicketOnlyAfterServerOneRtt": 's = "nst" => (s_1rtt /\\ s_hs)',
         "NoStekEmitsNoTicket": '~stek => s # "nst"',
+        "EarlyDataRequiresGuardedStek": "accept => (stek /\\ guard)",
+        "NoGuardEmitsNoTicket": '~guard => s # "nst"',
         "NoKeysBeforeClientHello": 'c = "start" => (~c_zrtt /\\ ~c_hs /\\ ~c_1rtt)',
     },
     "ParallaXClose": {

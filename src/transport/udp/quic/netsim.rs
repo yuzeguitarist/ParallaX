@@ -470,11 +470,13 @@ fn reset_stream_survives_loss() {
 
 #[test]
 fn zero_rtt_early_data_survives_loss_and_reorder() {
+    use crate::transport::udp::zero_rtt::test_replay_guard;
     use zeroize::Zeroizing;
 
     // 1. Cold-start handshake (lossless) to obtain a resumption ticket. Both ends
     // share a STEK so the server can issue and later accept the ticket.
     let stek = Zeroizing::new([0x44u8; 32]);
+    let guard = test_replay_guard();
     let mut link = Link::with_dcid(0x0317, Policy::lossless(), seed_dcid(0x0317));
     link.server = Connection::new_server_with_stek(
         cover_cert(),
@@ -485,6 +487,7 @@ fn zero_rtt_early_data_survives_loss_and_reorder() {
         Some(stek.clone()),
     )
     .unwrap();
+    link.server.set_zero_rtt_replay_guard(guard.clone());
     link.run(4000);
     assert!(!link.client.is_handshaking() && !link.server.is_handshaking());
     let ticket = link
@@ -520,6 +523,7 @@ fn zero_rtt_early_data_survives_loss_and_reorder() {
         Some(stek),
     )
     .unwrap();
+    rlink.server.set_zero_rtt_replay_guard(guard);
     let early = b"GET /?0rtt resumed early data carried over a lossy link";
     rlink.client.send_stream(RELAY_STREAM_ID, early);
     rlink.client.finish_stream(RELAY_STREAM_ID);

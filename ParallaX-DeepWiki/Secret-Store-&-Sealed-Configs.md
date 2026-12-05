@@ -82,7 +82,7 @@ plx seal --config parallax.toml
 #           --host-key <path>        (default $PARALLAX_HOST_KEY_FILE or the path above)
 
 # 3. Check that the config and bundle resolve with the host key.
-plx check --config parallax.toml
+plx check --require-secrets --config parallax.toml
 ```
 
 The default appends `.secrets.enc` to the full config path:
@@ -100,9 +100,11 @@ produces an absolute bundle reference. A custom `--host-key` path is not stored
 in the config; set `PARALLAX_HOST_KEY_FILE` to that path in the runtime environment.
 
 On Unix the loader rejects final-component symlinks for both the bundle and
-host key. Run `plx check` as the account that will use the files. A missing
-bundle or host key can yield a structure-only result. A present bundle that is
-malformed, fails authentication, or omits the requested entry fails validation.
+host key. Run `plx check --require-secrets` as the account that will use the files,
+with the secret-related environment used by the process. Plain `plx check` can
+report structure-only validation if a bundle or host key is missing. A present
+bundle that is malformed, fails authentication, or omits the requested entry
+fails validation in either mode.
 
 ## Re-sealing and legacy references
 

@@ -43,6 +43,35 @@ TLC (TLA+ tools 1.7.4) checks the same formulas with a separate engine. The
 `formal` GitHub Actions workflow runs `check`, `correspond`, and TLC. Pull
 requests also run the Python tests from the main CI lint job, without Java.
 
+## Lean 4 proofs and Rust correspondence
+
+From the repository root with Elan and stable Rust installed:
+
+```bash
+python3 -B formal/lean/check_correspondence.py
+python3 -B -m unittest discover -s formal -p 'test_lean_correspondence.py' -v
+python3 -B formal/lean/check_witnesses.py --mutations
+```
+
+[Records](lean/Records.lean) proves fixed-base nonce injectivity over 64-bit
+sequences, nonreuse over arbitrary-length reservation traces, overflow and
+sticky poisoning properties, and AES-GCM record bounds. [Policy](lean/Policy.lean)
+proves that selected ciphers satisfy the configured profile and pin, that opposed
+pins and unknown suite tags cannot authorize a session, and that Absolute's
+common-message dual-signature check implies authorization under either explicit
+verifier-soundness assumption.
+
+The [source map](lean/source_contracts.json) identifies the Rust regions that
+implement each proved rule. A changed region fails CI and names the obligation
+that needs review. The verified Lean models also emit test vectors. The Rust
+tests run those inputs through production functions and compare the results
+against the Lean outputs. They exercise the installed send and receive codecs
+against references initialized with the expected cipher. Mutations check that
+the source and behavioral gates report deliberately introduced divergences.
+Kani and other existing checks
+cover additional Rust implementation details and interleavings. Changing a
+source digest after review still requires the behavioral tests to pass.
+
 ## What must never happen
 
 Each name is an invariant. Both the Python checker and TLC prove it over every
@@ -135,9 +164,11 @@ mirror stays resident while the background worker writes to disk, so concurrent
 distinct tickets stay accepted during `fsync` while replays of an accepted
 ticket are still gated immediately in memory. CacheFull and an 8-byte nonce
 prefix collision are decided under a free lock and do not burn the ticket. The
-journal fsync is deferred; a restart before it can accept the ticket again.
-`AcceptsAtMostOnce` counts one boot, not a crash before that fsync. A second
-offer of an accepted ticket is a replay. Relay bytes wait for the handshake,
+journal fsync is deferred. This model allows an endpoint to reuse its ticket
+key after restart, so restarting before the fsync can admit the ticket again.
+The production CLI starts a new carrier with a fresh ticket key, which prevents
+old tickets from opening there. `AcceptsAtMostOnce` counts one guard lifetime.
+A second offer of an accepted ticket is a replay. Relay bytes wait for the handshake,
 a verified probe, and Safari SETTINGS.
 QUIC retain and the next stored ticket wait for a verified probe and Safari
 SETTINGS. A verified probe that fails SETTINGS stores nothing. `dead` is a
@@ -247,6 +278,8 @@ which is the read-state order. Key bytes are not modeled.
 | `FullHandshakeSkipsZeroRtt` | A full handshake that still installed 0-RTT keys |
 | `TicketOnlyAfterServerOneRtt` | A NewSessionTicket phase before server 1-RTT keys |
 | `NoStekEmitsNoTicket` | A no-STEK server that emits a NewSessionTicket |
+| `EarlyDataRequiresGuardedStek` | The server accepting early data without a STEK or replay guard |
+| `NoGuardEmitsNoTicket` | The server issuing a NewSessionTicket without a replay guard |
 | `NoKeysBeforeClientHello` | Client keys in the initial phase |
 
 ### QUIC close (`ParallaXClose`)

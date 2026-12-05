@@ -45,7 +45,7 @@ let profile = ClientProfile::from_toml_str_with_absolute_key(&client_toml, &key_
 
 | Item | Contract |
 | --- | --- |
-| `API_VERSION: u32` | `6`. See §9. |
+| `API_VERSION: u32` | `7`. See §9. |
 | `ClientProfile::from_toml_str(&str)` | Parses a Standard or Fortress client profile. The regular PSK must be inline. `file`/`env`/`sealed` references for it are rejected (`ConfigError::EmbeddedSecretReference`). `client.listen` may be omitted. `client.pq_mode` defaults to `standard` and accepts `fortress`. The aliases `legacy` and `frodo` map to those tiers. The server must use the same tier. Accessors are `server_addr()`, `sni()`, and `max_concurrent_streams()`. `Debug` never renders secrets. |
 | `ClientProfile::from_toml_str_with_absolute_key(toml: &str, key_toml: &str)` | Parses an Absolute client profile (`absolute` or `high`) and the separately provisioned in-memory package produced by `plx import-absolute-key`. `toml` contains the inline 32-byte regular PSK and may omit `crypto.absolute_key` or keep the file-reference placeholder from `plx init`. `key_toml` contains the `entropy_source = "physical-trng"` declaration and the base64 `absolute_key` entry. The parser reads only the two supplied strings and performs no filesystem I/O. It rejects a package supplied for another tier, an unmarked package, and weak or identical inputs. The declaration records the operator's assertion about the source. |
 | `ClientOptions` | `memory: MemoryProfile` (§4) and `cert_verifier: Option<Arc<dyn ServerCertVerifier>>` (§5). Builders: `with_memory`, `with_cert_verifier`. `#[non_exhaustive]`. |
@@ -67,6 +67,12 @@ Implementations of `LocalReader`/`LocalWriter` ship for Tokio's
 The CLI's SOCKS5 mux path is now an adapter over the same relay function the
 embedding API calls (`client::runtime::relay_mux_stream`), so a change to the
 relay is a change to both.
+
+`client.data_aead` accepts `auto` (the default), `aes-256-gcm`, or
+`chacha20-poly1305`. An explicit choice requires the server to select that
+cipher for inner TCP data. Absolute accepts `auto` and `chacha20-poly1305`.
+An AES pin requires `udp.enabled = false` because experimental QUIC substreams
+use ChaCha20-Poly1305.
 
 ## 2. Runtime and threading
 
@@ -243,6 +249,7 @@ mismatch. The Apple client does this at compile time.
 | 4 | `ClientProfile::from_toml_str_with_absolute_key` takes the Absolute key package as an in-memory TOML string. Absolute requires a `physical-trng` declaration and a 32-byte key captured from a trusted external physical TRNG. Deploy a freshly imported package to both peers when replacing a version 3 key and use a new server replay journal. |
 | 5 | The opt-in QUIC carrier uses one RTT-aware deadline for negotiation. A probe that times out reports `Unreachable` over TCP. An established QUIC mux schedules eligible business streams in rotation and, with cover traffic disabled, can send one bounded upload batch before response headers arrive. `Standard` can use larger QUIC relay windows on long-RTT paths. A detected QUIC path stall returns a relay error and directs new work to TCP. During recent use the mux pool can recover QUIC for new byte streams without closing existing TCP streams. |
 | 6 | `Client::open_udp` can establish a TCP mux for `PX1A` datagrams when the pool has only QUIC sessions. Byte-stream activity can establish or recover QUIC alongside a TCP datagram carrier. |
+| 7 | Client profiles can pin the cipher for inner TCP data through `client.data_aead`. The AES-GCM receiver enforces the inner record size limit and the same per-key record budget as the sender. Each embedded client owns its QUIC resumption ticket and discards an expired ticket before connecting. |
 
 ## 10. Known limits
 

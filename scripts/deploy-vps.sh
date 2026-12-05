@@ -1332,24 +1332,23 @@ install_remote() {
   q_parca_agent_channel=$(shell_quote "$PARCA_AGENT_CHANNEL")
 
   local sudo_prefix=$REMOTE_SUDO
-  local replay_cache_reset_script=""
+  local replay_cache_stop_script="" replay_cache_reset_script=""
   if [[ "$REUSE_CONFIG" != "1" ]]; then
-    printf -v replay_cache_reset_script '%s' "echo \"Rotating ParallaX replay cache for fresh generated config.\"
-# Stop the old service BEFORE deleting its PSK-authenticated caches: otherwise
-# the still-running old server can recreate them with the old MAC key. Do not
-# delete any cache if stopping the service fails.
+    printf -v replay_cache_stop_script '%s' "# Stop the old service before replacing live files or deleting its caches.
+# An old process can recreate a deleted cache with the old PSK's MAC key.
 if command -v systemctl >/dev/null 2>&1; then
   if ! $sudo_prefix systemctl stop $q_service; then
     # A fresh install has no unit yet; every other stop failure is unsafe.
     if [[ \"\$($sudo_prefix systemctl show --property=LoadState --value $q_service)\" != \"not-found\" ]]; then
-      echo \"Cannot rotate replay caches: failed to stop $SERVICE_NAME.service.\" >&2
+      echo \"Cannot replace the ParallaX deployment: failed to stop $SERVICE_NAME.service.\" >&2
       exit 1
     fi
   fi
-elif $sudo_prefix test -e $q_remote_replay_cache || $sudo_prefix test -e $q_remote_replay_cache.0rtt || $sudo_prefix test -e $q_remote_replay_cache.marker; then
-  echo \"Cannot rotate existing replay caches without systemctl to stop the old service.\" >&2
+elif $sudo_prefix test -e $q_service_path || $sudo_prefix test -e $q_remote_replay_cache || $sudo_prefix test -e $q_remote_replay_cache.0rtt || $sudo_prefix test -e $q_remote_replay_cache.marker; then
+  echo \"Cannot replace the ParallaX deployment without systemctl to stop the old service.\" >&2
   exit 1
-fi
+fi"
+    printf -v replay_cache_reset_script '%s' "echo \"Rotating ParallaX replay cache for fresh generated config.\"
 # Both sibling names append to the full auth-cache filename, as in the server.
 # Exact paths leave other instances' caches and unrelated state untouched.
 $sudo_prefix rm -f $q_remote_replay_cache $q_remote_replay_cache.0rtt $q_remote_replay_cache.marker"
@@ -1734,6 +1733,7 @@ if command -v runuser >/dev/null 2>&1; then
 fi
 $net_buffer_sysctl_script
 $bbr_install_script
+$replay_cache_stop_script
 $sudo_prefix install -T -m 0755 -o root -g root $q_tmp/plx $q_remote_bin
 for state_file in \"\${legacy_state_files[@]}\"; do
   $sudo_prefix chown -h parallax:parallax -- \"\$state_file\"

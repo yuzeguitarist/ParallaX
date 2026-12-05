@@ -340,6 +340,7 @@ fn server_config(
 ) -> ServerConfig {
     ServerConfig {
         pq_mode: Default::default(),
+        data_aead: Default::default(),
         listen: "127.0.0.1:0".parse().unwrap(),
         fallback_addr: fallback_addr.to_string(),
         data_target: Some(target_addr.to_string()),
@@ -397,6 +398,7 @@ async fn spawn_local_client(
     let addr = listener.local_addr().unwrap();
     let client_config = ClientConfig {
         pq_mode: Default::default(),
+        data_aead: Default::default(),
         listen: addr,
         server_addr: parallax_addr.to_string(),
         sni: SNI.to_owned(),

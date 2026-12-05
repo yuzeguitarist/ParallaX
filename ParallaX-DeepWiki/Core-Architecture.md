@@ -10,7 +10,7 @@
 └─────────────┘                    └─────┬──────┘
                                          │ TLS 1.3 camouflage
                                          │ authenticated ClientHello
-                                         │ ML-KEM/X25519/PSK rekey
+                                         │ profile-specific hybrid rekey
                                          ▼
                                    ┌────────────┐
                                    │ plx serve  │
@@ -43,9 +43,9 @@ TLS `ApplicationData`.
 2. The client opens a TCP connection to `client.server_addr`.
 3. `Safari26TlsCamouflage::start` builds a real TLS ClientHello and embeds
    ParallaX authentication material.
-4. The server key-exchange record is applied after skipping bounded residual
-   fallback camouflage records.
-5. The client verifies ML-DSA identity proof chunks.
+4. The client skips bounded residual camouflage records, opens the server
+   key-exchange record, and checks the configured data-AEAD policy before rekey.
+5. The client reassembles and verifies the identity proof required by its profile.
 6. Data is relayed through `DataRecordCodec` in both directions.
 
 Details: [Client Runtime & SOCKS5 Proxy](Client-Runtime-&-SOCKS5-Proxy.md).
@@ -53,11 +53,13 @@ Details: [Client Runtime & SOCKS5 Proxy](Client-Runtime-&-SOCKS5-Proxy.md).
 ## Server connection flow
 
 1. The server reads the first TLS record or partial probe prefix.
-2. `decide_connection_inbound` parses ClientHello and verifies SNI/auth/replay.
-3. Failure paths forward to `server.fallback_addr`.
+2. The server parses ClientHello, checks SNI and authentication, and checks
+   pending replay admission.
+3. First-record and pending-admission rejections forward to `server.fallback_addr`.
 4. Success paths temporarily continue the fallback TLS flow as camouflage until
    the ParallaX PQ rekey arrives.
-5. The server sends key-exchange and identity records.
+5. After receiving a valid PQ rekey request, the server commits replay state
+   before rekey. It sends key-exchange and profile-specific identity records.
 6. The server resolves the fixed or client-requested target and relays data.
 
 Details: [Server Runtime & Probing Resistance](Server-Runtime-&-Probing-Resistance.md).

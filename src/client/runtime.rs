@@ -320,6 +320,11 @@ pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
     if config.mode != Mode::Client {
         return Err(ClientRuntimeError::WrongMode);
     }
+    let client = config
+        .client
+        .clone()
+        .ok_or(ClientRuntimeError::MissingClient)?;
+    client.data_aead.validate_transport(config.udp.enabled)?;
     let psk = config.effective_psk()?;
     // Client UDP-negotiation parameters, read at the data-session seam to decide
     // whether to open a PX1G UdpRequest and how long to probe. Threaded as a
@@ -342,10 +347,6 @@ pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
 
     configure_cli_socket_buffers(&config);
 
-    let client = config
-        .client
-        .clone()
-        .ok_or(ClientRuntimeError::MissingClient)?;
     let traffic = config.traffic;
     drop(config);
     crate::process_hardening::protect_secret_bytes("runtime.crypto.psk", psk.as_slice());
@@ -361,7 +362,7 @@ pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
     let listener = TcpListener::bind(client.listen).await?;
     let server_addr = ServerAddrResolver::new(&client.server_addr).await?;
     let client = Arc::new(client);
-    // Process-shared UDP fast-plane circuit breaker. Created once and threaded
+    // Runtime-shared UDP fast-plane state. Created once and threaded
     // alongside `udp` so a black-holed UDP path is probed at most once per
     // `UDP_BLACKHOLE_TTL` instead of on every connection.
     let udp_reachability = Arc::new(UdpReachability::new(UDP_BLACKHOLE_TTL));
@@ -495,8 +496,8 @@ pub async fn handle_local_connection(
 /// half-open retry.
 const UDP_BLACKHOLE_TTL: Duration = Duration::from_secs(30);
 
-/// Client-side circuit breaker for the UDP fast plane (process-shared, one per
-/// runtime). It removes the probe from the connection critical path once UDP is
+/// UDP fast-plane state shared by connections in a single client runtime.
+/// The circuit breaker removes the probe from the critical path once UDP is
 /// known-unusable: while tripped, the client skips PX1G negotiation entirely, so
 /// the session is byte-identical to a TCP-only one (the server only ever reacts
 /// to PX1G being present, so suppressing it cannot desync). After
@@ -504,6 +505,7 @@ const UDP_BLACKHOLE_TTL: Duration = Duration::from_secs(30);
 pub(crate) struct UdpReachability {
     ttl: Duration,
     state: std::sync::Mutex<UdpPathState>,
+    quic_ticket: std::sync::Mutex<Option<crate::tls::quic::ClientTicket>>,
 }
 
 #[derive(Clone, Copy)]
@@ -543,7 +545,23 @@ impl UdpReachability {
         Self {
             ttl,
             state: std::sync::Mutex::new(UdpPathState::Reachable),
+            quic_ticket: std::sync::Mutex::new(None),
         }
+    }
+
+    fn take_quic_ticket(&self, now_ms: u64) -> Option<crate::tls::quic::ClientTicket> {
+        self.quic_ticket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .filter(|ticket| now_ms >= ticket.received_at_ms && !ticket.is_expired(now_ms))
+    }
+
+    fn store_quic_ticket(&self, ticket: crate::tls::quic::ClientTicket) {
+        *self
+            .quic_ticket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ticket);
     }
 
     /// Allow unrestricted probes on a healthy path and one recovery probe per
@@ -3223,17 +3241,6 @@ fn current_unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// Process-wide single-slot cache of the most recent QUIC resumption ticket for the
-/// configured server. The client runtime is one-per-process with a single server,
-/// so one slot suffices (mirroring the server's process-wide 0-RTT state). Each
-/// 0-RTT connect CONSUMES the stored ticket (single-use); a successful session
-/// deposits a fresh one for the next.
-fn client_quic_ticket_slot() -> &'static std::sync::Mutex<Option<crate::tls::quic::ClientTicket>> {
-    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<crate::tls::quic::ClientTicket>>> =
-        std::sync::OnceLock::new();
-    SLOT.get_or_init(|| std::sync::Mutex::new(None))
-}
-
 /// How many path round-trips the UDP probe needs end to end: a QUIC handshake plus
 /// the H3 control/request/encoder stream setup and the bidi probe round-trip add up
 /// to several RTTs, so the budget must be a healthy multiple of one path RTT — a
@@ -3285,6 +3292,7 @@ fn udp_probe_budget(config_ms: u16, control_rtt: std::time::Duration) -> std::ti
 async fn run_client_udp_probe(
     server: &TcpStream,
     offer: &crate::protocol::command::UdpOffer,
+    reachability: &UdpReachability,
     psk: &[u8],
     server_public: &[u8; 32],
     sni: &str,
@@ -3292,7 +3300,15 @@ async fn run_client_udp_probe(
 ) -> ClientProbeResult {
     timeout(
         probe_timeout,
-        run_client_udp_probe_inner(server, offer, psk, server_public, sni, probe_timeout),
+        run_client_udp_probe_inner(
+            server,
+            offer,
+            reachability,
+            psk,
+            server_public,
+            sni,
+            probe_timeout,
+        ),
     )
     .await
     .unwrap_or(ClientProbeResult {
@@ -3304,6 +3320,7 @@ async fn run_client_udp_probe(
 async fn run_client_udp_probe_inner(
     server: &TcpStream,
     offer: &crate::protocol::command::UdpOffer,
+    reachability: &UdpReachability,
     psk: &[u8],
     server_public: &[u8; 32],
     sni: &str,
@@ -3357,10 +3374,8 @@ async fn run_client_udp_probe_inner(
     // the verified (commit-late) 1-RTT path. The cached ticket is CONSUMED on use
     // (single-use). With no ticket, a normal cold 1-RTT handshake + probe runs,
     // byte-identical to before.
-    let stored_ticket = client_quic_ticket_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
+    let now_ms = current_unix_millis();
+    let stored_ticket = reachability.take_quic_ticket(now_ms);
     let (conn, control_send, relay_send, relay_recv, outcome) = if let Some(ticket) = stored_ticket
     {
         let Ok(conn) = endpoint
@@ -3368,7 +3383,7 @@ async fn run_client_udp_probe_inner(
                 udp_addr,
                 sni,
                 ticket,
-                current_unix_millis(),
+                now_ms,
                 crate::transport::udp::quic::packet::ConnectionId::new(
                     &crate::transport::udp::stable::offer_dcid(&offer.offer_id),
                 ),
@@ -3482,9 +3497,7 @@ async fn run_client_udp_probe_inner(
             // issues its NewSessionTicket post-handshake; if it has not arrived yet
             // this is `None` and the next session simply starts cold.
             if let Some(fresh) = conn.take_session_ticket(current_unix_millis()) {
-                *client_quic_ticket_slot()
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fresh);
+                reachability.store_quic_ticket(fresh);
             }
             ClientProbeResult {
                 outcome,
@@ -3522,6 +3535,7 @@ async fn establish_authenticated_data_session_with_resolver(
     cert_verifier: Option<&Arc<dyn ServerCertVerifier>>,
     build_path: Option<&mut MuxBuildPath<'_>>,
 ) -> Result<(TcpStream, ClientDataSession, Option<RetainedClientQuic>), ClientRuntimeError> {
+    config.data_aead.validate_transport(udp.enabled)?;
     // Bound the entire post-connect establishment (camouflage TLS .complete(),
     // PQ-rekey read, server-identity read/verify, AND the fail-soft UDP
     // negotiation). Without a deadline an unresponsive or impersonating upstream —
@@ -3681,6 +3695,7 @@ async fn establish_authenticated_data_session_inner(
                     let probe = run_client_udp_probe(
                         &server,
                         &offer,
+                        reachability,
                         psk,
                         server_public,
                         &config.sni,
@@ -4050,8 +4065,7 @@ async fn apply_server_key_exchange_record_blocking(
     };
     let (exchange, cipher_suite) = ServerKeyExchange::decode_ref_with_suite(&exchange_payload)
         .map_err(ClientHandshakeError::from)?;
-    mode.check_data_cipher_suite(cipher_suite)
-        .map_err(ClientHandshakeError::from)?;
+    data_session.check_data_cipher_suite(cipher_suite)?;
     let pq_identity_binding = pending_rekey.identity_binding(&exchange_payload);
     let x25519_shared =
         zeroize::Zeroizing::new(pending_rekey.x25519_shared_secret(&exchange.server_x25519_public));
@@ -4206,7 +4220,10 @@ async fn connect_and_establish_data_session(
             &completed.server_hello_record,
         )?,
     };
-    Ok((server, ClientDataSession::new(session_keys, traffic)?))
+    Ok((
+        server,
+        ClientDataSession::new_with_data_aead(session_keys, traffic, config.data_aead)?,
+    ))
 }
 
 struct ClientRelay {
@@ -6436,6 +6453,7 @@ mod tests {
         let pool = ClientMuxPool::new(
             Arc::new(ClientConfig {
                 pq_mode: Default::default(),
+                data_aead: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_addr: "127.0.0.1:9".into(),
                 sni: "example.invalid".into(),
@@ -7732,6 +7750,7 @@ mod tests {
         embedded_mux_pool(
             ClientConfig {
                 pq_mode: Default::default(),
+                data_aead: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_addr: "127.0.0.1:0".to_owned(),
                 sni: "localhost".to_owned(),
@@ -8114,6 +8133,7 @@ mod tests {
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client_config = Arc::new(ClientConfig {
             pq_mode: Default::default(),
+            data_aead: Default::default(),
             listen: local.local_addr().unwrap(),
             server_addr: stall_addr.to_string(),
             sni: "example.com".to_owned(),
@@ -9448,6 +9468,7 @@ mod tests {
             transport: Default::default(),
             client: Some(ClientConfig {
                 pq_mode: Default::default(),
+                data_aead: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_addr: parallax_addr.to_string(),
                 sni: "example.com".to_owned(),
@@ -10158,6 +10179,7 @@ mod tests {
         let pool = embedded_mux_pool(
             ClientConfig {
                 pq_mode: Default::default(),
+                data_aead: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_addr: parallax_addr.to_string(),
                 sni: "example.com".to_owned(),
@@ -11478,6 +11500,7 @@ mod tests {
     ) -> ServerConfig {
         ServerConfig {
             pq_mode: Default::default(),
+            data_aead: Default::default(),
             listen: "127.0.0.1:0".parse().unwrap(),
             fallback_addr: fallback_addr.to_string(),
             data_target: Some(target_addr.to_string()),
@@ -11631,6 +11654,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client_config = Arc::new(ClientConfig {
             pq_mode: Default::default(),
+            data_aead: Default::default(),
             listen: addr,
             server_addr: parallax_addr.to_string(),
             sni: "example.com".to_owned(),
@@ -11682,6 +11706,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client_config = Arc::new(ClientConfig {
             pq_mode: Default::default(),
+            data_aead: Default::default(),
             listen: addr,
             server_addr: parallax_addr.to_string(),
             sni: "example.com".to_owned(),
@@ -11749,6 +11774,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client_config = ClientConfig {
             pq_mode: Default::default(),
+            data_aead: Default::default(),
             listen: addr,
             server_addr: parallax_addr.to_string(),
             sni: "example.com".to_owned(),
@@ -11787,6 +11813,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client_config = ClientConfig {
             pq_mode: Default::default(),
+            data_aead: Default::default(),
             listen: addr,
             server_addr: parallax_addr.to_string(),
             sni: "example.com".to_owned(),
@@ -12109,6 +12136,7 @@ mod tests {
 
         let _serial = quic_e2e_guard().await;
         let psk = [0x51; 32];
+        let reachability = UdpReachability::new(UDP_BLACKHOLE_TTL);
         let sni = "localhost";
         let budget = Duration::from_secs(1);
         let stage_delay = Duration::from_millis(650);
@@ -12147,7 +12175,7 @@ mod tests {
         let (_, probe) = timeout(Duration::from_secs(5), async {
             tokio::join!(
                 serve,
-                run_client_udp_probe(&tcp, &offer, &psk, &[0x55; 32], sni, budget),
+                run_client_udp_probe(&tcp, &offer, &reachability, &psk, &[0x55; 32], sni, budget),
             )
         })
         .await
@@ -12157,13 +12185,34 @@ mod tests {
         assert!(probe.retained.is_none());
     }
 
-    /// Drives the REAL `run_client_udp_probe` (the production client probe function,
-    /// including its process-wide ticket cache and the resumption branch) over
-    /// loopback against a real 0-RTT server: the FIRST call is cold (the cache is
-    /// empty) and deposits a ticket; the SECOND call picks that ticket up and resumes
-    /// with 0-RTT, which the server ACCEPTS. This is the most faithful reproduction
-    /// of the runtime 0-RTT path short of the full TCP/SOCKS control wrapper (which
-    /// is orthogonal to 0-RTT).
+    #[test]
+    fn client_quic_ticket_is_taken_once_and_expiry_leaves_the_slot_empty() {
+        let reachability = UdpReachability::new(UDP_BLACKHOLE_TTL);
+        let ticket = crate::tls::quic::ClientTicket {
+            ticket: vec![0x42],
+            psk: Zeroizing::new(vec![0x51; 32]),
+            suite: 0x1301,
+            alpn: b"h3".to_vec(),
+            peer_transport_params: Vec::new(),
+            age_add: 0,
+            lifetime_secs: 1,
+            received_at_ms: 10_000,
+        };
+        reachability.store_quic_ticket(ticket.clone());
+        assert!(reachability.take_quic_ticket(10_999).is_some());
+        assert!(reachability.take_quic_ticket(10_999).is_none());
+
+        reachability.store_quic_ticket(ticket.clone());
+        assert!(reachability.take_quic_ticket(11_000).is_none());
+        assert!(reachability.take_quic_ticket(10_999).is_none());
+
+        reachability.store_quic_ticket(ticket);
+        assert!(reachability.take_quic_ticket(9_999).is_none());
+    }
+
+    /// A verified cold probe supplies a ticket to its own runtime. An independent
+    /// runtime starts cold even on the same endpoint, then the original runtime
+    /// can still resume and send its probe in 0-RTT.
     #[tokio::test]
     async fn run_client_udp_probe_resumes_with_0rtt_on_the_second_session() {
         use crate::crypto::replay::ReplayCache;
@@ -12176,10 +12225,8 @@ mod tests {
         use crate::transport::udp::zero_rtt::ReplayCacheGuard;
 
         let _serial = quic_e2e_guard().await;
-        client_quic_ticket_slot()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let reachability = UdpReachability::new(UDP_BLACKHOLE_TTL);
+        let other_reachability = UdpReachability::new(UDP_BLACKHOLE_TTL);
 
         const PSK: &[u8] = b"run-client-udp-probe-0rtt-test-ps";
         // The ephemeral test server sets no marker key, so it ignores the client's
@@ -12212,7 +12259,7 @@ mod tests {
 
         // A throwaway loopback TCP connection so `run_client_udp_probe` can read the
         // server IP (127.0.0.1) off `peer_addr()`; it reuses `offer.udp_port`. The
-        // listener accepts in a loop so both sessions' connects succeed.
+        // listener accepts in a loop so all the sessions' connects succeed.
         let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp_addr = tcp_listener.local_addr().unwrap();
         let _tcp_accept = tokio::spawn(async move { while tcp_listener.accept().await.is_ok() {} });
@@ -12229,7 +12276,7 @@ mod tests {
                 .await
                 .expect("server serve_probe_over_bidi");
             let encoder = open_h3_encoder_stream(&conn).await.ok();
-            let accepted = conn.zero_rtt_keys_installed();
+            let accepted = conn.accepted_early_data();
             (accepted, (conn, send, recv, control, encoder))
         }
 
@@ -12237,7 +12284,15 @@ mod tests {
         let tcp1 = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
         let ((accepted1, held1), probe1) = tokio::join!(
             serve_one(&server, PSK, &offer.offer_id),
-            run_client_udp_probe(&tcp1, &offer, PSK, &SERVER_PUBLIC, sni, timeout),
+            run_client_udp_probe(
+                &tcp1,
+                &offer,
+                &reachability,
+                PSK,
+                &SERVER_PUBLIC,
+                sni,
+                timeout
+            ),
         );
         assert!(
             matches!(probe1.outcome, ProbeOutcome::Verified { .. }),
@@ -12252,11 +12307,37 @@ mod tests {
         drop(held1);
         drop(probe1);
 
-        // Session 2: the cached ticket drives a 0-RTT resumption the server ACCEPTS.
+        let other_tcp = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
+        let ((other_accepted, other_held), other_probe) = tokio::join!(
+            serve_one(&server, PSK, &offer.offer_id),
+            run_client_udp_probe(
+                &other_tcp,
+                &offer,
+                &other_reachability,
+                PSK,
+                &SERVER_PUBLIC,
+                sni,
+                timeout,
+            ),
+        );
+        assert!(matches!(other_probe.outcome, ProbeOutcome::Verified { .. }));
+        assert!(!other_accepted, "an independent runtime must start cold");
+        drop(other_held);
+        drop(other_probe);
+
+        // The original runtime's cache drives a 0-RTT resumption.
         let tcp2 = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
         let ((accepted2, held2), probe2) = tokio::join!(
             serve_one(&server, PSK, &offer.offer_id),
-            run_client_udp_probe(&tcp2, &offer, PSK, &SERVER_PUBLIC, sni, timeout),
+            run_client_udp_probe(
+                &tcp2,
+                &offer,
+                &reachability,
+                PSK,
+                &SERVER_PUBLIC,
+                sni,
+                timeout
+            ),
         );
         assert!(
             matches!(probe2.outcome, ProbeOutcome::Verified { .. }),

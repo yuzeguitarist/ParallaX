@@ -1387,8 +1387,8 @@ impl Connection {
         )
     }
 
-    /// Like [`Self::new_server`] but with a Session-Ticket Encryption Key (STEK) so
-    /// the server issues + accepts 0-RTT resumption tickets (RFC 8446 §4.6.1).
+    /// Like [`Self::new_server`] but with an optional Session-Ticket Encryption
+    /// Key (STEK). 0-RTT also requires [`Self::set_zero_rtt_replay_guard`].
     pub fn new_server_with_stek(
         cert_chain: Arc<Vec<Vec<u8>>>,
         signing_key_pkcs8: &[u8],
@@ -1479,14 +1479,16 @@ impl Connection {
         self.receive_memory.shared = shared;
     }
 
-    /// Whether 0-RTT keys are installed on this connection. On a resuming CLIENT
-    /// this is set at construction (it can send early data); on the SERVER it is set
-    /// only after it ACCEPTED a resumed ticket's 0-RTT (and can decrypt early data),
-    /// so the server side reports "did we accept 0-RTT for this connection". A
-    /// replayed/rejected/cold connection leaves it `false` (fell back to 1-RTT).
-    #[allow(dead_code)] // 0-RTT acceptance inspection; exercised by the resumption/replay tests
-    pub fn zero_rtt_keys_installed(&self) -> bool {
+    /// Whether early-data packet keys are installed now, before retirement.
+    #[cfg(test)]
+    fn zero_rtt_keys_installed(&self) -> bool {
         self.zero_rtt_keys.is_some()
+    }
+
+    /// Whether the server negotiated early data, including after key retirement.
+    #[cfg(test)]
+    pub(super) fn accepted_early_data(&self) -> bool {
+        self.tls.accepted_early_data()
     }
 
     /// Close the connection with an application error code + reason (RFC 9000
@@ -4078,9 +4080,8 @@ impl Connection {
             )
         } else {
             let keys = if pspace == PacketSpace::ZeroRtt {
-                // 0-RTT opens with the early-data keys. If they are not installed
-                // (PSK not accepted, or the ClientHello not yet processed) the packet
-                // is dropped — the genuine client then falls back to 1-RTT.
+                // 0-RTT opens with the early-data keys. Drop if 0-RTT has not
+                // been accepted or the early-data keys were already retired.
                 match self.zero_rtt_keys.as_ref() {
                     Some(k) => &k.remote,
                     None => return Ok(()),
@@ -4140,6 +4141,11 @@ impl Connection {
         } else {
             None
         };
+        if self.side == Side::Server && pspace == PacketSpace::OneRtt {
+            // RFC 9001 §4.9.3 permits immediate retirement after receiving
+            // 1-RTT. Any reordered 0-RTT stream data can be retransmitted at 1-RTT.
+            self.zero_rtt_keys = None;
+        }
         let immediate_ack = pspace != PacketSpace::OneRtt
             || !self.handshake_confirmed
             || read_generation == Some(ReadGeneration::Next)
@@ -5413,6 +5419,7 @@ mod packet_guard_proofs {
 mod tests {
     use super::*;
     use crate::tls::quic::CipherSuite;
+    use crate::transport::udp::zero_rtt::test_replay_guard;
 
     fn test_keys() -> DirectionalKeys {
         DirectionalKeys::from_secret(CipherSuite::Aes128GcmSha256, &[0x42u8; 32]).unwrap()
@@ -6303,7 +6310,7 @@ mod tests {
     }
 
     #[test]
-    fn client_receives_a_session_ticket_from_a_stek_server() {
+    fn client_receives_a_session_ticket_from_a_stek_server_with_replay_guard() {
         let dcid = ConnectionId::new(&[0x5e; 8]);
         let mut client =
             Connection::new_client(client_config(), "example.com", dcid, ConnectionId::new(&[]))
@@ -6318,6 +6325,7 @@ mod tests {
             Some(stek),
         )
         .unwrap();
+        server.set_zero_rtt_replay_guard(test_replay_guard());
         drive(&mut client, &mut server);
         assert!(!client.is_handshaking() && !server.is_handshaking());
 
@@ -6342,6 +6350,7 @@ mod tests {
     #[test]
     fn quic_guard_regression_zero_rtt_reflection_and_server_delivery() {
         let stek = Zeroizing::new([0x44u8; 32]);
+        let guard = test_replay_guard();
         let cover = || Arc::new(vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]]);
 
         // 1. Cold-start handshake to obtain a resumption ticket.
@@ -6361,6 +6370,7 @@ mod tests {
             Some(stek.clone()),
         )
         .unwrap();
+        server.set_zero_rtt_replay_guard(guard.clone());
         drive(&mut client, &mut server);
         let ticket = client
             .take_session_ticket(1_000_000)
@@ -6385,6 +6395,7 @@ mod tests {
             Some(stek),
         )
         .unwrap();
+        rserver.set_zero_rtt_replay_guard(guard);
         let early = b"GET /?0rtt early data over the resumed 0-RTT stream";
         rclient.send_stream(RELAY_STREAM_ID, early);
 
@@ -6495,6 +6506,7 @@ mod tests {
             Some(stek.clone()),
         )
         .unwrap();
+        server.set_zero_rtt_replay_guard(guard.clone());
         drive(&mut client, &mut server);
         let ticket = client
             .take_session_ticket(1_000_000)
@@ -6709,6 +6721,7 @@ mod tests {
             Some(stek),
         )
         .unwrap();
+        server.set_zero_rtt_replay_guard(test_replay_guard());
         let early = b"authenticated early stream is not address validation";
         client.send_stream(RELAY_STREAM_ID, early);
         let now = Instant::now();
@@ -7214,6 +7227,7 @@ mod tests {
     #[test]
     fn remembered_ack_parameters_are_not_applied_before_the_new_authenticated_handshake() {
         let stek = Zeroizing::new([0x49; 32]);
+        let guard = test_replay_guard();
         let cover = || Arc::new(vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]]);
         let mut client = Connection::new_client(
             client_config(),
@@ -7231,6 +7245,7 @@ mod tests {
             Some(stek.clone()),
         )
         .unwrap();
+        server.set_zero_rtt_replay_guard(guard.clone());
         drive(&mut client, &mut server);
         let ticket = client.take_session_ticket(1_000_000).unwrap();
         assert_eq!(
@@ -7264,6 +7279,7 @@ mod tests {
             Some(stek),
         )
         .unwrap();
+        peer.set_zero_rtt_replay_guard(guard);
         resumed.send_stream(RELAY_STREAM_ID, b"permitted early data");
         let now = Instant::now();
         while let Some(packet) = resumed.poll_transmit(now) {
@@ -7296,6 +7312,7 @@ mod tests {
             Some(stek.clone()),
         )
         .unwrap();
+        server.set_zero_rtt_replay_guard(test_replay_guard());
         drive(&mut client, &mut server);
         assert!(!client.is_handshaking() && !server.is_handshaking());
         let ticket = client.take_session_ticket(1_000_000).unwrap();
@@ -7393,7 +7410,7 @@ mod tests {
         assert_eq!(client.peer_ack_delay_exponent, ACK_DELAY_EXPONENT);
         assert_eq!(client.peer_max_ack_delay, MAX_ACK_DELAY);
         client.send_stream(RELAY_STREAM_ID, ACK_PARAMETER_EARLY_DATA);
-        let peer = Connection::new_server_with_stek(
+        let mut peer = Connection::new_server_with_stek(
             Arc::new(vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]]),
             &server_key(),
             vec![b"h3".to_vec()],
@@ -7402,6 +7419,7 @@ mod tests {
             Some(stek),
         )
         .unwrap();
+        peer.set_zero_rtt_replay_guard(test_replay_guard());
         let mut flight = Vec::new();
         let mut initial_count = 0;
         let mut early_count = 0;
@@ -7548,6 +7566,40 @@ mod tests {
             now,
         );
         packet
+    }
+
+    #[test]
+    fn server_retires_early_keys_after_first_authenticated_one_rtt_packet() {
+        let (ticket, stek) = ack_parameter_resumption_ticket();
+        let now = Instant::now();
+        let (mut client, mut server) = frame_admission_resumption_pair(&ticket, stek, now);
+        while let Some(packet) = server.poll_transmit(now) {
+            client.handle_datagram(&packet, now).unwrap();
+        }
+        assert!(!client.is_handshaking());
+
+        // Deliver the client's Finished without first delivering any short
+        // header packets, even if they were coalesced in the same datagram.
+        while let Some(datagram) = client.poll_transmit(now) {
+            let mut offset = 0;
+            while let Some(len) = packet::long_packet_len(&datagram[offset..]) {
+                server
+                    .handle_datagram(&datagram[offset..offset + len], now)
+                    .unwrap();
+                offset += len;
+            }
+        }
+        assert!(!server.is_handshaking());
+        assert!(server.zero_rtt_keys_installed());
+
+        let one_rtt = client.test_data_packet(&[Frame::Ping, Frame::Padding(24)]);
+        let mut bad_tag = one_rtt.clone();
+        *bad_tag.last_mut().unwrap() ^= 1;
+        server.handle_datagram(&bad_tag, now).unwrap();
+        assert!(server.zero_rtt_keys_installed());
+        server.handle_datagram(&one_rtt, now).unwrap();
+        assert!(!server.zero_rtt_keys_installed());
+        assert!(!server.is_closed());
     }
 
     #[test]

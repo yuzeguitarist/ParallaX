@@ -5,7 +5,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::{
-    config::TrafficConfig,
+    config::{DataAeadPolicy, TrafficConfig},
     crypto::{
         frodo,
         identity::{self, IdentityError},
@@ -49,6 +49,11 @@ pub enum ClientHandshakeError {
     FramedChunk(#[from] FramedChunkError),
     #[error("server key exchange command error: {0}")]
     ServerKeyExchange(#[from] ServerKeyExchangeError),
+    #[error("server selected {selected:?} but client.data_aead requires {required:?}")]
+    DataAeadPolicy {
+        selected: CipherSuite,
+        required: CipherSuite,
+    },
     #[error("server identity proof command error: {0}")]
     ServerIdentityProof(#[from] ServerIdentityProofError),
     #[error("server identity chunk command error: {0}")]
@@ -133,6 +138,7 @@ pub struct ClientDataSession {
     open_from_server: DataRecordCodec,
     keys: SessionKeys,
     pq_mode: PqMode,
+    data_aead: DataAeadPolicy,
     pq_identity_binding: Option<[u8; 32]>,
 }
 
@@ -163,12 +169,21 @@ impl PendingPqRekey {
 
 impl ClientDataSession {
     pub fn new(keys: SessionKeys, traffic: TrafficConfig) -> Result<Self, ClientHandshakeError> {
+        Self::new_with_data_aead(keys, traffic, DataAeadPolicy::Auto)
+    }
+
+    pub(crate) fn new_with_data_aead(
+        keys: SessionKeys,
+        traffic: TrafficConfig,
+        data_aead: DataAeadPolicy,
+    ) -> Result<Self, ClientHandshakeError> {
         let (seal_to_server, open_from_server) = data_codecs(&keys, traffic)?;
         let session = Self {
             seal_to_server,
             open_from_server,
             keys,
             pq_mode: PqMode::Legacy,
+            data_aead,
             pq_identity_binding: None,
         };
         session.keys.protect_secret_memory();
@@ -245,7 +260,7 @@ impl ClientDataSession {
     ) -> Result<(), ClientHandshakeError> {
         let exchange_payload = self.open_from_server.open(record)?;
         let (exchange, cipher_suite) = ServerKeyExchange::decode_ref_with_suite(&exchange_payload)?;
-        self.pq_mode.check_data_cipher_suite(cipher_suite)?;
+        self.check_data_cipher_suite(cipher_suite)?;
         let pq_identity_binding = pending.identity_binding(&exchange_payload);
         let x25519_shared =
             Zeroizing::new(pending.x25519_shared_secret(&exchange.server_x25519_public));
@@ -262,6 +277,19 @@ impl ClientDataSession {
             sandwich_secret,
             pq_identity_binding,
         )?;
+        Ok(())
+    }
+
+    pub(crate) fn check_data_cipher_suite(
+        &self,
+        selected: CipherSuite,
+    ) -> Result<(), ClientHandshakeError> {
+        self.pq_mode.check_data_cipher_suite(selected)?;
+        if let Some(required) = self.data_aead.pinned_suite() {
+            if selected != required {
+                return Err(ClientHandshakeError::DataAeadPolicy { selected, required });
+            }
+        }
         Ok(())
     }
 
@@ -544,6 +572,173 @@ impl ClientDataSession {
         )?;
         self.pq_identity_binding = Some(pq_identity_binding);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod lean_policy_witness {
+    use super::*;
+    use crate::crypto::session::{KEY_LEN, NONCE_LEN};
+    use rand::{rngs::StdRng, SeedableRng};
+
+    const WITNESS: &str = include_str!("../../formal/lean/policy.tsv");
+    pub(in crate::handshake) const REKEY_X25519: [u8; 32] = [0x44; 32];
+    pub(in crate::handshake) const REKEY_PQ: [u8; 32] = [0x55; 32];
+    pub(in crate::handshake) const REKEY_SANDWICH: [u8; 32] = [0x66; 32];
+
+    pub(in crate::handshake) fn fixture_codec(
+        suite: CipherSuite,
+        key: [u8; KEY_LEN],
+        nonce: [u8; NONCE_LEN],
+        aad: &'static [u8],
+    ) -> DataRecordCodec {
+        DataRecordCodec::new(
+            AeadCodec::new_with_suite(suite, key, nonce),
+            PaddingProfile::new(0, 0).unwrap(),
+            aad,
+        )
+    }
+
+    pub(in crate::handshake) fn assert_record_cipher(
+        installed: &mut DataRecordCodec,
+        suite: CipherSuite,
+        key: [u8; KEY_LEN],
+        nonce: [u8; NONCE_LEN],
+        aad: &'static [u8],
+    ) {
+        let mut reference = fixture_codec(suite, key, nonce, aad);
+        let payload = b"post-rekey policy witness";
+        let mut rng = StdRng::seed_from_u64(7);
+        let from_reference = reference.seal(payload, &mut rng).unwrap();
+        assert_eq!(
+            installed.open(&from_reference).unwrap_or_else(|error| {
+                panic!("installed codec could not open a {suite:?} record: {error}")
+            }),
+            payload
+        );
+        let from_installed = installed.seal(payload, &mut rng).unwrap();
+        assert_eq!(
+            reference.open(&from_installed).unwrap_or_else(|error| {
+                panic!("{suite:?} reference could not open an installed-codec record: {error}")
+            }),
+            payload
+        );
+    }
+
+    pub(in crate::handshake) fn suite_code(suite: Option<CipherSuite>) -> u8 {
+        match suite {
+            Some(CipherSuite::ChaCha20Poly1305) => b'0',
+            Some(CipherSuite::Aes256Gcm) => b'1',
+            None => b'-',
+        }
+    }
+
+    pub(in crate::handshake) fn rows(mut check: impl FnMut(PqMode, DataAeadPolicy, [&str; 4])) {
+        let mut lines = WITNESS.lines().skip(1);
+        for (profile, mode) in [
+            ("standard", PqMode::Legacy),
+            ("fortress", PqMode::Frodo),
+            ("absolute", PqMode::High),
+        ] {
+            for pin in [
+                DataAeadPolicy::Auto,
+                DataAeadPolicy::ChaCha20Poly1305,
+                DataAeadPolicy::Aes256Gcm,
+            ] {
+                let columns: Vec<_> = lines.next().unwrap().split('\t').collect();
+                let [expected_profile, expected_pin, no_aes, with_aes, allows_chacha, allows_aes] =
+                    columns.try_into().expect("Lean policy row has six fields");
+                assert_eq!(profile, expected_profile);
+                assert_eq!(pin.as_str(), expected_pin);
+                check(mode, pin, [no_aes, with_aes, allows_chacha, allows_aes]);
+            }
+        }
+        assert!(lines.next().is_none(), "unexpected Lean policy rows");
+    }
+
+    #[test]
+    fn lean_policy_correspondence_client() {
+        rows(|mode, pin, [_, _, allows_chacha, allows_aes]| {
+            for (suite, expected) in [
+                (CipherSuite::ChaCha20Poly1305, allows_chacha),
+                (CipherSuite::Aes256Gcm, allows_aes),
+            ] {
+                let keys = derive_client_keys_from_shared(&[0x11; 32], &[0x22; 32], &[0x33; 32])
+                    .expect("derive fixture keys");
+                let traffic = TrafficConfig {
+                    max_padding: 0,
+                    ..TrafficConfig::default()
+                };
+                let mut session =
+                    ClientDataSession::new_with_data_aead(keys, traffic, pin).unwrap();
+                session.pq_mode = mode;
+                let permitted = expected
+                    .parse::<bool>()
+                    .expect("Lean permission is boolean");
+                assert_eq!(
+                    session.check_data_cipher_suite(suite).is_ok(),
+                    permitted,
+                    "client profile {mode:?}, pin {pin:?}, suite {suite:?} differs from Lean"
+                );
+                if permitted {
+                    session
+                        .apply_pq_rekey_shared_with_identity_binding(
+                            suite,
+                            &REKEY_X25519,
+                            &REKEY_PQ,
+                            &REKEY_SANDWICH,
+                            [0x77; 32],
+                        )
+                        .unwrap();
+                    assert_eq!(session.keys.epoch, 1);
+                    assert_record_cipher(
+                        &mut session.seal_to_server,
+                        suite,
+                        session.keys.client_key,
+                        session.keys.client_nonce,
+                        CLIENT_TO_SERVER_AAD,
+                    );
+                    assert_record_cipher(
+                        &mut session.open_from_server,
+                        suite,
+                        session.keys.server_key,
+                        session.keys.server_nonce,
+                        SERVER_TO_CLIENT_AAD,
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn lean_policy_correspondence_wire() {
+        let expected = WITNESS
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("wire\t"))
+            .expect("missing Lean wire table")
+            .as_bytes();
+        assert_eq!(expected.len(), 256);
+        let mut exchange = ServerKeyExchange {
+            server_x25519_public: [0x11; 32],
+            mlkem_ciphertext: vec![0x22],
+        }
+        .encode_with_suite(CipherSuite::ChaCha20Poly1305)
+        .unwrap();
+        for tag in 0..=u8::MAX {
+            *exchange.last_mut().unwrap() = tag;
+            let actual = ServerKeyExchange::decode_ref_with_suite(&exchange)
+                .ok()
+                .map(|(_, suite)| suite);
+            assert_eq!(
+                suite_code(actual),
+                expected[usize::from(tag)],
+                "PX1K suite tag {tag:#04x} differs from Lean"
+            );
+            if let Some(suite) = actual {
+                assert_eq!(suite.to_wire(), tag, "PX1K suite encoder disagrees");
+            }
+        }
     }
 }
 

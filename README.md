@@ -195,10 +195,12 @@ prefixes with host bits set are rejected.
 ## CLI reference
 
 ```text
-plx check [-c parallax.toml]
+plx check [-c parallax.toml] [--require-secrets]
     Validate config syntax, required sections, key lengths, traffic bounds,
     loopback-only client listen addresses, server SNI allowlist, and Unix
-    secret-file permissions. Warns if any secret is still stored inline.
+    secret-file permissions. Reports the configured crypto profile, data AEAD
+    policy and QUIC setting. With --require-secrets, unresolved secret
+    references cause a nonzero exit status.
 
 plx keygen
     Print a fresh X25519 key pair.
@@ -410,7 +412,7 @@ must be a regular file of at most 4 KiB. On Linux, use a single hard link and a
 path through real directories owned by root or the process user. Those
 directories must deny group and other write access unless they have the sticky
 bit, as is typical for `/tmp`. `plx seal` keeps the Absolute package outside the
-regular credential bundle. Run `plx check -c <config>` on each endpoint after
+regular credential bundle. Run `plx check --require-secrets -c <config>` on each endpoint after
 provisioning.
 
 The imported package contains `entropy_source = "physical-trng"` and an
@@ -433,6 +435,10 @@ capture. When either PSK input changes, update both peers and set
 directory. Close sessions using the previous credentials.
 
 ### Cryptographic resilience
+
+Use the [cryptographic inventory and migration guide](docs/security/crypto-readiness.md)
+to choose and verify paired `pq_mode` and `data_aead` settings. An explicit AES
+pin requires experimental QUIC to be disabled.
 
 If the outer TLS traffic keys are exposed, the tunnel still derives and checks
 its own keys and server identity. An origin certificate failure, TLS protocol

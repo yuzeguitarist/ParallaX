@@ -9,7 +9,7 @@ own this behavior?", or "what else must be updated if this code path changes?".
 The current documentation contract is:
 
 - **Product path:** TCP/TLS camouflage, local SOCKS5 ingress, authenticated
-  ClientHello, fallback passthrough, ML-KEM/X25519/PSK rekey, ML-DSA server
+  ClientHello, fallback passthrough, profile-specific PQ rekey, pinned server
   identity, AEAD data records.
 - **Research path:** the GFW simulator and QUIC detection research under
   [`../tests/gfw_sim/`](../tests/gfw_sim/) and
@@ -49,13 +49,14 @@ rg -n "ML-KEM|ML-DSA|identity proof|sandwich rekey" README.md ParallaX-DeepWiki 
 |---|---|---|
 | Package | `parallax` | [`../Cargo.toml`](../Cargo.toml) |
 | Binaries | `parallax`, `plx` | [`../src/main.rs`](../src/main.rs), [`../src/bin/plx.rs`](../src/bin/plx.rs), [`../Cargo.toml`](../Cargo.toml) |
-| Toolchain | Recent stable Rust; the pinned `Cargo.lock` needs Cargo ≥ 1.85 (the `rust-version = 1.80` field is nominal) | [`../Cargo.toml`](../Cargo.toml), [`../Cargo.lock`](../Cargo.lock) |
+| Toolchain | Recent stable Rust. `Cargo.toml` declares Rust 1.89 as its minimum. | [`../Cargo.toml`](../Cargo.toml), [`../Cargo.lock`](../Cargo.lock) |
 | CLI commands | `check`, `keygen`, `crypto-self-test`, `serve`, `client`, `speed`, `netmatrix`, `bench`, `config-template`, `probe`, `init`, `seal` | [`../src/cli.rs`](../src/cli.rs), `plx --help` |
 | Default product transport | TCP with TLS-shaped camouflage records; experimental opt-in UDP/QUIC fast plane via `[udp].enabled` | [`../src/transport/tcp.rs`](../src/transport/tcp.rs), [`../src/transport/udp/`](../src/transport/udp/), [`Transport Layer`](Transport-Layer.md) |
 | Local ingress | Loopback-only SOCKS5 CONNECT | [`../src/client/socks.rs`](../src/client/socks.rs), [`Client Runtime & SOCKS5 Proxy`](Client-Runtime-&-SOCKS5-Proxy.md) |
 | Server probe behavior | Malformed, unauthorized, or partial traffic is relayed to fallback origin | [`../src/handshake/server.rs`](../src/handshake/server.rs), [`Server Runtime & Probing Resistance`](Server-Runtime-&-Probing-Resistance.md) |
-| Data plane | AEAD records (server-negotiated AES-256-GCM or ChaCha20-Poly1305; 96-bit nonce) inside TLS `ApplicationData` | [`../src/protocol/data.rs`](../src/protocol/data.rs), [`../src/crypto/parallel.rs`](../src/crypto/parallel.rs), [`Session Key Derivation & AEAD Transport`](Session-Key-Derivation-&-AEAD-Transport.md) |
-| PQ rekey and identity | ML-KEM-1024 rekey plus ML-DSA-87 server proof | [`../src/crypto/pq.rs`](../src/crypto/pq.rs), [`../src/crypto/identity.rs`](../src/crypto/identity.rs) |
+| Data plane | Inner AEAD records with a configured post-rekey suite policy and a 96-bit nonce | [`../src/config.rs`](../src/config.rs), [`../src/protocol/data.rs`](../src/protocol/data.rs), [`Session Key Derivation & AEAD Transport`](Session-Key-Derivation-&-AEAD-Transport.md) |
+| PQ rekey and identity | ML-KEM-1024 rekey and ML-DSA-87 proof. Fortress adds FrodoKEM. Absolute also requires SLH-DSA and an independent PSK input. | [`../src/crypto/pq.rs`](../src/crypto/pq.rs), [`../src/crypto/identity.rs`](../src/crypto/identity.rs) |
+| Protocol proofs and Rust correspondence | Lean record and cipher-policy proofs with executable witnesses, source correspondence and mutation tests | [`../formal/README.md`](../formal/README.md), [`../formal/lean/`](../formal/lean/) |
 | Deployment model | Local build, binary-only VPS upload, hardened systemd service | [`../scripts/deploy-vps.sh`](../scripts/deploy-vps.sh), [`Deployment`](Deployment.md) |
 | Validation anchors | Rust tests, ignored loopback tests, GFW simulator, fixed benchmark suite, speed evidence report | [`../tests/`](../tests/), [`../src/bench.rs`](../src/bench.rs), [`../src/speed.rs`](../src/speed.rs) |
 

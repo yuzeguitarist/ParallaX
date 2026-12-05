@@ -93,6 +93,8 @@ python3 formal/plx_formal.py check
 python3 formal/plx_formal.py correspond
 python3 -m unittest discover -s formal -p 'test_*.py'
 python3 formal/plx_formal.py tlc --jar /path/to/trusted/tla2tools.jar
+python3 -B formal/lean/check_correspondence.py
+python3 -B formal/lean/check_witnesses.py --mutations
 
 cargo test --locked --test protocol_properties --test protocol_differential
 cargo test --locked --test protocol_carrier

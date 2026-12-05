@@ -22,11 +22,13 @@
 | PSK | Pre-shared secret in `[crypto].psk`. |
 | X25519 | Classical ECDH used for ClientHello authentication and hybrid rekey input. |
 | ML-KEM-1024 | Post-quantum KEM used for the data-plane rekey. |
+| FrodoKEM-1344-AES | Additional KEM used in Fortress and Absolute. |
 | ML-DSA-87 | Post-quantum signature algorithm used for pinned server identity. |
+| SLH-DSA-SHA2-256f | Hash-based signature algorithm required alongside ML-DSA-87 in Absolute. |
 | AEAD | Authenticated encryption with associated data for ParallaX records. |
 | Crypto pool | Process-wide worker pool that fans bulk AEAD seal/open across cores while sequence assignment stays serial. |
 | Chain secret | Ratcheted session secret used to derive directional data keys. |
-| Sandwich rekey | Hybrid rekey that binds old chain secret, X25519, ML-KEM, and PSK/symmetric material. |
+| Sandwich rekey | Hybrid rekey that binds the previous chain secret, fresh X25519, the configured KEM contribution, and effective PSK. |
 | Replay cache | Persistent server-side cache rejecting reused authenticated handshakes. |
 
 ## TLS and protocol terms

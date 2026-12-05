@@ -90,6 +90,7 @@ prerequisite.
 | `server_public_key` | yes | Base64 X25519 server public key, exactly 32 bytes. |
 | `server_identity_public_key` | yes | Base64 ML-DSA-87 server identity public key. Absolute pins the concatenated ML-DSA-87 and SLH-DSA-SHA2-256f public keys. |
 | `pq_mode` | no | Standard by default. Fortress and Absolute require matching mode on the server. |
+| `data_aead` | no | Accept `auto` (default), `aes-256-gcm`, or `chacha20-poly1305` for post-rekey inner data records. A pin rejects a different server selection. An AES pin is incompatible with Absolute or `[udp].enabled = true`. |
 | `accept_language` | no | Optional ASCII, single-line H2/H3 camouflage `accept-language` header override. Defaults to Safari-like `en-US,en;q=0.9`. |
 
 ## `[server]`
@@ -102,6 +103,7 @@ prerequisite.
 | `private_key` | yes | Base64 X25519 server secret key, exactly 32 bytes — or a secret reference (see *Secret sources*). |
 | `identity_secret_key` | yes | Base64 identity secret key or a secret reference. Absolute uses the concatenated ML-DSA-87 and SLH-DSA-SHA2-256f secret keys. |
 | `pq_mode` | no | Standard by default. Fortress and Absolute require matching mode on the client. |
+| `data_aead` | no | Select `auto` (default), `aes-256-gcm`, or `chacha20-poly1305` for post-rekey inner data records. `auto` selects a profile-permitted suite using CPU capabilities. An AES pin is incompatible with Absolute or `[udp].enabled = true`. |
 | `replay_cache_path` | no | Defaults to `/var/lib/parallax/parallax-replay.cache`; relative paths resolve relative to the config file. |
 | `authorized_sni` | yes | Non-empty SNI allowlist for authenticated ClientHellos. Matching is case-insensitive. |
 | `strict_tls13` | no | Defaults to `true`; fallback ServerHello must negotiate TLS 1.3 when enabled. |
@@ -214,8 +216,8 @@ server_identity_public_key = "base64-mldsa-public"
 - `plx check` reports structure-only validation when an ordinary secret source
   is missing. Broken references, such as a present bundle that fails to decrypt
   or a sidecar missing the requested entry, still fail the check. The Absolute
-  package is required even for `plx check`. Runtime commands require every
-  secret to resolve.
+  package is required even for plain `plx check`. `plx check --require-secrets`
+  uses the runtime configuration loader and requires every secret to resolve.
 - Secret strings are passed through best-effort memory hardening before the
   long-lived client/server/speed paths continue.
 

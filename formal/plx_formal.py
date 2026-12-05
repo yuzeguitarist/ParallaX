@@ -2464,11 +2464,11 @@ def keys_machine() -> Machine:
 
     The client emits ClientHello, then 0-RTT keys only when a ticket was
     offered, then Handshake keys, then 1-RTT keys together with Finished.
-    Accepting early data is a transition guarded by an offered ticket, not an
-    input flag. The server emits 0-RTT open keys only after that accept, and
+    Accepting early data requires an offered ticket, a STEK and a replay guard.
+    The server emits 0-RTT open keys only after that accept, and
     it does that before ServerHello; Handshake keys come before 1-RTT keys.
-    A server with a STEK emits the NewSessionTicket only after 1-RTT keys.
-    A server with no STEK reaches 1-RTT and emits no ticket. The two sides
+    Only a server with a STEK and guard emits a ticket, after 1-RTT keys.
+    A server without either reaches 1-RTT and emits no ticket. The two sides
     advance independently, as in the read-state machine. Key bytes are not
     modeled.
     """
@@ -2485,6 +2485,7 @@ def keys_machine() -> Machine:
         "c_1rtt",
         "s_1rtt",
         "stek",
+        "guard",
     )
     defaults: dict[str, Scalar] = {
         "offer": False,
@@ -2498,6 +2499,7 @@ def keys_machine() -> Machine:
         "c_1rtt": False,
         "s_1rtt": False,
         "stek": True,
+        "guard": True,
     }
     return Machine(
         name="ParallaXKeys",
@@ -2509,11 +2511,13 @@ def keys_machine() -> Machine:
             {"offer": True},
             {"stek": False},
             {"offer": True, "stek": False},
+            {"guard": False},
+            {"offer": True, "guard": False},
         ),
         actions=(
             act(
                 "AcceptEarly",
-                's = "start" /\\ offer /\\ ~accept /\\ c # "start"',
+                's = "start" /\\ offer /\\ stek /\\ guard /\\ ~accept /\\ c # "start"',
                 accept="TRUE",
             ),
             act("EmitCh", 'c = "start"', c='"ch"'),
@@ -2569,7 +2573,7 @@ def keys_machine() -> Machine:
                 s='"app"',
                 s_1rtt="TRUE",
             ),
-            act("EmitNst", 's = "app" /\\ stek', s='"nst"'),
+            act("EmitNst", 's = "app" /\\ stek /\\ guard', s='"nst"'),
         ),
         invariants=(
             claim(
@@ -2623,6 +2627,16 @@ def keys_machine() -> Machine:
                 '~stek => s # "nst"',
             ),
             claim(
+                "EarlyDataRequiresGuardedStek",
+                "the server accepts early data only with a STEK and replay guard",
+                "accept => (stek /\\ guard)",
+            ),
+            claim(
+                "NoGuardEmitsNoTicket",
+                "a server without a guard emits no NewSessionTicket",
+                '~guard => s # "nst"',
+            ),
+            claim(
                 "NoKeysBeforeClientHello",
                 "the client installs nothing in the initial phase",
                 'c = "start" => (~c_zrtt /\\ ~c_hs /\\ ~c_1rtt)',
@@ -2649,8 +2663,13 @@ def keys_machine() -> Machine:
                 "a server with no STEK reaches 1-RTT without a NewSessionTicket",
                 '~stek /\\ s = "app" /\\ s_1rtt /\\ c = "app" /\\ c_1rtt',
             ),
+            claim(
+                "NoGuardReachesOneRtt",
+                "a server with a STEK but no guard still reaches 1-RTT after a ticket offer",
+                'offer /\\ stek /\\ ~guard /\\ ~accept /\\ s = "app" /\\ s_1rtt /\\ c = "app" /\\ c_1rtt',
+            ),
         ),
-        terminal='c = "app" /\\ c_1rtt /\\ s_1rtt /\\ ((stek /\\ s = "nst") \\/ (~stek /\\ s = "app"))',
+        terminal='c = "app" /\\ c_1rtt /\\ s_1rtt /\\ ((stek /\\ guard /\\ s = "nst") \\/ ((~stek \\/ ~guard) /\\ s = "app"))',
     )
 
 
@@ -4453,7 +4472,8 @@ def check_probe_status_bytes(root: Path = ROOT) -> None:
     runtime = (root / "src/client/runtime.rs").read_text()
     wrapper = _extract_fn(runtime, "run_client_udp_probe").split("{", 1)[1]
     if re.sub(r"\s+", "", wrapper) != (
-        "timeout(probe_timeout,run_client_udp_probe_inner(server,offer,psk,server_public,sni,probe_timeout),)"
+        "timeout(probe_timeout,run_client_udp_probe_inner("
+        "server,offer,reachability,psk,server_public,sni,probe_timeout,),)"
         ".await.unwrap_or(ClientProbeResult{"
         "outcome:crate::transport::udp::probe::ProbeOutcome::Unreachable,retained:None,})}"
     ):
@@ -4914,8 +4934,23 @@ def correspond(root: Path = ROOT) -> None:
     accept_psk = _extract_fn(quic_server, "try_accept_psk")
     _order(
         accept_psk,
-        ("expected.ct_eq(binder)", "accept_ticket(", "Some(ticket.psk)"),
-        "0-RTT guard runs only after the binder check",
+        ("let guard = self.replay_guard.as_ref()?;", "expected.ct_eq(binder)",
+         "if !guard.accept_ticket(identity, now)", "return None;", "Some(ticket.psk)"),
+        "0-RTT requires a replay guard that accepts the ticket after binder verification",
+        problems,
+    )
+    _order(
+        _extract_fn(quic_server, "issue_session_ticket"),
+        ("let (Some(stek), Some(_guard)) = (self.stek.as_ref(), self.replay_guard.as_ref()) else",
+         "return Ok(());", "self.pending_post_handshake ="),
+        "0-RTT ticket issuance requires a STEK and replay guard",
+        problems,
+    )
+    _order(
+        _extract_fn(conn, "process_packet"),
+        ("let (header, range) = match opened", "recv.insert(header.packet_number())",
+         "if self.side == Side::Server && pspace == PacketSpace::OneRtt", "self.zero_rtt_keys = None;"),
+        "server 0-RTT keys retire after authenticated, deduplicated 1-RTT",
         problems,
     )
 
@@ -4930,11 +4965,17 @@ def correspond(root: Path = ROOT) -> None:
     if "Err(_) => false" not in ticket:
         problems.append("0-RTT accept_ticket no longer fail-closed: missing Err(_) => false")
 
+    _order(
+        _extract_fn(runtime, "take_quic_ticket"),
+        ("self.quic_ticket", ".lock()", ".take()", "!ticket.is_expired(now_ms)"),
+        "a client runtime consumes its own ticket once and drops expired tickets",
+        problems,
+    )
     probe = _extract_fn(runtime, "run_client_udp_probe_inner")
     _order(
         probe,
         (
-            ".take()",
+            "reachability.take_quic_ticket(now_ms)",
             "connect_resumption_0rtt_with_dcid(",
             "probe_client_send_request_early(",
             "wait_established()",
@@ -4943,8 +4984,9 @@ def correspond(root: Path = ROOT) -> None:
             "ProbeOutcome::Verified",
             "is_safari26_settings(&settings)",
             "take_session_ticket(",
+            "reachability.store_quic_ticket(fresh)",
         ),
-        "0-RTT probe verifies, then Safari SETTINGS, and only then takes a session ticket",
+        "0-RTT probe verifies, then checks Safari SETTINGS, and only then stores a fresh runtime ticket",
         problems,
     )
     verified = probe.find("ProbeOutcome::Verified")

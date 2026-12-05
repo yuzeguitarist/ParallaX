@@ -38,10 +38,11 @@ the relay machinery does not care which transport it rides on.
 | Happy-Eyeballs probe | `src/transport/udp/probe.rs` | Decide UDP reachability before committing, with a TCP-only fallback on timeout. |
 | Stable-:443 carrier | `src/transport/udp/stable.rs` | Process-wide shared endpoint that marker-terminates authenticated clients, splices everything else to the origin, and routes accepted connections back to their session by DCID. |
 | Exporter-bound auth | `src/transport/udp/auth.rs` | RFC 5705 keying-material export backing the UDP auth token. |
-| 0-RTT resumption | `src/transport/udp/zero_rtt.rs` | Persistent single-use anti-replay guard backing `tls::quic::ZeroRttGuard`. |
-| Origin-splice marker replay | `src/transport/udp/marker_replay.rs` | Persistent single-use guard for the origin-splice auth marker. |
+| 0-RTT resumption | `src/transport/udp/zero_rtt.rs` | Single-use replay guard paired with a fresh ticket-encryption key for each running server carrier. |
+| Origin-splice marker replay | `src/transport/udp/marker_replay.rs` | Single-use guard in memory with asynchronous persistence for the origin-splice marker. |
 | QUIC transport core | `src/transport/udp/quic/` | Hand-written packet/frame codec, packet-number spaces, loss recovery, congestion control, stream mux, and the splice path. |
 | QUIC-side TLS 1.3 | `src/tls/quic/` | Hand-written QUIC TLS handshake, key schedule, transcript, ClientHello, and certificate verification. |
+| Packet and header protection | `src/tls/quic/keys.rs` | AWS-LC packet AEAD and RFC 9001 header protection for AES-128, AES-256, and ChaCha20. |
 
 ## QUIC transport core (`src/transport/udp/quic/`)
 
@@ -133,7 +134,7 @@ QUIC session takes new byte streams and existing TCP streams continue.
    TCP relay immediately. The entire client establishment, including TCP
    authentication, has a separate 15-second deadline.
 2. **Carrier (server).** A process-wide shared QUIC endpoint listens on the
-   stable `:443` carrier (`stable.rs`). The very first Initial decides the
+   configured service port, typically `443` (`stable.rs`). The first Initial flight decides the
    connection's fate: an authenticated ParallaX client (valid + fresh origin-splice
    marker in `ClientHello.random`) is terminated locally; everything else is
    spliced byte-for-byte to the real origin. See
@@ -157,11 +158,17 @@ QUIC session takes new byte streams and existing TCP streams continue.
 
 ## Resumption (0-RTT)
 
-The plane supports session resumption with single-use 0-RTT. A persistent
-anti-replay guard (`zero_rtt.rs`, backing `tls::quic::ZeroRttGuard`) ensures a
-0-RTT early-data acceptance happens at most once per ticket: a fresh resumption is
-accepted, a replayed one falls back to a 1-RTT handshake instead of replaying early
-data. The session ticket's PSK is zeroized after use.
+The server issues early-data tickets and accepts early data only while its
+ticket encryption key and replay guard are both active. The key is generated
+with OS randomness for each running carrier. A replayed ticket, a ticket from a
+previous server run or a different instance, and a disabled replay guard all
+lead to a full 1-RTT handshake. Each client runtime owns its own cached ticket,
+discards it at expiry, and removes it when offering it for resumption.
+
+Early data carries the H3 setup and probe challenge. Relay activation waits for
+the 1-RTT exporter-bound probe and authorization on the authenticated TCP
+control connection. After the first authenticated, newly accepted 1-RTT packet,
+the server drops the early-data receive keys. [QUIC TLS and key retirement](../SPEC.md#128-quic-0-rtt-resumption-optional)
 
 ## Configuration
 
@@ -171,6 +178,9 @@ LIVE today: `enabled`, `probe_timeout_ms`, `max_udp_payload_bytes`,
 congestion-control (`cc`, `brutal_*`, `fec_profile`) and dropped Phase-2 camouflage
 knobs (`port_hop`, `masque_front`, `ech`) are RESERVED no-ops that log a startup
 warning if set.
+
+Native QUIC mux substreams use ChaCha20-Poly1305. An explicit `data_aead =
+"aes-256-gcm"` is incompatible with enabling this fast plane on either peer.
 
 `max_udp_payload_bytes` caps the datagram size the carrier reads in one recv (and
 the origin-splice relay buffer); unset keeps the conservative `2048` default, and

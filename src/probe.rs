@@ -678,6 +678,7 @@ mod tests {
             transport: Default::default(),
             client: Some(ClientConfig {
                 pq_mode: Default::default(),
+                data_aead: Default::default(),
                 listen: "127.0.0.1:1080".parse().unwrap(),
                 server_addr: "example.com:443".to_owned(),
                 sni: "camouflage.example:443".to_owned(),
@@ -702,6 +703,7 @@ mod tests {
             client: None,
             server: Some(ServerConfig {
                 pq_mode: Default::default(),
+                data_aead: Default::default(),
                 listen: "127.0.0.1:8443".parse().unwrap(),
                 fallback_addr: "fallback.example:443".to_owned(),
                 data_target: None,

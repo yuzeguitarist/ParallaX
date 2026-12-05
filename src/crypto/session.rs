@@ -264,19 +264,15 @@ pub fn expand_epoch_keys(
 /// substream carried on its own QUIC stream, from the live session's
 /// `chain_secret`/`epoch`/`transcript_hash`. Each concurrent QUIC bidi has its
 /// own ordered record stream, so it CANNOT share a `DataRecordCodec` with another
-/// substream (the per-record nonce is `nonce_base XOR sequence` with a per-codec
-/// monotonic `sequence` bound to one ordered stream — two streams sharing one base
-/// would reuse nonces). This derives a fresh base per `stream_id` so each
-/// substream is its own nonce epoch.
+/// substream. A codec's monotonic sequence is bound to one ordered stream.
+/// Reusing a key and base across two streams would reuse nonces. Each stream
+/// derives separate key and nonce-base material for its `stream_id`.
 ///
-/// Domain separation (why this never collides with the session/epoch keys nor
-/// across substreams):
-/// - The HKDF labels here (`b"... mux substream ..."`) are DISTINCT from the
-///   epoch labels (`b"client appdata key"` etc.) used by [`expand_epoch_keys`], so
-///   a substream base can never equal an epoch base.
-/// - `stream_id` is folded into the info, so two distinct `stream_id`s under the
-///   same `(chain_secret, epoch)` expand under distinct info and yield distinct
-///   bases. (Proven over the nonce-base derivation by the Kani harness below.)
+/// The HKDF labels here differ from the epoch labels used by [`expand_epoch_keys`].
+/// Including `stream_id` separates the HKDF inputs of individual substreams.
+/// Kani checks that the info encoding preserves distinct stream IDs. Separate
+/// key material depends on HKDF's pseudorandom output and the resulting
+/// negligible key-collision probability.
 ///
 /// The result reuses the [`SessionKeys`] shape so the existing codec construction
 /// (`data_codecs` / the server's inline `AeadCodec::new`) builds the per-substream
@@ -439,10 +435,8 @@ fn expand_substream(
 /// Length-prefixing the variable-length `label` and `transcript_hash` (and fixing
 /// the widths of `epoch`/`stream_id`) makes the encoding injective in
 /// `(label, epoch, stream_id, transcript_hash)`: no two distinct tuples produce
-/// the same info string. The Kani proof below pins the property HKDF relies on —
-/// distinct `stream_id` ⇒ distinct info ⇒ (under HKDF collision resistance)
-/// distinct substream keys ⇒ distinct nonce bases ⇒ no cross-substream nonce
-/// reuse.
+/// the same info string. The Kani proof checks distinct encoded inputs for
+/// distinct stream IDs. The resulting separation of keys relies on HKDF.
 fn write_substream_hkdf_info(
     out: &mut [u8; HKDF_INFO_STACK_LEN],
     label: &[u8],
@@ -535,12 +529,11 @@ impl Drop for AeadCodec {
     }
 }
 
-/// The AEAD the data plane uses for a session. Both options are 256-bit AEADs
-/// with a 12-byte nonce and 16-byte tag, so the record framing, nonce schedule,
-/// and on-wire record sizes are identical — only the cipher core differs. The
-/// server picks one per session (AES-256-GCM where AES-NI makes it ~2x faster
-/// than ChaCha, else ChaCha20-Poly1305) and signals it in the AEAD-sealed
-/// ServerKeyExchange; both ciphers being equally strong, there is no downgrade.
+/// The AEAD the data plane uses for a session. Both options use a 32-byte key,
+/// a 12-byte nonce and a 16-byte tag. They share the record framing and nonce
+/// schedule. The server chooses from its configured policy and sends the tag
+/// in the authenticated `ServerKeyExchange`. The client checks its own policy
+/// before rekeying.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CipherSuite {
     ChaCha20Poly1305,
@@ -548,7 +541,7 @@ pub enum CipherSuite {
 }
 
 impl CipherSuite {
-    /// One-byte wire tag carried (optionally) at the tail of a ServerKeyExchange.
+    /// One-byte wire tag at the tail of a ServerKeyExchange.
     pub fn to_wire(self) -> u8 {
         match self {
             CipherSuite::ChaCha20Poly1305 => 0,
@@ -967,6 +960,81 @@ fn write_bytes(out: &mut [u8; HKDF_INFO_STACK_LEN], offset: &mut usize, bytes: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LEAN_RECORD_WITNESSES: &str = include_str!("../../formal/lean/records.tsv");
+
+    #[test]
+    fn lean_records_correspondence_nonce() {
+        let mut checked = 0;
+        for line in LEAN_RECORD_WITNESSES.lines() {
+            let Some(row) = line.strip_prefix("nonce\t") else {
+                continue;
+            };
+            let fields: Vec<_> = row.split('\t').collect();
+            let [base, sequence, expected_nonce] = fields.as_slice() else {
+                panic!("invalid Lean nonce row: {line}");
+            };
+            let mut base_bytes = [0; NONCE_LEN];
+            hex::decode_to_slice(base, &mut base_bytes).unwrap();
+            let actual = record_nonce_from(&base_bytes, sequence.parse().unwrap());
+            assert_eq!(
+                hex::encode(actual),
+                *expected_nonce,
+                "Lean nonce row: {line}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 24);
+    }
+
+    #[test]
+    fn lean_records_correspondence_counter() {
+        let counter = |next: &str, poisoned: &str| RecordSequence {
+            next: next.parse().unwrap(),
+            poisoned: poisoned.parse().unwrap(),
+        };
+        let mut checked = 0;
+        for line in LEAN_RECORD_WITNESSES.lines() {
+            let fields: Vec<_> = line.split('\t').collect();
+            let (actual, next, poisoned) = match fields.as_slice() {
+                ["reserve", next, count, poisoned, expected_base, new_next, new_poisoned] => {
+                    let mut state = counter(next, poisoned);
+                    let base = state.reserve(count.parse().unwrap()).ok();
+                    let expected_base = if *expected_base == "-" {
+                        None
+                    } else {
+                        Some(expected_base.parse::<u64>().unwrap())
+                    };
+                    assert_eq!(base, expected_base, "Lean reserve row: {line}");
+                    (state, *new_next, *new_poisoned)
+                }
+                ["advance", next, count, poisoned, new_next, new_poisoned] => {
+                    let mut state = counter(next, poisoned);
+                    state.advance(count.parse().unwrap());
+                    (state, *new_next, *new_poisoned)
+                }
+                ["rekey", next, poisoned, new_next, new_poisoned] => {
+                    let mut state = counter(next, poisoned);
+                    state.reset_for_rekey();
+                    (state, *new_next, *new_poisoned)
+                }
+                ["nonce" | "aes", ..] => continue,
+                _ => panic!("invalid Lean record row: {line}"),
+            };
+            assert_eq!(
+                actual.next,
+                next.parse::<u64>().unwrap(),
+                "Lean counter row: {line}"
+            );
+            assert_eq!(
+                actual.poisoned,
+                poisoned.parse::<bool>().unwrap(),
+                "Lean counter row: {line}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 24);
+    }
 
     /// CSPRNG-grade PSK fixture for key-derivation tests (>= 32 distinct bytes).
     const TEST_PSK: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz!@#$";

@@ -104,6 +104,8 @@ must be regular files owned by the process user with no group or other
 permissions. Configs, sidecars, and sealed bundles are limited to 4 MiB each.
 `plx check` reports a structure-only result if a secret source is unavailable
 and rejects invalid references even when other sources are unavailable.
+Run `plx check --require-secrets -c PATH` as the service user with the service's
+secret-related environment to verify its credentials resolve before starting it.
 Provision Absolute's independent key package separately using the
 [Absolute key instructions](./README.md#absolute-offline-key).
 For a reused Absolute profile with a relative key reference, automatic sealing
@@ -111,7 +113,7 @@ runs in a separate directory and cannot resolve the package beside the live
 config. Use `--reuse-config --no-seal` after provisioning the package. To seal
 the ordinary secrets, seal as `parallax` in a private staging directory on the
 VPS with the same relative file layout, then install the sealed config and
-bundle and run `plx check` as `parallax`.
+bundle and run `plx check --require-secrets` as `parallax`.
 
 On Linux, the server and standalone SOCKS5 client install a seccomp filter
 before accepting connections. Absolute also blocks new program execution

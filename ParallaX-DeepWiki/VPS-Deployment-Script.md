@@ -40,6 +40,12 @@ replay-cache path fits the systemd sandbox. Stage any separately referenced
 credentials on the server before starting a custom profile. The upload payload
 contains the server config, binary, and unit. [Absolute key provisioning](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md#absolute-key-provisioning>)
 
+When deploying fresh generated credentials over an existing managed installation,
+the script first confirms the old service stopped. If it cannot confirm the
+stop, it exits before replacing the live binary or config and before removing
+any replay journal. After installing the new config, it clears the replay files
+for that instance before the new service starts.
+
 ## Remote staging
 
 Remote staging uses a private temporary directory created with `umask 077` and
@@ -61,8 +67,8 @@ For an Absolute config using a relative offline key reference, provision the
 package separately and use `--reuse-config --no-seal`. Automatic sealing runs
 from a different directory. To seal the ordinary secrets on the VPS, provision
 the same relative layout in a private staging directory, seal as `parallax`,
-then install the sealed config and bundle. Run `plx check` as `parallax` on
-the installed config.
+then install the sealed config and bundle. Run `plx check --require-secrets` as
+`parallax` on the installed config with the service's secret-related environment.
 
 ## Network tuning
 

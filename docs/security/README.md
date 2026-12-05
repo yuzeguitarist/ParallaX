@@ -2,6 +2,8 @@
 
 Start with the [threat model](threat-model.md),
 [design/review record](assurance-design.md) and [OpenSSF mapping](baseline.md).
+The [cryptographic inventory and migration guide](crypto-readiness.md) maps
+each protection layer to its algorithms, replacement constraints and checks.
 The [dated validation record](validation-2026-11-05.md) links completed runs,
 review findings, audit debt and remaining external acceptance conditions.
 These controls supplement existing fuzz, Kani, Miri, constant-time, browser
@@ -16,8 +18,8 @@ missing field corpora separate from passing functional checks.
 ## Commands
 
 Use recent stable Rust, Python 3.11+ and committed lockfiles from the repository
-root. Existing locked dependencies require newer Rust than the nominal 1.80
-metadata. Model/canary crates are isolated non-shipping workspaces.
+root. `Cargo.toml` declares Rust 1.89 as the minimum. Model and canary crates
+are isolated non-shipping workspaces.
 
 | Command | Purpose |
 | --- | --- |
@@ -25,6 +27,7 @@ metadata. Model/canary crates are isolated non-shipping workspaces.
 | `python3 scripts/security/assurance.py listener` | Real child server/TLS, replay persistence/capacity/corruption and source quota recovery; localhost only |
 | `python3 scripts/security/timing.py` | Bounded reject-path timing experiment, controls, six ordered shape pairs and retained provenance; not a whole-module constant-time proof |
 | `python3 scripts/verification/security_catalog.py --check` | All 47 categories and concrete references, without claiming execution |
+| `python3 -B formal/lean/check_witnesses.py --mutations` | Lean proofs, Rust comparison against model outputs, and isolated behavioral mutation tests |
 | `python3 scripts/security/assurance.py std` | Production limiter, FD budget and pool scenarios with standard-library synchronization |
 | `python3 scripts/security/assurance.py loom` | Actual production limiter, FD budget and pool under bounded Loom exploration |
 | `python3 scripts/security/assurance.py shuttle` | Same source under seeded scheduling and schedule replay |

@@ -5,8 +5,9 @@
 //! recorded and accepted; any later presentation of the same identity — a replay,
 //! including a GFW-captured flight resent ahead of the genuine client — is rejected,
 //! so the connection falls back to a full 1-RTT handshake (RFC 8446 §8). The record
-//! is kept in the existing MAC-authenticated, crash-safe [`ReplayCache`], so the
-//! single-use property survives a server restart.
+//! is kept in the existing MAC-authenticated, crash-safe [`ReplayCache`]. The CLI
+//! carrier starts with a fresh ticket encryption key for each guard lifetime, so
+//! old tickets cannot be accepted by a replacement carrier, even after a crash.
 //!
 //! The ticket identity is hashed with SHA-256; the digest keys the replay cache (the
 //! full 32-byte digest is the strong key, the leading 8 bytes the cache's nonce
@@ -27,16 +28,10 @@
 //! returns) via [`ReplayCache::insert_new_outcome_deferred`], and only the durable
 //! journal write is offloaded to a blocking thread via `spawn_blocking`.
 //!
-//! Tradeoff (accepted, and identical to the marker guard): RFC 8446 §8 prefers
-//! persist-before-accept, so that a ticket accepted just before a crash is still
-//! rejected after the restart. Deferring the fsync opens a narrow crash window —
-//! a ticket accepted in-memory but not yet persisted when the process dies is NOT
-//! recorded across that restart. The in-memory gate still enforces single-use for
-//! the whole life of a running process; only cross-restart durability is delayed
-//! until the background persist lands. This trades a sub-second, crash-only replay
-//! window for keeping the shared driver responsive — the availability of every
-//! connection on the endpoint outweighs a single ticket's cross-restart durability
-//! in the rare crash-at-exactly-that-instant case.
+//! A carrier that reuses a ticket encryption key across guard lifetimes would also
+//! need the replay record to survive that transition. Deferred fsync leaves a window
+//! where a ticket accepted in memory has yet to reach disk. Callers must rotate
+//! the ticket key with the guard lifetime or account for that durability boundary.
 //!
 //! # Locking discipline: the driver never blocks on disk I/O
 //!
@@ -99,6 +94,13 @@ pub(crate) struct ReplayCacheGuard {
     gate: Arc<Mutex<ZeroRttGateState>>,
     /// Disk-backed journal state owned exclusively by the background persister.
     persister: Arc<Mutex<ReplayCache>>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_replay_guard() -> Arc<dyn ZeroRttGuard> {
+    Arc::new(ReplayCacheGuard::new(
+        ReplayCache::new(64).with_window_secs(u64::from(crate::tls::quic::TICKET_LIFETIME_SECS)),
+    ))
 }
 
 impl ReplayCacheGuard {

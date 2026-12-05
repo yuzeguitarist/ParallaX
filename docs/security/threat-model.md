@@ -79,12 +79,12 @@ retain the previous best-effort directory-entry durability limitation.
 
 TCP authenticated admission uses the persistent cache before target use. The
 QUIC marker and 0-RTT ticket guards make their decision synchronously in memory
-but defer persistence to a blocking worker. A crash before that write completes
-can lose the newest decision across restart; see the explicit tradeoff in
-`transport/udp/zero_rtt.rs` and `marker_replay.rs`. Thread scheduling models do
-not prove disk durability or remove this window. A strict persist-before-accept
-QUIC design needs a separately reviewed change that also preserves driver
-availability. The experimental UDP path stays disabled by default.
+and defer persistence to a blocking worker. A newly started carrier uses a fresh
+ticket encryption key coupled to its replay guard, so an earlier instance's
+tickets can only fall back to a full handshake. The marker must stay recognizable
+across restart. A crash before its durable write can still lose the newest
+marker decision. Thread scheduling models do not prove disk durability. The
+experimental UDP path stays disabled by default.
 
 ### Camouflage and external origins
 

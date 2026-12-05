@@ -1,0 +1,10 @@
+wire	01--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+standard	auto	0	1	true	true
+standard	chacha20-poly1305	0	0	true	false
+standard	aes-256-gcm	1	1	false	true
+fortress	auto	0	1	true	true
+fortress	chacha20-poly1305	0	0	true	false
+fortress	aes-256-gcm	1	1	false	true
+absolute	auto	0	0	true	false
+absolute	chacha20-poly1305	0	0	true	false
+absolute	aes-256-gcm	-	-	false	false

@@ -557,8 +557,8 @@ pub struct ServerHandshake {
     handshake_complete: bool,
     inbound: Vec<u8>,
     failed_alert: Option<u8>,
-    /// STEK for sealing 0-RTT resumption tickets. `None` disables ticket issuance,
-    /// so a cold-start-only server behaves exactly as before.
+    /// STEK for sealing 0-RTT resumption tickets. Both this and `replay_guard`
+    /// are required for ticket issuance and 0-RTT acceptance.
     stek: Option<Zeroizing<[u8; 32]>>,
     /// The ALPN selected from the ClientHello, retained for the resumption ticket.
     selected_alpn: Option<Vec<u8>>,
@@ -570,7 +570,7 @@ pub struct ServerHandshake {
     /// Whether the server accepted 0-RTT (echoed `early_data` in EE).
     early_data_accepted: bool,
     /// Cross-connection single-use anti-replay guard for 0-RTT tickets (RFC 8446
-    /// §8). `None` disables the check (e.g. cold-start-only servers / unit tests).
+    /// §8). Without it, the handshake uses a full 1-RTT exchange.
     replay_guard: Option<Arc<dyn ZeroRttGuard>>,
     /// Origin-splice auth-marker key: `(psk, server static X25519 private)`. When
     /// set, the ClientHello.random is verified as a covert marker
@@ -1067,13 +1067,14 @@ impl ServerHandshake {
     /// under the STEK, check expiry + suite + ALPN, and verify the PSK binder over
     /// the ClientHello truncated before the binders (RFC 8446 §4.2.11.2). Returns the
     /// resumption PSK on success, or `None` to fall back to a full handshake (no
-    /// STEK, no `early_data` offer, bad ticket, expired, or binder mismatch).
+    /// STEK or replay guard, no `early_data` offer, invalid ticket, or refusal).
     fn try_accept_psk(
         &self,
         summary: &ClientHelloSummary,
         ch_message: &[u8],
     ) -> Option<Zeroizing<Vec<u8>>> {
         let stek = self.stek.as_ref()?;
+        let guard = self.replay_guard.as_ref()?;
         // ParallaX only resumes for 0-RTT (the Safari case): a PSK without
         // early_data falls back to a full handshake.
         if !summary.offers_early_data {
@@ -1112,10 +1113,8 @@ impl ServerHandshake {
         // Single-use anti-replay (RFC 8446 §8): consult the guard only AFTER the
         // binder verifies, so a bad-binder probe cannot burn a ticket. A replayed
         // (already-used) ticket is rejected here → the client falls back to 1-RTT.
-        if let Some(guard) = self.replay_guard.as_ref() {
-            if !guard.accept_ticket(identity, now) {
-                return None;
-            }
+        if !guard.accept_ticket(identity, now) {
+            return None;
         }
         // `ticket.psk` is already `Zeroizing<Vec<u8>>`; move it out (TicketState has
         // no Drop, so the move is allowed) and the caller's copy scrubs on drop.
@@ -1136,11 +1135,12 @@ impl ServerHandshake {
     }
 
     /// Once the handshake completes, seal a single-use resumption ticket and queue
-    /// the NewSessionTicket as post-handshake (1-RTT) CRYPTO. No-op when no STEK is
-    /// configured (cold-start-only server). `transcript` already runs through the
-    /// client Finished, so `resumption_master_secret` matches the client's.
+    /// the NewSessionTicket as post-handshake (1-RTT) CRYPTO. Tickets are only
+    /// used for 0-RTT and require both a STEK and a replay guard. `transcript`
+    /// already runs through the client Finished, so `resumption_master_secret`
+    /// matches the client's.
     fn issue_session_ticket(&mut self) -> Result<(), QuicTlsError> {
-        let Some(stek) = self.stek.as_ref() else {
+        let (Some(stek), Some(_guard)) = (self.stek.as_ref(), self.replay_guard.as_ref()) else {
             return Ok(());
         };
         let schedule = self
@@ -1183,6 +1183,7 @@ impl ServerHandshake {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::transport::udp::zero_rtt::test_replay_guard;
     use aws_lc_rs::kem::{Ciphertext, DecapsulationKey};
 
     #[test]
@@ -1608,6 +1609,7 @@ pub(super) mod tests {
             Some(stek.clone()),
         )
         .unwrap();
+        server.set_zero_rtt_guard(test_replay_guard());
         let client_config = Arc::new(ClientConfig::new(
             Arc::new(AcceptAnyServerCert),
             vec![b"h3".to_vec()],
@@ -1723,6 +1725,10 @@ pub(super) mod tests {
         assert!(!next_client.is_handshaking() && !next_server.is_handshaking());
         assert!(!next_client.is_early_data_accepted());
         assert!(!next_server.is_early_data_accepted());
+        assert!(
+            drain(|b| next_server.write_handshake(b)).is_empty(),
+            "a STEK without a guard must not cause ticket issuance"
+        );
     }
 
     #[test]
@@ -1763,6 +1769,7 @@ pub(super) mod tests {
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
                 .unwrap();
         let stek = Zeroizing::new([0x5c_u8; 32]);
+        let guard = test_replay_guard();
         let server_tp = vec![0x01, 0x02, 0x03, 0x04];
         let client_config = Arc::new(ClientConfig::new(
             Arc::new(AcceptAnyServerCert),
@@ -1778,6 +1785,7 @@ pub(super) mod tests {
             Some(stek.clone()),
         )
         .unwrap();
+        server.set_zero_rtt_guard(guard.clone());
         let mut client = ClientHandshake::new(
             client_config.clone(),
             QUIC_VERSION_V1,
@@ -1818,6 +1826,7 @@ pub(super) mod tests {
             Some(stek.clone()),
         )
         .unwrap();
+        server2.set_zero_rtt_guard(guard);
         let mut client2 = ClientHandshake::new_resumption(
             client_config,
             QUIC_VERSION_V1,
@@ -2170,6 +2179,7 @@ pub(super) mod tests {
     {
         let mut client = authentication_test_client();
         let mut server = authentication_test_server([0x54; 32]);
+        server.set_zero_rtt_guard(test_replay_guard());
         let (hello, _) = drain_authentication_flight(|bytes| client.write_handshake(bytes));
         server.read_handshake(&hello).unwrap();
         let (flight, changes) = drain_authentication_flight(|bytes| server.write_handshake(bytes));
@@ -2449,6 +2459,7 @@ pub(super) mod tests {
         }
         for case in [
             "valid",
+            "missing-guard",
             "expired",
             "suite",
             "alpn",
@@ -2511,7 +2522,9 @@ pub(super) mod tests {
                 accept: case != "replay",
             });
             let mut server = authentication_test_server(stek);
-            server.set_zero_rtt_guard(guard.clone());
+            if case != "missing-guard" {
+                server.set_zero_rtt_guard(guard.clone());
+            }
             let (hello, _) = drain_authentication_flight(|bytes| client.write_handshake(bytes));
             server.read_handshake(&hello).unwrap();
             let accepted = case == "valid";

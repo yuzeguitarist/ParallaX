@@ -76,11 +76,12 @@ its own identity-proof error type and calls `keypair`/`sign`/`verify` directly.
 
 ## Constant-time and zeroization
 
-- The **signing path** (which touches the secret key) is constant-time; the verify
-  path operates on public data.
-- Secret-key material is held in fixed-size stack arrays that are zeroized before
-  return; only the returned `Vec` carries plaintext, and the on-stack copies are
-  scrubbed via `Zeroizing` / explicit zeroize.
+- Signing uses fresh hedge randomness. Rejection sampling and norm checks on
+  secret-derived values can exit early, so full signing-path constant-time
+  behavior has not been established. Verification works on public inputs.
+- Named signing temporaries are scrubbed using `Zeroizing` or explicit
+  zeroization. Erasure of every copy made by the compiler or OS has not been
+  established.
 
 ## Validation
 

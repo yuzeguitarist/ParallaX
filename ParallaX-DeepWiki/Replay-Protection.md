@@ -4,15 +4,18 @@
 
 ## Purpose
 
-Replay protection prevents a captured authenticated ClientHello from being
-resent later to distinguish or access the ParallaX server.
+Replay protection rejects reuse of a captured authenticated ClientHello within
+its freshness window and refuses stale handshakes.
 
 ## Current scope
 
 Replay protection applies to the TCP/TLS product handshake. The experimental
 UDP/QUIC fast plane has separate replay guards: the QUIC origin-splice marker is
 single-use via `src/transport/udp/marker_replay.rs`, and 0-RTT tickets are
-single-use via `src/transport/udp/zero_rtt.rs`.
+single-use via `src/transport/udp/zero_rtt.rs`. These guards decide in memory
+before their background workers persist state. The new server instance uses a
+fresh ticket-encryption key, so tickets cannot resume across that restart. A
+marker can remain eligible across restart if its decision had yet to persist.
 
 ## Replay cache
 
@@ -42,13 +45,12 @@ writeable `/var/lib/parallax` directory for the replay cache.
 
 ## Failure behavior
 
-Unlike an authentication failure — a bad or absent PSK, which is routed to
-fallback passthrough at the first-record decision layer — a replay is only
-detected after the authenticated handshake completes and the client proves the
-data stream (the post-PQ-rekey commit point). A rejected replay (or a stale
-timestamp / full cache) does not receive a distinct proxy error and is not
-relayed to the fallback origin: the server gracefully drains and FIN-closes the
-connection.
+After ClientHello authentication, pending admission checks freshness, previously
+committed entries, and whether the same transcript is already pending. Rejection
+at this stage follows the fallback path. The server commits replay state durably
+after it receives the client's valid PQ rekey request and before it installs the
+new data keys. A rejection at commit time, for example when the cache is full,
+ends the admitted connection without accepting application data.
 
 ## Related invariants
 

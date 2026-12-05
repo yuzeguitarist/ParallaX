@@ -39,13 +39,8 @@ base64 = "0.22"
 bytes = "1"
 aes-gcm = "0.10"
 chacha20poly1305 = { version = "0.10", features = ["alloc"] }
-# QUIC header protection (RFC 9001 §5.4) for the hand-written QUIC TLS engine
-# (src/tls/quic): a raw single-block AES-ECB mask for the AES suites (`aes` +
-# the `cipher` BlockEncrypt trait) and the ChaCha20 keystream mask for the ChaCha
-# suite (`chacha20` + the `cipher` StreamCipher trait). All three are ALREADY
-# compiled into the tree transitively (`aes`/`cipher` via `aes-gcm`, `chacha20`
-# via `chacha20poly1305`), so naming them directly adds no new crate, no download,
-# and no audit surface — it only un-hides what the AEAD crates already pull in.
+# Independent RustCrypto QUIC header-protection oracles (RFC 9001 §5.4).
+# The runtime header-protection keys and masks use AWS-LC.
 aes = "0.8"
 chacha20 = "0.9"
 cipher = "0.4"

@@ -14,87 +14,91 @@
 \*   FullHandshakeSkipsZeroRtt: a handshake that offered no ticket installs no 0-RTT keys on either side
 \*   TicketOnlyAfterServerOneRtt: the NewSessionTicket phase is after server 1-RTT keys
 \*   NoStekEmitsNoTicket: a server with no STEK reaches 1-RTT and emits no NewSessionTicket
+\*   EarlyDataRequiresGuardedStek: the server accepts early data only with a STEK and replay guard
+\*   NoGuardEmitsNoTicket: a server without a guard emits no NewSessionTicket
 \*   NoKeysBeforeClientHello: the client installs nothing in the initial phase
 
 ---- MODULE ParallaXKeys ----
 EXTENDS Integers
 
-VARIABLES offer, accept, c, s, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek
+VARIABLES offer, accept, c, s, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek, guard
 
-vars == << offer, accept, c, s, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek >>
+vars == << offer, accept, c, s, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek, guard >>
 
 Init ==
-  \/ (offer = FALSE /\ accept = FALSE /\ c = "start" /\ s = "start" /\ c_zrtt = FALSE /\ s_zrtt = FALSE /\ c_hs = FALSE /\ s_hs = FALSE /\ c_1rtt = FALSE /\ s_1rtt = FALSE /\ stek = TRUE)
-  \/ (offer = TRUE /\ accept = FALSE /\ c = "start" /\ s = "start" /\ c_zrtt = FALSE /\ s_zrtt = FALSE /\ c_hs = FALSE /\ s_hs = FALSE /\ c_1rtt = FALSE /\ s_1rtt = FALSE /\ stek = TRUE)
-  \/ (offer = FALSE /\ accept = FALSE /\ c = "start" /\ s = "start" /\ c_zrtt = FALSE /\ s_zrtt = FALSE /\ c_hs = FALSE /\ s_hs = FALSE /\ c_1rtt = FALSE /\ s_1rtt = FALSE /\ stek = FALSE)
-  \/ (offer = TRUE /\ accept = FALSE /\ c = "start" /\ s = "start" /\ c_zrtt = FALSE /\ s_zrtt = FALSE /\ c_hs = FALSE /\ s_hs = FALSE /\ c_1rtt = FALSE /\ s_1rtt = FALSE /\ stek = FALSE)
+  \/ (offer = FALSE /\ accept = FALSE /\ c = "start" /\ s = "start" /\ c_zrtt = FALSE /\ s_zrtt = FALSE /\ c_hs = FALSE /\ s_hs = FALSE /\ c_1rtt = FALSE /\ s_1rtt = FALSE /\ stek = TRUE /\ guard = TRUE)
+  \/ (offer = TRUE /\ accept = FALSE /\ c = "start" /\ s = "start" /\ c_zrtt = FALSE /\ s_zrtt = FALSE /\ c_hs = FALSE /\ s_hs = FALSE /\ c_1rtt = FALSE /\ s_1rtt = FALSE /\ stek = TRUE /\ guard = TRUE)
+  \/ (offer = FALSE /\ accept = FALSE /\ c = "start" /\ s = "start" /\ c_zrtt = FALSE /\ s_zrtt = FALSE /\ c_hs = FALSE /\ s_hs = FALSE /\ c_1rtt = FALSE /\ s_1rtt = FALSE /\ stek = FALSE /\ guard = TRUE)
+  \/ (offer = TRUE /\ accept = FALSE /\ c = "start" /\ s = "start" /\ c_zrtt = FALSE /\ s_zrtt = FALSE /\ c_hs = FALSE /\ s_hs = FALSE /\ c_1rtt = FALSE /\ s_1rtt = FALSE /\ stek = FALSE /\ guard = TRUE)
+  \/ (offer = FALSE /\ accept = FALSE /\ c = "start" /\ s = "start" /\ c_zrtt = FALSE /\ s_zrtt = FALSE /\ c_hs = FALSE /\ s_hs = FALSE /\ c_1rtt = FALSE /\ s_1rtt = FALSE /\ stek = TRUE /\ guard = FALSE)
+  \/ (offer = TRUE /\ accept = FALSE /\ c = "start" /\ s = "start" /\ c_zrtt = FALSE /\ s_zrtt = FALSE /\ c_hs = FALSE /\ s_hs = FALSE /\ c_1rtt = FALSE /\ s_1rtt = FALSE /\ stek = TRUE /\ guard = FALSE)
 
 AcceptEarly ==
-  /\ (s = "start" /\ offer /\ ~accept /\ c # "start")
+  /\ (s = "start" /\ offer /\ stek /\ guard /\ ~accept /\ c # "start")
   /\ accept' = TRUE
-  /\ UNCHANGED << offer, c, s, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek >>
+  /\ UNCHANGED << offer, c, s, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek, guard >>
 
 EmitCh ==
   /\ (c = "start")
   /\ c' = "ch"
-  /\ UNCHANGED << offer, accept, s, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, s, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek, guard >>
 
 EmitCZrtt ==
   /\ (c = "ch" /\ offer /\ ~c_zrtt)
   /\ c' = "zrtt"
   /\ c_zrtt' = TRUE
-  /\ UNCHANGED << offer, accept, s, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, s, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek, guard >>
 
 EmitCHsNoZrtt ==
   /\ (c = "ch" /\ ~offer)
   /\ c' = "hs"
   /\ c_hs' = TRUE
-  /\ UNCHANGED << offer, accept, s, c_zrtt, s_zrtt, s_hs, c_1rtt, s_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, s, c_zrtt, s_zrtt, s_hs, c_1rtt, s_1rtt, stek, guard >>
 
 EmitCHsAfterZrtt ==
   /\ (c = "zrtt")
   /\ c' = "hs"
   /\ c_hs' = TRUE
-  /\ UNCHANGED << offer, accept, s, c_zrtt, s_zrtt, s_hs, c_1rtt, s_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, s, c_zrtt, s_zrtt, s_hs, c_1rtt, s_1rtt, stek, guard >>
 
 EmitCApp ==
   /\ (c = "hs")
   /\ c' = "app"
   /\ c_1rtt' = TRUE
-  /\ UNCHANGED << offer, accept, s, c_zrtt, s_zrtt, c_hs, s_hs, s_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, s, c_zrtt, s_zrtt, c_hs, s_hs, s_1rtt, stek, guard >>
 
 EmitSZrtt ==
   /\ (s = "start" /\ accept /\ ~s_zrtt)
   /\ s' = "zrtt"
   /\ s_zrtt' = TRUE
-  /\ UNCHANGED << offer, accept, c, c_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, c, c_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek, guard >>
 
 EmitSShNoZrtt ==
   /\ (s = "start" /\ ~accept)
   /\ s' = "sh"
-  /\ UNCHANGED << offer, accept, c, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, c, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek, guard >>
 
 EmitSShAfterZrtt ==
   /\ (s = "zrtt")
   /\ s' = "sh"
-  /\ UNCHANGED << offer, accept, c, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, c, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek, guard >>
 
 EmitSHs ==
   /\ (s = "sh")
   /\ s' = "hs"
   /\ s_hs' = TRUE
-  /\ UNCHANGED << offer, accept, c, c_zrtt, s_zrtt, c_hs, c_1rtt, s_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, c, c_zrtt, s_zrtt, c_hs, c_1rtt, s_1rtt, stek, guard >>
 
 EmitSApp ==
   /\ (s = "hs")
   /\ s' = "app"
   /\ s_1rtt' = TRUE
-  /\ UNCHANGED << offer, accept, c, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, c, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, stek, guard >>
 
 EmitNst ==
-  /\ (s = "app" /\ stek)
+  /\ (s = "app" /\ stek /\ guard)
   /\ s' = "nst"
-  /\ UNCHANGED << offer, accept, c, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek >>
+  /\ UNCHANGED << offer, accept, c, c_zrtt, s_zrtt, c_hs, s_hs, c_1rtt, s_1rtt, stek, guard >>
 
 Next ==
   \/ AcceptEarly
@@ -151,6 +155,14 @@ TicketOnlyAfterServerOneRtt ==
 \* a server with no STEK reaches 1-RTT and emits no NewSessionTicket
 NoStekEmitsNoTicket ==
   ~stek => s # "nst"
+
+\* the server accepts early data only with a STEK and replay guard
+EarlyDataRequiresGuardedStek ==
+  accept => (stek /\ guard)
+
+\* a server without a guard emits no NewSessionTicket
+NoGuardEmitsNoTicket ==
+  ~guard => s # "nst"
 
 \* the client installs nothing in the initial phase
 NoKeysBeforeClientHello ==

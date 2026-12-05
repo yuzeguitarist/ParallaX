@@ -40,12 +40,13 @@ first TLS record
   ├─ extract SNI and X25519 key share
   ├─ require SNI in authorized_sni
   ├─ verify PSK/X25519 auth fields
-  ├─ check replay cache
+  ├─ check pending replay admission
   └─ authenticate or fallback
 ```
 
-Failure does not send a ParallaX error. The server routes the connection to the
-fallback origin so active probes see a normal website path.
+Failure at this stage routes the connection to the fallback origin. A separate
+durable replay check runs after the client proves its PQ rekey request and before
+the server installs new data keys. [Replay Protection](Replay-Protection.md)
 
 ## Session binding
 
@@ -66,5 +67,5 @@ rekey updates those keys again; see
 ## Operational notes
 
 - `plx init` creates matching PSKs and key material for both config files.
-- `plx check` validates key lengths before a long-lived process starts.
+- `plx check --require-secrets` validates key lengths after resolving secrets.
 - Rotating the PSK requires replacing both client and server configs.

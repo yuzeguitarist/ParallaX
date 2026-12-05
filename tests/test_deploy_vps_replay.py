@@ -22,14 +22,14 @@ SUFFIXES = ("", ".0rtt", ".marker")
 # Exact payload snapshots include the protected seal staging and cleanup paths.
 # All option combinations must retain their reviewed emitted shell content.
 PAYLOAD_SHA256 = {
-    ("0", "0", "none"): "43a66d2032fe4437c3da03be3c401c2fb816799ab456871d87831c3d0e564836",
-    ("0", "0", "polar-cloud"): "5d8294bace555a73e7884c3ee7b4f9afa54b8a457efd83c895d72c47ea76b7d2",
-    ("0", "1", "none"): "184ec71badcd3ec5f69c2c3e5a19aed365b55025d5629e87b2b5edea88cf0270",
-    ("0", "1", "polar-cloud"): "bde2c16215c9c2b5302eb9b2c9646e2439b1af3070b468ab7ab97ad8c3182859",
-    ("1", "0", "none"): "534a09a6ba54c0c66bee8e585d2fbd9d52ca90b67ae7ba57a27d79355ba711ec",
-    ("1", "0", "polar-cloud"): "cc834a5c877d77131ac49932ec48e38fac696c0d611030a5db23a62332faf975",
-    ("1", "1", "none"): "8b5d945bb3598953a6a6544f31ba1fae1acc03ea50db439c0d22bad2f7c0aacf",
-    ("1", "1", "polar-cloud"): "a5a3823a85f61f44c42054e1df14c71b843912c726ff4915bff712eb7e598b63",
+    ("0", "0", "none"): "4b3fe51d7c05871f486d7f6ab798336825f4b962cacd65cd17987d21e27db545",
+    ("0", "0", "polar-cloud"): "44b52e8f319d9a84f2262b3662af91677b0f5e028f451013d93fecfb4b2c579e",
+    ("0", "1", "none"): "90027f1bff9f5e46548aec814f0d0c1f5a0406b28a93b9970c268e996bd83eea",
+    ("0", "1", "polar-cloud"): "b736a4660eadc1bb0e9d789be6647b9705a8ee33401e14f73dbc02e39943eb51",
+    ("1", "0", "none"): "1514851c1734a9bcfb8d93f3cc86b655dab0e2181c696b05bb175018bd79ba62",
+    ("1", "0", "polar-cloud"): "c2b8b2bb923e1a3e10bf4fbda843211699f2cd35e91484713c7f3d46906673da",
+    ("1", "1", "none"): "eb9df8a809170ef2b39e60e999fba8a41195e1064afa4839fa2e12597e0cbb90",
+    ("1", "1", "polar-cloud"): "116a3146eb18a41f2ebf982af251c9e5335a90e3eebd1c995930211190bf1687",
 }
 
 
@@ -304,9 +304,14 @@ install_remote /unused /unused/server.toml /unused/parallax.service
         for relative in self.related:
             self.assertFalse((self.root / relative).exists(), relative)
         removal = ["rm", "-f", *[str(self.root / p) for p in self.related]]
-        self.assertIn(removal, self.commands)
-        self.assertLess(self.commands.index(["systemctl", "stop", "parallax.service"]),
-                        self.commands.index(removal))
+        stop = self.commands.index(["systemctl", "stop", "parallax.service"])
+        remove = self.commands.index(removal)
+        for path in ("usr/local/bin/plx", "etc/parallax/parallax.toml"):
+            live = str(self.root / path)
+            install = next(i for i, argv in enumerate(self.commands)
+                           if argv[0] == "install" and argv[-1] == live)
+            self.assertLess(stop, install)
+            self.assertLess(install, remove)
         for relative in self.second:
             self.assertEqual((self.root / relative).read_text(), "old state\n", relative)
         self.assertIn('replay_cache_path = "/' + CACHE + '"', self.configs["parallax", "0"])
@@ -384,9 +389,21 @@ install_remote /unused /unused/server.toml /unused/parallax.service
                 self.assertEqual(hashlib.sha256(payload.encode()).hexdigest(),
                                  PAYLOAD_SHA256[bbr, seal, profile])
 
-    def test_failed_stop_preserves_all_three_and_aborts(self):
+    def test_failed_stop_preserves_live_files_and_all_three_caches(self):
+        live_files = {
+            "usr/local/bin/plx": b"old binary\x00",
+            "etc/parallax/parallax.toml": b"# old config\n",
+            "etc/systemd/system/parallax.service": b"# old service\n",
+        }
+        for relative, content in live_files.items():
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
         result = self.run_payload(stop_exit="1")
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed to stop parallax.service", result.stderr)
+        for relative, content in live_files.items():
+            self.assertEqual((self.root / relative).read_bytes(), content, relative)
         for relative in self.related:
             self.assertEqual((self.root / relative).read_text(), "old state\n", relative)
         self.assertNotIn(["systemctl", "restart", "parallax.service"], self.commands)
@@ -401,9 +418,19 @@ install_remote /unused /unused/server.toml /unused/parallax.service
     def test_no_systemctl_refuses_to_remove_existing_caches(self):
         result = self.run_payload(systemctl=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Cannot rotate existing replay caches", result.stderr)
+        self.assertIn("without systemctl to stop the old service", result.stderr)
         for relative in self.related:
             self.assertEqual((self.root / relative).read_text(), "old state\n", relative)
+
+    def test_no_systemctl_refuses_existing_unit_even_without_caches(self):
+        for relative in self.related:
+            (self.root / relative).unlink()
+        unit = self.root / "etc/systemd/system/parallax.service"
+        unit.write_bytes(b"# old service\n")
+        result = self.run_payload(systemctl=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("without systemctl to stop the old service", result.stderr)
+        self.assertEqual(unit.read_bytes(), b"# old service\n")
 
     def test_first_install_without_systemctl_has_no_cache_to_rotate(self):
         for relative in self.related:

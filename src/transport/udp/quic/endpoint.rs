@@ -1629,14 +1629,10 @@ impl Connection {
         self.shared.core.lock().unwrap().take_session_ticket(now_ms)
     }
 
-    /// Whether 0-RTT keys are installed on this connection. On the SERVER side this
-    /// reports whether the resumed ticket's 0-RTT was ACCEPTED (a replayed/rejected
-    /// ticket leaves it `false`, the connection having fallen back to 1-RTT); on a
-    /// resuming client it is always `true`. Used by the resumption/replay tests to
-    /// assert acceptance vs single-use rejection.
-    #[allow(dead_code)] // 0-RTT acceptance inspection; exercised by the resumption/replay tests
-    pub(crate) fn zero_rtt_keys_installed(&self) -> bool {
-        self.shared.core.lock().unwrap().zero_rtt_keys_installed()
+    /// Whether the server accepted the resumed ticket's early data.
+    #[cfg(test)]
+    pub(crate) fn accepted_early_data(&self) -> bool {
+        self.shared.core.lock().unwrap().accepted_early_data()
     }
 
     /// Await handshake completion (or a connection close). A 0-RTT connect

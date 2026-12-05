@@ -61,6 +61,7 @@ fn live_server_config(fallback_addr: SocketAddr) -> (ServerConfig, tempfile::Tem
     let replay_cache_path = replay_dir.path().join("parallax-replay.cache");
     let config = ServerConfig {
         pq_mode: Default::default(),
+        data_aead: Default::default(),
         listen: "127.0.0.1:0".parse().unwrap(),
         fallback_addr: fallback_addr.to_string(),
         data_target: None,
