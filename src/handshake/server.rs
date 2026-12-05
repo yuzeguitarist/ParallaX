@@ -3014,21 +3014,24 @@ async fn run_authenticated_data_mode(
                             graceful_close_pre_pq(client_records, client_write, fallback_records, fallback_write).await;
                             return Ok(());
                         }
-                        let server_ephemeral = X25519KeyPair::generate();
-                        crate::process_hardening::protect_secret_bytes(
-                            "pq_rekey.server_x25519_private",
-                            &server_ephemeral.private,
-                        );
-                        let x25519_ephemeral_shared = zeroize::Zeroizing::new(x25519_shared_secret(
-                            &server_ephemeral.private,
-                            &client_x25519_public,
-                        ));
+                        let (server_ephemeral_public, mut x25519_ephemeral_shared) = {
+                            let server_ephemeral = X25519KeyPair::generate();
+                            crate::process_hardening::protect_secret_bytes(
+                                "pq_rekey.server_x25519_private",
+                                &server_ephemeral.private,
+                            );
+                            let shared = Zeroizing::new(x25519_shared_secret(
+                                &server_ephemeral.private,
+                                &client_x25519_public,
+                            ));
+                            (server_ephemeral.public, shared)
+                        };
                         let cipher_suite = server_data_cipher_suite(pq_mode, data_aead)?;
-                        let (key_exchange_payload, pq_shared_secret, pq_identity_binding) =
+                        let (key_exchange_payload, mut pq_shared_secret, pq_identity_binding) =
                             encapsulate_pq_blocking(
                                 pq_mode,
                                 first_payload,
-                                server_ephemeral.public,
+                                server_ephemeral_public,
                                 cipher_suite,
                             )
                             .await?;
@@ -3089,24 +3092,25 @@ async fn run_authenticated_data_mode(
                             &pq_shared_secret,
                             sandwich_secret,
                         )?;
-                        rekeyed_keys.protect_secret_memory();
+                        // Wipe the slots in this future before moving their owners into drop.
+                        x25519_ephemeral_shared.zeroize();
+                        pq_shared_secret.zeroize();
+                        drop(x25519_ephemeral_shared);
+                        drop(pq_shared_secret);
                         // Advance the session's live keys to the post-rekey epoch so
                         // any later derivation root (mux-over-QUIC per-substream keys)
                         // matches the client's post-rekey `data_session` keys. Without
                         // this, substream codecs would derive from the stale epoch-0
                         // chain secret and every substream AEAD-open would fail.
-                        handshake.session_keys = rekeyed_keys.clone();
-                        // The stored clone is a distinct heap copy of the live
-                        // derivation root (mux-over-QUIC substreams key off it), so
-                        // pin its secret pages too — not just the local `rekeyed_keys`.
+                        handshake.session_keys = rekeyed_keys;
                         handshake.session_keys.protect_secret_memory();
                         let identity_signature = sign_server_identity_blocking(
                             pq_mode,
                             identity_secret_key,
-                            rekeyed_keys.transcript_hash,
+                            handshake.session_keys.transcript_hash,
                             handshake.server_public_key,
                             pq_identity_binding,
-                            rekeyed_keys.epoch,
+                            handshake.session_keys.epoch,
                         )
                         .await?;
                         let identity_payload = ServerIdentityProof {
@@ -4254,7 +4258,8 @@ fn apply_server_pq_rekey(
         *chain_secret,
         keys.epoch.saturating_add(1),
         keys.transcript_hash,
-        *x25519_shared_secret,
+        // The raw DH output has already been mixed into the chain.
+        [0; 32],
     )?;
     client_open.rekey_with_suite(suite, next_keys.client_key, next_keys.client_nonce);
     server_seal.rekey_with_suite(suite, next_keys.server_key, next_keys.server_nonce);
@@ -8658,6 +8663,10 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(next_keys.epoch, 1);
+                assert!(
+                    next_keys.x25519_shared_secret == [0; 32],
+                    "epoch-1 session retained the raw DH output"
+                );
                 assert_record_cipher(
                     &mut client_open,
                     suite,

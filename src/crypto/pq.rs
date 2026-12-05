@@ -606,7 +606,7 @@ mod tests {
                 b"same psk",
             )
             .unwrap();
-            let server = expand_epoch_keys(chain, 1, initial.transcript_hash, dh).unwrap();
+            let server = expand_epoch_keys(chain, 1, initial.transcript_hash, [0; 32]).unwrap();
             assert_eq!(client.session_keys(), &server);
             assert_eq!(
                 client.pq_identity_binding().unwrap(),
