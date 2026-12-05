@@ -63,8 +63,10 @@ The coverage argument applies to the audited input boundaries and presumes
 the underlying test guarantees. Arbitrary Rust edits, shared fixtures, Cargo
 configuration, and policy changes take the conservative path.
 Changes that add a dependency on an audited path must also update this policy
-and its calibration tests. Workflow and aggregate-verifier changes in a PR
-still need review, since GitHub runs those files from the PR's test tree.
+and its calibration tests. After rollout, an unchanged workflow loads the
+aggregate verifier from the base commit. Workflow edits run the full plan
+and still require review, since GitHub runs the workflow definition from
+the PR's test tree.
 Miri, formal verification, ProVerif, and the other independent PR
 workflows keep their own existing triggers. The separate PR fuzz smoke still
 uses its existing target selector and budget.

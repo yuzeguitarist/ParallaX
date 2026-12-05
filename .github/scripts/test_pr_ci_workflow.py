@@ -50,10 +50,58 @@ class PRCIWorkflowTests(unittest.TestCase):
         self.assertCountEqual([job.strip() for job in needs[1].split(",")], required)
         self.assertIn("    if: always()\n", verifier)
         self.assertIn("          CHECKS: ${{ toJSON(needs) }}\n", verifier)
-        self.assertIn("run: python3 .github/scripts/verify_pr_checks.py\n", verifier)
+        self.assertIn("          fetch-depth: 2\n", verifier)
+        self.assertIn("          BASE_SHA: ${{ github.event.pull_request.base.sha }}\n", verifier)
         outputs = re.findall(r"^      ([a-z_]+): \$\{\{ steps\.select\.outputs\.\1 \}\}$",
                              jobs["select"], flags=re.MULTILINE)
         self.assertCountEqual(outputs, FULL)
+
+    def test_verifier_uses_base_for_an_unchanged_workflow(self):
+        script = bash_step("check-selection", "name: Verify that the selected checks succeeded")
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            verifier = repo / ".github/scripts/verify_pr_checks.py"
+            workflow = repo / ".github/workflows/ci-pr.yml"
+            for path in (verifier, workflow):
+                path.parent.mkdir(parents=True)
+            workflow.write_text("# Base workflow\n", encoding="utf-8")
+            env = {
+                **{name: value for name, value in os.environ.items() if not name.startswith("GIT_")},
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                "RUNNER_TEMP": temp, "EVENT_NAME": "pull_request",
+            }
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-c", "user.name=CI fixture", "-c", "user.email=ci@example.invalid", *args],
+                    cwd=repo, env=env, check=True, text=True, capture_output=True, timeout=15,
+                ).stdout.strip()
+
+            def commit(message):
+                git("add", ".github")
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q", "--template=")
+            bootstrap = commit("before installing verifier")
+            verifier.write_text("raise SystemExit(17)\n", encoding="utf-8")
+            installed = commit("install base verifier")
+            verifier.write_text("print('candidate verifier')\n", encoding="utf-8")
+            commit("update candidate verifier")
+
+            established = bash(script, repo, {**env, "BASE_SHA": installed})
+            self.assertEqual(established.returncode, 17, established.stderr)
+            self.assertEqual(established.stdout, "")
+            initial = bash(script, repo, {**env, "BASE_SHA": bootstrap})
+            self.assertEqual((initial.returncode, initial.stdout), (0, "candidate verifier\n"), initial.stderr)
+            invalid = bash(script, repo, {**env, "BASE_SHA": "a" * 40})
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(invalid.stdout, "")
+
+            workflow.write_text("# Changed workflow interface\n", encoding="utf-8")
+            commit("update workflow")
+            updated = bash(script, repo, {**env, "BASE_SHA": installed})
+            self.assertEqual((updated.returncode, updated.stdout), (0, "candidate verifier\n"), updated.stderr)
 
     def test_called_workflows_keep_reusable_and_manual_entries(self):
         jobs = ci_jobs()

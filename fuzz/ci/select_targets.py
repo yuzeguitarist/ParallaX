@@ -241,7 +241,7 @@ def main() -> int:
         sys.exit("need one of --mode, --params, or --check")
 
     if args.mode == "all":
-        if args.cap is not None or args.files_from or args.base or args.pin:
+        if any(value is not None for value in (args.base, args.pin, args.cap, args.files_from)):
             ap.error("--mode all does not accept diff or cap options")
         if result := do_check(data, args.map):
             return result

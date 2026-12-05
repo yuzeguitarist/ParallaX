@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the nightly fuzz-target selector (select_targets.py).
+"""Tests for the fuzz-target selector (select_targets.py).
 
 Guards the property that motivated `nightly_select`: with a stale VPS pin the
 since-pin diff selects the whole map, and the selector must still fuzz EVERY
@@ -10,6 +10,9 @@ Run: python3 fuzz/ci/test_select_targets.py
 Wired into CI by fuzz-pr.yml's `select` job, next to `--check`.
 """
 import importlib.util
+import json
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -76,6 +79,38 @@ class NightlySelectTest(unittest.TestCase):
         pick = sel.nightly_select(set(ALL_TARGETS), False, DATA, CAP, today_ord=0)
         self.assertLessEqual(len(pick), len(ALL_TARGETS))
         self.assertTrue(set(pick) <= set(ALL_TARGETS))
+
+
+class AllModeTest(unittest.TestCase):
+    def run_selector(self, *args):
+        return subprocess.run(
+            [sys.executable, str(_HERE / "select_targets.py"), "--mode", "all", *args],
+            input="", text=True, capture_output=True,
+        )
+
+    def test_all_mode_emits_every_target(self):
+        result = self.run_selector()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        targets, empty = result.stdout.splitlines()
+        self.assertTrue(targets.startswith("targets="))
+        self.assertEqual(json.loads(targets.removeprefix("targets=")), sorted(ALL_TARGETS))
+        self.assertEqual(empty, "empty=false")
+
+    def test_all_mode_rejects_diff_and_cap_options_without_emitting_a_matrix(self):
+        diagnostic = "--mode all does not accept diff or cap options"
+        cases = (
+            ("--base", "deadbeef", diagnostic), ("--base", "", diagnostic),
+            ("--pin", "deadbeef", diagnostic), ("--pin", "", diagnostic),
+            ("--cap", "4", diagnostic), ("--cap", "0", diagnostic),
+            ("--cap", "", "argument --cap:"),
+            ("--files-from", "-", diagnostic), ("--files-from", "", diagnostic),
+        )
+        for option, value, message in cases:
+            with self.subTest(option=option, value=value):
+                result = self.run_selector(option, value)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
 
 
 if __name__ == "__main__":

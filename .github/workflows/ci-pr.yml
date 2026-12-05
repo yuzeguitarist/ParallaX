@@ -396,10 +396,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Verify that the selected checks succeeded
         env:
           CHECKS: ${{ toJSON(needs) }}
           EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BASE_BRANCH: ${{ github.base_ref }}
           SUITE: ${{ inputs.suite }}
-        run: python3 .github/scripts/verify_pr_checks.py
+        run: |
+          verifier=.github/scripts/verify_pr_checks.py
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            [[ "$BASE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+            git cat-file -e "$BASE_SHA^{commit}"
+            # Use the installed verifier with the same workflow interface.
+            # Initial rollout and workflow edits use the reviewed full plan.
+            if git cat-file -e "$BASE_SHA:$verifier" 2>/dev/null; then
+              workflow=.github/workflows/ci-pr.yml
+              base_workflow=$(git rev-parse "$BASE_SHA:$workflow")
+              tested_workflow=$(git rev-parse "HEAD:$workflow")
+              if [[ "$base_workflow" == "$tested_workflow" ]]; then
+                git show "$BASE_SHA:$verifier" > "$RUNNER_TEMP/verify_pr_checks.py"
+                verifier="$RUNNER_TEMP/verify_pr_checks.py"
+              fi
+            fi
+          fi
+          python3 "$verifier"
