@@ -1,0 +1,19 @@
+.github/scripts/check_quic_key_phase.py
+  s_452d2abbff7815::t_57050a29c1eac7 10,419,425-434
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3655d84898798b69858e313edba3d9aeb4677b61",
+  "prompts": {},
+  "sessions": {
+    "s_452d2abbff7815": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a245f0-d2be-7173-8bb3-3a40ed24af85",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
