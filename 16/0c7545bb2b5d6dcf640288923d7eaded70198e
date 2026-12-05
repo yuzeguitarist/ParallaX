@@ -1,0 +1,101 @@
+.github/scripts/test_fuzz_pr_workflow.py
+  s_47376d65fde238::t_8f93d003835df3 52,68-69,107,178,182-208
+.github/scripts/test_pr_ci_workflow.py
+  s_b8ec72abde8e16::t_e9c6873f598108 1-177
+.github/scripts/test_semgrep_guard_selection.py
+  s_b8ec72abde8e16::t_046e23a7eb498e 1-69
+.github/scripts/test_verify_pr_checks.py
+  s_47376d65fde238::t_0e8999cda78fc4 1-95
+.github/scripts/verify_pr_checks.py
+  s_47376d65fde238::t_56dc3d0a72b836 1-124
+.github/workflows/ci-fuzz-build.yml
+  s_47376d65fde238::t_bf9aa4178431b1 40
+.github/workflows/ci-netem-bdp-bench.yml
+  s_47376d65fde238::t_8ba46d0013a45c 19
+.github/workflows/ci-relay-teardown.yml
+  s_47376d65fde238::t_00148983bcc0e2 46
+.github/workflows/dependency-assurance.yml
+  s_47376d65fde238::t_475fd3765b97dd 4-13,84,110
+.github/workflows/dudect.yml
+  s_b44de01fc54cf1::t_fbb1a7974bccfc 17-22,91,94
+.github/workflows/e2e-gfw-lab.yml
+  s_47376d65fde238::t_a80d15669785d7 15-16
+.github/workflows/formal.yml
+  s_47376d65fde238::t_e51cbec13da037 64
+.github/workflows/fuzz-pr.yml
+  s_47376d65fde238::t_cec899ac4f9f85 7-9,20-21,27,46,50-55,102-106,122,137-139,152
+.github/workflows/kani.yml
+  s_47376d65fde238::t_ff84aa8eda6689 12-13,41
+.github/workflows/miri.yml
+  s_47376d65fde238::t_5c980f60603984 37
+.github/workflows/proverif.yml
+  s_47376d65fde238::t_8fd188df1dcbc6 37
+.github/workflows/security-assurance.yml
+  s_47376d65fde238::t_18998cd94ab55f 4-9,60,104-118,121,145
+.github/workflows/security-sanitizers.yml
+  s_47376d65fde238::t_1f992e57d77706 4
+.github/workflows/wiki-sidebar-check.yml
+  s_47376d65fde238::t_167579a12099a6 4
+CONTRIBUTING.md
+  s_47376d65fde238::t_14bd5541f49265 139-140
+fuzz/ci/select_targets.py
+  s_47376d65fde238::t_dc41a41c67cbd5 11,215,243-250
+.github/scripts/select_pr_checks.py
+  s_452d2abbff7815::t_1b5245d789cba9 1-185
+.github/scripts/test_select_pr_checks.py
+  s_949335eefc2ed1::t_31c11bd977715c 1-438
+.github/workflows/ci-pr.yml
+  s_452d2abbff7815::t_6133997969526e 3,20-25,44-101,104-108,117,122,130,134,161,163,168-172,196,237,240-257,260-264,281-405
+.github/workflows/codeql.yml
+  s_452d2abbff7815::t_7cfc50ed64b401 18,38-40
+.github/workflows/semgrep.yml
+  s_452d2abbff7815::t_972f3b5c971bfb 14-19,64,106-108
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "160c7545bb2b5d6dcf640288923d7eaded70198e",
+  "prompts": {},
+  "sessions": {
+    "s_452d2abbff7815": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a245f0-d2be-7173-8bb3-3a40ed24af85",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    },
+    "s_47376d65fde238": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "876d07db-8452-4d09-bf3b-aba6d313f249",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    },
+    "s_949335eefc2ed1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a245f1-2d66-7c00-9a00-641300e3b4f7",
+        "model": "unknown"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    },
+    "s_b44de01fc54cf1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4997c27b-1062-4622-b4f9-edc9b29c99c7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    },
+    "s_b8ec72abde8e16": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b94212bb-9023-4364-b84e-ddf8149048da",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Yuze Pan <145409865+yuzeguitarist@users.noreply.github.com>"
+    }
+  }
+}
