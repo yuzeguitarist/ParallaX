@@ -57,11 +57,15 @@ jobs:
           sudo apt-get install --yes --no-install-recommends ocaml
       - name: Fetch and verify pinned official ProVerif source
         run: |
-          curl --fail --location --retry 3 \
-            https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz \
-            --output /tmp/proverif2.05.tar.gz
-          echo '4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  /tmp/proverif2.05.tar.gz' | sha256sum --check --strict
-          tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
+          archive=/tmp/proverif2.05.tar.gz
+          source_sha=4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4
+          if ! curl --fail --location --retry 1 --connect-timeout 10 --max-time 30 \
+            https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz --output "$archive"; then
+            curl --fail --location --retry 3 --connect-timeout 10 --max-time 30 \
+              "https://opam.ocaml.org/cache/sha256/${source_sha:0:2}/$source_sha" --output "$archive"
+          fi
+          printf '%s  %s\n' "$source_sha" "$archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C /tmp
       - name: Build verifier without interactive dependencies
         working-directory: /tmp/proverif2.05
         run: ./build -nointeract
