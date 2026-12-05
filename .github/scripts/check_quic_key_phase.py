@@ -30,7 +30,9 @@ REVIEWED_CLOSE_SCOPES = {
 
 
 def scan(semgrep, *targets, require_clean=False):
-    result = run(semgrep, "--jobs", "1", "--strict", "--no-git-ignore", "--config", str(RULES),
+    # Complete production-source samples can exceed Semgrep's default
+    # five-second rule limit under runner contention. Strict errors still fail.
+    result = run(semgrep, "--jobs", "1", "--timeout", "30", "--strict", "--no-git-ignore", "--config", str(RULES),
                  "--json", "--quiet", *(str(target) for target in targets))
     if result.returncode not in (0, 1):
         raise RuntimeError(result.stderr + result.stdout)
@@ -56,7 +58,7 @@ def effect_cardinality(semgrep, target, require_definitions=False):
         "close-space": {"allocate": (1, "quic-one-close-reservation"), "seal": (1, "quic-one-close-seal")},
         "close-size": {},
     }
-    result = run(semgrep, "--jobs", "1", "--strict", "--no-git-ignore", "--config", str(OBSERVATIONS),
+    result = run(semgrep, "--jobs", "1", "--timeout", "30", "--strict", "--no-git-ignore", "--config", str(OBSERVATIONS),
                  "--json", "--quiet", str(target))
     if result.returncode:
         raise RuntimeError(result.stderr + result.stdout)
