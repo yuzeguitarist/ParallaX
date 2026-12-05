@@ -1,6 +1,6 @@
 name: kani
 
-# Nightly Kani (bounded model checker) formal proofs over the most
+# Kani (bounded model checker) formal proofs over the most
 # safety-critical scoped invariants: counter-nonce injectivity, outbound
 # AEAD budgets, disjoint batch reservations, permanent failure state, and
 # padding-length and TLS KeyUpdate parser safety, the client mux activation clock,
@@ -15,13 +15,12 @@ name: kani
 # files change (path-filtered below), not on every push.
 
 on:
-  # Narrow path-filtered gate: files that carry #[kani::proof] harnesses.
-  # Kani installs CBMC + its own toolchain (tens of minutes), so
-  # keep this tight to avoid long runs on unrelated changes; the weekly schedule
-  # covers dependency drift.
+  # Files that carry #[kani::proof] harnesses. The weekly schedule also checks
+  # for dependency drift.
   pull_request:
     branches: [main, master]
     paths:
+      - 'Cargo.toml'
       - 'src/crypto/session.rs'
       - 'src/crypto/replay.rs'
       - 'src/crypto/mldsa/fips202.rs'
@@ -41,6 +40,7 @@ on:
   push:
     branches: [main, master]
     paths:
+      - 'Cargo.toml'
       - 'src/crypto/session.rs'
       - 'src/crypto/replay.rs'
       - 'src/crypto/mldsa/fips202.rs'
@@ -80,12 +80,12 @@ jobs:
   kani:
     name: kani (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # Enumerate and partition all 70 compiler-discovered harnesses. Independent
-    # modules avoid a single cold hosted run exceeding the two-hour budget.
+    # Check all compiler-discovered harnesses. Group the short core proofs on
+    # one runner and verify independent harnesses concurrently within each job.
     strategy:
       fail-fast: false
       matrix:
-        shard: ["crypto-buffers", "crypto-session", "mux", "records-tls", "quic-conn", "quic-params"]
+        shard: ["crypto-buffers", "core", "quic-conn", "quic-params"]
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,4 +121,4 @@ jobs:
       - name: Verify complete inventory and run assigned proof harnesses
         env:
           KANI_SHARD: ${{ matrix.shard }}
-        run: python3 .github/scripts/run_kani_shard.py "$KANI_SHARD"
+        run: python3 .github/scripts/run_kani_shard.py "$KANI_SHARD" --jobs 2

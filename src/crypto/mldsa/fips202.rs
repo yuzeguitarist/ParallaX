@@ -423,6 +423,74 @@ mod buffer_proofs {
     use sha3::digest::generic_array::ArrayLength;
     use sha3::digest::typenum::{U136, U168};
 
+    fn zero_fill_window(bytes: &mut [u8]) {
+        bytes.fill(0);
+    }
+
+    // The model must clear exactly the borrowed window in an arbitrary block
+    // of the production allocation size.
+    fn check_zero_fill_window<const LEN: usize>() {
+        let before: [u8; LEN] = kani::any();
+        let mut bytes = before;
+        let start = usize::from(kani::any::<u8>());
+        let end = usize::from(kani::any::<u8>());
+        kani::assume(start <= end && end <= LEN);
+        zero_fill_window(&mut bytes[start..end]);
+
+        let index = usize::from(kani::any::<u8>());
+        kani::assume(index < LEN);
+        let expected = if start <= index && index < end {
+            0
+        } else {
+            before[index]
+        };
+        assert!(bytes[index] == expected);
+    }
+
+    #[kani::modifies(bytes)]
+    fn wipe_with_frame(bytes: &mut [u8]) {
+        wipe_bytes(bytes);
+    }
+
+    fn check_volatile_wipe_window<const LEN: usize>() {
+        let mut bytes: [u8; LEN] = kani::any();
+        let start = usize::from(kani::any::<u8>());
+        let count = usize::from(kani::any::<u8>());
+        let end = start + count;
+        kani::assume(end <= LEN);
+        // Kani checks that the real wipe modifies only this borrowed slice.
+        wipe_with_frame(&mut bytes[start..][..count]);
+
+        let index = usize::from(kani::any::<u8>());
+        if index < count {
+            assert!(bytes[start + index] == 0);
+        }
+    }
+
+    #[kani::proof_for_contract(wipe_with_frame)]
+    #[kani::unwind(137)]
+    fn volatile_wipe_matches_window_spec_136() {
+        check_volatile_wipe_window::<SHAKE256_RATE>();
+    }
+
+    #[kani::proof_for_contract(wipe_with_frame)]
+    #[kani::unwind(169)]
+    fn volatile_wipe_matches_window_spec_168() {
+        check_volatile_wipe_window::<SHAKE128_RATE>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(137)]
+    fn zero_fill_matches_window_spec_136() {
+        check_zero_fill_window::<SHAKE256_RATE>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(169)]
+    fn zero_fill_matches_window_spec_168() {
+        check_zero_fill_window::<SHAKE128_RATE>();
+    }
+
     // The shipping cached-prefix method executes below with its real
     // buffer/cursor. These proofs cover a single-block window, not Keccak,
     // refill/outer-loop behavior, Drop, or compiler-created copies.
@@ -460,6 +528,10 @@ mod buffer_proofs {
             }
 
             #[kani::proof]
+            // The window proofs establish the same per-byte effect for
+            // the volatile wipe and this intrinsic-backed model. Keep the
+            // production reader and all of its other operations in this proof.
+            #[kani::stub(wipe_bytes, zero_fill_window)]
             #[kani::unwind($read_unwind)] // Full rate plus the loop exit; assertions remain enabled.
             fn $read() {
                 let original: [u8; $len] = kani::any();

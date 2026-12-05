@@ -18,7 +18,9 @@ import shutil
 import signal
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from time import monotonic
 
 ROOT = Path(__file__).resolve().parents[2]
 NIGHTLY = "nightly-2026-06-17"
@@ -170,6 +172,11 @@ class Runner:
 
     def run(self, label: str, argv: list[str], *, allow_failure: bool = False,
             timeout: int = 1800) -> subprocess.CompletedProcess[str]:
+        with self.start(label, argv) as process:
+            return self.collect(label, argv, process, allow_failure=allow_failure, timeout=timeout)
+
+    @contextmanager
+    def start(self, label: str, argv: list[str]):
         print(f"[{self.kind}] {label}: {' '.join(argv)}", flush=True)
         log = self.output / f"{label}.log"
         with log.open("w", encoding="utf-8") as stream:
@@ -177,8 +184,10 @@ class Runner:
                                        stdout=stream, stderr=subprocess.STDOUT,
                                        start_new_session=True)
             try:
-                returncode = process.wait(timeout=timeout)
-            except BaseException as error:
+                yield process
+            except BaseException:
+                if process.returncode is not None:
+                    raise
                 if label == "tsan-runtime-build":
                     # The builder owns separate compiler process groups. Let
                     # its SIGTERM handler reap those before killing its group.
@@ -195,9 +204,15 @@ class Runner:
                 except ProcessLookupError:
                     pass
                 process.wait()
-                if isinstance(error, subprocess.TimeoutExpired):
-                    raise RuntimeError(f"{label} exceeded {timeout}s; see {log}") from error
                 raise
+
+    def collect(self, label: str, argv: list[str], process: subprocess.Popen[str], *,
+                allow_failure: bool = False, timeout: float = 1800) -> subprocess.CompletedProcess[str]:
+        log = self.output / f"{label}.log"
+        try:
+            returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"{label} exceeded {timeout:g}s; see {log}") from error
         output = log.read_text(encoding="utf-8", errors="replace")
         self.report["commands"].append({"label": label, "argv": argv,
                                         "exit_code": returncode, "log": log.name})
@@ -330,6 +345,32 @@ class Runner:
             "allocation-interception" if self.kind == "leak" else
             "sanitizer-symbols-observed-for-each-native-dependency; assembly-excluded")
 
+    def thread_library(self, command: list[str], names: list[str]) -> dict[str, int]:
+        if len(names) < 2 or len(set(names)) != len(names):
+            raise RuntimeError("Invalid TSan library test inventory")
+        # Alternate adjacent tests to distribute modules without sharing the
+        # mutable process globals of different tests in one libtest process.
+        ordered = sorted(names)
+        batches = (ordered[::2], ordered[1::2])
+        commands = [(f"library-{index}", command + ["--exact", *batch])
+                    for index, batch in enumerate(batches, start=1)]
+        deadline = monotonic() + 1800
+        with ExitStack() as stack:
+            processes = [stack.enter_context(self.start(label, argv)) for label, argv in commands]
+            results = [self.collect(label, argv, process, allow_failure=True,
+                                    timeout=max(0, deadline - monotonic()))
+                       for (label, argv), process in zip(commands, processes)]
+        failures = []
+        for (label, _), result in zip(commands, results):
+            if result.returncode:
+                print(result.stdout[-10000:], file=sys.stderr)
+                failures.append(label)
+        if failures:
+            raise RuntimeError(f"TSan library batch(es) failed: {', '.join(failures)}; see batch logs")
+        counts = [completed_counts(result.stdout, len(batch), allow_ignored=True)
+                  for result, batch in zip(results, batches)]
+        return {key: counts[0][key] + counts[1][key] for key in counts[0]}
+
     def application(self) -> None:
         failures = []
         for label, selection, runtime in SUITES:
@@ -338,13 +379,21 @@ class Runner:
             names = listed_tests(listing.stdout)
             if not names:
                 raise RuntimeError(f"Empty sanitizer test selection: {label}")
+            split_library = self.kind == "thread" and label == "library"
+            if split_library and re.findall(r"^(\d+) tests?, (\d+) benchmarks?$", listing.stdout,
+                                            flags=re.MULTILINE) != [(str(len(names)), "0")]:
+                raise RuntimeError("Cannot partition the complete TSan library inventory")
             entry = {"listed": names, "status": "running"}
             self.report["tests"][label] = entry
             self.save()
             try:
-                execution = self.run(label, command + ["--test-threads=1"])
-                entry.update(completed_counts(execution.stdout, len(names),
-                                              allow_ignored=label == "library"))
+                command += ["--test-threads=1"]
+                if split_library:
+                    entry.update(self.thread_library(command, names))
+                else:
+                    execution = self.run(label, command)
+                    entry.update(completed_counts(execution.stdout, len(names),
+                                                  allow_ignored=label == "library"))
                 entry["status"] = "passed"
             except RuntimeError as error:
                 # Retain failures and collect evidence from other compiled

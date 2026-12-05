@@ -21,6 +21,7 @@ on:
       - 'src/traffic.rs'
       - 'src/protocol/command.rs'
       - '.github/workflows/miri.yml'
+      - '.github/scripts/run_miri.py'
   push:
     branches: [main, master]
     paths:
@@ -29,6 +30,7 @@ on:
       - 'src/traffic.rs'
       - 'src/protocol/command.rs'
       - '.github/workflows/miri.yml'
+      - '.github/scripts/run_miri.py'
   schedule:
     - cron: '37 4 * * 1' # Mondays 04:37 UTC
   workflow_dispatch:
@@ -84,12 +86,4 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
           MIRI_TEST_FILTER: ${{ matrix.filter }}
-        shell: bash
-        run: |
-          test_list="$(cargo +nightly miri test --locked --lib -- "$MIRI_TEST_FILTER" --list)"
-          printf '%s\n' "$test_list"
-          if ! grep -q ': test$' <<< "$test_list"; then
-            echo "::error::Miri filter matched no tests: $MIRI_TEST_FILTER"
-            exit 1
-          fi
-          cargo +nightly miri test --locked --lib -- "$MIRI_TEST_FILTER"
+        run: python3 .github/scripts/run_miri.py "$MIRI_TEST_FILTER"

@@ -29,12 +29,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  project-guards:
+    name: project security guards (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      key-phase: ${{ steps.guards.outputs.key-phase }}
+      ack-mux: ${{ steps.guards.outputs.ack-mux }}
+      packets-buffers: ${{ steps.guards.outputs.packets-buffers }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Balance complete-source mutation costs across the hosted runners.
+        shard: ["key-phase", "ack-mux", "packets-buffers"]
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Semgrep
+        run: |
+          python3 -m venv /tmp/sg
+          /tmp/sg/bin/pip install --quiet --require-hashes --no-deps \
+            -r .github/semgrep-requirements.txt
+      - name: Blocking project security rules
+        id: guards
+        env:
+          GUARD_SHARD: ${{ matrix.shard }}
+        run: |
+          export PATH="/tmp/sg/bin:$PATH"
+          python .github/scripts/run_semgrep_guards.py "$GUARD_SHARD" --semgrep /tmp/sg/bin/semgrep
+          printf '%s=success\n' "$GUARD_SHARD" >> "$GITHUB_OUTPUT"
+
   semgrep:
     name: semgrep
+    needs: project-guards
+    if: always()
     runs-on: ubuntu-latest
-    # All 13 blocking guards plus the supplementary scan must finish; the
-    # complete-source mutations exceeded the former 20-minute runner budget.
-    timeout-minutes: 60
+    timeout-minutes: 10
     permissions:
       contents: read
       security-events: write   # upload SARIF to code scanning
@@ -50,24 +84,10 @@ jobs:
           python3 -m venv /tmp/sg
           /tmp/sg/bin/pip install --quiet --require-hashes --no-deps \
             -r .github/semgrep-requirements.txt
-      - name: Blocking project security rules
-        run: |
-          python3 .github/scripts/check_crypto_rules.py --semgrep /tmp/sg/bin/semgrep
-          python3 .github/scripts/check_mldsa_buffers.py --semgrep /tmp/sg/bin/semgrep
-          python3 .github/scripts/check_client_activation.py --semgrep /tmp/sg/bin/semgrep
-          python3 .github/scripts/check_tls_drain.py --semgrep /tmp/sg/bin/semgrep
-          python3 .github/scripts/check_quic_packet_guards.py --semgrep /tmp/sg/bin/semgrep
-          python3 .github/scripts/check_quic_key_phase.py --semgrep /tmp/sg/bin/semgrep
-          python3 .github/scripts/check_quic_ack.py --semgrep /tmp/sg/bin/semgrep
-          python3 .github/scripts/check_peer_ack.py --semgrep /tmp/sg/bin/semgrep
-          python3 .github/scripts/check_mux_coalescing.py --semgrep /tmp/sg/bin/semgrep
-          /tmp/sg/bin/python .github/scripts/check_mux_receipts.py --semgrep /tmp/sg/bin/semgrep
-          python3 .github/scripts/check_client_mux_tail.py --semgrep /tmp/sg/bin/semgrep
-          python3 .github/scripts/check_mux_record_planning.py --semgrep /tmp/sg/bin/semgrep
-          /tmp/sg/bin/python .github/scripts/check_replay_persistence.py --semgrep /tmp/sg/bin/semgrep
       # --error is omitted only for this supplementary ruleset.
       - name: Run Semgrep (p/rust) -> SARIF
         run: |
+          export PATH="/tmp/sg/bin:$PATH"
           # rust.lang.security.unsafe-usage is a blanket "you used `unsafe`" advisory
           # (note severity) that matches every `unsafe` keyword with no dataflow
           # analysis. This project's libc FFI (e.g. the QUIC GSO/GRO offload) is
@@ -82,3 +102,15 @@ jobs:
         with:
           sarif_file: semgrep.sarif
           category: semgrep
+      - name: Require all project security guard shards
+        if: always()
+        env:
+          GUARD_RESULT: ${{ needs.project-guards.result }}
+          KEY_PHASE: ${{ needs.project-guards.outputs.key-phase }}
+          ACK_MUX: ${{ needs.project-guards.outputs.ack-mux }}
+          PACKETS_BUFFERS: ${{ needs.project-guards.outputs.packets-buffers }}
+        run: |
+          test "$GUARD_RESULT" = success
+          test "$KEY_PHASE" = success
+          test "$ACK_MUX" = success
+          test "$PACKETS_BUFFERS" = success

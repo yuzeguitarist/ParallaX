@@ -152,6 +152,56 @@ class SanitizerControls(unittest.TestCase):
             self.assertEqual(runner.report["tests"]["first"]["status"], "failed")
             self.assertEqual(runner.report["tests"]["second"]["status"], "passed")
 
+    def test_thread_library_runs_disjoint_exact_batches_in_separate_processes(self):
+        code = (
+            "import pathlib, sys, time\n"
+            "assert sys.argv[1:3] == ['--test-threads=1', '--exact']\n"
+            "names = sys.argv[3:]\n"
+            "pathlib.Path('started-' + names[0]).touch()\n"
+            "for _ in range(500):\n"
+            "    if len(list(pathlib.Path.cwd().glob('started-*'))) == 2:\n"
+            "        break\n"
+            "    time.sleep(0.01)\n"
+            "else:\n"
+            "    raise AssertionError('other batch did not start concurrently')\n"
+            "ignored = names.count('ignore')\n"
+            "print(f'test result: ok. {len(names) - ignored} passed; 0 failed; {ignored} ignored;')\n"
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                sanitizers, "ROOT", Path(directory)):
+            runner = sanitizers.Runner("thread", sanitizers.NIGHTLY, False)
+            command = [sys.executable, "-c", code, "--test-threads=1"]
+            names = ["ignore", "b", "a", "d", "c"]
+            counts = runner.thread_library(command, names)
+            self.assertEqual(counts, {"passed": 4, "failed": 0, "ignored": 1})
+            self.assertEqual([entry["argv"][5:] for entry in runner.report["commands"]],
+                             [["a", "c", "ignore"], ["b", "d"]])
+            self.assertEqual([entry["log"] for entry in runner.report["commands"]],
+                             ["library-1.log", "library-2.log"])
+
+    def test_thread_library_requires_complete_batch_and_unique_inventory(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                sanitizers, "ROOT", Path(directory)):
+            runner = sanitizers.Runner("thread", sanitizers.NIGHTLY, False)
+            code = "print('test result: ok. 1 passed; 0 failed; 0 ignored;')"
+            command = [sys.executable, "-c", code, "--test-threads=1"]
+            with self.assertRaisesRegex(RuntimeError, "Invalid TSan library test inventory"):
+                runner.thread_library(command, ["a", "a"])
+            with self.assertRaisesRegex(RuntimeError, "Incomplete sanitizer test execution"):
+                runner.thread_library(command, ["a", "b", "c"])
+            self.assertEqual(len(runner.report["commands"]), 2)
+
+    def test_thread_library_listing_cannot_silently_drop_unparsed_tests(self):
+        listing = subprocess.CompletedProcess([], 0, "a: test\nb: test\n\n3 tests, 0 benchmarks\n", None)
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                sanitizers, "ROOT", Path(directory)), patch.object(
+                sanitizers, "SUITES", (("library", ["--lib"], []),)):
+            runner = sanitizers.Runner("thread", sanitizers.NIGHTLY, False)
+            with patch.object(runner, "run", return_value=listing) as run:
+                with self.assertRaisesRegex(RuntimeError, "complete TSan library inventory"):
+                    runner.application()
+            run.assert_called_once()
+
     def test_flags_and_suppressions_are_not_inherited(self):
         contaminated = {
             "RUSTFLAGS": "-Copt-level=3", "CARGO_ENCODED_RUSTFLAGS": "bad",

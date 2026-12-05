@@ -10,14 +10,25 @@ import subprocess
 
 # Keep the counts explicit: adding/removing a proof requires reviewing its CI
 # assignment. Kani's compiler inventory includes macro-generated harnesses.
+WIPE_SOURCE = "src/crypto/mldsa/fips202.rs"
+WIPE_CONTRACTS = [
+    "crypto::mldsa::fips202::buffer_proofs::volatile_wipe_matches_window_spec_136",
+    "crypto::mldsa::fips202::buffer_proofs::volatile_wipe_matches_window_spec_168",
+]
 SHARDS = {
-    "crypto-buffers": (("src/crypto/mldsa/fips202.rs", "src/crypto/replay.rs"), 5),
-    "crypto-session": (("src/crypto/session.rs",), 5),
-    "mux": (("src/client/runtime.rs", "src/handshake/server.rs", "src/traffic.rs"), 10),
-    "records-tls": (("src/protocol/data.rs", "src/tls/safari26.rs"), 8),
+    "crypto-buffers": ((WIPE_SOURCE, "src/crypto/replay.rs"), 9),
+    "core": (("src/crypto/session.rs", "src/client/runtime.rs", "src/handshake/server.rs",
+              "src/traffic.rs", "src/protocol/data.rs", "src/tls/safari26.rs"), 23),
     "quic-conn": (("src/transport/udp/quic/conn.rs",), 31),
     "quic-params": (("src/transport/udp/quic/spaces.rs",
                      "src/transport/udp/quic/transport_params.rs"), 11),
+}
+SHAKE_WINDOW_PROOFS = {
+    "crypto::mldsa::fips202::buffer_proofs::cached_prefix_window_136",
+    "crypto::mldsa::fips202::buffer_proofs::cached_prefix_window_168",
+    *WIPE_CONTRACTS,
+    "crypto::mldsa::fips202::buffer_proofs::zero_fill_matches_window_spec_136",
+    "crypto::mldsa::fips202::buffer_proofs::zero_fill_matches_window_spec_168",
 }
 
 
@@ -25,11 +36,19 @@ def partition(document):
     if document.get("kani-version") != "0.67.0" or document.get("file-version") != "0.1":
         raise ValueError("unexpected Kani inventory version")
     expected_total = sum(count for _, count in SHARDS.values())
-    if document.get("totals") != {
-        "standard-harnesses": expected_total,
-        "contract-harnesses": 0,
-        "functions-under-contract": 0,
-    } or document.get("contract-harnesses") != {} or document.get("contracts") != []:
+    totals = {
+        "standard-harnesses": expected_total - len(WIPE_CONTRACTS),
+        "contract-harnesses": len(WIPE_CONTRACTS),
+        "functions-under-contract": 1,
+    }
+    contracts = [{
+        "function": "crypto::mldsa::fips202::buffer_proofs::wipe_with_frame",
+        "file": WIPE_SOURCE,
+        "harnesses": WIPE_CONTRACTS,
+    }]
+    if (document.get("totals") != totals
+            or document.get("contract-harnesses") != {WIPE_SOURCE: WIPE_CONTRACTS}
+            or document.get("contracts") != contracts):
         raise ValueError("proof inventory changed; review all shard assignments")
     groups = {shard: [] for shard in SHARDS}
     seen = set()
@@ -40,6 +59,8 @@ def partition(document):
         owners = [shard for shard, (paths, _) in SHARDS.items() if source in paths]
         if len(owners) != 1 or not isinstance(names, list) or not names:
             raise ValueError(f"unassigned, duplicate or empty proof source: {source}")
+        if source == WIPE_SOURCE:
+            names = [*names, *WIPE_CONTRACTS]
         for name in names:
             if not isinstance(name, str) or "::" not in name or name in seen:
                 raise ValueError(f"invalid or duplicate harness: {name!r}")
@@ -47,6 +68,8 @@ def partition(document):
             groups[owners[0]].append(name)
     if len(seen) != expected_total:
         raise ValueError("compiler harness count differs from inventory totals")
+    if not SHAKE_WINDOW_PROOFS.issubset(groups["crypto-buffers"]):
+        raise ValueError("missing SHAKE window, real wipe, or model equivalence proof")
     for shard, (_, count) in SHARDS.items():
         if len(groups[shard]) != count:
             raise ValueError(f"{shard}: expected {count} harnesses, got {len(groups[shard])}")
@@ -70,13 +93,20 @@ def main():
     parser.add_argument("--inventory", type=Path,
                         help="validate an existing compiler inventory without recompiling")
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="run independent proofs in parallel")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     check_workflow_matrix()
     inventory = args.inventory
     if inventory is None:
         inventory = Path("kani-list.json")
         inventory.unlink(missing_ok=True)
-        subprocess.run(["cargo", "kani", "list", "--format", "json"], check=True)
+        # Kani 0.67 reads the manifest's flag for verification but does not
+        # forward it to the list subcommand.
+        subprocess.run(["cargo", "kani", "list", "-Z", "stubbing", "-Z", "function-contracts",
+                        "--format", "json"], check=True)
     groups = partition(json.loads(inventory.read_text()))
     print("Complete compiler inventory: " + ", ".join(
         f"{shard}={len(names)}" for shard, names in groups.items()), flush=True)
@@ -85,9 +115,11 @@ def main():
             print(f"{shard}: {name}", flush=True)
     if args.check_only:
         return
-    # Exact fully qualified names avoid substring/regex ambiguity. No proof
-    # assumptions, solvers, unwind values or default safety checks are changed.
+    # Exact fully qualified names avoid substring/regex ambiguity. The
+    # wipe-window proofs run in the same shard as the proofs using the model.
     command = ["cargo", "kani", "--exact"]
+    if args.jobs > 1:
+        command.extend(["--jobs", str(args.jobs), "--output-format", "terse"])
     for name in groups[args.shard]:
         command.extend(["--harness", name])
     subprocess.run(command, check=True)

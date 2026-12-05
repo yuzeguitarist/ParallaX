@@ -111,19 +111,17 @@ jobs:
   # Full networked end-to-end lab on Linux.
   # ---------------------------------------------------------------------------
   linux-e2e:
-    name: linux e2e (${{ matrix.transport }})
+    name: linux e2e (${{ matrix.transport }}${{ matrix.profile_group != 'full' && format(', {0}', matrix.profile_group) || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Deliberately NOT `needs: build`. This job compiles Linux itself and runs the
-    # full E2E, so it must not wait behind the slow macOS/Windows build matrix — a
-    # compile break still fails it at its own build step, before any lab run. Runs
-    # in parallel with `build`, cutting PR wall-clock (was build-matrix + e2e,
-    # now max(build-matrix, e2e)). Coverage is unchanged: `build` still proves the
-    # three-OS compile/smoke, this still runs the networked lab.
+    # Build and run independently of the three-OS smoke tests. PRs run each
+    # transport's two profile groups concurrently. Scheduled and manual runs
+    # exercise the entire profile ladder in order against one server.
     strategy:
       fail-fast: false
       matrix:
         transport: [tcp, quic]
+        profile_group: ${{ fromJSON(github.event_name == 'pull_request' && '["fast-links", "slow-links"]' || '["full"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -154,13 +152,19 @@ jobs:
           PLX: ${{ github.workspace }}/target/release/plx
           LAB_BIN_DIR: ${{ github.workspace }}/ci/gfw-lab/target/release
           TRANSPORT: ${{ matrix.transport }}
-          # TCP exercises the full profile ladder; QUIC uses a lighter ladder
-          # because each profile re-runs the whole handshake + rekey.
-          PROFILES: ${{ matrix.transport == 'quic' && 'perfect mobile_4g lossy' || 'perfect broadband mobile_4g mobile_3g transpacific' }}
+          PROFILE_GROUP: ${{ matrix.profile_group }}
+          FAST_LINKS: ${{ matrix.transport == 'quic' && 'perfect mobile_4g' || 'perfect broadband mobile_4g' }}
+          SLOW_LINKS: ${{ matrix.transport == 'quic' && 'lossy' || 'mobile_3g transpacific' }}
           FALLBACK_HOST: www.cloudflare.com
           FALLBACK_PORT: "443"
           WORKDIR: ${{ github.workspace }}/lab-artifacts
         run: |
+          case "$PROFILE_GROUP" in
+            fast-links) export PROFILES="$FAST_LINKS" ;;
+            slow-links) export PROFILES="$SLOW_LINKS" ;;
+            full) export PROFILES="$FAST_LINKS $SLOW_LINKS" ;;
+            *) echo "::error::Unknown GFW lab profile group: $PROFILE_GROUP"; exit 2 ;;
+          esac
           chmod +x ci/gfw-lab/run-lab.sh
           set +e
           ci/gfw-lab/run-lab.sh
@@ -192,7 +196,7 @@ jobs:
         run: |
           report="${{ github.workspace }}/lab-artifacts/lab-report.json"
           if [ -f "$report" ]; then
-            echo "### GFW lab (${{ matrix.transport }})" >> "$GITHUB_STEP_SUMMARY"
+            echo "### GFW lab (${{ matrix.transport }}${{ matrix.profile_group != 'full' && format(', {0}', matrix.profile_group) || '' }})" >> "$GITHUB_STEP_SUMMARY"
             python3 - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
           d = json.load(open(sys.argv[1]))
@@ -216,7 +220,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gfw-lab-${{ matrix.transport }}
+          name: gfw-lab-${{ matrix.transport }}${{ matrix.profile_group != 'full' && format('-{0}', matrix.profile_group) || '' }}
           path: |
             lab-artifacts/*.json
             lab-artifacts/*.log

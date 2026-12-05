@@ -2424,19 +2424,12 @@ mod tests {
     }
 
     #[test]
-    fn shaped_sizes_are_dequantized_not_a_uniform_comb() {
-        // The core anti-detection property of this change: neither the CONNECT band
-        // shaper nor the PQ-flight shaper may confine observable sizes to the handful
-        // of exact center byte-lengths with (near-)uniform mass. Each must (a) spread
-        // sizes across many distinct values via jitter, (b) put MOST mass off the
-        // exact centers (a comb would put ALL mass on them), and (c) weight the
-        // center choice with a right skew (smaller centers strictly more likely than
-        // the largest) — while staying in-bounds. A regression that drops the jitter
-        // (uniform comb) or the weighting (flat mass) turns this RED.
+    fn connect_shaped_sizes_are_dequantized_not_a_uniform_comb() {
+        // Jitter must spread sizes, put most mass off the exact band centers,
+        // and preserve the right-skewed weighting of the center choice.
         use rand::{rngs::StdRng, SeedableRng};
         use std::collections::BTreeSet;
 
-        // --- CONNECT band shaper -------------------------------------------------
         // Tiny request below every center, generous cap: the full center set and the
         // full jitter range are reachable.
         let request = ConnectRequest {
@@ -2492,8 +2485,13 @@ mod tests {
             "CONNECT center choice must be right-skewed: smallest {smallest_center_hits} \
              must beat largest {largest_center_hits}"
         );
+    }
 
-        // --- PQ-flight shaper ----------------------------------------------------
+    #[test]
+    fn pq_flight_shaped_sizes_are_dequantized_not_a_uniform_comb() {
+        use rand::{rngs::StdRng, SeedableRng};
+        use std::collections::BTreeSet;
+
         // Collect the NON-FINAL record sizes (the ones drawn from the target centers)
         // across seeds; the final record carries the remainder and is not a draw.
         let payload = vec![0x5a_u8; 6243];
