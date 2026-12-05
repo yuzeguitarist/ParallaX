@@ -1,21 +1,12 @@
 name: security-assurance
 
 on:
-  pull_request:
-    branches: [main, master]
-    paths:
-      - 'src/**'
-      - 'tests/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'scripts/security/**'
-      - 'scripts/verification/**'
-      - 'verification/protocol_contracts.json'
-      - 'verification/security_catalog.json'
-      - 'SPEC.md'
-      - 'verification/concurrency/**'
-      - '.github/scripts/test_security_*.py'
-      - '.github/workflows/security-assurance.yml'
+  workflow_call:
+    inputs:
+      models_only:
+        description: Run the concurrency workspace and assurance guards for an isolated model change.
+        type: boolean
+        default: false
   push:
     branches: [main, master, 'g2l/security-*']
     paths:
@@ -60,17 +51,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - suite: protocol
-            toolchain: stable
-          - suite: listener
-            toolchain: stable
           - suite: std
             toolchain: stable
           - suite: loom
             toolchain: nightly-2026-06-17
           - suite: shuttle
             toolchain: stable
-    steps:
+    steps: &assurance_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -114,8 +101,24 @@ jobs:
           if-no-files-found: error
           retention-days: 10
 
+  runtime-assurance:
+    name: ${{ matrix.suite }} assurance
+    if: ${{ github.event_name != 'pull_request' || !inputs.models_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: protocol
+            toolchain: stable
+          - suite: listener
+            toolchain: stable
+    steps: *assurance_steps
+
   public-route:
     name: isolated public-address proxy routing
+    if: ${{ github.event_name != 'pull_request' || !inputs.models_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -139,6 +142,7 @@ jobs:
 
   protocol-coverage:
     name: instrumented protocol coverage evidence
+    if: ${{ github.event_name != 'pull_request' || !inputs.models_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

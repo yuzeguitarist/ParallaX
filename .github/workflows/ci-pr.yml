@@ -1,24 +1,9 @@
 name: ci-pr
 
-# Full CI tier: runs on every PR to main and on pushes to main (post-merge
-# safety net). `lint` (fmt + clippy), `test`, and `gfw-sim` run as separate jobs
-# so failures stay localized and test / gfw-sim can be separate required checks.
-# fmt is folded into the `lint` job (shares the same runner/checkout/toolchain),
-# saving a whole rounded-up job-minute on every run.
+# Route core and security checks using the tested merge tree's complete diff.
 
 on:
   pull_request:
-    branches:
-      - main
-      - master
-    paths-ignore:
-      - '**.md'
-      - 'ParallaX-DeepWiki/**'
-      - 'DEPLOYMENT.md'
-      - 'AGENTS.md'
-      - 'README.md'
-      - '.gitignore'
-      - 'LICENSE*'
   push:
     branches:
       - main
@@ -32,6 +17,12 @@ on:
       - '.gitignore'
       - 'LICENSE*'
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Verification suite to run in full
+        type: choice
+        options: [all, core, security, protocol]
+        default: all
 
 # Least-privilege default token: these jobs only read the repo to build/test.
 # (Uses pull_request, not pull_request_target, so fork PRs already get a
@@ -40,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-pr-${{ github.ref }}
+  group: parallax-ci-pr-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -50,8 +41,71 @@ env:
   RUSTUP_MAX_RETRIES: 10
 
 jobs:
+  select:
+    name: Select PR checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.select.outputs.scope }}
+      clippy: ${{ steps.select.outputs.clippy }}
+      core: ${{ steps.select.outputs.core }}
+      targets: ${{ steps.select.outputs.targets }}
+      gfw_sim: ${{ steps.select.outputs.gfw_sim }}
+      gfw_lab: ${{ steps.select.outputs.gfw_lab }}
+      codeql: ${{ steps.select.outputs.codeql }}
+      semgrep: ${{ steps.select.outputs.semgrep }}
+      semgrep_source_paths: ${{ steps.select.outputs.semgrep_source_paths }}
+      dudect: ${{ steps.select.outputs.dudect }}
+      dudect_measure: ${{ steps.select.outputs.dudect_measure }}
+      package_smoke: ${{ steps.select.outputs.package_smoke }}
+      assurance: ${{ steps.select.outputs.assurance }}
+      sanitizers: ${{ steps.select.outputs.sanitizers }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT_NAME" != pull_request ]]; then
+            python3 .github/scripts/select_pr_checks.py
+          elif [[ "$BASE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] &&
+               git show "$BASE_SHA:.github/scripts/select_pr_checks.py" > "$RUNNER_TEMP/select_pr_checks.py" 2>/dev/null &&
+               cmp -s "$RUNNER_TEMP/select_pr_checks.py" .github/scripts/select_pr_checks.py; then
+            python3 "$RUNNER_TEMP/select_pr_checks.py"
+          else
+            # A new or changed selector cannot choose its own reduced scope.
+            cat >> "$GITHUB_OUTPUT" <<'EOF'
+          scope=full
+          clippy=true
+          core=full
+          targets=[]
+          gfw_sim=true
+          gfw_lab=true
+          codeql=true
+          semgrep=true
+          semgrep_source_paths=[]
+          dudect=true
+          dudect_measure=true
+          package_smoke=true
+          assurance=full
+          sanitizers=true
+          EOF
+            echo 'Full verification selected because the base policy is unavailable or changed.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   lint:
     name: lint (fmt + clippy)
+    needs: select
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master')) ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'core'))
     runs-on: ubuntu-latest
     # Manual runs also include the full, sequential project security guards.
     timeout-minutes: 60
@@ -60,10 +114,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        if: needs.select.outputs.clippy == 'true'
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.select.outputs.clippy == 'true'
         with:
           shared-key: parallax-ci
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
@@ -71,10 +127,11 @@ jobs:
       # fmt is cheap (~seconds) and rides on this job's already-paid checkout +
       # toolchain rather than spending a separate rounded-up job-minute.
       - name: cargo fmt --check
+        if: needs.select.outputs.clippy == 'true'
         run: cargo fmt --all -- --check
       - name: Blocking project security rules (AST fixtures and production mutations)
         # The Semgrep workflow runs these on PRs and pushes in parallel.
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'core'
         run: |
           python3 -m venv /tmp/parallax-security-rules
           # The full lockfile includes security overrides for Semgrep's pins.
@@ -101,11 +158,18 @@ jobs:
           python3 scripts/verification/security_catalog.py --check
           python3 scripts/security/test_timing.py
           python3 scripts/wiki_sync/test_convert.py
+          python3 scripts/wiki_sync/check_sidebar.py
       - name: cargo clippy --all-targets -- -D warnings
+        if: needs.select.outputs.clippy == 'true'
         run: cargo clippy --all-targets --locked -- -D warnings
 
   test:
     name: test
+    needs: select
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.core != 'none') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'core'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -129,6 +193,7 @@ jobs:
       # minus gfw_simulator; any new tests/*.rs MUST be added here or it will never
       # run in CI.
       - name: cargo test (lib, bins, all integration tests except gfw_simulator)
+        if: needs.select.outputs.core == 'full'
         run: |
           cargo test --locked --no-fail-fast \
             --lib \
@@ -169,10 +234,34 @@ jobs:
       # local TCP sockets. Run them serially so the OS doesn't get into a
       # weird state with bound ports.
       - name: cargo test -- --ignored (loopback integration)
+        if: needs.select.outputs.core == 'full'
         run: cargo test --locked --no-fail-fast -- --ignored --test-threads=1
+
+      - name: Run selected integration tests and their ignored tests
+        if: needs.select.outputs.core == 'targets'
+        env:
+          TEST_TARGETS: ${{ needs.select.outputs.targets }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          targets = json.loads(os.environ['TEST_TARGETS'])
+          assert isinstance(targets, list) and targets
+          assert all(re.fullmatch(r'[a-z0-9_]+', name) for name in targets)
+          command = ['cargo', 'test', '--locked', '--no-fail-fast']
+          for name in targets:
+              command.extend(['--test', name])
+          regular = subprocess.run(command).returncode
+          ignored = subprocess.run(command + ['--', '--ignored', '--test-threads=1']).returncode
+          raise SystemExit(regular or ignored)
+          PY
 
   gfw-sim:
     name: gfw-sim
+    needs: select
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.gfw_sim == 'true') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'core'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -189,3 +278,147 @@ jobs:
 
       - name: cargo test --test gfw_simulator
         run: cargo test --test gfw_simulator --locked --no-fail-fast
+
+      - name: Run ignored simulator tests when the full test job does not
+        if: ${{ !cancelled() && needs.select.outputs.core != 'full' }}
+        run: cargo test --locked --no-fail-fast --test gfw_simulator -- --ignored --test-threads=1
+
+  codeql:
+    needs: select
+    if: >-
+      (github.event_name == 'pull_request' && github.base_ref == 'main' && needs.select.outputs.codeql == 'true') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'security'))
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+    uses: ./.github/workflows/codeql.yml
+
+  dependency-assurance:
+    needs: select
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'security'))
+    uses: ./.github/workflows/dependency-assurance.yml
+    with:
+      package_smoke: ${{ needs.select.outputs.package_smoke == 'true' }}
+      audit_delta: ${{ needs.select.outputs.scope == 'full' }}
+
+  dudect:
+    needs: select
+    if: >-
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.dudect == 'true') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'security'))
+    uses: ./.github/workflows/dudect.yml
+    with:
+      measure: ${{ needs.select.outputs.dudect_measure == 'true' }}
+
+  semgrep:
+    needs: select
+    if: >-
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.semgrep == 'true') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'security'))
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/semgrep.yml
+    with:
+      source_paths: ${{ needs.select.outputs.semgrep_source_paths }}
+
+  security-assurance:
+    needs: select
+    if: >-
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.assurance != 'none') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'security'))
+    uses: ./.github/workflows/security-assurance.yml
+    with:
+      models_only: ${{ needs.select.outputs.assurance == 'models' }}
+
+  security-sanitizers:
+    needs: select
+    if: >-
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.sanitizers == 'true') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'security'))
+    uses: ./.github/workflows/security-sanitizers.yml
+
+  kani:
+    needs: select
+    if: >-
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.scope == 'full') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol'))
+    uses: ./.github/workflows/kani.yml
+
+  miri:
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
+    uses: ./.github/workflows/miri.yml
+
+  formal:
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
+    uses: ./.github/workflows/formal.yml
+
+  proverif:
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
+    uses: ./.github/workflows/proverif.yml
+
+  gfw-lab:
+    needs: select
+    if: >-
+      (github.event_name == 'pull_request' && needs.select.outputs.gfw_lab == 'true') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol'))
+    uses: ./.github/workflows/e2e-gfw-lab.yml
+
+  fuzz-build:
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
+    uses: ./.github/workflows/ci-fuzz-build.yml
+
+  fuzz-smoke:
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
+    uses: ./.github/workflows/fuzz-pr.yml
+
+  netem:
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
+    uses: ./.github/workflows/ci-netem-bdp-bench.yml
+
+  relay-teardown:
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
+    uses: ./.github/workflows/ci-relay-teardown.yml
+
+  check-selection:
+    name: PR check selection
+    needs:
+      [select, lint, test, gfw-sim, codeql, dependency-assurance, dudect, semgrep, security-assurance,
+       security-sanitizers, kani, miri, formal, proverif, gfw-lab, fuzz-build, fuzz-smoke, netem, relay-teardown]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify that the selected checks succeeded
+        env:
+          CHECKS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_BRANCH: ${{ github.base_ref }}
+          SUITE: ${{ inputs.suite }}
+        run: |
+          verifier=.github/scripts/verify_pr_checks.py
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            [[ "$BASE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+            git cat-file -e "$BASE_SHA^{commit}"
+            # Use the installed verifier with the same workflow interface.
+            # Initial rollout and workflow edits use the reviewed full plan.
+            if git cat-file -e "$BASE_SHA:$verifier" 2>/dev/null; then
+              workflow=.github/workflows/ci-pr.yml
+              base_workflow=$(git rev-parse "$BASE_SHA:$workflow")
+              tested_workflow=$(git rev-parse "HEAD:$workflow")
+              if [[ "$base_workflow" == "$tested_workflow" ]]; then
+                git show "$BASE_SHA:$verifier" > "$RUNNER_TEMP/verify_pr_checks.py"
+                verifier="$RUNNER_TEMP/verify_pr_checks.py"
+              fi
+            fi
+          fi
+          python3 "$verifier"

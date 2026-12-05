@@ -34,6 +34,7 @@ on:
   schedule:
     - cron: '37 4 * * 1' # Mondays 04:37 UTC
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

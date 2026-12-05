@@ -11,9 +11,12 @@ name: semgrep
 # Semgrep's upstream pins, so pip must install it without resolving dependencies.
 
 on:
-  pull_request:
-    branches: [main, master]
-    paths-ignore: ['**.md', 'ParallaX-DeepWiki/**']
+  workflow_call:
+    inputs:
+      source_paths:
+        description: Complete JSON array of changed Rust source paths, or [] for all guards
+        type: string
+        default: '[]'
   push:
     branches: [main, master]
     paths-ignore: ['**.md', 'ParallaX-DeepWiki/**']
@@ -58,6 +61,7 @@ jobs:
         id: guards
         env:
           GUARD_SHARD: ${{ matrix.shard }}
+          SEMGREP_SOURCE_PATHS: ${{ inputs.source_paths }}
         run: |
           export PATH="/tmp/sg/bin:$PATH"
           python .github/scripts/run_semgrep_guards.py "$GUARD_SHARD" --semgrep /tmp/sg/bin/semgrep
@@ -99,6 +103,9 @@ jobs:
       - name: Upload SARIF
         if: always()
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        env:
+          # Use the same code-scanning identity for direct and reusable runs.
+          CODEQL_ACTION_ANALYSIS_KEY: .github/workflows/semgrep.yml:semgrep
         with:
           sarif_file: semgrep.sarif
           category: semgrep

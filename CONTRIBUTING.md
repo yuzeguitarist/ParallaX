@@ -136,7 +136,8 @@ regression (see [`SECURITY.md`](./SECURITY.md)):
    imperative subjects (e.g. `fix(client): stop mux starving new connections`).
    Match that.
 4. **Fill in the PR template** and link the issue it addresses.
-5. **Make CI green** — `lint`, `test`, and `gfw-sim` are required checks.
+5. **Make CI green**. [PR check selection](./.github/PR-CHECK-SELECTION.md) explains
+   which checks apply to your changes and how to request a full run.
 6. Expect review focused on scope, camouflage fidelity, and security. Camouflage-
    and crypto-touching PRs may also draw automated review workflows.
 

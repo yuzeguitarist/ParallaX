@@ -7,6 +7,7 @@ cover TLS, AEAD, loss and reordering. No PCS or full protocol theorem is claimed
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import tempfile
@@ -29,7 +30,9 @@ REVIEWED_CLOSE_SCOPES = {
 
 
 def scan(semgrep, *targets, require_clean=False):
-    result = run(semgrep, "--jobs", "1", "--strict", "--no-git-ignore", "--config", str(RULES),
+    # Complete production-source samples can exceed Semgrep's default
+    # five-second rule limit under runner contention. Strict errors still fail.
+    result = run(semgrep, "--jobs", "1", "--timeout", "30", "--strict", "--no-git-ignore", "--config", str(RULES),
                  "--json", "--quiet", *(str(target) for target in targets))
     if result.returncode not in (0, 1):
         raise RuntimeError(result.stderr + result.stdout)
@@ -55,7 +58,7 @@ def effect_cardinality(semgrep, target, require_definitions=False):
         "close-space": {"allocate": (1, "quic-one-close-reservation"), "seal": (1, "quic-one-close-seal")},
         "close-size": {},
     }
-    result = run(semgrep, "--jobs", "1", "--strict", "--no-git-ignore", "--config", str(OBSERVATIONS),
+    result = run(semgrep, "--jobs", "1", "--timeout", "30", "--strict", "--no-git-ignore", "--config", str(OBSERVATIONS),
                  "--json", "--quiet", str(target))
     if result.returncode:
         raise RuntimeError(result.stderr + result.stdout)
@@ -415,19 +418,22 @@ def mutations(semgrep):
     with tempfile.TemporaryDirectory(prefix="parallax-quic-phase-") as temporary:
         batches = []
         for index, (name, (mutated, _)) in enumerate(variants.items()):
-            directory = Path(temporary) / f"batch-{index // 8:03d}"
+            directory = Path(temporary) / f"batch-{index // 4:03d}"
             if directory not in batches:
                 directory.mkdir()
                 batches.append(directory)
             (directory / name).write_text(mutated)
         found, cardinality = {}, {}
-        # Bound scan work per subprocess, not its checks. Every complete source
-        # mutant is scanned by both rule and observation configs and checked by
-        # name below; errors/timeouts still fail rather than skip a batch.
-        for directory in batches:
-            for finding in scan(semgrep, directory):
-                found.setdefault(Path(finding["path"]).name, set()).add(finding["check_id"].split(".")[-1])
-            cardinality.update(effect_cardinality(semgrep, directory))
+        # Smaller batches keep each single-worker scan within the subprocess
+        # deadline. Both configs still examine every complete source sample.
+        def scan_batch(directory):
+            return scan(semgrep, directory), effect_cardinality(semgrep, directory)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for findings, effects in pool.map(scan_batch, batches):
+                for finding in findings:
+                    found.setdefault(Path(finding["path"]).name, set()).add(finding["check_id"].split(".")[-1])
+                cardinality.update(effects)
         cardinality_only = sum(expected in cardinality.get(name, set()) and expected not in found.get(name, set())
                                for name, (_, expected) in variants.items())
         for name, policies in cardinality.items():

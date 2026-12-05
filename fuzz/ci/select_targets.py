@@ -8,6 +8,7 @@ ubuntu-latest runner has).
 Modes
 -----
   --mode pr --base <sha>            targets touched by the PR diff (cap 4)
+  --mode all                       all validated targets for manual smoke
   --mode nightly --pin <commit>     targets touched since the VPS pin, then a
                                     date-rotated round-robin fills up to the cap
                                     (cap 6) so even a no-change night fuzzes HEAD
@@ -211,7 +212,7 @@ def do_check(data: dict, map_path: Path) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--mode", choices=["pr", "nightly"])
+    ap.add_argument("--mode", choices=["pr", "nightly", "all"])
     ap.add_argument("--base", help="PR base sha (pr mode)")
     ap.add_argument("--pin", help="VPS pin commit (nightly mode)")
     ap.add_argument("--cap", type=int, help="max targets (default pr=4 nightly=10)")
@@ -238,6 +239,14 @@ def main() -> int:
 
     if not args.mode:
         sys.exit("need one of --mode, --params, or --check")
+
+    if args.mode == "all":
+        if any(value is not None for value in (args.base, args.pin, args.cap, args.files_from)):
+            ap.error("--mode all does not accept diff or cap options")
+        if result := do_check(data, args.map):
+            return result
+        emit_matrix(sorted(data["targets"]))
+        return 0
 
     cap = args.cap if args.cap else DEFAULT_CAP[args.mode]
 

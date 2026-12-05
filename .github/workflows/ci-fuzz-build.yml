@@ -37,6 +37,7 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/ci-fuzz-build.yml'
   workflow_dispatch:
+  workflow_call:
 
 # Least-privilege: this job only reads the repo to compile-check.
 permissions:
