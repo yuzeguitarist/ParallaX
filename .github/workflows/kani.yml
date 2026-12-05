@@ -44,7 +44,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: kani-${{ github.ref }}
+  group: parallax-kani-${{ github.ref }}
   cancel-in-progress: true
 
 env:
