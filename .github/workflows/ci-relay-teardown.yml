@@ -43,6 +43,7 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/ci-relay-teardown.yml'
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: ci-relay-teardown-${{ github.ref }}

@@ -14,18 +14,12 @@ name: dudect
 # runner needs and longer runtime stay isolated from the main CI tier.
 
 on:
-  pull_request:
-    branches:
-      - main
-      - master
-    paths-ignore:
-      - '**.md'
-      - 'ParallaX-DeepWiki/**'
-      - 'DEPLOYMENT.md'
-      - 'AGENTS.md'
-      - 'README.md'
-      - '.gitignore'
-      - 'LICENSE*'
+  workflow_call:
+    inputs:
+      measure:
+        description: Run the bounded reject-path timing measurement on this PR
+        type: boolean
+        default: true
   push:
     branches:
       - main
@@ -94,9 +88,10 @@ jobs:
       - name: Check timing runner controls
         run: python3 scripts/security/test_timing.py
       - name: Measure reject-path timing with retained evidence
+        if: ${{ github.event_name != 'pull_request' || inputs.measure }}
         run: python3 scripts/security/timing.py
       - name: Retain timing measurements and controls
-        if: always()
+        if: ${{ always() && (github.event_name != 'pull_request' || inputs.measure) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: timing-${{ github.sha }}-${{ github.run_attempt }}

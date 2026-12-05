@@ -9,34 +9,12 @@ name: kani
 # decoding / canonical parameter parsing, SHAKE cache clearing, and sequential
 # Open receipt publication claims. These
 # are exhaustive within each harness's stated bounds and assumptions,
-# complementing sampled property tests and the Miri UB lane. Kani builds its
-# own toolchain + CBMC, so beyond the
-# weekly baseline it runs on PRs/pushes only when proof-carrying
-# files change (path-filtered below), not on every push.
+# complementing sampled property tests and the Miri UB lane. PR CI invokes
+# this workflow for full verification from the tested merge diff.
 
 on:
   # Files that carry #[kani::proof] harnesses. The weekly schedule also checks
   # for dependency drift.
-  pull_request:
-    branches: [main, master]
-    paths:
-      - 'Cargo.toml'
-      - 'src/crypto/session.rs'
-      - 'src/crypto/replay.rs'
-      - 'src/crypto/mldsa/fips202.rs'
-      - 'src/protocol/data.rs'
-      - 'src/protocol/command.rs'
-      - 'src/traffic.rs'
-      - 'src/client/runtime.rs'
-      - 'src/tls/safari26.rs'
-      - 'src/tls/quic/**'
-      - 'src/transport/udp/quic/conn.rs'
-      - 'src/transport/udp/quic/spaces.rs'
-      - 'src/transport/udp/quic/transport_params.rs'
-      - 'src/handshake/server.rs'
-      - 'src/config.rs'
-      - '.github/workflows/kani.yml'
-      - '.github/scripts/run_kani_shard.py'
   push:
     branches: [main, master]
     paths:
@@ -60,6 +38,7 @@ on:
   schedule:
     - cron: '41 4 * * 1' # Mondays 04:41 UTC (offset from the miri lane)
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

@@ -12,13 +12,8 @@ name: e2e-gfw-lab
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - "ci/gfw-lab/**"
-      - ".github/workflows/e2e-gfw-lab.yml"
-      - "src/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
+  # ci-pr selects the lab from the complete PR diff.
+  workflow_call:
   # Weekly full run so regressions in detectability are caught even without a PR.
   schedule:
     - cron: "23 4 * * 1"

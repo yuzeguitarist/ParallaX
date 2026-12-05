@@ -1,16 +1,7 @@
 name: security-sanitizers
 
 on:
-  pull_request:
-    branches: [main, master]
-    paths:
-      - 'src/**'
-      - 'tests/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'scripts/security/**'
-      - 'verification/sanitizers/**'
-      - '.github/workflows/security-sanitizers.yml'
+  workflow_call:
   push:
     branches: [main, master, 'g2l/security-*']
     paths:

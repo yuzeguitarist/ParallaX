@@ -15,8 +15,7 @@ name: CodeQL
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_call:
   schedule:
     # Weekly baseline scan (Mon 12:43 UTC) so new CodeQL queries catch latent
     # issues even when no code changes land.
@@ -36,6 +35,9 @@ jobs:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # Use the same code-scanning identity for direct and reusable runs.
+      CODEQL_ACTION_ANALYSIS_KEY: .github/workflows/codeql.yml:analyze
     permissions:
       security-events: write # upload CodeQL results to the Security tab
       packages: read         # fetch CodeQL query packs

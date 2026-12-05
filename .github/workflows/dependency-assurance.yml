@@ -1,7 +1,16 @@
 name: dependency-assurance
 
 on:
-  pull_request:
+  workflow_call:
+    inputs:
+      package_smoke:
+        description: Run native package builds and artifact validation on this PR
+        type: boolean
+        default: true
+      audit_delta:
+        description: Compare Cargo Vet audit debt when the PR can affect its inputs
+        type: boolean
+        default: true
   push:
     branches: [main, master, 'g2l/security-*']
   schedule:
@@ -72,7 +81,7 @@ jobs:
 
   audit-delta:
     name: report new cargo-vet audit debt
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+    if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && inputs.audit_delta) }}
     needs: policy-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -98,6 +107,7 @@ jobs:
 
   release-smoke:
     name: package smoke ${{ matrix.target }}
+    if: ${{ github.event_name != 'pull_request' || inputs.package_smoke }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:

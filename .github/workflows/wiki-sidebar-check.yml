@@ -1,16 +1,8 @@
 name: Wiki Sidebar Check
 
 # Guard: every page under ParallaX-DeepWiki/ must be listed in _Sidebar.md.
-# ci-pr.yml path-ignores the docs, so a docs-only PR runs no other check; this
-# lightweight job is what catches a new wiki page that was never added to the
-# hand-curated sidebar. Stdlib-only python, no toolchain needed.
+# ci-pr runs this check on PRs. Keep site-related pushes and manual runs here.
 on:
-  pull_request:
-    branches: [main, master]
-    paths:
-      - "ParallaX-DeepWiki/**"
-      - "scripts/wiki_sync/check_sidebar.py"
-      - ".github/workflows/wiki-sidebar-check.yml"
   push:
     branches: [main, master]
     paths:

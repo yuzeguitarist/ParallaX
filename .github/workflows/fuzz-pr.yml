@@ -4,10 +4,9 @@
 # in-repo seeds, and concentrates the budget on the changed code (selector =
 # fuzz/ci/select_targets.py, same map as the nightly).
 #
-# NON-BLOCKING by design: a crash is reported as a job-summary entry + a ::warning::
-# annotation and the job still exits 0. Do NOT add this workflow as a required
-# status check. Uses `pull_request` (not pull_request_target): fork PRs run with a
-# read-only token and no secrets, so untrusted PR code never runs with write access.
+# On PRs a crash is reported in the job summary and as a warning without
+# failing the job. Manual runs require every target to exit successfully.
+# Fork PRs use a read-only token with no secrets via `pull_request`.
 name: fuzz-pr
 
 on:
@@ -18,12 +17,14 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'fuzz/ci/target-map.toml'
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: fuzz-pr-${{ github.event.pull_request.number }}
+  group: fuzz-pr-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -42,11 +43,16 @@ jobs:
         run: python3 fuzz/ci/select_targets.py --check
       - name: Selector unit tests (nightly rotation coverage, no starvation)
         run: python3 fuzz/ci/test_select_targets.py
-      - name: Select targets from the PR diff
+      - name: Select PR targets or all manual smoke targets
         id: sel
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 fuzz/ci/select_targets.py --mode pr --base "$BASE" --cap 4 >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python3 fuzz/ci/select_targets.py --mode pr --base "$BASE" --cap 4 >> "$GITHUB_OUTPUT"
+          else
+            python3 fuzz/ci/select_targets.py --mode all >> "$GITHUB_OUTPUT"
+          fi
 
   smoke:
     needs: select
@@ -93,6 +99,11 @@ jobs:
       - name: Install cargo-fuzz
         run: command -v cargo-fuzz >/dev/null || cargo +nightly-2026-06-10 install cargo-fuzz --version 0.13.2 --locked
 
+      - name: Build instrumented target for manual verification
+        if: github.event_name != 'pull_request'
+        run: |
+          cargo +nightly-2026-06-10 fuzz build --sanitizer "$FUZZ_SANITIZER" "$TARGET"
+
       - name: Seed corpus from VPS Release (read-only)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -108,7 +119,7 @@ jobs:
             echo "no release corpus asset for $TARGET (cold-ish smoke)"
           fi
 
-      - name: Smoke fuzz (non-blocking)
+      - name: Run smoke fuzz
         run: |
           set -uo pipefail
           DICT=""; [ -f "fuzz/$TARGET.dict" ] && DICT="-dict=fuzz/$TARGET.dict"
@@ -123,6 +134,9 @@ jobs:
           rc=$?
           set -e
           echo "FUZZ_RC=$rc" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            exit "$rc"
+          fi
 
       - name: Preserve raw crash artifacts
         if: always() && env.FUZZ_RC != '0'
@@ -135,7 +149,7 @@ jobs:
           retention-days: 7
 
       - name: Annotate crash (warn only, never blocks)
-        if: env.FUZZ_RC != '0'
+        if: github.event_name == 'pull_request' && env.FUZZ_RC != '0'
         run: |
           set -uo pipefail
           art=""

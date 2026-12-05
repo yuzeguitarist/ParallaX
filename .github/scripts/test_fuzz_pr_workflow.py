@@ -49,6 +49,7 @@ class FuzzPrWorkflowTests(unittest.TestCase):
             "FUZZ_TIMEOUT": "10",
             "FUZZ_MAXLEN": "4096",
             "GITHUB_ENV": str(self.output),
+            "GITHUB_EVENT_NAME": "pull_request",
             "GITHUB_STEP_SUMMARY": str(self.summary),
             "GITHUB_REPOSITORY": "test/parallax",
             "TOOL_LOG": str(self.log),
@@ -64,6 +65,8 @@ class FuzzPrWorkflowTests(unittest.TestCase):
             args = sys.argv[1:]
             with open(os.environ["TOOL_LOG"], "a") as log:
                 log.write(json.dumps(["cargo", *args]) + "\\n")
+            if args[2] == "build":
+                sys.exit(int(os.environ.get("BUILD_RC", "0")))
             if args[2] == "tmin":
                 if not Path(args[-1]).is_file():
                     sys.exit(91)
@@ -101,7 +104,7 @@ class FuzzPrWorkflowTests(unittest.TestCase):
 
     def crash(self, name="crash-test", payload=b"\x00raw\xff\n", **env):
         result = self.run_step(
-            "Smoke fuzz (non-blocking)", RUN_RC="77", CRASH_NAME=name,
+            "Run smoke fuzz", RUN_RC="77", CRASH_NAME=name,
             CRASH_BYTES=base64.b64encode(payload).decode(), **env,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -172,11 +175,37 @@ class FuzzPrWorkflowTests(unittest.TestCase):
         self.assertFalse(self.log.exists())
 
     def test_successful_smoke_has_zero_status_and_no_artifacts(self):
-        result = self.run_step("Smoke fuzz (non-blocking)")
+        result = self.run_step("Run smoke fuzz")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_text(), "FUZZ_RC=0\n")
         self.assertFalse(self.artifacts.exists())
-        self.assertIn("if: env.FUZZ_RC != '0'", step("Annotate crash (warn only, never blocks)"))
+        self.assertIn("if: github.event_name == 'pull_request' && env.FUZZ_RC != '0'",
+                      step("Annotate crash (warn only, never blocks)"))
+
+    def test_manual_instrumented_build_is_required(self):
+        name = "Build instrumented target for manual verification"
+        self.assertIn("if: github.event_name != 'pull_request'", step(name))
+        result = self.run_step(name, GITHUB_EVENT_NAME="workflow_dispatch", BUILD_RC="49")
+        self.assertEqual(result.returncode, 49, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.log.read_text()),
+                         ["cargo", "+nightly-2026-06-10", "fuzz", "build", "--sanitizer",
+                          "address", "decode_record"])
+
+    def test_manual_smoke_reports_and_propagates_each_exit_status(self):
+        for code in (0, 49, 77):
+            with self.subTest(code=code):
+                self.output.write_text("")
+                result = self.run_step("Run smoke fuzz", GITHUB_EVENT_NAME="workflow_dispatch",
+                                       RUN_RC=str(code))
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertEqual(self.output.read_text(), f"FUZZ_RC={code}\n")
+                self.assertFalse(self.artifacts.exists())
+
+    def test_pr_smoke_keeps_nonblocking_status_when_no_artifact_exists(self):
+        result = self.run_step("Run smoke fuzz", RUN_RC="49")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.output.read_text(), "FUZZ_RC=49\n")
+        self.assertFalse(self.artifacts.exists())
 
     def test_seed_download_is_read_only_and_offline_failure_is_nonblocking(self):
         bootstrap = self.root / "ops/fuzz-cluster/bootstrap.sh"
