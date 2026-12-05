@@ -544,7 +544,8 @@ impl ClientDataSession {
             *chain_secret,
             self.keys.epoch.saturating_add(1),
             self.keys.transcript_hash,
-            *x25519_shared_secret,
+            // The raw DH output has already been mixed into the chain.
+            [0; 32],
         )?;
 
         self.seal_to_server
@@ -1039,6 +1040,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(session.keys.epoch, 1);
+        assert!(
+            session.keys.x25519_shared_secret == [0; 32],
+            "epoch-1 session retained the raw DH output"
+        );
         assert_eq!(session.keys.client_key, next_keys.client_key);
         assert_eq!(session.keys.client_nonce, next_keys.client_nonce);
     }
