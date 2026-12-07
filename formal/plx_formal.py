@@ -4472,8 +4472,8 @@ def check_probe_status_bytes(root: Path = ROOT) -> None:
     runtime = (root / "src/client/runtime.rs").read_text()
     wrapper = _extract_fn(runtime, "run_client_udp_probe").split("{", 1)[1]
     if re.sub(r"\s+", "", wrapper) != (
-        "timeout(probe_timeout,run_client_udp_probe_inner("
-        "server,offer,reachability,psk,server_public,sni,probe_timeout,),)"
+        "timeout(limits.timeout,run_client_udp_probe_inner("
+        "server,offer,reachability,psk,server_public,sni,limits),)"
         ".await.unwrap_or(ClientProbeResult{"
         "outcome:crate::transport::udp::probe::ProbeOutcome::Unreachable,retained:None,})}"
     ):
