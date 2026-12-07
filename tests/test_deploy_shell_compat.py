@@ -21,8 +21,8 @@ FILE_SHA256 = {
     "polar.env": "55a779eab8b8cc8c1b41578d387fb7bfc76c20c0c899df7fe761a6a8db96c94d",
 }
 GUIDANCE_SHA256 = {
-    "none": "09166fe566663d42e4ff983207e3efb9ae05d57819f6866fe304fb0b133178a8",
-    "polar-cloud": "ab352b74eed98f7cb94f7d2db1940f2c9adbe2fc7dfc50320ad5ce366e2f7732",
+    "none": "ddf7ffe22238036387dfa3985c27eec1d3596b4050e2c5672522e159a61ef16c",
+    "polar-cloud": "a5cd77080d74bcf5a5c5eb742b759a1a94aed25c7587599affcc8a3cff900bf0",
 }
 VALUES = {
     "REMOTE_BIN": "/usr/local/bin/plx-$literal-quote'-slash\\",
@@ -38,6 +38,8 @@ VALUES = {
     "REMOTE_SUDO": "sudo",
     "SERVICE_NAME": "parallax-test",
     "DRY_RUN": "0",
+    "REUSE_CONFIG": "1",
+    "PROFILE_DEPLOY_FAILED": "0",
 }
 
 
@@ -207,6 +209,89 @@ printf '%s %s\\n' "$DEPLOY_LISTENER" "$DEPLOY_QUIC"
                 env["LISTENER_INFO"] = "[fe80::1%2]:28443 true"
                 with self.assertRaisesRegex(AssertionError, "does not support scoped IPv6 listeners"):
                     run_bash(shell, ["-s"], script=program, env=env)
+
+    def test_selected_cargo_artifact_uses_reported_executable(self):
+        program = (self.functions + '''
+cargo() { [[ "$*" == *--message-format=json* ]] && printf '%s\\n' "$CARGO_ARTIFACT"; }
+docker() { [[ "$*" == *--message-format=json* ]] && printf '%s\\n' "$CARGO_ARTIFACT"; }
+ensure_zigbuild_tools() { :; }
+ensure_rust_target() { :; }
+DRY_RUN=0
+CARGO_PROFILE=release
+LINUX_TARGET=aarch64-unknown-linux-gnu
+DOCKER_IMAGE=rust:1-bookworm
+build_linux_binary "$ROOT"
+printf '%s\\n' "$LINUX_PLX"
+''').encode()
+        for shell in SHELLS:
+            for mode in ("native", "zigbuild", "docker"):
+                with self.subTest(shell=shell, mode=mode), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    executable = root / "custom target" / "plx"
+                    executable.parent.mkdir()
+                    executable.touch(mode=0o700)
+                    reported = f"/work/{executable.relative_to(root)}" if mode == "docker" else str(executable)
+                    artifact = ('{"reason":"compiler-artifact","target":{"name":"plx"},'
+                                f'"executable":"{reported}"}}')
+                    env = {**os.environ, "ROOT": folder, "BUILD_MODE": mode, "CARGO_ARTIFACT": artifact}
+                    output = run_bash(shell, ["-s"], script=program, env=env)
+                    self.assertEqual(output.decode().strip(), str(executable))
+
+    def test_new_generations_do_not_replace_prior_configs_or_other_instances(self):
+        program = (self.functions + '''
+DRY_RUN=0
+REUSE_CONFIG=0
+instance=$(local_instance_dir)
+lock_local_instance "$instance"
+select_local_config_generation "$instance"
+first=$DEPLOY_DIR
+printf first >"$first/parallax.client.toml"
+publish_local_config_generation "$instance"
+select_local_config_generation "$instance"
+second=$DEPLOY_DIR
+printf second >"$second/parallax.client.toml"
+REUSE_CONFIG=1
+select_local_config_generation "$instance"
+[[ "$DEPLOY_DIR" == "$first" ]]
+publish_local_config_generation "$instance" # preserve the first pointer until success
+DEPLOY_DIR=$second
+publish_local_config_generation "$instance"
+select_local_config_generation "$instance"
+[[ "$DEPLOY_DIR" == "$second" && $(cat "$first/parallax.client.toml") == first ]]
+SSH_PORT=2223
+other_port=$(local_instance_dir)
+[[ "$other_port" != "$instance" ]]
+SSH_PORT=2222
+SERVICE_NAME=other-instance
+other_service=$(local_instance_dir)
+[[ "$other_service" != "$instance" && "$other_service" != "$other_port" ]]
+''').encode()
+        for shell in SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as folder:
+                env = {**os.environ, **VALUES, "ROOT": folder}
+                run_bash(shell, ["-s"], script=program, env=env)
+
+    def test_instance_lock_excludes_a_second_deploy_until_failure_exits(self):
+        program = (self.functions + '''
+instance=$(local_instance_dir)
+if (
+  lock_local_instance "$instance"
+  if (lock_local_instance "$instance") 2>"$ROOT/concurrent.stderr"; then exit 96; fi
+  other="$instance-other"
+  (lock_local_instance "$other") || exit 95
+  exit 97
+); then
+  exit 94
+else
+  [[ "$?" == 97 ]]
+fi
+lock_local_instance "$instance"
+''').encode()
+        for shell in SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as folder:
+                env = {**os.environ, **VALUES, "ROOT": folder}
+                run_bash(shell, ["-s"], script=program, env=env)
+                self.assertIn("Check for another deployment", (Path(folder) / "concurrent.stderr").read_text())
 
     def test_dry_runs_preserve_existing_files_and_report_effective_listener(self):
         for shell in SHELLS:

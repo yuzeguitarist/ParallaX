@@ -37,19 +37,9 @@ pub(crate) trait LegReader: Send {
         buf: &mut Vec<u8>,
     ) -> impl Future<Output = Option<io::Result<()>>> + Send;
 
-    /// Whether a read error marks a clean end-of-leg under THIS transport's
-    /// teardown convention. A peer FIN (`UnexpectedEof`) or `BrokenPipe` is a
-    /// clean close; a TCP RST or QUIC RESET_STREAM is a truncation.
-    /// The QUIC leg OVERRIDES this: on a `quinn::RecvStream` a clean stream
-    /// finish surfaces as `UnexpectedEof`, whereas `ConnectionReset` means the
-    /// peer sent `RESET_STREAM` — a mid-transfer TRUNCATION of the relay that
-    /// MUST surface as an error, never be swallowed as a clean half-close.
-    fn is_clean_close(&self, err: &io::Error) -> bool {
-        matches!(
-            err.kind(),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
-        )
-    }
+    /// Whether a read error marks a clean end-of-leg. A stream finish is clean
+    /// only at a record boundary. A TCP RST or QUIC RESET_STREAM is an error.
+    fn is_clean_close(&self, err: &io::Error) -> bool;
 }
 
 /// A sink for sealed record bytes (one or more concatenated TLS records in one
@@ -132,6 +122,14 @@ where
     async fn try_read_record_into(&mut self, buf: &mut Vec<u8>) -> Option<io::Result<()>> {
         self.0.try_read_record_into(buf).await
     }
+
+    fn is_clean_close(&self, err: &io::Error) -> bool {
+        self.0.at_record_boundary()
+            && matches!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+            )
+    }
 }
 
 impl<R> TcpLegReader<R>
@@ -188,7 +186,7 @@ pub(crate) static QUIC_LEG_BYTES_WRITTEN: std::sync::atomic::AtomicU64 =
 // semantics and the RESET-as-truncation close semantics are preserved: the
 // de-framer propagates the inner stream's `io::Error` kind unchanged (a peer
 // `RESET_STREAM` stays `ConnectionReset`, a clean finish stays `UnexpectedEof`),
-// so the leg's clean-close override still distinguishes them.
+// so the record leg's clean-close check still distinguishes them.
 // ---------------------------------------------------------------------------
 
 use std::{
@@ -334,7 +332,7 @@ where
 /// TLS-record split. A NEWTYPE over `TcpLegReader<H3DataFrameReader<..>>`: it
 /// keeps the exact `BufferedTlsRecordReader` record semantics but the underlying
 /// byte source is an [`H3DataFrameReader`] over the bidi `quinn::RecvStream`, and
-/// it OVERRIDES [`LegReader::is_clean_close`] for QUIC (RESET = truncation).
+/// it shares the inner reader's record-boundary close check.
 pub(crate) struct H3DataFrameLegReader(
     TcpLegReader<H3DataFrameReader<crate::transport::udp::quic::endpoint::RecvStream>>,
 );
@@ -356,15 +354,8 @@ impl LegReader for H3DataFrameLegReader {
         self.0.try_read_record_into(buf).await
     }
 
-    /// QUIC clean-close override: a clean finish is `UnexpectedEof`;
-    /// `ConnectionReset` (`RESET_STREAM`) is a truncated relay and is NOT a clean
-    /// close. Truncated DATA framing is `InvalidData`, distinct from a clean
-    /// frame-boundary EOF.
     fn is_clean_close(&self, err: &io::Error) -> bool {
-        matches!(
-            err.kind(),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
-        )
+        self.0.is_clean_close(err)
     }
 }
 
@@ -426,6 +417,26 @@ mod tests {
         let reader = TcpLegReader::buffered(tokio::io::duplex(64).0);
         assert!(!reader.is_clean_close(&io::Error::from(io::ErrorKind::ConnectionReset)));
         assert!(reader.is_clean_close(&io::Error::from(io::ErrorKind::UnexpectedEof)));
+    }
+
+    #[tokio::test]
+    async fn framed_leg_clean_close_requires_complete_records() {
+        let record = b"\x17\x03\x03\0\x03abc";
+        for tail_len in [0, 3, 5, 6] {
+            let mut wire = record.to_vec();
+            wire.extend_from_slice(&record[..tail_len]);
+            let mut reader = TcpLegReader::buffered(wire.as_slice());
+            let mut received = Vec::new();
+            reader.read_record_into(&mut received).await.unwrap();
+            assert_eq!(received, record);
+            let err = reader
+                .try_read_record_into(&mut received)
+                .await
+                .expect("reader reached EOF")
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(reader.is_clean_close(&err), tail_len == 0);
+        }
     }
 
     #[tokio::test]

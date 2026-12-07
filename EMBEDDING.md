@@ -45,7 +45,7 @@ let profile = ClientProfile::from_toml_str_with_absolute_key(&client_toml, &key_
 
 | Item | Contract |
 | --- | --- |
-| `API_VERSION: u32` | `7`. See §9. |
+| `API_VERSION: u32` | `8`. See §9. |
 | `ClientProfile::from_toml_str(&str)` | Parses a Standard or Fortress client profile. The regular PSK must be inline. `file`/`env`/`sealed` references for it are rejected (`ConfigError::EmbeddedSecretReference`). `client.listen` may be omitted. `client.pq_mode` defaults to `standard` and accepts `fortress`. The aliases `legacy` and `frodo` map to those tiers. The server must use the same tier. Accessors are `server_addr()`, `sni()`, and `max_concurrent_streams()`. `Debug` never renders secrets. |
 | `ClientProfile::from_toml_str_with_absolute_key(toml: &str, key_toml: &str)` | Parses an Absolute client profile (`absolute` or `high`) and the separately provisioned in-memory package produced by `plx import-absolute-key`. `toml` contains the inline 32-byte regular PSK and may omit `crypto.absolute_key` or keep the file-reference placeholder from `plx init`. `key_toml` contains the `entropy_source = "physical-trng"` declaration and the base64 `absolute_key` entry. The parser reads only the two supplied strings and performs no filesystem I/O. It rejects a package supplied for another tier, an unmarked package, and weak or identical inputs. The declaration records the operator's assertion about the source. |
 | `ClientOptions` | `memory: MemoryProfile` (§4) and `cert_verifier: Option<Arc<dyn ServerCertVerifier>>` (§5). Builders: `with_memory`, `with_cert_verifier`. `#[non_exhaustive]`. |
@@ -58,7 +58,7 @@ let profile = ClientProfile::from_toml_str_with_absolute_key(&client_toml, &key_
 | `LocalWriter` | `AsyncWrite + Send + Unpin + 'static` plus `abort(self: Box<Self>)`: end the stream abortively (TCP RST). Called when the server reset the stream or the download failed; a clean end uses `shutdown()`. Default: drop. |
 | `ServerCertVerifier` | `verify(&self, end_entity, intermediates, server_name, now_unix_secs) -> Result<(), String>`, all DER (§5). |
 | `UdpAssociation` | `send(&self, &[u8]) -> Result<bool, _>` (never waits; `Ok(false)` = dropped), `recv(&mut self, &mut [u8]) -> Result<usize, _>`, `max_datagram_len()`, `dropped() -> UdpDrops`, `close(self)`. |
-| `EmbedError` | `Profile`, `NoRuntime`, `Shutdown`, `UdpUnsupported`, `UdpRefused`, `DatagramTooLarge { max }`, `UdpClosed`, `Relay(ClientRuntimeError)`. `#[non_exhaustive]`. |
+| `EmbedError` | `Profile`, `NoRuntime`, `Shutdown`, `UdpUnsupported`, `UdpRefused`, `DatagramTooLarge { max }`, `UdpClosed`, `Relay(ClientRuntimeError)`. `#[non_exhaustive]`. Profile errors report the category, field, or location and omit submitted values. |
 
 Implementations of `LocalReader`/`LocalWriter` ship for Tokio's
 `OwnedReadHalf`/`OwnedWriteHalf` (the CLI's own path), `ReadHalf<T>`/`WriteHalf<T>`
@@ -203,10 +203,10 @@ queue. `DatagramTooLarge` means the datagram exceeded `max_datagram_len()`
 - `EmbedError::UdpUnsupported` means the TCP peer returned a `RESET` without an
   association status on a live session or sent bytes that failed status
   decoding. The peer may predate `PX1A` or relay only to an operator-fixed
-  `data_target`. The client remembers the result for that session and fails
-  later attempts on it without a round trip.
-- `EmbedError::UdpRefused`: the server refused this target (resolution, egress
-  policy).
+  `data_target`. Older peers can also reset while temporarily full. A later
+  attempt can reuse the same live session.
+- `EmbedError::UdpRefused` means the server declined the association due to
+  capacity, target resolution, an egress rule, or a socket error.
 - The server ends an association after 60 s of silence (30 s for port 53);
   `recv` then returns `UdpClosed`.
 
@@ -250,6 +250,7 @@ mismatch. The Apple client does this at compile time.
 | 5 | The opt-in QUIC carrier uses one RTT-aware deadline for negotiation. A probe that times out reports `Unreachable` over TCP. An established QUIC mux schedules eligible business streams in rotation and, with cover traffic disabled, can send one bounded upload batch before response headers arrive. `Standard` can use larger QUIC relay windows on long-RTT paths. A detected QUIC path stall returns a relay error and directs new work to TCP. During recent use the mux pool can recover QUIC for new byte streams without closing existing TCP streams. |
 | 6 | `Client::open_udp` can establish a TCP mux for `PX1A` datagrams when the pool has only QUIC sessions. Byte-stream activity can establish or recover QUIC alongside a TCP datagram carrier. |
 | 7 | Client profiles can pin the cipher for inner TCP data through `client.data_aead`. The AES-GCM receiver enforces the inner record size limit and the same per-key record budget as the sender. Each embedded client owns its QUIC resumption ticket and discards an expired ticket before connecting. |
+| 8 | Profile diagnostics omit submitted values. A TCP carrier that closes during a record reports a relay failure. `open_udp` can retry on a live session after an ambiguous reset, and a server at capacity returns `UdpRefused`. The experimental QUIC client honors `udp.max_udp_payload_bytes`. |
 
 ## 10. Known limits
 

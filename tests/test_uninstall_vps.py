@@ -4,6 +4,7 @@ Run with: python3 -m unittest discover -s tests -p test_uninstall_vps.py
 """
 
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -150,6 +151,44 @@ class UninstallShellCompatibilityTests(unittest.TestCase):
                                         "--keep-local", "--no-sudo", env=env)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(capture.read_bytes(), expected_remote_payload().encode())
+
+    def test_local_uninstall_warns_when_retaining_legacy_configs(self):
+        with tempfile.TemporaryDirectory(prefix="parallax-uninstall-") as directory:
+            root = Path(directory).resolve()
+            script = root / "scripts" / SCRIPT.name
+            script.parent.mkdir()
+            script.write_bytes(SCRIPT.read_bytes())
+            ssh = root / "ssh"
+            ssh.write_text("#!/bin/sh\ncat >/dev/null\n")
+            ssh.chmod(0o755)
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}"}
+
+            base = root / "target/parallax-deploy"
+            legacy = base / "root_sandbox.invalid"
+            instance_id = hashlib.sha256(b"\0".join((b"root@sandbox.invalid", b"22", b"parallax"))).hexdigest()
+            current = base / f"instance-{instance_id}"
+            legacy.mkdir(parents=True)
+            current.mkdir()
+            (legacy / "parallax.client.toml").touch()
+            (current / "current").touch()
+
+            command = ["/bin/bash", str(script), "--host", "root@sandbox.invalid", "--yes", "--no-sudo"]
+            warning = f"--local-dir '{legacy}'"
+            kept = run_bounded_command([*command, "--keep-local"], env=env)
+            self.assertEqual(kept.returncode, 0, kept.stderr)
+            self.assertNotIn(warning, kept.stderr)
+            self.assertTrue(current.is_dir())
+
+            removed_current = run_bounded_command(command, env=env)
+            self.assertEqual(removed_current.returncode, 0, removed_current.stderr)
+            self.assertIn(warning, removed_current.stderr)
+            self.assertTrue((legacy / "parallax.client.toml").is_file())
+            self.assertFalse(current.exists())
+
+            removed_legacy = run_bounded_command([*command, "--local-dir", str(legacy)], env=env)
+            self.assertEqual(removed_legacy.returncode, 0, removed_legacy.stderr)
+            self.assertNotIn(warning, removed_legacy.stderr)
+            self.assertFalse(legacy.exists())
 
     def test_help_and_banner_literal_output_in_both_shells(self):
         source = SCRIPT.read_text()

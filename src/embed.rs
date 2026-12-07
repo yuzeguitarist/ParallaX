@@ -45,7 +45,7 @@ pub use crate::tls::safari26::ServerCertVerifier;
 /// Version of this module's public contract. An embedder pins the value it was
 /// written against and fails its build on a mismatch; see `EMBEDDING.md` for the
 /// bump policy and changelog.
-pub const API_VERSION: u32 = 7;
+pub const API_VERSION: u32 = 8;
 
 /// Datagrams an association buffers toward the embedder before dropping.
 const UDP_ASSOCIATION_QUEUE: usize = 64;
@@ -62,12 +62,11 @@ pub enum EmbedError {
     /// [`Client::shutdown`] has run; the client accepts no more work.
     #[error("the ParallaX client is shut down")]
     Shutdown,
-    /// The TCP peer lacks `PX1A` support or relays only to an operator-fixed
-    /// target.
-    #[error("the ParallaX server does not relay UDP")]
+    /// The TCP peer returned no usable `PX1A` status for this attempt.
+    #[error("the ParallaX server returned no usable UDP association status")]
     UdpUnsupported,
-    /// The server refused this UDP target (resolution or egress policy).
-    #[error("the ParallaX server refused the UDP target")]
+    /// The server refused this association (capacity, resolution, or egress policy).
+    #[error("the ParallaX server refused the UDP association")]
     UdpRefused,
     /// A datagram exceeds what one mux frame carries on this session.
     #[error("datagram exceeds the {max}-byte association limit")]
@@ -116,7 +115,8 @@ impl ClientProfile {
     fn from_config(config: Config) -> Result<Self, EmbedError> {
         let client = config.client.clone().ok_or(ConfigError::MissingClient)?;
         let psk = config.effective_psk()?;
-        let server_public = decode_key32("client.server_public_key", &client.server_public_key)?;
+        let server_public = decode_key32("client.server_public_key", &client.server_public_key)
+            .map_err(ConfigError::redact_embedded)?;
         let server_identity_public = Arc::<[u8]>::from(
             decode_base64_bytes(
                 "client.server_identity_public_key",

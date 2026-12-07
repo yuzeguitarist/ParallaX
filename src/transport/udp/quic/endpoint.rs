@@ -34,9 +34,8 @@ use super::splice::SpliceFlow;
 use crate::tls::quic::{ClientConfig, ClientTicket, QuicTlsError, ZeroRttGuard, QUIC_VERSION_V1};
 use zeroize::Zeroizing;
 
-/// Maximum UDP payload we will read in one datagram (a generous ceiling above the
-/// path MTU; oversized datagrams are truncated, which fails AEAD and is dropped).
-const MAX_UDP_PAYLOAD: usize = 2048;
+/// Default maximum UDP payload the local QUIC parser accepts.
+const MAX_UDP_PAYLOAD: usize = crate::config::DEFAULT_MAX_UDP_PAYLOAD_BYTES as usize;
 
 /// Receive-buffer size when Linux `UDP_GRO` is active. GRO coalesces multiple
 /// consecutive same-flow datagrams into ONE `recvmsg`, so the read buffer must hold
@@ -328,16 +327,9 @@ pub struct ServerConfig {
     /// authorized-SNI gate. Ignored when `marker_key` is `None`: with no marker key,
     /// no marker is ever recovered, so the gate never runs whatever this contains.
     pub authorized_sni: Vec<String>,
-    /// Maximum UDP payload read per datagram on this endpoint — the inbound recv
-    /// ceiling (issue #75). Oversized datagrams never reach the packet parser: off
-    /// Linux the recv buffer is exactly this size, so they are truncated by
-    /// `recv_from`, fail AEAD, and are dropped; on Linux (64 KiB GRO gather
-    /// buffer) they arrive intact and the driver drops any chunk larger than
-    /// this cap before parsing. `0` means use the built-in default
-    /// ([`MAX_UDP_PAYLOAD`]); the server runtime resolves it from
-    /// `udp.max_udp_payload_bytes`. The origin-splice relay is deliberately NOT
-    /// sized by this cap: its origin→client pump buffer holds the largest possible
-    /// UDP datagram so origin replies are never silently truncated (finding #35).
+    /// Maximum UDP payload accepted by the local QUIC parser. `0` selects the
+    /// built-in default ([`MAX_UDP_PAYLOAD`]). If configured, the origin splice
+    /// can forward datagrams above this limit without truncating them.
     pub max_udp_payload: usize,
 }
 
@@ -556,15 +548,26 @@ pub struct Endpoint {
 impl Endpoint {
     /// Bind a client endpoint (no server config: it never accepts).
     pub async fn client(bind: SocketAddr) -> io::Result<Endpoint> {
-        Self::bind(bind, None).await
+        Self::client_with_max_udp_payload(bind, MAX_UDP_PAYLOAD).await
+    }
+
+    pub(crate) async fn client_with_max_udp_payload(
+        bind: SocketAddr,
+        max_udp_payload: usize,
+    ) -> io::Result<Endpoint> {
+        Self::bind(bind, None, max_udp_payload).await
     }
 
     /// Bind a server endpoint that accepts connections with `config`.
     pub async fn server(bind: SocketAddr, config: Arc<ServerConfig>) -> io::Result<Endpoint> {
-        Self::bind(bind, Some(config)).await
+        Self::bind(bind, Some(config), MAX_UDP_PAYLOAD).await
     }
 
-    async fn bind(bind: SocketAddr, server: Option<Arc<ServerConfig>>) -> io::Result<Endpoint> {
+    async fn bind(
+        bind: SocketAddr,
+        server: Option<Arc<ServerConfig>>,
+        client_max_udp_payload: usize,
+    ) -> io::Result<Endpoint> {
         let socket = Arc::new(UdpSocket::bind(bind).await?);
         // Apply any process-wide explicit SO_SNDBUF/SO_RCVBUF (wire-invisible kernel
         // tuning for high-BDP links). A no-op unless an operator opted in; see
@@ -608,6 +611,7 @@ impl Endpoint {
             initial_budget: (Instant::now(), 256),
             receive_budget: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             server,
+            client_max_udp_payload,
             accept_tx,
             connect_rx,
             close_rx,
@@ -835,6 +839,7 @@ struct Driver {
     initial_budget: (Instant, usize),
     receive_budget: Arc<std::sync::atomic::AtomicUsize>,
     server: Option<Arc<ServerConfig>>,
+    client_max_udp_payload: usize,
     accept_tx: mpsc::UnboundedSender<Arc<ConnShared>>,
     connect_rx: mpsc::UnboundedReceiver<ConnectRequest>,
     close_rx: mpsc::UnboundedReceiver<(u64, Vec<u8>)>,
@@ -847,24 +852,35 @@ struct Driver {
 }
 
 impl Driver {
-    /// The effective inbound recv-buffer ceiling: the server config's resolved cap
-    /// when present and non-zero, else the built-in default. A client endpoint (no
-    /// server config) always uses the default. See issue #75.
+    /// The effective inbound per-datagram parse limit.
     fn recv_cap(&self) -> usize {
         match self.server.as_ref().map(|c| c.max_udp_payload) {
+            None => self.client_max_udp_payload,
             Some(n) if n != 0 => n,
             _ => MAX_UDP_PAYLOAD,
         }
     }
 
     async fn run(mut self) {
-        // On Linux UDP_GRO can coalesce many datagrams into one recvmsg, so the read
-        // buffer must hold the coalesced maximum (not just one datagram) or the read
-        // truncates. Off Linux (no GRO) one datagram per read, so recv_cap() suffices.
+        // Linux UDP_GRO can coalesce multiple datagrams into a 64 KiB read.
         #[cfg(target_os = "linux")]
         let mut buf = vec![0u8; self.recv_cap().max(GRO_RECV_BUFFER)];
         #[cfg(not(target_os = "linux"))]
-        let mut buf = vec![0u8; self.recv_cap()];
+        let mut buf = {
+            let max_udp_payload = crate::config::MAX_UDP_PAYLOAD_BYTES as usize;
+            let forwards_to_origin = self
+                .server
+                .as_ref()
+                .is_some_and(|c| c.origin_udp_addr.is_some());
+            // A splice needs the complete datagram. Endpoints that only parse
+            // locally need one extra byte to detect and reject oversize reads.
+            let capacity = if forwards_to_origin {
+                max_udp_payload
+            } else {
+                self.recv_cap().saturating_add(1).min(max_udp_payload)
+            };
+            vec![0u8; capacity]
+        };
         loop {
             let socket = self.socket.clone();
             let wake = self.wake.clone();
@@ -890,14 +906,8 @@ impl Driver {
                                 let chunks = total.div_ceil(seg).max(1) as u64;
                                 super::offload::record_gro_read(chunks);
                             }
-                            // The configured `max_udp_payload` recv ceiling (issue
-                            // #75) is enforced in `on_datagram`, NOT here: on Linux
-                            // the read buffer is the 64 KiB GRO gather buffer, so a
-                            // single non-coalesced datagram larger than recv_cap()
-                            // arrives INTACT, and dropping it at this level also
-                            // suppressed the origin-splice relay — leaving ParallaX
-                            // silent for a datagram the real origin would answer.
-                            // The cap now gates only the paths that parse locally.
+                            // `on_datagram` applies the configured limit to local
+                            // parsing. The origin relay receives the whole datagram.
                             for chunk in buf[..total].chunks(seg) {
                                 self.on_datagram(chunk, peer, ecn);
                             }
@@ -2113,6 +2123,7 @@ mod tests {
             marker_replay: HashMap::new(),
             pending: HashMap::new(),
             server,
+            client_max_udp_payload: MAX_UDP_PAYLOAD,
             dirty: Arc::new(Mutex::new(HashSet::new())),
             deadlines: BTreeSet::new(),
             conn_deadlines: HashMap::new(),
@@ -2128,6 +2139,14 @@ mod tests {
             #[cfg(target_os = "linux")]
             gso_scratch: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn client_driver_uses_its_configured_datagram_parse_limit() {
+        let mut client = test_driver(None).await;
+        assert_eq!(client.recv_cap(), MAX_UDP_PAYLOAD);
+        client.client_max_udp_payload = 4096;
+        assert_eq!(client.recv_cap(), 4096);
     }
 
     #[tokio::test]
@@ -2612,29 +2631,9 @@ mod tests {
         );
     }
 
-    /// An over-cap datagram must reach the real origin rather than vanish.
-    ///
-    /// This REVERSES the original issue-#75 behaviour (drop it outright). The recv
-    /// ceiling's job is to bound what ParallaX PARSES, and that still holds: an
-    /// over-cap datagram never reaches the local terminate path, never allocates a
-    /// `Core`, and is only ever relayed as opaque bytes. But dropping it *before*
-    /// the origin splice also made ParallaX go silent across the
-    /// `[recv_cap, 64 KiB]` window, while the origin it fronts would parse and
-    /// answer that same datagram — a free active-probe distinguisher. Relaying it
-    /// verbatim lets the ORIGIN decide, which is the whole point of the splice.
-    ///
-    /// Linux-only: elsewhere `recv_from` truncates to the cap, so an intact
-    /// over-cap datagram never materialises.
-    ///
-    /// Coverage limit: the mock origin is on loopback (MTU 65536), so this proves
-    /// the ROUTING decision but not the on-path send. Reaching a remote origin over
-    /// a 1500-MTU path additionally needs `SpliceFlow`'s `allow_fragmentation`,
-    /// since Linux would otherwise refuse the over-MTU relay send with EMSGSIZE and
-    /// the datagram would be dropped after all.
-    #[cfg(target_os = "linux")]
+    /// The parser limit does not truncate datagrams being forwarded to the origin.
     #[tokio::test]
-    async fn oversized_datagram_splices_to_origin_instead_of_going_silent() {
-        // Mock origin: report the size of every datagram that reaches it.
+    async fn origin_relay_preserves_datagrams_above_parse_limit() {
         let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let origin_addr = origin.local_addr().unwrap();
         let (otx, mut orx) = mpsc::unbounded_channel();
@@ -2642,7 +2641,7 @@ mod tests {
             let mut b = vec![0u8; 65536];
             loop {
                 let (n, _) = origin.recv_from(&mut b).await.unwrap();
-                if otx.send(n).is_err() {
+                if otx.send(b[..n].to_vec()).is_err() {
                     return;
                 }
             }
@@ -2657,30 +2656,23 @@ mod tests {
         let server_addr = server.local_addr().unwrap();
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // 3000 bytes: over the default 2048-byte cap, under the 64 KiB GRO buffer,
-        // and NOT a v1 Initial (short-header first byte).
-        client
-            .send_to(&vec![0x5au8; 3000], server_addr)
-            .await
-            .unwrap();
+        let payload = vec![0x5a; 3000];
+        client.send_to(&payload, server_addr).await.unwrap();
 
-        let n = tokio::time::timeout(Duration::from_secs(5), orx.recv())
+        let received = tokio::time::timeout(Duration::from_secs(5), orx.recv())
             .await
             .expect("an over-cap datagram must reach the origin, not be dropped")
             .unwrap();
-        assert_eq!(
-            n, 3000,
-            "the over-cap datagram is relayed verbatim, neither dropped nor truncated"
-        );
+        assert_eq!(received, payload);
 
         // A within-cap datagram from the same peer keeps flowing on the now-open
         // splice, proving the over-cap path did not wedge or bypass the flow.
         client.send_to(b"small-probe", server_addr).await.unwrap();
-        let n2 = tokio::time::timeout(Duration::from_secs(5), orx.recv())
+        let received = tokio::time::timeout(Duration::from_secs(5), orx.recv())
             .await
             .expect("the follow-up datagram reaches the origin")
             .unwrap();
-        assert_eq!(n2, b"small-probe".len());
+        assert_eq!(received, b"small-probe");
     }
 
     /// The `oversize` disjunct must be load-bearing, not shadowed by
@@ -3548,6 +3540,7 @@ mod tests {
             marker_replay: HashMap::new(),
             pending: HashMap::new(),
             server: None,
+            client_max_udp_payload: MAX_UDP_PAYLOAD,
             dirty: Arc::new(Mutex::new(HashSet::new())),
             deadlines: BTreeSet::new(),
             conn_deadlines: HashMap::new(),

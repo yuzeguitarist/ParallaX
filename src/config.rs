@@ -181,8 +181,12 @@ pub enum ConfigError {
     EmbeddedRequiresClientMode,
     #[error("{field}: an embedded profile must carry this secret inline; file, env, and sealed references would read the host's filesystem or environment")]
     EmbeddedSecretReference { field: &'static str },
-    #[error("invalid embedded profile: {0}")]
-    EmbeddedProfileShape(String),
+    #[error("invalid field type, missing field, or unsupported value in embedded profile")]
+    EmbeddedProfileShape,
+    #[error("invalid address in {field}")]
+    EmbeddedInvalidAddress { field: &'static str },
+    #[error("client.listen must bind to a loopback address")]
+    EmbeddedUnsafeListen,
     #[cfg(unix)]
     #[error(
         "config file permissions are insecure for {path:?}: mode {mode:o}, owner uid {uid}, \
@@ -197,6 +201,16 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
+    /// Keep input values and decoder sources out of embedded profile diagnostics.
+    pub(crate) fn redact_embedded(self) -> Self {
+        match self {
+            Self::InvalidSocket { field, .. } => Self::EmbeddedInvalidAddress { field },
+            Self::UnsafeClientListen(_) => Self::EmbeddedUnsafeListen,
+            Self::InvalidBase64 { field, .. } => Self::InvalidBytes { field },
+            other => other,
+        }
+    }
+
     /// True when secret resolution failed *because the source is unavailable* on
     /// this host (missing host key, sidecar file, bundle, or env var).
     /// `plx check` treats
@@ -415,9 +429,9 @@ impl SecretSource {
     }
 
     /// If this secret is an unresolved `{ file = "<path>#<frag>" }` reference, the
-    /// sidecar path part (without the `#fragment`). `plx seal` uses this to delete
-    /// the plaintext sidecar after sealing its secret. Only meaningful before
-    /// resolution (a [`SecretSource::Resolved`] no longer remembers its origin).
+    /// sidecar path part (without the `#fragment`). `plx seal` uses this to report
+    /// retained sidecars and identify the sidecar eligible for explicit cleanup.
+    /// Only meaningful before resolution, which discards the original reference.
     pub(crate) fn file_reference_path(&self) -> Option<&str> {
         self.file_reference()
             .map(|spec| crate::secret_store::split_fragment(spec).0)
@@ -907,12 +921,10 @@ pub struct UdpConfig {
     /// LIVE. Happy-Eyeballs UDP probe timeout before committing to TCP-only.
     #[serde(default = "default_udp_probe_timeout_ms")]
     pub probe_timeout_ms: u16,
-    /// LIVE. Maximum UDP payload the QUIC carrier reads in one datagram (the inbound
-    /// receive-buffer ceiling). `None`/unset keeps the conservative default (2048,
-    /// ~1.6x the largest datagram ParallaX emits). Oversized datagrams are
-    /// truncated-and-dropped (truncation fails AEAD); this caps per-datagram memory.
-    /// Must be `>=` the RFC 9000 §14.1 Initial minimum (1200) so a legal Initial is
-    /// always receivable. See issue #75.
+    /// LIVE. Maximum UDP payload the client or server QUIC carrier parses
+    /// locally. The default is 2048 bytes. The server's origin relay can forward
+    /// larger datagrams without parsing them. The minimum is the 1200-byte
+    /// Initial size from RFC 9000 §14.1.
     #[serde(default)]
     pub max_udp_payload_bytes: Option<u32>,
     /// LIVE. Explicit SO_SNDBUF for the UDP carrier socket, in bytes. `None`/`0`
@@ -969,10 +981,8 @@ impl Default for UdpConfig {
     }
 }
 
-/// Default maximum UDP payload read per datagram (the inbound recv ceiling), when
-/// `udp.max_udp_payload_bytes` is unset. A generous ceiling above the path MTU and
-/// ~1.6x the largest datagram ParallaX itself emits; oversized inbound datagrams are
-/// truncated, which fails AEAD and is dropped. See issue #75.
+/// Default maximum UDP payload accepted by the local QUIC parser when
+/// `udp.max_udp_payload_bytes` is unset.
 pub const DEFAULT_MAX_UDP_PAYLOAD_BYTES: u32 = 2048;
 
 /// Lower bound for `udp.max_udp_payload_bytes`: the RFC 9000 §14.1 minimum Initial
@@ -1142,7 +1152,7 @@ impl Config {
                 .or_insert_with(|| toml::Value::String("127.0.0.1:0".to_owned()));
         }
         let mut cfg = Self::deserialize(toml::Value::Table(table))
-            .map_err(|err| ConfigError::EmbeddedProfileShape(err.message().to_owned()))?;
+            .map_err(|_| ConfigError::EmbeddedProfileShape)?;
         if cfg.mode != Mode::Client || cfg.server.is_some() {
             return Err(ConfigError::EmbeddedRequiresClientMode);
         }
@@ -1162,7 +1172,7 @@ impl Config {
             // Inline sources resolve without I/O: the text moves into `Zeroizing`.
             source.resolve_in_place(field, Path::new("."))?;
         }
-        cfg.validate()?;
+        cfg.validate().map_err(ConfigError::redact_embedded)?;
         Ok(cfg)
     }
 
@@ -1383,9 +1393,9 @@ impl Config {
     }
 
     /// Path parts of plaintext sidecars referenced via `{ file = "..." }` (the
-    /// `#fragment` stripped), deduplicated. `plx seal` removes these after sealing
-    /// so the directory stops being a bearer credential. Only meaningful on a
-    /// freshly parsed (unresolved) config.
+    /// `#fragment` stripped), deduplicated. `plx seal` reports retained sidecars
+    /// or selects the sidecar for explicit cleanup. Only meaningful on a freshly
+    /// parsed (unresolved) config.
     pub(crate) fn referenced_secret_files(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut add = |path: Option<&str>| {

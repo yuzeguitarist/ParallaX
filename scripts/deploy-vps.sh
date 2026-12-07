@@ -44,8 +44,8 @@ Options:
   --enable-bbr                 Configure VPS tcp_bbr + fq during deploy. Default.
   --no-enable-bbr              Skip remote BBR/fq sysctl configuration.
   --enable-quic                Enable QUIC in both newly generated configs. Default off.
-  --seal                       Run plx seal on the VPS after install so no plaintext
-                               secret stays at rest in the server config. Default.
+  --seal                       Require sealing on the VPS before activating the
+                               server config. Default.
   --no-seal                    Skip sealing; the server config keeps inline plaintext
                                secrets (0600, owned by the parallax service user).
   --profile-mode <mode>        Profiling integration: none or polar-cloud. Defaults to none.
@@ -59,7 +59,7 @@ Options:
   --parca-agent-channel <snap-channel>
                                Optional snap channel, for example edge. Defaults to snap stable.
   --parca-http-address <addr>  Local Parca Agent HTTP address. Defaults to 127.0.0.1:7071.
-  --reuse-config               Reuse generated configs under target/parallax-deploy/<host>/.
+  --reuse-config               Reuse this instance'\''s last deployed config pair.
   --sudo                       Force sudo for remote install commands.
   --no-sudo                    Run remote install commands without sudo. Auto-selected for root@ hosts.
   --dry-run                    Print commands without executing them.
@@ -67,7 +67,7 @@ Options:
   -h, --help                   Show this help.
 
 After deploy:
-  plx client -c target/parallax-deploy/<host>/parallax.client.toml
+  plx client -c <printed-client-config-path>
   curl --socks5-hostname 127.0.0.1:1080 https://ifconfig.me
 '
 }
@@ -292,7 +292,7 @@ interactive_advanced_paths_and_build() {
   [[ -z "$bbr_pick" || "$bbr_pick" == "y" || "$bbr_pick" == "yes" ]] && ENABLE_BBR="1" || ENABLE_BBR="0"
   printf '\n' >&2
 
-  printf 'Reuse previously generated configs in target/parallax-deploy/<host>/ ?\n' >&2
+  printf 'Reuse the last deployed config pair for this SSH target, port, and service?\n' >&2
   local reuse
   reuse="$(prompt_line_or_default "Reuse local configs instead of regenerating [y/N]" "n")"
   reuse="$(tolower_one "$reuse")"
@@ -634,7 +634,7 @@ run() {
       log "$(quote_cmd "$@")"
       cat "$lf" >&2
       rm -f "$lf"
-      die "command failed (exit $ec)"
+      return "$ec"
     fi
     rm -f "$lf"
     return 0
@@ -690,7 +690,7 @@ require_distinct_remote_paths() {
     case "$binary/" in "$path/"*) die "--remote-bin location is hidden from the systemd service: $path" ;; esac
     case "$config/" in "$path/"*) die "--remote-config location is hidden from the systemd service: $path" ;; esac
   done
-  for path in /var/lib/parallax "/etc/systemd/system/$SERVICE_NAME.service" \
+  for path in /var/lib/parallax /run/parallax-deploy-lock "/etc/systemd/system/$SERVICE_NAME.service" \
       /etc/modules-load.d/parallax-bbr.conf /etc/sysctl.d/99-parallax-bbr.conf \
       /etc/sysctl.d/99-parallax-netbuf.conf /etc/parallax/polarsignals.token \
       /etc/parallax/polarsignals.env /etc/systemd/system/parca-agent.service \
@@ -756,8 +756,67 @@ validate_deploy_listener() {
   die "VPS deployment requires a fixed server listen port from 1 to 65535: $listener"
 }
 
-safe_name() {
-  printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'
+local_instance_dir() {
+  local digest port=${SSH_PORT#"${SSH_PORT%%[!0]*}"}
+  local hash_command=(sha256sum)
+  if ! command -v sha256sum >/dev/null 2>&1; then hash_command=(shasum -a 256); fi
+  digest=$(printf '%s\0%s\0%s' "$SSH_TARGET" "$port" "$SERVICE_NAME" | "${hash_command[@]}") || \
+    die "could not hash the local deployment identity"
+  printf '%s/target/parallax-deploy/instance-%s' "$ROOT" "${digest%% *}"
+}
+
+lock_local_instance() {
+  local instance=$1 lock_path="$1/.deploy.lock"
+  need_cmd python3
+  ( umask 077; mkdir -p -- "$instance" )
+  [[ -d "$instance" && ! -L "$instance" && -O "$instance" ]] || \
+    die "local instance directory must be owned by the current user and must not be a symlink: $instance"
+  chmod 0700 "$instance"
+  if [[ -e "$lock_path" || -L "$lock_path" ]]; then
+    [[ -f "$lock_path" && ! -L "$lock_path" && -O "$lock_path" ]] || die "invalid deployment lock: $lock_path"
+  fi
+  ( umask 077; : >>"$lock_path" )
+  # Python locks the same open file description held by this shell on FD 9.
+  # The lock covers generation selection, remote activation, and publication.
+  exec 9>>"$lock_path"
+  if ! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'; then
+    die "could not lock local deployment instance $instance. Check for another deployment of this instance."
+  fi
+}
+
+select_local_config_generation() {
+  local instance=$1 current generation
+  if [[ -e "$instance" || -L "$instance" ]]; then
+    [[ -d "$instance" && ! -L "$instance" && -O "$instance" ]] || \
+      die "local instance directory must be owned by the current user and must not be a symlink: $instance"
+  fi
+  current="$instance/current"
+  if [[ -e "$current" || -L "$current" ]]; then
+    [[ -f "$current" && ! -L "$current" ]] || die "invalid config generation pointer: $current"
+  fi
+  if [[ "$REUSE_CONFIG" == "1" ]]; then
+    if [[ -f "$current" ]]; then
+      IFS= read -r generation <"$current" || die "could not read $current"
+      [[ "$generation" =~ ^config\.[A-Za-z0-9]{6}$ ]] || die "invalid config generation in $current"
+      DEPLOY_DIR="$instance/$generation"
+    elif [[ "$SERVICE_NAME" == parallax && "${SSH_PORT#"${SSH_PORT%%[!0]*}"}" == 22 ]]; then
+      # The old host-only path carried no custom port or service identity.
+      DEPLOY_DIR="$ROOT/target/parallax-deploy/$(printf '%s' "$SSH_TARGET" | tr -c 'A-Za-z0-9_.-' '_')"
+    else
+      die "no previously deployed config pair for this SSH target, port, and service"
+    fi
+  elif [[ "$DRY_RUN" == "1" ]]; then
+    DEPLOY_DIR="$instance/config.XXXXXX"
+  else
+    DEPLOY_DIR=$(mktemp -d "$instance/config.XXXXXX") || die "could not stage a new local config generation"
+  fi
+}
+
+publish_local_config_generation() {
+  local instance=$1 current_tmp
+  current_tmp=$(mktemp "$instance/.current.XXXXXX") || die "could not stage the local current config pointer"
+  printf '%s\n' "${DEPLOY_DIR##*/}" >"$current_tmp"
+  mv -f -- "$current_tmp" "$instance/current"
 }
 
 deploy_replay_cache_path() {
@@ -810,14 +869,10 @@ build_host_tools_and_configs() {
     [[ -f "$client_cfg" && ! -L "$client_cfg" ]] || die "--reuse-config requires a regular client config at $client_cfg"
   else
     validate_deploy_listener "$SERVER_LISTEN"
-    if [[ "$DRY_RUN" == "0" ]]; then
-      rm -f "$server_cfg" "$client_cfg"
-    fi
     deploy_info_log "generating local-only server/client configs"
     # Inline secrets here on purpose: the deploy flow uploads a single
     # self-contained server config to the VPS (kept 0600, never committed).
-    # After install, the deploy runs `plx seal` on the server (unless --no-seal)
-    # so the config at rest on the VPS stops carrying plaintext secrets.
+    # The deploy runs `plx seal` before remote activation (unless --no-seal).
     # Interactive `plx init` defaults to split/referenced secret files.
     local init_options=(--inline-secrets)
     if [[ "$ENABLE_QUIC" == "1" ]]; then
@@ -887,6 +942,7 @@ build_host_tools_and_configs() {
 build_linux_binary() {
   local root=$1
   local uname_s
+  local build_command=()
   uname_s="$(uname -s)"
 
   case "$BUILD_MODE" in
@@ -905,18 +961,17 @@ build_linux_binary() {
 
   if [[ "$BUILD_MODE" == "native" ]]; then
     deploy_info_log "building Linux binary with local cargo profile $CARGO_PROFILE"
-    run cargo build --profile "$CARGO_PROFILE" --locked --quiet --bin plx
-    LINUX_PLX="$root/target/$CARGO_PROFILE/plx"
+    build_command=(cargo build --profile "$CARGO_PROFILE" --locked --quiet --bin plx --message-format=json)
   elif [[ "$BUILD_MODE" == "zigbuild" ]]; then
     ensure_zigbuild_tools
     ensure_rust_target "$LINUX_TARGET"
     deploy_info_log "building Linux binary with local cargo-zigbuild for $LINUX_TARGET profile $CARGO_PROFILE"
-    run cargo zigbuild --profile "$CARGO_PROFILE" --locked --quiet --bin plx --target "$LINUX_TARGET"
-    LINUX_PLX="$root/target/$LINUX_TARGET/$CARGO_PROFILE/plx"
+    build_command=(cargo zigbuild --profile "$CARGO_PROFILE" --locked --quiet --bin plx \
+      --target "$LINUX_TARGET" --message-format=json)
   else
     need_cmd docker
     deploy_info_log "building Linux binary inside local Docker with profile $CARGO_PROFILE; source is not uploaded to the VPS"
-    run docker run --rm \
+    build_command=(docker run --rm \
       --user "$(id -u):$(id -g)" \
       -v "$root:/work" \
       -w /work \
@@ -924,11 +979,41 @@ build_linux_binary() {
       -e CARGO_TARGET_DIR=/work/target/linux-deploy \
       -e CARGO_PROFILE="$CARGO_PROFILE" \
       "$DOCKER_IMAGE" \
-      bash -lc 'cargo build --profile "$CARGO_PROFILE" --locked --quiet --bin plx'
-    LINUX_PLX="$root/target/linux-deploy/$CARGO_PROFILE/plx"
+      bash -lc 'cargo build --profile "$CARGO_PROFILE" --locked --quiet --bin plx --message-format=json')
   fi
 
-  [[ -x "$LINUX_PLX" || "$DRY_RUN" == "1" ]] || die "Linux plx binary not found: $LINUX_PLX"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    run "${build_command[@]}"
+    LINUX_PLX="$root/target/<cargo-output>/plx"
+    return 0
+  fi
+
+  need_cmd python3
+  log "$(quote_cmd "${build_command[@]}")"
+  # Cargo reports the executable even on a cache hit, including custom target
+  # directories and profiles whose on-disk names differ from the profile flag.
+  LINUX_PLX="$("${build_command[@]}" | python3 -c '
+import json
+import sys
+
+executables = set()
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["reason"] == "compiler-message":
+        sys.stderr.write(message["message"].get("rendered") or "")
+    elif message["reason"] == "compiler-artifact":
+        if message["target"]["name"] == "plx" and message.get("executable"):
+            executables.add(message["executable"])
+if len(executables) != 1:
+    sys.exit("Cargo must report exactly one plx executable")
+print(executables.pop())
+')" || die "Linux plx build failed or did not report its executable"
+  if [[ "$BUILD_MODE" == "docker" ]]; then
+    [[ "$LINUX_PLX" == /work/* ]] || die "Docker built plx outside the mounted repository: $LINUX_PLX"
+    LINUX_PLX="$root/${LINUX_PLX#/work/}"
+  fi
+  [[ "$LINUX_PLX" == /*/plx && -f "$LINUX_PLX" && -x "$LINUX_PLX" ]] || \
+    die "Linux plx executable not found: $LINUX_PLX"
 }
 
 verify_profiling_binary_symbols() {
@@ -1092,6 +1177,15 @@ profiling_enabled() {
   [[ "$PROFILE_MODE" == "polar-cloud" ]]
 }
 
+parca_probe_address() {
+  local host=${PARCA_HTTP_ADDRESS%:*} port=${PARCA_HTTP_ADDRESS##*:}
+  case "$host" in
+    ''|0.0.0.0) host=127.0.0.1 ;;
+    '[::]') host='[::1]' ;;
+  esac
+  printf '%s:%s' "$host" "$port"
+}
+
 validate_profile_options() {
   case "$PROFILE_MODE" in
     none|polar-cloud) ;;
@@ -1137,6 +1231,14 @@ validate_profile_options() {
 
   [[ "$CARGO_PROFILE" == "profiling" ]] || \
     die "Polar Signals Cloud requires --cargo-profile profiling so the VPS binary keeps full DWARF symbols; got: $CARGO_PROFILE"
+
+  local http_host=${PARCA_HTTP_ADDRESS%:*} http_port=${PARCA_HTTP_ADDRESS##*:}
+  if [[ "$PARCA_HTTP_ADDRESS" != *:* || ! "$http_port" =~ ^[0-9]{1,5}$ ]] || \
+    (( 10#$http_port < 1 || 10#$http_port > 65535 )); then
+    die "--parca-http-address must use a fixed port from 1 to 65535"
+  fi
+  [[ "$http_host" =~ ^[A-Za-z0-9._-]*$ || "$http_host" =~ ^\[[0-9A-Fa-f:.]+\]$ ]] || \
+    die "--parca-http-address must use host:port or [IPv6]:port syntax"
 }
 
 write_parca_agent_unit_file() {
@@ -1197,6 +1299,7 @@ cleanup_polar_token_upload_file() {
 # `set -e` aborts (a function RETURN trap does NOT fire on those). Tears down the
 # SSH ControlMaster and removes its private socket dir, and removes the staged
 # Polar token. Idempotent and guarded so it is safe to run when nothing was set.
+# The kernel releases the instance lock when the shell and its children close FD 9.
 cleanup_on_exit() {
   if [[ -n "${SSH_CONTROL_DIR:-}" ]]; then
     if [[ -n "${SSH_CONTROL_PATH:-}" ]]; then
@@ -1233,13 +1336,15 @@ configure_remote_listener() {
     0.0.0.0) destination=0.0.0.0/0 ;;
     ::) destination=::/0 ;;
   esac
-  if [[ "$quic" == "true" ]]; then
+  if command -v systemctl >/dev/null 2>&1 && command -v ss >/dev/null 2>&1; then
     for ((attempt=0; attempt<40; attempt++)); do
       pid="$("$@" systemctl show -p MainPID --value "$unit")" || return
       if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
         tcp="$("$@" ss -Hlntp -f "$family" "src = $listener")" || return
-        udp="$("$@" ss -Hlnup -f "$family" "src = $listener")" || return
-        if [[ "$tcp" == *"pid=$pid,"* && "$udp" == *"pid=$pid,"* && \
+        if [[ "$quic" == "true" ]]; then
+          udp="$("$@" ss -Hlnup -f "$family" "src = $listener")" || return
+        fi
+        if [[ "$tcp" == *"pid=$pid,"* && ( "$quic" != "true" || "$udp" == *"pid=$pid,"* ) && \
           "$("$@" systemctl show -p MainPID --value "$unit")" == "$pid" ]]; then
           break
         fi
@@ -1247,10 +1352,14 @@ configure_remote_listener() {
       sleep 0.25
     done
     if (( attempt == 40 )); then
-      printf '%s did not bind both TCP and UDP at %s. Check its journal.\n' "$unit" "$listener" >&2
+      if [[ "$quic" == "true" ]]; then
+        printf '%s did not bind both TCP and UDP at %s. Check its journal.\n' "$unit" "$listener" >&2
+      else
+        printf '%s did not bind TCP at %s. Check its journal.\n' "$unit" "$listener" >&2
+      fi
       return 1
     fi
-    printf 'Verified TCP and UDP listeners at %s owned by %s (PID %s).\n' "$listener" "$unit" "$pid"
+    printf 'Verified listener(s) at %s owned by %s (PID %s).\n' "$listener" "$unit" "$pid"
   fi
 
   if command -v ufw >/dev/null 2>&1; then
@@ -1332,7 +1441,7 @@ install_remote() {
   q_parca_agent_channel=$(shell_quote "$PARCA_AGENT_CHANNEL")
 
   local sudo_prefix=$REMOTE_SUDO
-  local replay_cache_stop_script="" replay_cache_reset_script=""
+  local replay_cache_stop_script="" replay_cache_reset_script="" replay_cache_backup_script=""
   if [[ "$REUSE_CONFIG" != "1" ]]; then
     printf -v replay_cache_stop_script '%s' "# Stop the old service before replacing live files or deleting its caches.
 # An old process can recreate a deleted cache with the old PSK's MAC key.
@@ -1352,6 +1461,10 @@ fi"
 # Both sibling names append to the full auth-cache filename, as in the server.
 # Exact paths leave other instances' caches and unrelated state untouched.
 $sudo_prefix rm -f $q_remote_replay_cache $q_remote_replay_cache.0rtt $q_remote_replay_cache.marker"
+    replay_cache_backup_script="for cache in $q_remote_replay_cache{,.0rtt,.marker}; do
+  check_regular_destination \"\$cache\"
+  backup_live_file \"\$cache\"
+done"
   fi
   local bbr_install_script=""
   if [[ "$ENABLE_BBR" == "1" ]]; then
@@ -1417,9 +1530,13 @@ PARALLAX_NETBUF_SYSCTL
 fi"
   local profile_install_script=""
   if profiling_enabled; then
-    local polar_token_upload_name
+    local polar_token_upload_name q_parca_metrics
     polar_token_upload_name=$(basename "$POLAR_TOKEN_UPLOAD_FILE")
-    printf -v profile_install_script '%s' "if ! command -v parca-agent >/dev/null 2>&1; then
+    q_parca_metrics=$(shell_quote "http://$(parca_probe_address)/metrics")
+    printf -v profile_install_script '%s' "set +e
+(
+set -e
+if ! command -v parca-agent >/dev/null 2>&1; then
   if ! command -v snap >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
     $sudo_prefix apt-get update
     $sudo_prefix apt-get install -y snapd
@@ -1495,7 +1612,7 @@ if command -v systemctl >/dev/null 2>&1; then
   if command -v curl >/dev/null 2>&1; then
     ok=0
     for i in {1..12}; do
-      metrics=\"\$(curl -fsS http://127.0.0.1:7071/metrics || true)\"
+      metrics=\"\$(curl --noproxy '*' -fsS $q_parca_metrics || true)\"
       if grep -q 'grpc_client_handled_total{grpc_code=\"OK\",grpc_method=\"Write\"' <<<\"\$metrics\"; then
         ok=1
         break
@@ -1506,7 +1623,7 @@ if command -v systemctl >/dev/null 2>&1; then
     if [[ \"\$ok\" != \"1\" ]]; then
       echo \"parca-agent is running, but Polar Signals Cloud write did not succeed.\" >&2
       echo \"Relevant metrics:\" >&2
-      curl -s http://127.0.0.1:7071/metrics | egrep 'grpc_client_handled_total.*Write|sample_writes_total' >&2 || true
+      curl --noproxy '*' -s $q_parca_metrics | egrep 'grpc_client_handled_total.*Write|sample_writes_total' >&2 || true
       echo \"If grpc_code is PermissionDenied, fix Polar Signals role binding: service account needs writer/profile-writer on this project.\" >&2
       echo \"If grpc_code is Unavailable, check projectID/token/network.\" >&2
       exit 1
@@ -1514,6 +1631,13 @@ if command -v systemctl >/dev/null 2>&1; then
   else
     echo \"curl not found; skipping Polar Signals write verification\" >&2
   fi
+fi
+)
+profile_status=\$?
+set -e
+if (( profile_status != 0 )); then
+  profile_failed=1
+  exit 69
 fi"
   fi
   # Seal the uploaded config's inline secrets on the server (plx seal encrypts
@@ -1526,16 +1650,15 @@ fi"
   # in a service-owned child of a root-owned /run directory. Root installs only
   # bytes read by the service user back into the root-owned config dir. The
   # parallax user ends up owning exactly its config
-  # file, the bundle, and the state dir — nothing else. Skipped (with a loud
-  # warning) when the config dir is a shared system directory whose ownership
-  # and mode we must not manage, or when the operator passed --no-seal. Seal
-  # failure is non-fatal: the plaintext config is still valid, so the service
-  # still starts.
-  local seal_secrets_script="" seal_path_checks=""
+  # file, the bundle, and the state dir. Sealing and output collection must
+  # finish before the service is stopped or any live file is replaced.
+  # The service UID owns both the working copy and the live config, so config
+  # integrity assumes processes running as that UID are trusted to manage it.
+  local seal_secrets_script="" seal_path_checks="" seal_publish_script=""
   if [[ "$SEAL_SECRETS" == "1" ]]; then
     case "$(dirname "$REMOTE_CONFIG")" in
       /|/etc|/usr|/usr/local|/usr/local/etc|/var|/var/lib|/srv|/opt|/root|/home|/tmp)
-        warn "config dir $(dirname "$REMOTE_CONFIG") is a shared system directory; refusing to manage its ownership or write a sealed bundle into it, so plx seal is SKIPPED and the server config keeps INLINE PLAINTEXT secrets (0600). Use a dedicated --remote-config directory (default /etc/parallax) to enable sealing."
+        die "sealing requires a dedicated --remote-config directory such as /etc/parallax. Use --no-seal to deploy inline secrets explicitly."
         ;;
       *)
         local q_seal_config_name
@@ -1574,23 +1697,24 @@ if command -v runuser >/dev/null 2>&1; then
   if $sudo_prefix test -f $q_remote_config_dir/parallax.secrets.enc; then
     $sudo_prefix runuser -u parallax -- install -m 0600 $q_remote_config_dir/parallax.secrets.enc \"\$seal_staging/parallax.secrets.enc\"
   fi
-  if $sudo_prefix runuser -u parallax -- $q_remote_bin seal -c \"\$seal_staging/\$seal_config_name\"; then
-    if $sudo_prefix runuser -u parallax -- cat \"\$seal_staging/\$seal_config_name.secrets.enc\" | $sudo_prefix install -m 0600 -o root -g root /dev/stdin \"\$seal_root/bundle\" \\
-      && $sudo_prefix runuser -u parallax -- cat \"\$seal_staging/\$seal_config_name\" | $sudo_prefix install -m 0600 -o root -g root /dev/stdin \"\$seal_root/config\"; then
-      $sudo_prefix install -T -m 0600 -o parallax -g parallax \"\$seal_root/bundle\" $q_remote_config.secrets.enc
-      $sudo_prefix install -T -m 0600 -o parallax -g parallax \"\$seal_root/config\" $q_remote_config
-      echo \"Server secrets are machine-bound (sealed); the config on this VPS is no longer a plaintext bearer credential.\"
-    else
-      echo 'warning: could not read sealed staging outputs as parallax; live bundle was not replaced.' >&2
-    fi
-  else
-    echo 'warning: plx seal failed; the server config still holds INLINE PLAINTEXT secrets at '$q_remote_config' (kept 0600, owner parallax). Fix the reported error and re-run the deploy to retry sealing.' >&2
+  if ! $sudo_prefix runuser -u parallax -- \"\$bin_stage/plx\" seal -c \"\$seal_staging/\$seal_config_name\"; then
+    echo 'plx seal failed; the candidate deployment was not activated.' >&2
+    exit 1
   fi
-  $sudo_prefix rm -rf \"\$seal_root\"
-  seal_root=''
+  $sudo_prefix runuser -u parallax -- \"\$bin_stage/plx\" check --require-secrets -c \"\$seal_staging/\$seal_config_name\"
+  if ! $sudo_prefix runuser -u parallax -- cat \"\$seal_staging/\$seal_config_name.secrets.enc\" | $sudo_prefix install -m 0600 -o root -g root /dev/stdin \"\$seal_root/bundle\" \\
+    || ! $sudo_prefix runuser -u parallax -- cat \"\$seal_staging/\$seal_config_name\" | $sudo_prefix install -m 0600 -o root -g root /dev/stdin \"\$seal_root/config\"; then
+    echo 'could not read sealed staging outputs as parallax; the candidate deployment was not activated.' >&2
+    exit 1
+  fi
+  config_source=\"\$seal_root/config\"
+  $sudo_prefix rm -f -- \"\$seal_root/input\"
+  rm -f -- $q_tmp/parallax.server.toml
 else
-  echo 'warning: runuser not found on the VPS; skipped plx seal — the server config holds INLINE PLAINTEXT secrets at '$q_remote_config' (kept 0600, owner parallax). Install runuser (util-linux) and re-run the deploy to seal.' >&2
+  echo 'sealing requires runuser (util-linux) on the VPS; the candidate deployment was not activated.' >&2
+  exit 1
 fi"
+        seal_publish_script="$sudo_prefix install -T -m 0600 -o parallax -g parallax \"\$seal_root/bundle\" $q_remote_config.secrets.enc"
         ;;
     esac
   else
@@ -1631,10 +1755,26 @@ umask 022
 export PATH=\"\$PATH:/usr/sbin:/sbin\"
 PARCA_AGENT_CHANNEL=$q_parca_agent_channel
 cleanup_remote_tmp() {
-  if [[ -n \"\${seal_root:-}\" ]]; then $sudo_prefix rm -rf \"\$seal_root\"; fi
-  rm -rf $q_tmp
+  local status=\$?
+  if [[ \"\${activation_started:-0}\" == 1 ]]; then
+    if ! rollback_deployment; then
+      echo \"Could not restore the previous deployment; recovery files are in \$bin_stage/previous.\" >&2
+      bin_stage=''
+    fi
+  elif [[ \"\${restore_state:-0}\" == 1 ]] && ! { restore_state_directory && restore_state_file_metadata; }; then
+    echo 'Could not restore the previous ParallaX state ownership and permissions.' >&2
+  fi
+  if [[ -n \"\${seal_root:-}\" ]]; then $sudo_prefix rm -rf \"\$seal_root\" || echo \"Could not remove \$seal_root.\" >&2; fi
+  if [[ -n \"\${bin_stage:-}\" ]]; then $sudo_prefix rm -rf \"\$bin_stage\" || echo \"Could not remove \$bin_stage.\" >&2; fi
+  rm -rf $q_tmp || echo 'Could not remove the upload directory.' >&2
+  if [[ -n \"\${deployment_lock:-}\" ]]; then $sudo_prefix rmdir -- \"\$deployment_lock\" || echo \"Could not release \$deployment_lock.\" >&2; fi
+  if [[ \"\$status\" == 69 && \"\${profile_failed:-0}\" != 1 ]]; then exit 1; fi
+  return \"\$status\"
 }
 trap cleanup_remote_tmp EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 $listener_preflight
 refuse_install_path() {
   printf 'Unsafe deployment path %s: %s\n' \"\$1\" \"\$2\" >&2
@@ -1672,20 +1812,32 @@ check_install_file $q_remote_bin
 check_install_file $q_remote_config
 check_install_file $q_service_path
 check_parent_directories /var/lib/parallax
+check_parent_directories /run/parallax-deploy-lock
 $seal_path_checks
 $profile_path_checks
 $bbr_path_checks
+if ! command -v runuser >/dev/null 2>&1; then
+  echo 'VPS deployment requires runuser (util-linux) to run the candidate as parallax. The candidate deployment was not activated.' >&2
+  exit 1
+fi
 if [[ \"\$(uname -s)\" == Linux ]]; then
   check_install_file /etc/sysctl.d/99-parallax-netbuf.conf
 fi
+# Deployments can share the binary and state directory. Keep their live-file
+# publication and rollback serialized, even when they use different units.
+if ! $sudo_prefix mkdir -m 0700 -- /run/parallax-deploy-lock; then
+  echo 'Could not acquire /run/parallax-deploy-lock on this VPS. Check for an active deployment or an interrupted deployment that needs recovery.' >&2
+  exit 1
+fi
+deployment_lock=/run/parallax-deploy-lock
 state_owner=''
 if $sudo_prefix test -L /var/lib/parallax; then
   refuse_install_path /var/lib/parallax 'state directory must not be a symlink'
 fi
 if $sudo_prefix test -e /var/lib/parallax; then
   $sudo_prefix test -d /var/lib/parallax || refuse_install_path /var/lib/parallax 'state path is not a directory'
-  state_metadata=\"\$($sudo_prefix stat -c '%u %a' -- /var/lib/parallax)\"
-  read -r state_owner state_mode <<<\"\$state_metadata\"
+  state_metadata=\"\$($sudo_prefix stat -c '%u %g %a' -- /var/lib/parallax)\"
+  read -r state_owner state_group state_mode <<<\"\$state_metadata\"
   if (( (8#\$state_mode & 022) != 0 )); then
     refuse_install_path /var/lib/parallax 'state directory must not be writable by group or others'
   fi
@@ -1708,14 +1860,18 @@ fi
 # 0600 config, the seal host key, and the replay cache are owned by that exact
 # uid. Adopt only the known files from a root-owned legacy state directory.
 legacy_state_files=()
+legacy_state_groups=()
+legacy_state_modes=()
 if [[ \"\$state_owner\" == 0 ]]; then
   for state_file in /var/lib/parallax/host.key /var/lib/parallax/parallax-replay.cache{,.0rtt,.marker} $q_remote_replay_cache{,.0rtt,.marker}; do
     check_regular_destination \"\$state_file\"
     if $sudo_prefix test -f \"\$state_file\"; then
-      read -r file_owner links <<<\"\$($sudo_prefix stat -c '%u %h' -- \"\$state_file\")\"
+      read -r file_owner file_group file_mode links <<<\"\$($sudo_prefix stat -c '%u %g %a %h' -- \"\$state_file\")\"
       [[ \"\$links\" == 1 ]] || refuse_install_path \"\$state_file\" 'legacy state file has multiple hard links'
       if [[ \"\$file_owner\" == 0 ]]; then
         legacy_state_files+=(\"\$state_file\")
+        legacy_state_groups+=(\"\$file_group\")
+        legacy_state_modes+=(\"\$file_mode\")
       elif [[ \"\$file_owner\" != \"\$parallax_uid\" ]]; then
         refuse_install_path \"\$state_file\" 'legacy state file must be owned by root or the parallax service account'
       fi
@@ -1726,37 +1882,140 @@ if ! $sudo_prefix test -d $q_remote_config_dir; then
   $sudo_prefix install -d -m 0750 -o root -g parallax $q_remote_config_dir
 fi
 $sudo_prefix mkdir -p -- $q_remote_bin_dir
-if command -v runuser >/dev/null 2>&1; then
-  for dir in $q_remote_bin_dir $q_remote_config_dir; do
-    $sudo_prefix runuser -u parallax -g parallax -- test -x \"\$dir\" || refuse_install_path \"\$dir\" 'the parallax service account requires search (execute) permission on this directory and its parents'
-  done
+for dir in $q_remote_bin_dir $q_remote_config_dir; do
+  $sudo_prefix runuser -u parallax -g parallax -- test -x \"\$dir\" || refuse_install_path \"\$dir\" 'the parallax service account requires search (execute) permission on this directory and its parents'
+done
+bin_stage=\"\$($sudo_prefix mktemp -d $q_remote_bin_dir/.parallax-deploy.XXXXXX)\"
+$sudo_prefix chmod 0755 \"\$bin_stage\"
+$sudo_prefix install -T -m 0755 -o root -g root $q_tmp/plx \"\$bin_stage/plx\"
+# Match ELF class, byte order, and machine against the VPS shell. The unit
+# permits only native system calls, so binfmt emulation alone is insufficient.
+elf_identity() {
+  od -An -v -N6 -t x1 -- \"\$1\" && od -An -v -j18 -N2 -t x1 -- \"\$1\"
+}
+if [[ \"\$(uname -s)\" == Linux && -r /proc/\$\$/exe ]] && \\
+  [[ \"\$(elf_identity /proc/\$\$/exe)\" != \"\$(elf_identity \"\$bin_stage/plx\")\" ]]; then
+  echo \"The uploaded plx architecture does not match this VPS (\$(uname -m)); use a compatible Linux build.\" >&2
+  exit 1
 fi
-$net_buffer_sysctl_script
-$bbr_install_script
-$replay_cache_stop_script
-$sudo_prefix install -T -m 0755 -o root -g root $q_tmp/plx $q_remote_bin
+# Execute the exact artifact on the destination filesystem. This detects a
+# mismatched architecture, a missing dynamic loader, and incompatible libc.
+if ! $sudo_prefix runuser -u parallax -g parallax -- \"\$bin_stage/plx\" --version; then
+  echo \"The uploaded plx cannot run on this VPS (\$(uname -sm)); use a compatible Linux build.\" >&2
+  exit 1
+fi
+restore_state_directory() {
+  if [[ \"\${restore_state:-0}\" != 1 ]]; then return 0; fi
+  $sudo_prefix chown -h \"\$state_owner:\$state_group\" -- /var/lib/parallax || return 1
+  $sudo_prefix chmod -- \"\$state_mode\" /var/lib/parallax
+}
+restore_state_file_metadata() {
+  local slot path failed=0
+  for slot in \"\${!legacy_state_files[@]}\"; do
+    path=\"\${legacy_state_files[slot]}\"
+    if $sudo_prefix test -f \"\$path\" && ! $sudo_prefix test -L \"\$path\"; then
+      $sudo_prefix chown -h \"0:\${legacy_state_groups[slot]}\" -- \"\$path\" || failed=1
+      $sudo_prefix chmod -- \"\${legacy_state_modes[slot]}\" \"\$path\" || failed=1
+    fi
+  done
+  return \"\$failed\"
+}
+if [[ -n \"\$state_owner\" ]]; then restore_state=1; fi
 for state_file in \"\${legacy_state_files[@]}\"; do
   $sudo_prefix chown -h parallax:parallax -- \"\$state_file\"
 done
 $sudo_prefix install -d -m 0700 -o parallax -g parallax /var/lib/parallax
-$sudo_prefix install -T -m 0600 -o parallax -g parallax $q_tmp/parallax.server.toml $q_remote_config
-$replay_cache_reset_script
+config_source=$q_tmp/parallax.server.toml
 $seal_secrets_script
+$net_buffer_sysctl_script
+$bbr_install_script
+
+# Keep the previous files until the candidate service has been verified.
+previous_paths=()
+previous_present=()
+backup_live_file() {
+  local path=\$1 slot=\${#previous_paths[@]} present=0
+  if $sudo_prefix test -e \"\$path\" || $sudo_prefix test -L \"\$path\"; then
+    $sudo_prefix cp -pP -- \"\$path\" \"\$bin_stage/previous/\$slot\"
+    present=1
+  fi
+  previous_paths+=(\"\$path\")
+  previous_present+=(\"\$present\")
+}
+rollback_deployment() {
+  local slot path failed=0
+  echo 'Restoring the previous ParallaX deployment.' >&2
+  if [[ \"\${restart_attempted:-0}\" == 1 ]]; then
+    $sudo_prefix systemctl stop $q_service || return 1
+  fi
+  restore_state_directory || return 1
+  if [[ \"\${publication_started:-0}\" == 1 ]]; then
+    for slot in \"\${!previous_paths[@]}\"; do
+      path=\"\${previous_paths[slot]}\"
+      if [[ \"\${previous_present[slot]}\" == 1 ]]; then
+        $sudo_prefix cp -pPT --remove-destination -- \"\$bin_stage/previous/\$slot\" \"\$path\" || failed=1
+      else
+        $sudo_prefix rm -f -- \"\$path\" || failed=1
+      fi
+    done
+  fi
+  restore_state_file_metadata || failed=1
+  if (( failed == 0 )) && command -v systemctl >/dev/null 2>&1; then
+    $sudo_prefix systemctl daemon-reload || return 1
+    if [[ \"\$previously_active\" == 1 ]]; then
+      $sudo_prefix systemctl start $q_service || return 1
+    fi
+  fi
+  return \"\$failed\"
+}
+$sudo_prefix install -d -m 0700 -o root -g root \"\$bin_stage/previous\"
+backup_live_file $q_remote_bin
+backup_live_file $q_remote_config
+backup_live_file $q_service_path
+if [[ -n \"\${seal_root:-}\" ]]; then backup_live_file $q_remote_config.secrets.enc; fi
+previously_active=0
+if command -v systemctl >/dev/null 2>&1 && $sudo_prefix systemctl is-active --quiet $q_service; then previously_active=1; fi
+# Arm service recovery before attempting to stop the old unit. Only restore
+# file contents after all backups are complete and publication begins.
+activation_started=1
+$replay_cache_stop_script
+$replay_cache_backup_script
+publication_started=1
+$sudo_prefix mv -f -- \"\$bin_stage/plx\" $q_remote_bin
+$seal_publish_script
+$sudo_prefix install -T -m 0600 -o parallax -g parallax \"\$config_source\" $q_remote_config
+$replay_cache_reset_script
 $sudo_prefix install -T -m 0644 -o root -g root $q_tmp/parallax.service $q_service_path
 if command -v systemctl >/dev/null 2>&1; then
   $sudo_prefix systemctl daemon-reload
-  $sudo_prefix systemctl enable $q_service
+  restart_attempted=1
   $sudo_prefix systemctl restart $q_service
   $sudo_prefix systemctl --no-pager --full status $q_service
 else
   echo \"systemctl not found; binary and config were installed but service was not started\" >&2
 fi
 $listener_setup
+if command -v systemctl >/dev/null 2>&1; then $sudo_prefix systemctl enable $q_service; fi
+activation_started=0
+restore_state=0
+if [[ -n \"\${seal_root:-}\" ]]; then
+  echo 'Server secrets are machine-bound (sealed).'
+fi
 $profile_install_script
 cleanup_remote_tmp
 trap - EXIT"
 
-  run "${ssh_args[@]}" "$remote_script"
+  local remote_status=0
+  run "${ssh_args[@]}" "$remote_script" || remote_status=$?
+  if [[ "$remote_status" == 69 ]] && profiling_enabled; then
+    PROFILE_DEPLOY_FAILED=1
+  elif [[ "$remote_status" != 0 ]]; then
+    if [[ "$remote_status" == 255 ]]; then
+      warn "SSH did not return a deployment result. The active VPS configuration could not be confirmed."
+    fi
+    warn "Candidate client config retained at $deploy_dir/parallax.client.toml"
+    return "$remote_status"
+  fi
   REMOTE_UPLOAD_TMP=""
 
   if [[ "${DEPLOY_GUIDED_SILENT_TOOLS:-0}" == "1" ]] && [[ "$DRY_RUN" == "0" ]]; then
@@ -1802,6 +2061,7 @@ DEPLOY_LISTENER="$SERVER_LISTEN"
 DEPLOY_QUIC="false"
 SEAL_SECRETS="1"
 PROFILE_MODE="none"
+PROFILE_DEPLOY_FAILED="0"
 POLAR_TOKEN_FILE=""
 POLAR_PROJECT_ID=""
 POLAR_TOKEN_UPLOAD_FILE=""
@@ -1950,7 +2210,15 @@ if [[ "${DEPLOY_GUIDED_UI:-0}" == "1" ]]; then
   guided_hint 'Toolchains stay quiet unless a command exits non-zero.'
 fi
 
-DEPLOY_DIR="$ROOT/target/parallax-deploy/$(safe_name "$SSH_TARGET")"
+INSTANCE_DIR=$(local_instance_dir)
+# Register cleanup before local or remote staging. The lock remains held until
+# the deployment result has been applied to the local current pointer.
+trap cleanup_on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ "$DRY_RUN" == "0" ]]; then lock_local_instance "$INSTANCE_DIR"; fi
+select_local_config_generation "$INSTANCE_DIR"
 SERVER_CFG="$DEPLOY_DIR/parallax.server.toml"
 CLIENT_CFG="$DEPLOY_DIR/parallax.client.toml"
 UNIT_FILE="$DEPLOY_DIR/parallax.service"
@@ -1964,9 +2232,6 @@ verify_profiling_binary_symbols
 if [[ "$DRY_RUN" == "0" ]]; then
   write_unit_file "$UNIT_FILE"
 fi
-# Register cleanup before any remote work / secret staging so it fires on every
-# exit path (success, die, or set -e abort).
-trap cleanup_on_exit EXIT
 if profiling_enabled; then
   if [[ "$DRY_RUN" == "0" ]]; then
     write_parca_agent_unit_file "$PARCA_UNIT_FILE"
@@ -1979,6 +2244,10 @@ install_remote "$DEPLOY_DIR" "$SERVER_CFG" "$UNIT_FILE"
 if [[ "$DRY_RUN" == "1" ]]; then
   log "dry run finished without applying changes"
   exit 0
+fi
+
+if [[ "$REUSE_CONFIG" == "0" ]]; then
+  publish_local_config_generation "$INSTANCE_DIR"
 fi
 
 printf '%s' "
@@ -1996,12 +2265,18 @@ Check the server later:
 "
 
 if profiling_enabled; then
+  if [[ "$PROFILE_DEPLOY_FAILED" == "1" ]]; then
+    warn "ParallaX is active and the local client config matches it. Polar Signals profiling did not complete."
+    exit 1
+  fi
+  parca_url_address=$(parca_probe_address)
+  parca_http_port=${parca_url_address##*:}
   printf '%s' "
 Check Polar Signals / Parca Agent:
   ssh -p \"$SSH_PORT\" \"$SSH_TARGET\" '${REMOTE_SUDO:+$REMOTE_SUDO }systemctl status parca-agent --no-pager'
   ssh -p \"$SSH_PORT\" \"$SSH_TARGET\" '${REMOTE_SUDO:+$REMOTE_SUDO }journalctl -u parca-agent -n 120 --no-pager'
-  ssh -L 7071:127.0.0.1:7071 -p \"$SSH_PORT\" \"$SSH_TARGET\"
+  ssh -L \"$parca_http_port:$parca_url_address\" -p \"$SSH_PORT\" \"$SSH_TARGET\"
 
-Then open http://127.0.0.1:7071 for the local Parca Agent page.
+Then open http://127.0.0.1:$parca_http_port for the local Parca Agent page.
 "
 fi

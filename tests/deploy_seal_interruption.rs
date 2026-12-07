@@ -60,6 +60,11 @@ elif command == 'rm':
         path = checked(arg)
         if path.is_dir(): shutil.rmtree(path)
         else: path.unlink(missing_ok=True)
+elif command == 'cp':
+    source, destination = map(checked, args[-2:])
+    if '--remove-destination' in args:
+        destination.unlink(missing_ok=True)
+    shutil.copy2(source, destination, follow_symlinks=False)
 elif command == 'runuser':
     child = args[args.index('--') + 1:]
     if child[0] == 'cat' and os.environ.get('SWAP_SEAL_OUTPUT') == '1':
@@ -82,12 +87,16 @@ elif command == 'stat':
     # Model ownership in the guest independently from the local test runner.
     owner = 1001 if path == root / 'var/lib/parallax' else 0
     mode = stat.S_IMODE(metadata.st_mode) if root in path.parents else 0o755
-    fields = {'%u': str(owner), '%a': format(mode, 'o'), '%h': str(metadata.st_nlink)}
+    fields = {'%u': str(owner), '%g': '27', '%a': format(mode, 'o'), '%h': str(metadata.st_nlink)}
     print(' '.join(fields[item] for item in args[1].split()))
 elif command == 'uname':
     print('Darwin')
 elif command == 'ufw':
     print('Status: inactive')
+elif command == 'systemctl' and 'MainPID' in args:
+    print(42)
+elif command == 'ss':
+    print('users:(("plx",pid=42,fd=5))')
 "#;
 
 fn bash(script: &str, root: &Path, fail_after_bundle: bool) -> std::process::Output {
@@ -151,13 +160,19 @@ fn fixture(root: &Path, domain: &str) -> std::path::PathBuf {
 }
 
 fn assert_same_config(actual: &Config, expected: &Config) {
-    assert_eq!(actual.crypto.psk.as_b64(), expected.crypto.psk.as_b64());
+    assert!(
+        actual.crypto.psk.as_b64() == expected.crypto.psk.as_b64(),
+        "the restored PSK differs"
+    );
     let actual = actual.server.as_ref().unwrap();
     let expected = expected.server.as_ref().unwrap();
-    assert_eq!(actual.private_key.as_b64(), expected.private_key.as_b64());
-    assert_eq!(
-        actual.identity_secret_key.as_b64(),
-        expected.identity_secret_key.as_b64()
+    assert!(
+        actual.private_key.as_b64() == expected.private_key.as_b64(),
+        "the restored private key differs"
+    );
+    assert!(
+        actual.identity_secret_key.as_b64() == expected.identity_secret_key.as_b64(),
+        "the restored identity key differs"
     );
     assert_eq!(actual.authorized_sni, expected.authorized_sni);
     assert_eq!(actual.fallback_addr, expected.fallback_addr);
@@ -179,7 +194,7 @@ fn server_listener_check_keeps_tracing_off_stdout() {
 }
 
 #[test]
-fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
+fn failed_activation_preserves_previous_sealed_config() {
     let dir = tempfile::tempdir().unwrap();
     // macOS places tempfiles below /var, which is a host symlink. The payload
     // sees the canonical sandbox path, as it would on the simulated VPS.
@@ -215,8 +230,10 @@ fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
         "uname",
         "ufw",
         "chown",
+        "cp",
         "stat",
         "systemctl",
+        "ss",
     ] {
         std::os::unix::fs::symlink(&stub, root.join("commands").join(command)).unwrap();
     }
@@ -261,7 +278,10 @@ fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
     let new_path = fixture(root, "new.example");
     let old = Config::load(&old_path).unwrap();
     let expected = Config::load(&new_path).unwrap();
-    assert_ne!(old.crypto.psk.as_b64(), expected.crypto.psk.as_b64());
+    assert!(
+        old.crypto.psk.as_b64() != expected.crypto.psk.as_b64(),
+        "the test configurations must have distinct PSKs"
+    );
     assert_ne!(
         old.server.as_ref().unwrap().authorized_sni,
         expected.server.as_ref().unwrap().authorized_sni
@@ -275,18 +295,40 @@ fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
     assert_same_config(&Config::load(&active).unwrap(), &old);
 
     stage_upload(&new_path);
+    fs::write(
+        upload.join("plx"),
+        "#!/bin/sh\nprintf '%s\\n' candidate-was-executed\n",
+    )
+    .unwrap();
+    let before = fs::read_to_string(root.join("commands.jsonl"))
+        .unwrap()
+        .len();
+    let no_runuser_payload = format!(
+        "command() {{ if [[ \"$*\" == '-v runuser' ]]; then return 1; fi; builtin command \"$@\"; }}\n{payload}"
+    );
+    let missing_runuser = bash(&no_runuser_payload, root, false);
+    assert!(!missing_runuser.status.success(), "{missing_runuser:?}");
+    assert!(String::from_utf8_lossy(&missing_runuser.stderr).contains("requires runuser"));
+    assert!(!String::from_utf8_lossy(&missing_runuser.stdout).contains("candidate-was-executed"));
+    let commands = fs::read_to_string(root.join("commands.jsonl")).unwrap();
+    assert!(!commands[before..].contains(r#"["systemctl""#));
+    assert!(
+        fs::read_to_string(&active).unwrap() == old_sealed_text,
+        "a staging failure must preserve the live config"
+    );
+    assert_same_config(&Config::load(&active).unwrap(), &old);
+
+    stage_upload(&new_path);
     let interrupted = bash(&payload, root, true);
     assert_eq!(interrupted.status.code(), Some(97), "{:?}", interrupted);
-    // The new INLINE config was installed before sealing. Failure after the
-    // bundle install cannot pair the old config's SNI with the new credentials.
-    assert_eq!(
-        fs::read_to_string(&active).unwrap(),
-        fs::read_to_string(&new_path).unwrap()
+    // Failure after the bundle install restores the previous sealed pair.
+    assert!(
+        fs::read_to_string(&active).unwrap() == old_sealed_text,
+        "a failed activation must restore the live config"
     );
-    assert_ne!(fs::read_to_string(&active).unwrap(), old_sealed_text);
     let current = Config::load(&active).unwrap();
-    assert!(!current.inline_secret_fields().is_empty());
-    assert_same_config(&current, &expected);
+    assert!(current.inline_secret_fields().is_empty());
+    assert_same_config(&current, &old);
 
     stage_upload(&new_path);
     let completed = bash(&payload, root, false);
@@ -400,7 +442,7 @@ fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
     stage_upload(&legacy_config);
     let interrupted = bash(&reuse_payload, root, true);
     assert_eq!(interrupted.status.code(), Some(97), "{:?}", interrupted);
-    assert_same_config(&Config::load(&active).unwrap(), &old);
+    assert_same_config(&Config::load(&active).unwrap(), &expected);
     assert_same_config(&Config::load(&other).unwrap(), &expected);
     assert_eq!(fs::read_to_string(&legacy_bundle).unwrap(), legacy_bytes);
 
@@ -420,17 +462,12 @@ fn interrupted_bundle_install_keeps_new_inline_config_consistent() {
     std::env::set_var("SWAP_SEAL_OUTPUT", "1");
     let attack = bash(&payload, root, false);
     std::env::remove_var("SWAP_SEAL_OUTPUT");
-    assert!(attack.status.success(), "{:?}", attack);
-    assert!(
-        String::from_utf8_lossy(&attack.stderr).contains("could not read sealed staging outputs"),
-        "{:?}",
-        attack
-    );
+    assert!(!attack.status.success(), "{:?}", attack);
     assert_eq!(fs::read(&installed_bundle).unwrap(), before_attack);
     assert_eq!(
         fs::read_to_string(root.join("root-only")).unwrap(),
         "privileged sentinel"
     );
-    assert_same_config(&Config::load(&active).unwrap(), &expected);
+    assert_same_config(&Config::load(&active).unwrap(), &old);
     std::env::remove_var(parallax::secret_store::HOST_KEY_ENV);
 }

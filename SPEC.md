@@ -1012,16 +1012,17 @@ the server answers with `FIN`. `RESET` aborts it.
 of `CONNECT` (§13, private/NAT64 screening of every resolved address); the
 server relays through one connected UDP socket per stream toward the first
 permitted address and counts the stream against `max_concurrent_streams`. An
-association ends after 60 s without a datagram in either direction (30 s for
+OPEN over that limit receives `refused` followed by `RESET`. An association
+ends after 60 s without a datagram in either direction (30 s for
 port 53). A server whose `data_target` is set relays only to that operator-fixed
 TCP target and answers every `PX1A` OPEN with `RESET` and no status; it never
 forwards a `PX1A` payload as raw bytes.
 
-**Client behavior.** A `RESET` that arrives before any status means the server
-does not offer UDP: the client records that for the session and fails later
-associations on it without another round trip. `PX1A` is not defined on the
-QUIC plane (§9.2); a QUIC-plane server resets a substream whose first record is
-`PX1A`.
+**Client behavior.** A `RESET` before an association status fails that
+attempt. Older peers also use a statusless reset when their stream limit is
+temporarily reached, so later attempts on the same connection can still
+succeed. `PX1A` is not defined on the QUIC plane (§9.2); a QUIC-plane server
+resets a substream whose first record is `PX1A`.
 
 ### 6.6 UDP negotiation messages (optional, QUIC plane)
 

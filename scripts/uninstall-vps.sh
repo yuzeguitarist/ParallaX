@@ -20,7 +20,7 @@ Options:
   --remote-bin <path>              Remote plx binary path. Defaults to /usr/local/bin/plx.
   --remote-config <path>           Remote server config path. Defaults to /etc/parallax/parallax.toml.
   --service-name <name>            systemd service name. Defaults to parallax.
-  --local-dir <path>               Local deploy directory. Defaults to target/parallax-deploy/<host>/.
+  --local-dir <path>               Local deploy directory. Defaults to generations for the selected instance.
   --remove-local                   Remove the local deploy directory. Default.
   --keep-local                     Keep the local deploy directory.
   --remove-bbr                     Remove ParallaX BBR + socket-buffer sysctl persistence files. Default.
@@ -141,8 +141,13 @@ repo_root() {
   cd "$script_dir/.." && pwd
 }
 
-safe_name() {
-  printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'
+local_instance_dir() {
+  local digest port=${SSH_PORT#"${SSH_PORT%%[!0]*}"}
+  local hash_command=(sha256sum)
+  if ! command -v sha256sum >/dev/null 2>&1; then hash_command=(shasum -a 256); fi
+  digest=$(printf '%s\0%s\0%s' "$SSH_TARGET" "$port" "$SERVICE_NAME" | "${hash_command[@]}") || \
+    die "could not hash the local deployment identity"
+  printf '%s/target/parallax-deploy/instance-%s' "$ROOT" "${digest%% *}"
 }
 
 need_cmd() {
@@ -231,7 +236,7 @@ validate_local_dir_for_removal() {
 
 set_default_local_dir() {
   if [[ -z "$LOCAL_DIR" ]]; then
-    LOCAL_DIR="$ROOT/target/parallax-deploy/$(safe_name "$SSH_TARGET")"
+    LOCAL_DIR=$(local_instance_dir)
   else
     LOCAL_DIR="$(absolute_local_path "$LOCAL_DIR")"
   fi
@@ -897,6 +902,13 @@ echo "Remote ParallaX uninstall finished."'
 
 local_uninstall() {
   [[ "$REMOVE_LOCAL" == "1" ]] || return 0
+  # Legacy deployments grouped credentials by host, regardless of service or port.
+  local legacy_dir
+  legacy_dir="$ROOT/target/parallax-deploy/$(printf '%s' "$SSH_TARGET" | tr -c 'A-Za-z0-9_.-' '_')"
+  if [[ -d "$legacy_dir" && ( -L "${LOCAL_DIR%/}" || ! "$legacy_dir" -ef "$LOCAL_DIR" ) ]]; then
+    warn "Keeping the legacy config directory $(shell_quote "$legacy_dir"). Use --local-dir $(shell_quote "$legacy_dir") to select it explicitly."
+  fi
+
   if [[ ! -e "$LOCAL_DIR" ]]; then
     log "local config directory not found: $LOCAL_DIR"
     return 0

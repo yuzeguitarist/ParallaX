@@ -22,14 +22,14 @@ SUFFIXES = ("", ".0rtt", ".marker")
 # Exact payload snapshots include the protected seal staging and cleanup paths.
 # All option combinations must retain their reviewed emitted shell content.
 PAYLOAD_SHA256 = {
-    ("0", "0", "none"): "4b3fe51d7c05871f486d7f6ab798336825f4b962cacd65cd17987d21e27db545",
-    ("0", "0", "polar-cloud"): "44b52e8f319d9a84f2262b3662af91677b0f5e028f451013d93fecfb4b2c579e",
-    ("0", "1", "none"): "90027f1bff9f5e46548aec814f0d0c1f5a0406b28a93b9970c268e996bd83eea",
-    ("0", "1", "polar-cloud"): "b736a4660eadc1bb0e9d789be6647b9705a8ee33401e14f73dbc02e39943eb51",
-    ("1", "0", "none"): "1514851c1734a9bcfb8d93f3cc86b655dab0e2181c696b05bb175018bd79ba62",
-    ("1", "0", "polar-cloud"): "c2b8b2bb923e1a3e10bf4fbda843211699f2cd35e91484713c7f3d46906673da",
-    ("1", "1", "none"): "eb9df8a809170ef2b39e60e999fba8a41195e1064afa4839fa2e12597e0cbb90",
-    ("1", "1", "polar-cloud"): "116a3146eb18a41f2ebf982af251c9e5335a90e3eebd1c995930211190bf1687",
+    ("0", "0", "none"): "f4c0b88c615e18edde6bb2dfa560f68ea629dadd0430a069a67022fef17139c5",
+    ("0", "0", "polar-cloud"): "7dbc28ecd1c401d4f2af15b2c2581f298efc83ac4b0ee7fe1daf680c069c027f",
+    ("0", "1", "none"): "e23b147979b1cb258fd29c85e171540a1269864ea286f9a2cbc7b8b1756b1eaa",
+    ("0", "1", "polar-cloud"): "d37446b420229f39698cb283e50f6f30aecff352ca93a4f65b2c90b65eccbd42",
+    ("1", "0", "none"): "cab1f8e7f2f94c503f041f13e1dfc0aa17f113f25ce69f2fe3939437d09cb3c9",
+    ("1", "0", "polar-cloud"): "0ecc37d7b56e534f097b6b2526d8c627d6852e398537cc9b5aa45983527824bb",
+    ("1", "1", "none"): "090c660643d89e3c6761c93433e13c7145c4079c1989184e2751b03da97c27b4",
+    ("1", "1", "polar-cloud"): "278dcb983b07b61630799ce0071d18bc6c93fb35c0f82f721635f3d39c87bf61",
 }
 
 
@@ -84,11 +84,17 @@ if command == "rm":
             path.unlink(missing_ok=True)
 elif command == "systemctl" and args[0] == "stop":
     # Assert the actual files still exist when the old server is being stopped.
-    for cache in json.loads(os.environ["STOP_CACHES"]):
-        assert Path(cache).is_file()
+    if not os.environ.get("FAIL_RESTART") or (
+            '["systemctl", "restart",' not in (root / "commands.jsonl").read_text()):
+        for cache in json.loads(os.environ["STOP_CACHES"]):
+            assert Path(cache).is_file()
     raise SystemExit(int(os.environ.get("STOP_EXIT", "0")))
+elif command == "systemctl" and args[0] == "is-active":
+    raise SystemExit(0 if os.environ.get("PREVIOUSLY_ACTIVE") else 3)
 elif command == "systemctl" and args[0] == "show":
-    print(os.environ.get("LOAD_STATE", "loaded"))
+    print(42 if "MainPID" in args else os.environ.get("LOAD_STATE", "loaded"))
+elif command == "systemctl" and args[0] == "restart" and os.environ.get("FAIL_RESTART"):
+    raise SystemExit(89)
 elif command == "systemctl" and args[0] == "restart" and os.environ.get("SIMULATE_SERVER"):
     service = args[1].removesuffix(".service")
     config = (root / f"etc/parallax/{service}.toml").read_text()
@@ -101,6 +107,16 @@ elif command == "install":
         Path(args[-1]).chmod(int(args[args.index("-m") + 1], 8))
     else:
         shutil.copyfile(args[-2], args[-1])
+elif command == "mv":
+    source, destination = map(Path, args[-2:])
+    assert source.is_relative_to(root) and destination.is_relative_to(root)
+    source.replace(destination)
+elif command == "cp":
+    source, destination = map(Path, args[-2:])
+    assert source.is_relative_to(root) and destination.is_relative_to(root)
+    if "--remove-destination" in args:
+        destination.unlink(missing_ok=True)
+    shutil.copy2(source, destination, follow_symlinks=False)
 elif command == "id":
     print(os.environ["SERVICE_UID"])
 elif command == "stat":
@@ -113,11 +129,17 @@ elif command == "stat":
             owner = int(os.environ["STATE_UID"])
         if str(path) == os.environ["UNTRUSTED_PATH"]:
             owner = 1002
-    values = {"%u": str(owner), "%a": format(mode, "o"), "%h": str(path.stat().st_nlink)}
+    values = {"%u": str(owner), "%g": "27", "%a": format(mode, "o"), "%h": str(path.stat().st_nlink)}
     print(" ".join(values[item] for item in args[1].split()))
 elif command == "runuser":
+    if args[-1] == "--version":
+        assert args[:5] == ["-u", "parallax", "-g", "parallax", "--"]
+        assert Path(args[-2]).read_text() == "binary fixture"
+        raise SystemExit(126 if os.environ.get("INCOMPATIBLE_BINARY") else 0)
     assert args[:7] == ["-u", "parallax", "-g", "parallax", "--", "test", "-x"]
     raise SystemExit(args[-1] == os.environ["UNTRAVERSABLE_PATH"])
+elif command == "ss":
+    print('users:(("plx",pid=42,fd=5))')
 elif command == "uname":
     print("Darwin")
 elif command == "ufw":
@@ -139,6 +161,7 @@ PROFILE_MODE="${TEST_PROFILE_MODE:-none}"
 PARCA_UNIT_FILE=/unused/parca-agent.service
 POLAR_ENV_FILE=/unused/polarsignals.env
 POLAR_TOKEN_UPLOAD_FILE=/unused/polarsignals.token
+PARCA_HTTP_ADDRESS="${TEST_PARCA_HTTP_ADDRESS:-$PARCA_HTTP_ADDRESS}"
 REMOTE_SUDO=""
 SSH_TARGET=root@sandbox.invalid
 SERVICE_NAME="$TEST_SERVICE_NAME"
@@ -148,6 +171,7 @@ trap 'rm -rf "$SSH_CONTROL_DIR"' EXIT
 run() {
   if [[ "${!#}" == $'set -Eeuo pipefail\n'* ]]; then
     printf 'REMOTE_SCRIPT\n%s\nEND_REMOTE_SCRIPT\n' "${!#}"
+    return "${TEST_REMOTE_STATUS:-0}"
   fi
 }
 DRY_RUN=0
@@ -177,14 +201,14 @@ install_remote /unused /unused/server.toml /unused/parallax.service
         self.temp = tempfile.TemporaryDirectory(prefix="parallax-deploy-replay-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
-        for directory in ("etc", "etc/systemd", "etc/systemd/system", "var", "var/lib", "var/lib/parallax"):
+        for directory in ("etc", "etc/systemd", "etc/systemd/system", "run", "var", "var/lib", "var/lib/parallax"):
             (self.root / directory).mkdir(mode=0o755)
         stub = self.root / "stub"
         stub.write_text(f"#!{sys.executable}\n{STUB}")
         stub.chmod(0o755)
         commands = self.root / "commands"
         commands.mkdir()
-        for command in ("systemctl", "rm", "id", "uname", "ufw", "install", "chown", "stat", "runuser"):
+        for command in ("systemctl", "rm", "id", "uname", "ufw", "install", "chown", "stat", "runuser", "mv", "ss", "cp"):
             (commands / command).symlink_to(stub)
         self.related = [CACHE + suffix for suffix in SUFFIXES]
         self.unrelated = ["var/lib/parallax/host.key", "var/lib/parallax/other.cache",
@@ -200,20 +224,23 @@ install_remote /unused /unused/server.toml /unused/parallax.service
 
     def run_payload(self, reuse="0", stop_exit="0", load_state="loaded", systemctl=True,
                     service="parallax", simulate_server=False, state_uid="1001",
-                    service_uid="1001", untrusted_path="", untraversable_path=""):
+                    service_uid="1001", untrusted_path="", untraversable_path="",
+                    incompatible_binary=False, fail_restart=False, vps_busy=False, runuser=True):
         upload = self.root / "tmp/parallax-deploy.XXXXXX"
         upload.mkdir(parents=True, exist_ok=True)
+        if vps_busy:
+            (self.root / "run/parallax-deploy-lock").mkdir(mode=0o700)
         for name, content in (("plx", "binary fixture"), ("parallax.service", "unit fixture"),
                               ("parallax.server.toml", self.configs[service, reuse])):
             (upload / name).write_text(content)
-        payload = re.sub(r"/(?:etc/|var/lib/|usr/local/|tmp/parallax-deploy\.)",
+        payload = re.sub(r"/(?:etc/|run/|var/lib/|usr/local/|tmp/parallax-deploy\.)",
                          lambda match: f"{self.root}{match[0]}", self.payloads[service, reuse])
-        if not systemctl:
-            payload = '''command() {
-  if [[ "$*" == "-v systemctl" ]]; then return 1; fi
-  builtin command "$@"
-}
-''' + payload
+        unavailable = [command for command, present in [("systemctl", systemctl), ("runuser", runuser)]
+                       if not present]
+        if unavailable:
+            checks = "".join(f'  if [[ "$*" == "-v {command}" ]]; then return 1; fi\n'
+                             for command in unavailable)
+            payload = f'command() {{\n{checks}  builtin command "$@"\n}}\n' + payload
         result = run_bash(payload, env={**os.environ,
                                 "PATH": f"{self.root}/commands:{os.environ['PATH']}",
                                 "VPS_ROOT": str(self.root), "STOP_EXIT": stop_exit,
@@ -221,6 +248,9 @@ install_remote /unused /unused/server.toml /unused/parallax.service
                                 "STATE_UID": state_uid, "SERVICE_UID": service_uid,
                                 "UNTRUSTED_PATH": untrusted_path,
                                 "UNTRAVERSABLE_PATH": untraversable_path,
+                                "INCOMPATIBLE_BINARY": "1" if incompatible_binary else "",
+                                "PREVIOUSLY_ACTIVE": "1" if fail_restart else "",
+                                "FAIL_RESTART": "1" if fail_restart else "",
                                 "STOP_CACHES": json.dumps([str(p) for s in SUFFIXES
                                     if (p := self.root / f"var/lib/parallax/replay-{service}.cache{s}").exists()]),
                                 "SIMULATE_SERVER": "1" if simulate_server else ""})
@@ -309,7 +339,7 @@ install_remote /unused /unused/server.toml /unused/parallax.service
         for path in ("usr/local/bin/plx", "etc/parallax/parallax.toml"):
             live = str(self.root / path)
             install = next(i for i, argv in enumerate(self.commands)
-                           if argv[0] == "install" and argv[-1] == live)
+                           if argv[0] in ("install", "mv") and argv[-1] == live)
             self.assertLess(stop, install)
             self.assertLess(install, remove)
         for relative in self.second:
@@ -407,6 +437,67 @@ install_remote /unused /unused/server.toml /unused/parallax.service
         for relative in self.related:
             self.assertEqual((self.root / relative).read_text(), "old state\n", relative)
         self.assertNotIn(["systemctl", "restart", "parallax.service"], self.commands)
+
+    def test_incompatible_binary_preserves_live_service(self):
+        self.assert_existing_generation_survives(incompatible_binary=True)
+        self.assertFalse(any(argv[0] == "systemctl" for argv in self.commands))
+
+    def test_missing_runuser_aborts_before_staging_unsealed_binary(self):
+        self.assert_preflight_failure(self.run_payload(runuser=False), "requires runuser")
+        self.assertFalse((self.root / "usr/local/bin").exists())
+
+    def test_ssh_failure_reports_unknown_state_and_retained_candidate_path(self):
+        config = self.root / "server.toml"
+        config.write_text(self.original_config)
+        result = run_bash(self.generator, env={**os.environ, "TEST_REUSE_CONFIG": "0",
+            "TEST_SERVICE_NAME": "parallax", "TEST_SERVER_CONFIG": str(config),
+            "TEST_REMOTE_STATUS": "255"})
+        self.assertEqual(result.returncode, 255)
+        self.assertIn("The active VPS configuration could not be confirmed", result.stderr)
+        self.assertIn("Candidate client config retained at /unused/parallax.client.toml", result.stderr)
+
+    def test_locked_vps_preserves_live_service(self):
+        self.assert_existing_generation_survives(vps_busy=True)
+        self.assertFalse(any(argv[0] == "systemctl" for argv in self.commands))
+
+    def test_parca_probe_uses_configured_listener(self):
+        config = self.root / "profile.toml"
+        config.write_text(self.original_config)
+        result = run_bash(self.generator, env={**os.environ,
+            "TEST_REUSE_CONFIG": "0", "TEST_SERVICE_NAME": "parallax",
+            "TEST_SERVER_CONFIG": str(config), "TEST_PROFILE_MODE": "polar-cloud",
+            "TEST_PARCA_HTTP_ADDRESS": "[::]:7199"}, check=True)
+        self.assertEqual(result.stdout.count("'http://[::1]:7199/metrics'"), 2)
+        self.assertNotIn("http://127.0.0.1:7071/metrics", result.stdout)
+
+    def test_failed_restart_restores_live_files_and_restarts_previous_service(self):
+        self.assert_existing_generation_survives(fail_restart=True)
+        self.assertIn(["systemctl", "start", "parallax.service"], self.commands)
+
+    def test_failed_restart_restores_legacy_key_owner_before_restart(self):
+        key = self.root / "var/lib/parallax/host.key"
+        self.assert_existing_generation_survives(fail_restart=True, state_uid="0")
+        adopt = ["chown", "-h", "parallax:parallax", "--", str(key)]
+        restore = ["chown", "-h", "0:27", "--", str(key)]
+        start = ["systemctl", "start", "parallax.service"]
+        self.assertLess(self.commands.index(adopt), self.commands.index(restore))
+        self.assertLess(self.commands.index(restore), self.commands.index(start))
+
+    def assert_existing_generation_survives(self, **options):
+        previous = {
+            "usr/local/bin/plx": b"prior binary",
+            "etc/parallax/parallax.toml": b"prior config",
+            "etc/systemd/system/parallax.service": b"prior unit",
+            **{path: b"old state\n" for path in self.related},
+        }
+        for name, contents in previous.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents)
+        result = self.run_payload(**options)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name, contents in previous.items():
+            self.assertEqual((self.root / name).read_bytes(), contents, name)
 
     def test_first_install_allows_missing_unit_and_cache(self):
         for relative in self.related:
