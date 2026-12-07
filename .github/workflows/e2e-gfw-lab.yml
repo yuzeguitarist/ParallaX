@@ -188,10 +188,12 @@ jobs:
 
       - name: Summarize verdict
         if: always()
+        env:
+          LAB_LABEL: ${{ matrix.transport }}${{ matrix.profile_group != 'full' && format(', {0}', matrix.profile_group) || '' }}
         run: |
-          report="${{ github.workspace }}/lab-artifacts/lab-report.json"
+          report="$GITHUB_WORKSPACE/lab-artifacts/lab-report.json"
           if [ -f "$report" ]; then
-            echo "### GFW lab (${{ matrix.transport }}${{ matrix.profile_group != 'full' && format(', {0}', matrix.profile_group) || '' }})" >> "$GITHUB_STEP_SUMMARY"
+            printf '### GFW lab (%s)\n' "$LAB_LABEL" >> "$GITHUB_STEP_SUMMARY"
             python3 - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
           d = json.load(open(sys.argv[1]))

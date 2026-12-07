@@ -107,7 +107,7 @@ class PRCIWorkflowTests(unittest.TestCase):
         jobs = ci_jobs()
         for job in sorted(SUITES["all"] - CORE):
             with self.subTest(job=job):
-                call = re.search(r"^    uses: \./\.github/workflows/([a-z0-9-]+\.yml)$",
+                call = re.search(r"^    uses: \$/\.github/workflows/([a-z0-9-]+\.yml)$",
                                  jobs[job], flags=re.MULTILINE)
                 self.assertIsNotNone(call)
                 workflow = (WORKFLOWS / call[1]).read_text(encoding="utf-8")

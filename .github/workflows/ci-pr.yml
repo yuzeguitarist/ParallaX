@@ -293,14 +293,14 @@ jobs:
       contents: read
       packages: read
       security-events: write
-    uses: ./.github/workflows/codeql.yml
+    uses: $/.github/workflows/codeql.yml
 
   dependency-assurance:
     needs: select
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'security'))
-    uses: ./.github/workflows/dependency-assurance.yml
+    uses: $/.github/workflows/dependency-assurance.yml
     with:
       package_smoke: ${{ needs.select.outputs.package_smoke == 'true' }}
       audit_delta: ${{ needs.select.outputs.scope == 'full' }}
@@ -310,7 +310,7 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.dudect == 'true') ||
       (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'security'))
-    uses: ./.github/workflows/dudect.yml
+    uses: $/.github/workflows/dudect.yml
     with:
       measure: ${{ needs.select.outputs.dudect_measure == 'true' }}
 
@@ -322,7 +322,7 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: ./.github/workflows/semgrep.yml
+    uses: $/.github/workflows/semgrep.yml
     with:
       source_paths: ${{ needs.select.outputs.semgrep_source_paths }}
 
@@ -331,7 +331,7 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.assurance != 'none') ||
       (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'security'))
-    uses: ./.github/workflows/security-assurance.yml
+    uses: $/.github/workflows/security-assurance.yml
     with:
       models_only: ${{ needs.select.outputs.assurance == 'models' }}
 
@@ -340,49 +340,49 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.sanitizers == 'true') ||
       (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'security'))
-    uses: ./.github/workflows/security-sanitizers.yml
+    uses: $/.github/workflows/security-sanitizers.yml
 
   kani:
     needs: select
     if: >-
       (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.scope == 'full') ||
       (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol'))
-    uses: ./.github/workflows/kani.yml
+    uses: $/.github/workflows/kani.yml
 
   miri:
     if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
-    uses: ./.github/workflows/miri.yml
+    uses: $/.github/workflows/miri.yml
 
   formal:
     if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
-    uses: ./.github/workflows/formal.yml
+    uses: $/.github/workflows/formal.yml
 
   proverif:
     if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
-    uses: ./.github/workflows/proverif.yml
+    uses: $/.github/workflows/proverif.yml
 
   gfw-lab:
     needs: select
     if: >-
       (github.event_name == 'pull_request' && needs.select.outputs.gfw_lab == 'true') ||
       (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol'))
-    uses: ./.github/workflows/e2e-gfw-lab.yml
+    uses: $/.github/workflows/e2e-gfw-lab.yml
 
   fuzz-build:
     if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
-    uses: ./.github/workflows/ci-fuzz-build.yml
+    uses: $/.github/workflows/ci-fuzz-build.yml
 
   fuzz-smoke:
     if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
-    uses: ./.github/workflows/fuzz-pr.yml
+    uses: $/.github/workflows/fuzz-pr.yml
 
   netem:
     if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
-    uses: ./.github/workflows/ci-netem-bdp-bench.yml
+    uses: $/.github/workflows/ci-netem-bdp-bench.yml
 
   relay-teardown:
     if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
-    uses: ./.github/workflows/ci-relay-teardown.yml
+    uses: $/.github/workflows/ci-relay-teardown.yml
 
   check-selection:
     name: PR check selection
