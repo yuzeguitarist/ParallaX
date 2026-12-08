@@ -90,11 +90,13 @@ fn main() -> Result<()> {
     };
     let control_catches_structural = control_flag_present("first_flight_not_tls_record");
     let control_catches_entropy = control_flag_present("fully_encrypted_first_packet");
+    let control_catches_shaping = control_flag_present("shaping_constant_nonfull_size");
     let control_ok = match &control {
         Some(_) => {
             control_flagged >= cli.min_control_flagged
                 && control_catches_structural
                 && control_catches_entropy
+                && control_catches_shaping
         }
         // No control provided: cannot vouch for the detector -> do not pass.
         None => false,

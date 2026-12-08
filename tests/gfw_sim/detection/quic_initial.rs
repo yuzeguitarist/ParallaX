@@ -860,6 +860,132 @@ impl QuicChloReassembler {
     }
 }
 
+/// USENIX Security 2025 (Zohaib et al., *"Exposing and Circumventing SNI-based
+/// QUIC Censorship of the Great Firewall of China"*) 5-tuple flow tracking key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QuicFlowTuple {
+    pub client_ip: std::net::IpAddr,
+    pub client_port: u16,
+    pub server_ip: std::net::IpAddr,
+    pub server_port: u16,
+}
+
+impl QuicFlowTuple {
+    pub fn triple(self) -> QuicTriple {
+        QuicTriple {
+            client_ip: self.client_ip,
+            server_ip: self.server_ip,
+            server_port: self.server_port,
+        }
+    }
+}
+
+/// Rolling deduplication window of the GFW's QUIC 5-tuple flow table (Zohaib
+/// et al., USENIX Security 2025: only the first UDP datagram of a newly seen
+/// 5-tuple within 60 s triggers Initial decryption).
+pub const QUIC_FLOW_DEDUP_WINDOW: Duration = Duration::from_secs(60);
+
+/// Outcome of the full USENIX'25 / PETS'26 QUIC censorship pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuicPipelineVerdict {
+    /// Skipped by the `UDP sport > dport` port heuristic (bypasses ~70% of UDP
+    /// while still capturing >92% of client Initials — Zohaib et al. 2025).
+    PortHeuristicBypass { client_port: u16, server_port: u16 },
+    /// Skipped because this 5-tuple was already seen within the 60 s flow table
+    /// deduplication window (GFW only decrypts the first datagram of a flow).
+    FlowDedupBypass,
+    /// Skipped because the GFW's Initial decryption hardware hit its per-window
+    /// capacity ceiling (diurnal / flood overload bottleneck — USENIX'25).
+    OverloadBypass { decrypts_in_window: usize },
+    /// Initial packet was processed by the underlying [`QuicInitialDetector`].
+    Inspected(QuicInitialVerdict),
+}
+
+/// Full USENIX Security 2025 + PETS 2026 (QUICstep) QUIC censorship pipeline:
+/// port heuristic (`sport > dport`), 60-second 5-tuple deduplication, bounded
+/// decryption capacity (overload modeling), and RFC 9001 Initial decryption.
+pub struct QuicGfwPipeline {
+    pub detector: QuicInitialDetector,
+    pub enforce_sport_gt_dport: bool,
+    pub dedup_window: Duration,
+    /// Optional per-window decryption capacity cap (`None` = unlimited).
+    pub max_decrypts_per_window: Option<usize>,
+    seen_flows: std::cell::RefCell<std::collections::HashMap<QuicFlowTuple, Instant>>,
+    decrypts_used: std::cell::Cell<usize>,
+}
+
+impl Default for QuicGfwPipeline {
+    fn default() -> Self {
+        Self {
+            detector: QuicInitialDetector::default(),
+            enforce_sport_gt_dport: true,
+            dedup_window: QUIC_FLOW_DEDUP_WINDOW,
+            max_decrypts_per_window: None,
+            seen_flows: std::cell::RefCell::new(std::collections::HashMap::new()),
+            decrypts_used: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl QuicGfwPipeline {
+    pub fn with_decrypt_budget(mut self, max_decrypts: usize) -> Self {
+        self.max_decrypts_per_window = Some(max_decrypts);
+        self
+    }
+
+    pub fn inspect_datagram(
+        &self,
+        packet: &[u8],
+        flow: QuicFlowTuple,
+        now: Instant,
+    ) -> QuicPipelineVerdict {
+        // Residual 3-tuple drop applies even before the port heuristic once a
+        // (client_ip, server_ip, server_port) triple has been blocked (which is
+        // why PETS 2026 QUICstep connection migration must either change the
+        // server endpoint or evade the initial trigger).
+        let triple = flow.triple();
+        if self.detector.is_dropped(&triple) {
+            return QuicPipelineVerdict::Inspected(QuicInitialVerdict::BlockSni {
+                sni: String::from("<residual-drop>"),
+                matched_rule: String::from("<residual-3tuple>"),
+                dcid: Vec::new(),
+            });
+        }
+
+        // Stage 1: USENIX'25 UDP sport > dport heuristic.
+        if self.enforce_sport_gt_dport && flow.client_port <= flow.server_port {
+            return QuicPipelineVerdict::PortHeuristicBypass {
+                client_port: flow.client_port,
+                server_port: flow.server_port,
+            };
+        }
+
+        // Stage 2: 60-second 5-tuple first-datagram-only deduplication.
+        {
+            let mut seen = self.seen_flows.borrow_mut();
+            seen.retain(|_, ts| now.saturating_duration_since(*ts) < self.dedup_window);
+            if seen.contains_key(&flow) {
+                return QuicPipelineVerdict::FlowDedupBypass;
+            }
+            seen.insert(flow, now);
+        }
+
+        // Stage 3: Decryption-engine hardware capacity check (USENIX'25 overload).
+        let used = self.decrypts_used.get();
+        if let Some(cap) = self.max_decrypts_per_window {
+            if used >= cap {
+                return QuicPipelineVerdict::OverloadBypass {
+                    decrypts_in_window: used,
+                };
+            }
+        }
+        self.decrypts_used.set(used + 1);
+
+        // Stage 4: RFC 9001 Initial decryption + SNI blocklist.
+        QuicPipelineVerdict::Inspected(self.detector.inspect(packet, Some(triple)))
+    }
+}
+
 /// Crypto stream parser: TLS ClientHello carried inside QUIC Initial does *not*
 /// have the outer 5-byte TLS record header (the Crypto-frame payload is the
 /// handshake message starting at type=0x01). We add a synthetic TLS record
@@ -1212,5 +1338,74 @@ mod tests {
             QuicInitialVerdict::Failed(msg) => assert!(msg.contains("budget")),
             other => panic!("expected budget-exceeded escape, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn usenix25_quic_pipeline_enforces_sport_gt_dport_and_dedup_and_overload() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (blocked_pkt, _) = build_parallax_initial_packet("relay7.shadowsocks.io");
+        let (clean_pkt, _) = build_parallax_initial_packet("cloudflare.com");
+        let now = Instant::now();
+        let cip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+        let sip = IpAddr::V4(Ipv4Addr::new(104, 16, 132, 229));
+
+        // 1) sport <= dport skips Initial decryption (USENIX'25 port heuristic).
+        let pipe = QuicGfwPipeline::default();
+        let low_port = QuicFlowTuple {
+            client_ip: cip,
+            client_port: 400,
+            server_ip: sip,
+            server_port: 443,
+        };
+        assert_eq!(
+            pipe.inspect_datagram(&blocked_pkt, low_port, now),
+            QuicPipelineVerdict::PortHeuristicBypass {
+                client_port: 400,
+                server_port: 443
+            }
+        );
+
+        // 2) First datagram on a new 5-tuple with sport > dport is decrypted;
+        //    a second datagram on the SAME 5-tuple within 60 s hits FlowDedupBypass.
+        let flow1 = QuicFlowTuple {
+            client_ip: cip,
+            client_port: 50001,
+            server_ip: sip,
+            server_port: 443,
+        };
+        assert!(matches!(
+            pipe.inspect_datagram(&clean_pkt, flow1, now),
+            QuicPipelineVerdict::Inspected(QuicInitialVerdict::AllowSni { .. })
+        ));
+        assert_eq!(
+            pipe.inspect_datagram(&blocked_pkt, flow1, now + Duration::from_secs(5)),
+            QuicPipelineVerdict::FlowDedupBypass
+        );
+
+        // 3) Decryption-engine overload sheds subsequent Initials (USENIX'25).
+        let overloaded = QuicGfwPipeline::default().with_decrypt_budget(1);
+        let flow_a = QuicFlowTuple {
+            client_ip: cip,
+            client_port: 51000,
+            server_ip: sip,
+            server_port: 443,
+        };
+        let flow_b = QuicFlowTuple {
+            client_ip: cip,
+            client_port: 51001,
+            server_ip: sip,
+            server_port: 443,
+        };
+        assert!(matches!(
+            overloaded.inspect_datagram(&clean_pkt, flow_a, now),
+            QuicPipelineVerdict::Inspected(QuicInitialVerdict::AllowSni { .. })
+        ));
+        assert_eq!(
+            overloaded.inspect_datagram(&blocked_pkt, flow_b, now),
+            QuicPipelineVerdict::OverloadBypass {
+                decrypts_in_window: 1
+            }
+        );
     }
 }

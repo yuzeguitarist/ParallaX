@@ -3,10 +3,13 @@
 use std::time::Duration;
 
 use crate::gfw_sim::detection::{
-    active_prober::ProbeAggregate, burst_statistics::BurstVerdict, dns_inject::DnsAction,
+    active_prober::ProbeAggregate, burst_statistics::BurstVerdict, cross_flow::CrossFlowVerdict,
+    cross_layer_rtt::CrossLayerRttVerdict, dl_classifier::DlProxyVerdict, dns_inject::DnsAction,
     fully_encrypted::FullyEncryptedVerdict, http_host::HttpHostVerdict,
-    quic_initial::QuicInitialVerdict, sni_filter::SniVerdict, tcp_dual_mb::DualMbDecision,
-    tls_fingerprint::TlsFingerprintVerdict,
+    quic_initial::QuicInitialVerdict, quic_timing::QuicTimingVerdict,
+    regional_firewall::RegionalVerdict, sni_filter::SniVerdict, tcp_dual_mb::DualMbDecision,
+    tls_certificate::CertificateVerdict, tls_fingerprint::TlsFingerprintVerdict,
+    tls_in_tls::TlsInTlsVerdict, traffic_shaping::TrafficShapingVerdict,
 };
 use crate::gfw_sim::injection::EgressAction;
 
@@ -272,6 +275,256 @@ impl From<DnsAction> for LayerVerdict {
                 "dns_inject",
                 format!("rewrote answer to NXDOMAIN (keyword={matched_keyword})"),
             ),
+        }
+    }
+}
+
+impl From<TrafficShapingVerdict> for LayerVerdict {
+    fn from(v: TrafficShapingVerdict) -> Self {
+        match v {
+            TrafficShapingVerdict::InsufficientData { records } => LayerVerdict::inconclusive(
+                "traffic_shaping",
+                format!("only {records} records observed"),
+            ),
+            TrafficShapingVerdict::BrowserConsistent { profile } => LayerVerdict::allow(
+                "traffic_shaping",
+                format!(
+                    "n={} H_c2s={:.2}b H_s2c={:.2}b modal={}({:.0}%) iat_cv={:.2} run_mean={:.2} jsd={:.3}",
+                    profile.total_records,
+                    profile.c2s_length_entropy_bits,
+                    profile.s2c_length_entropy_bits,
+                    profile.modal_len,
+                    profile.modal_size_concentration * 100.0,
+                    profile.iat_cv,
+                    profile.direction_run_mean,
+                    profile.min_jsd_to_safari,
+                ),
+            ),
+            TrafficShapingVerdict::ShapingSuspicious { anomalies, profile } => {
+                LayerVerdict::suspicious(
+                    "traffic_shaping",
+                    format!(
+                        "anomalies={anomalies:?} (n={} jsd={:.3} iat_cv={:.2})",
+                        profile.total_records, profile.min_jsd_to_safari, profile.iat_cv,
+                    ),
+                )
+            }
+            TrafficShapingVerdict::ShapingDetected { anomalies, profile } => LayerVerdict::block(
+                "traffic_shaping",
+                format!(
+                    "anomalies={anomalies:?} (n={} modal={}({:.0}%) iat_cv={:.2} run_mean={:.2})",
+                    profile.total_records,
+                    profile.modal_len,
+                    profile.modal_size_concentration * 100.0,
+                    profile.iat_cv,
+                    profile.direction_run_mean,
+                ),
+            ),
+        }
+    }
+}
+
+impl From<TlsInTlsVerdict> for LayerVerdict {
+    fn from(v: TlsInTlsVerdict) -> Self {
+        match v {
+            TlsInTlsVerdict::InsufficientData { flights } => {
+                LayerVerdict::inconclusive("tls_in_tls", format!("only {flights} directional flights"))
+            }
+            TlsInTlsVerdict::Clean {
+                flights,
+                best_similarity,
+            } => LayerVerdict::allow(
+                "tls_in_tls",
+                format!("flights={flights} best_sim={best_similarity:.3}"),
+            ),
+            TlsInTlsVerdict::SuspiciousNestedHandshake {
+                best_match,
+                matches_found,
+            } => LayerVerdict::suspicious(
+                "tls_in_tls",
+                format!(
+                    "template={} sim={:.3} offset={} hits={} bytes={:?}",
+                    best_match.template,
+                    best_match.similarity,
+                    best_match.flight_offset,
+                    matches_found,
+                    best_match.observed_bytes,
+                ),
+            ),
+            TlsInTlsVerdict::EncapsulatedTlsDetected {
+                best_match,
+                matches_found,
+            } => LayerVerdict::block(
+                "tls_in_tls",
+                format!(
+                    "USENIX'24 nested TLS detected: template={} sim={:.3} offset={} hits={} bytes={:?}",
+                    best_match.template,
+                    best_match.similarity,
+                    best_match.flight_offset,
+                    matches_found,
+                    best_match.observed_bytes,
+                ),
+            ),
+        }
+    }
+}
+
+impl From<CrossLayerRttVerdict> for LayerVerdict {
+    fn from(v: CrossLayerRttVerdict) -> Self {
+        match v {
+            CrossLayerRttVerdict::InsufficientData {
+                transport_samples,
+                app_samples,
+            } => LayerVerdict::inconclusive(
+                "cross_layer_rtt",
+                format!("insufficient RTT samples (transport={transport_samples}, app={app_samples})"),
+            ),
+            CrossLayerRttVerdict::DirectLike { metrics } => LayerVerdict::allow(
+                "cross_layer_rtt",
+                format!(
+                    "T_rtt={:.1}ms A_rtt={:.1}ms delta={:.1}ms ratio={:.2}x",
+                    metrics.transport_median_ms,
+                    metrics.app_median_ms,
+                    metrics.delta_ms,
+                    metrics.rtt_ratio,
+                ),
+            ),
+            CrossLayerRttVerdict::ElevatedDelta { metrics } => LayerVerdict::suspicious(
+                "cross_layer_rtt",
+                format!(
+                    "T_rtt={:.1}ms A_rtt={:.1}ms delta={:.1}ms ratio={:.2}x spread={:.2}x",
+                    metrics.transport_median_ms,
+                    metrics.app_median_ms,
+                    metrics.delta_ms,
+                    metrics.rtt_ratio,
+                    metrics.spread_amplification,
+                ),
+            ),
+            CrossLayerRttVerdict::ProxyRttDiscrepancy { metrics } => LayerVerdict::block(
+                "cross_layer_rtt",
+                format!(
+                    "NDSS'25 proxy RTT discrepancy: T_rtt={:.1}ms A_rtt={:.1}ms delta={:.1}ms ratio={:.2}x",
+                    metrics.transport_median_ms,
+                    metrics.app_median_ms,
+                    metrics.delta_ms,
+                    metrics.rtt_ratio,
+                ),
+            ),
+        }
+    }
+}
+
+impl From<DlProxyVerdict> for LayerVerdict {
+    fn from(v: DlProxyVerdict) -> Self {
+        match v {
+            DlProxyVerdict::InsufficientData { records } => {
+                LayerVerdict::inconclusive("dl_classifier", format!("only {records} records"))
+            }
+            DlProxyVerdict::BenignLike {
+                cnn_prob,
+                gbdt_prob,
+                ensemble_prob,
+                top_features,
+            } => LayerVerdict::allow(
+                "dl_classifier",
+                format!(
+                    "p_ens={ensemble_prob:.3} (1d_cnn={cnn_prob:.3}, gbdt={gbdt_prob:.3}) top={top_features:?}"
+                ),
+            ),
+            DlProxyVerdict::SuspiciousProxy {
+                cnn_prob,
+                gbdt_prob,
+                ensemble_prob,
+                top_features,
+            } => LayerVerdict::suspicious(
+                "dl_classifier",
+                format!(
+                    "p_ens={ensemble_prob:.3} (1d_cnn={cnn_prob:.3}, gbdt={gbdt_prob:.3}) top={top_features:?}"
+                ),
+            ),
+            DlProxyVerdict::DetectedProxy {
+                cnn_prob,
+                gbdt_prob,
+                ensemble_prob,
+                top_features,
+            } => LayerVerdict::block(
+                "dl_classifier",
+                format!(
+                    "p_ens={ensemble_prob:.3} (1d_cnn={cnn_prob:.3}, gbdt={gbdt_prob:.3}) top={top_features:?}"
+                ),
+            ),
+        }
+    }
+}
+
+impl From<RegionalVerdict> for LayerVerdict {
+    fn from(v: RegionalVerdict) -> Self {
+        match v {
+            RegionalVerdict::Disabled => LayerVerdict::inconclusive("regional_firewall", "disabled"),
+            RegionalVerdict::Allow { region, sni } => LayerVerdict::allow(
+                "regional_firewall",
+                format!("region={region} SNI={}", sni.as_deref().unwrap_or("<none>")),
+            ),
+            RegionalVerdict::BlockProvincialSni {
+                region,
+                sni,
+                matched_rule,
+                rst_payload_len,
+            } => LayerVerdict::block(
+                "regional_firewall",
+                format!(
+                    "S&P'25 region={region} SNI={sni} rule={matched_rule} rst_payload={rst_payload_len}B"
+                ),
+            ),
+            RegionalVerdict::BlockPort443Surge { port } => LayerVerdict::block(
+                "regional_firewall",
+                format!("Aug'25 unconditional port-{port} surge block"),
+            ),
+        }
+    }
+}
+
+impl From<CrossFlowVerdict> for LayerVerdict {
+    fn from(v: CrossFlowVerdict) -> Self {
+        match v {
+            CrossFlowVerdict::BrowserLike => {
+                LayerVerdict::allow("cross_flow", "browser-like topology")
+            }
+            CrossFlowVerdict::CoordinatedFanOut {
+                distinct_groups,
+                span,
+            } => LayerVerdict::block(
+                "cross_flow",
+                format!("coordinated fan-out: {distinct_groups} distinct networks in {span:?}"),
+            ),
+        }
+    }
+}
+
+impl From<QuicTimingVerdict> for LayerVerdict {
+    fn from(v: QuicTimingVerdict) -> Self {
+        match v {
+            QuicTimingVerdict::H3Like => {
+                LayerVerdict::allow("quic_timing", "bursty H3-like pacing")
+            }
+            QuicTimingVerdict::OverlyRegular { inter_arrival_cv } => LayerVerdict::block(
+                "quic_timing",
+                format!("constant-rate pacing CV={inter_arrival_cv:.3}"),
+            ),
+        }
+    }
+}
+
+impl From<CertificateVerdict> for LayerVerdict {
+    fn from(v: CertificateVerdict) -> Self {
+        match v {
+            CertificateVerdict::Consistent => LayerVerdict::allow(
+                "tls_certificate",
+                "certificate matches SNI and CA heuristics",
+            ),
+            CertificateVerdict::Suspicious { tells } => {
+                LayerVerdict::suspicious("tls_certificate", format!("tells={tells:?}"))
+            }
         }
     }
 }

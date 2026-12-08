@@ -241,6 +241,27 @@ class StatisticalTests(unittest.TestCase):
             model = analyze.fit(data, backend, 12)
             self.assertEqual(analyze.auc([(model(row), row["y"]) for row in data]), 1)
 
+    def test_stdlib_gbdt_and_mlp_dl_models_and_shaping_features(self):
+        data = rows(10)
+        for backend in ("gbdt", "mlp_dl"):
+            info = analyze.model_backend(backend)
+            self.assertEqual(info["version"], "stdlib-v1")
+            model = analyze.fit(data, backend, 42)
+            self.assertEqual(analyze.auc([(model(row), row["y"]) for row in data]), 1.0)
+        # Verify traffic-shaping & TLS-in-TLS features extract cleanly and fire on
+        # a nested TLS-in-TLS 3-turn record sequence.
+        nested = [
+            (0, 0, 23, 540),
+            (40_000, 1, 23, 3200),
+            (80_000, 0, 23, 110),
+            (120_000, 1, 23, 1024),
+            (160_000, 0, 23, 1024),
+        ]
+        vec = analyze.features(nested)
+        self.assertGreater(vec["tls_in_tls_max_sim"], 0.9)
+        self.assertGreater(vec["mod64_quantization_frac"], 0.0)
+        self.assertGreaterEqual(vec["up_length_entropy_bits"], 0.0)
+
 
 class ManifestTests(unittest.TestCase):
     def test_non_object_manifest_and_capture_entries_fail_as_evidence_errors(self):

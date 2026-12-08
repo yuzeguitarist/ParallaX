@@ -8,13 +8,22 @@ use rand::{rngs::StdRng, SeedableRng};
 use crate::gfw_sim::detection::{
     active_prober::{ActiveProber, ProbeObservation},
     burst_statistics::{BurstDetector, LengthObservation},
+    cross_flow::{ConnectionEvent, CrossFlowDetector},
+    cross_layer_rtt::{CrossLayerRttDetector, RttObservations},
+    dl_classifier::{DlProxyDetector, MIN_DL_RECORDS},
     dns_inject::{DnsAction, DnsInjector},
     fully_encrypted::{evaluate as fe_evaluate, FullyEncryptedVerdict},
     http_host::{HttpHostFilter, HttpHostVerdict},
+    maat_rules::{AttrValue, MatchContext, RuleSet},
     quic_initial::{QuicInitialDetector, QuicInitialVerdict, QuicTriple},
-    sni_filter::{SniFilter, SniVerdict},
+    quic_timing::{QuicPacket, QuicTimingDetector},
+    regional_firewall::{RegionalFirewall, RegionalPolicy, RegionalVerdict},
+    sni_filter::{parse_client_hello, SniFilter, SniVerdict},
     tcp_dual_mb::{DualMbDecision, DualMiddlebox, FlowKey, MbrStage},
+    tls_certificate::{assess_certificate, CertificateMetadata},
     tls_fingerprint::{evaluate as tls_fp_evaluate, TlsFingerprintVerdict},
+    tls_in_tls::TlsInTlsDetector,
+    traffic_shaping::TrafficShapingDetector,
 };
 use crate::gfw_sim::injection::{
     BlockingPolicy, EgressAction, ResidualBlockTable, ResidualBlockTuple, TcpResetReason,
@@ -73,9 +82,15 @@ pub struct GfwSimulator {
     sni_filter: SniFilter,
     dual_mb: DualMiddlebox,
     quic_detector: QuicInitialDetector,
+    quic_timing: QuicTimingDetector,
     dns_injector: DnsInjector,
     http_host_filter: HttpHostFilter,
     burst_detector: BurstDetector,
+    shaping_detector: TrafficShapingDetector,
+    tls_in_tls_detector: TlsInTlsDetector,
+    cross_layer_rtt: CrossLayerRttDetector,
+    regional_firewall: RegionalFirewall,
+    cross_flow: CrossFlowDetector,
     active_prober: ActiveProber,
     residual: ResidualBlockTable,
     rng: StdRng,
@@ -94,9 +109,15 @@ impl GfwSimulator {
             sni_filter: SniFilter::default(),
             dual_mb,
             quic_detector: QuicInitialDetector::default(),
+            quic_timing: QuicTimingDetector::default(),
             dns_injector: DnsInjector::default(),
             http_host_filter: HttpHostFilter::default(),
             burst_detector: BurstDetector::default(),
+            shaping_detector: TrafficShapingDetector::default(),
+            tls_in_tls_detector: TlsInTlsDetector::default(),
+            cross_layer_rtt: CrossLayerRttDetector::default(),
+            regional_firewall: RegionalFirewall::default(),
+            cross_flow: CrossFlowDetector::default(),
             active_prober: ActiveProber::default(),
             residual,
             rng,
@@ -245,6 +266,119 @@ impl GfwSimulator {
                 }
             }
             layer_verdicts.push(derived);
+
+            // ---------------- 5b. Traffic shaping & packet statistics ----------------
+            let mut shaping = self.shaping_detector.clone();
+            shaping.check_timing = scenario.check_shaping_timing;
+            let sv = shaping.evaluate(&scenario.length_series);
+            let s_derived = LayerVerdict::from(sv);
+            if matches!(
+                s_derived.kind,
+                crate::gfw_sim::runtime::verdict::VerdictKind::Block
+            ) && self.config.blocking_policy.enforce_traffic_shaping
+            {
+                egress_actions.push(EgressAction::TcpReset {
+                    reason: TcpResetReason::TrafficShapingAnomaly,
+                    seq_ack_note: format!("traffic_shaping {}", s_derived.detail),
+                });
+                if let Some(triple) = scenario.tcp_triple() {
+                    self.residual.record(triple);
+                }
+            }
+            layer_verdicts.push(s_derived);
+
+            // ---------------- 5c. USENIX'24 TLS-in-TLS encapsulated handshake ----------------
+            let tv = self.tls_in_tls_detector.evaluate(&scenario.length_series);
+            let t_derived = LayerVerdict::from(tv);
+            if matches!(
+                t_derived.kind,
+                crate::gfw_sim::runtime::verdict::VerdictKind::Block
+            ) && self.config.blocking_policy.enforce_tls_in_tls
+            {
+                egress_actions.push(EgressAction::TcpReset {
+                    reason: TcpResetReason::TlsInTlsDetected,
+                    seq_ack_note: format!("tls_in_tls {}", t_derived.detail),
+                });
+                if let Some(triple) = scenario.tcp_triple() {
+                    self.residual.record(triple);
+                }
+            }
+            layer_verdicts.push(t_derived);
+
+            // ---------------- 5d. Deep Learning (1D-CNN + GBDT) proxy classifier ----------------
+            if scenario.enable_dl_classifier && scenario.length_series.len() >= MIN_DL_RECORDS {
+                let dl = DlProxyDetector::shared().evaluate(&scenario.length_series);
+                let dl_derived = LayerVerdict::from(dl);
+                if matches!(
+                    dl_derived.kind,
+                    crate::gfw_sim::runtime::verdict::VerdictKind::Block
+                ) && self.config.blocking_policy.enforce_dl_classifier
+                {
+                    egress_actions.push(EgressAction::TcpReset {
+                        reason: TcpResetReason::DlProxyClassifier,
+                        seq_ack_note: format!("dl_classifier {}", dl_derived.detail),
+                    });
+                    if let Some(triple) = scenario.tcp_triple() {
+                        self.residual.record(triple);
+                    }
+                }
+                layer_verdicts.push(dl_derived);
+            }
+        }
+
+        // ---------------- 5e. NDSS'25 Cross-layer RTT discrepancy ----------------
+        if let Some(rtt_obs) = &scenario.rtt_observations {
+            let rv = self
+                .cross_layer_rtt
+                .evaluate(rtt_obs, &scenario.length_series);
+            let r_derived = LayerVerdict::from(rv);
+            if matches!(
+                r_derived.kind,
+                crate::gfw_sim::runtime::verdict::VerdictKind::Block
+            ) && self.config.blocking_policy.enforce_cross_layer_rtt
+            {
+                egress_actions.push(EgressAction::TcpReset {
+                    reason: TcpResetReason::CrossLayerRttDiscrepancy,
+                    seq_ack_note: format!("cross_layer_rtt {}", r_derived.detail),
+                });
+                if let Some(triple) = scenario.tcp_triple() {
+                    self.residual.record(triple);
+                }
+            }
+            layer_verdicts.push(r_derived);
+        }
+
+        // ---------------- 5f. Cross-flow topology correlation ----------------
+        if !scenario.cross_flow_events.is_empty() {
+            let cf = self.cross_flow.evaluate(&scenario.cross_flow_events);
+            let cf_derived = LayerVerdict::from(cf);
+            if matches!(
+                cf_derived.kind,
+                crate::gfw_sim::runtime::verdict::VerdictKind::Block
+            ) && self.config.blocking_policy.enforce_cross_flow
+            {
+                egress_actions.push(EgressAction::TcpReset {
+                    reason: TcpResetReason::CrossFlowFanOut,
+                    seq_ack_note: format!("cross_flow {}", cf_derived.detail),
+                });
+            }
+            layer_verdicts.push(cf_derived);
+        }
+
+        // ---------------- 5g. QUIC pacing / timing plausibility ----------------
+        if !scenario.quic_packets.is_empty() {
+            let qt = self.quic_timing.evaluate(&scenario.quic_packets);
+            let qt_derived = LayerVerdict::from(qt);
+            if matches!(
+                qt_derived.kind,
+                crate::gfw_sim::runtime::verdict::VerdictKind::Block
+            ) && self.config.blocking_policy.enforce_quic_timing
+            {
+                egress_actions.push(EgressAction::UdpDrop {
+                    reason: UdpDropReason::QuicTimingAnomaly,
+                });
+            }
+            layer_verdicts.push(qt_derived);
         }
 
         // ---------------- 6. Active prober ----------------
@@ -397,6 +531,73 @@ impl GfwSimulator {
                 }
             }
         }
+
+        // (e) IEEE S&P 2025 regional / provincial firewall layer (Henan / Fujian / Port-443 surge).
+        if scenario.regional_policy != RegionalPolicy::Disabled {
+            let rv = self.regional_firewall.evaluate(
+                scenario.regional_policy,
+                bytes,
+                scenario.server_port,
+            );
+            let r_derived = LayerVerdict::from(rv.clone());
+            if matches!(
+                rv,
+                RegionalVerdict::BlockProvincialSni { .. }
+                    | RegionalVerdict::BlockPort443Surge { .. }
+            ) && self.config.blocking_policy.enforce_regional_firewall
+            {
+                egress_actions.push(EgressAction::TcpReset {
+                    reason: TcpResetReason::RegionalFirewallReset,
+                    seq_ack_note: r_derived.detail.clone(),
+                });
+                if let Some(triple) = scenario.tcp_triple() {
+                    self.residual.record(triple);
+                }
+            }
+            layer_verdicts.push(r_derived);
+        }
+
+        // (f) TLS certificate consistency check (when server cert metadata is supplied).
+        if let Some(cert_meta) = &scenario.certificate_meta {
+            if let Ok(parsed) = parse_client_hello(bytes) {
+                if let Some(sni) = parsed.sni.as_deref() {
+                    let cv = assess_certificate(sni, cert_meta);
+                    layer_verdicts.push(LayerVerdict::from(cv));
+                }
+            }
+        }
+
+        // (g) Geedge / TSG Maat boolean CNF rule engine (USENIX'26).
+        if let Some(rules) = &scenario.maat_rules {
+            let mut ctx = MatchContext::new().set("payload", AttrValue::Bytes(bytes.to_vec()));
+            if let Some(port) = scenario.server_port {
+                ctx.insert("port", AttrValue::Number(i64::from(port)));
+            }
+            if let Some(ip) = scenario.server_ip {
+                ctx.insert("dst_ip", AttrValue::Addr(ip));
+            }
+            if let Ok(parsed) = parse_client_hello(bytes) {
+                if let Some(sni) = parsed.sni {
+                    ctx.insert("sni", AttrValue::Text(sni));
+                }
+            }
+            let hits = rules.matching_labels(&ctx);
+            if hits.is_empty() {
+                layer_verdicts.push(LayerVerdict::allow("maat_rules", "0 rules matched"));
+            } else {
+                let detail = format!("matched rules: {}", hits.join(", "));
+                if self.config.blocking_policy.enforce_maat_rules {
+                    egress_actions.push(EgressAction::TcpReset {
+                        reason: TcpResetReason::MaatRuleMatch,
+                        seq_ack_note: detail.clone(),
+                    });
+                    if let Some(triple) = scenario.tcp_triple() {
+                        self.residual.record(triple);
+                    }
+                }
+                layer_verdicts.push(LayerVerdict::block("maat_rules", detail));
+            }
+        }
     }
 
     fn handle_udp_datagram(
@@ -439,6 +640,51 @@ pub struct ScenarioInputs<'a> {
     pub client_ip: Option<IpAddr>,
     pub server_ip: Option<IpAddr>,
     pub server_port: Option<u16>,
+    /// Optional NDSS'25 cross-layer RTT measurements (transport + optional app RTTs).
+    pub rtt_observations: Option<RttObservations>,
+    /// Optional cross-flow connection topology events (multipath/fleet fan-out).
+    pub cross_flow_events: Vec<ConnectionEvent>,
+    /// Optional QUIC packet timing observations (constant-rate pacing check).
+    pub quic_packets: Vec<QuicPacket>,
+    /// Optional server certificate metadata for SNI/CA consistency checks.
+    pub certificate_meta: Option<CertificateMetadata>,
+    /// Optional Geedge/TSG Maat CNF ruleset evaluated against flow attributes.
+    pub maat_rules: Option<RuleSet>,
+    /// Optional regional/provincial firewall layer behind the national GFW.
+    pub regional_policy: RegionalPolicy,
+    /// Enable the pure-Rust 1D-CNN + GBDT deep-learning proxy classifier on
+    /// `length_series` (default `true`).
+    pub enable_dl_classifier: bool,
+    /// Enable timing-based shaping checks (`ConstantRatePacing`, `AutocorrelatedTiming`).
+    /// Default `true`; disable on synthetic length-only traces with placeholder timestamps.
+    pub check_shaping_timing: bool,
+}
+
+impl<'a> Default for ScenarioInputs<'a> {
+    fn default() -> Self {
+        Self {
+            label: "scenario",
+            flow_label: "flow",
+            flow_key: None,
+            dns_query: None,
+            events_c2s: Vec::new(),
+            events_s2c: Vec::new(),
+            length_series: Vec::new(),
+            probe_observations: Vec::new(),
+            precheck_residual_tuple: None,
+            client_ip: None,
+            server_ip: None,
+            server_port: None,
+            rtt_observations: None,
+            cross_flow_events: Vec::new(),
+            quic_packets: Vec::new(),
+            certificate_meta: None,
+            maat_rules: None,
+            regional_policy: RegionalPolicy::Disabled,
+            enable_dl_classifier: true,
+            check_shaping_timing: true,
+        }
+    }
 }
 
 impl<'a> ScenarioInputs<'a> {

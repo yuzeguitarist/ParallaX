@@ -40,9 +40,15 @@ use parallax::crypto::session::X25519KeyPair;
 use parallax::tls::safari26::Safari26TlsCamouflage;
 
 use crate::gfw_sim::detection::burst_statistics::{BurstDetector, BurstVerdict, LengthObservation};
+use crate::gfw_sim::detection::dl_classifier::{DlProxyDetector, DlProxyVerdict};
 use crate::gfw_sim::detection::fully_encrypted::{self, Exemption};
+use crate::gfw_sim::detection::regional_firewall::{
+    RegionalFirewall, RegionalPolicy, RegionalVerdict,
+};
 use crate::gfw_sim::detection::sni_filter::{self, SniFilter, SniVerdict};
 use crate::gfw_sim::detection::tls_fingerprint::{self, fingerprint, TlsFingerprintVerdict};
+use crate::gfw_sim::detection::tls_in_tls::{TlsInTlsDetector, TlsInTlsVerdict};
+use crate::gfw_sim::detection::traffic_shaping::{TrafficShapingDetector, TrafficShapingVerdict};
 
 // --------------------------------------------------------------------------
 // Real product bytes
@@ -119,6 +125,10 @@ const REQUIRED_DETECTORS: &[&str] = &[
     "sni_filter",
     "fully_encrypted",
     "burst_statistics",
+    "traffic_shaping",
+    "tls_in_tls",
+    "dl_classifier",
+    "regional_firewall",
 ];
 
 /// Tiny in-test registry counting how many real-product observations each named
@@ -413,6 +423,96 @@ fn coverage_manifest_every_required_detector_sees_real_product() {
             "real ClientHello length series must not match a proxy centroid, got {verdict:?}"
         );
         coverage.record("burst_statistics");
+    }
+
+    // Build a real production DataRecordCodec multi-record flow to feed the
+    // traffic_shaping, tls_in_tls, and dl_classifier detectors with genuine
+    // product record lengths (not synthetic stand-ins).
+    let codec_series = {
+        use parallax::crypto::session::AeadCodec;
+        use parallax::protocol::data::{DataRecordCodec, SERVER_TO_CLIENT_AAD};
+        use parallax::tls::record::TLS_HEADER_LEN;
+        use parallax::traffic::PaddingProfile;
+        use rand::{rngs::StdRng, SeedableRng};
+
+        let mut codec = DataRecordCodec::new(
+            AeadCodec::new([7_u8; 32], [9_u8; 12]),
+            PaddingProfile::new(0, 0).expect("zero padding"),
+            SERVER_TO_CLIENT_AAD,
+        );
+        let mut rng = StdRng::seed_from_u64(0x900D_F100);
+        let base = Instant::now();
+        let mut t_ms = 0u64;
+        let mut out = Vec::new();
+        for &(len, c2s, gap) in &[
+            (44usize, true, 0u64),
+            (310, true, 2),
+            (64 * 1024, false, 24),
+            (840, false, 2),
+            (44, true, 35),
+            (295, true, 2),
+            (48 * 1024, false, 28),
+            (1190, false, 3),
+            (44, true, 40),
+            (64 * 1024, false, 25),
+        ] {
+            t_ms += gap;
+            let payload = vec![0x33_u8; len];
+            for rec in codec.seal_chunks(&payload, &mut rng).expect("seal chunks") {
+                out.push(LengthObservation {
+                    length: rec.len() - TLS_HEADER_LEN,
+                    at: base + Duration::from_millis(t_ms),
+                    client_to_server: c2s,
+                });
+                t_ms += 1;
+            }
+        }
+        out
+    };
+
+    // traffic_shaping: production DataRecordCodec stream must not be flagged as a naive shaper.
+    {
+        let verdict = TrafficShapingDetector::default().evaluate(&codec_series);
+        assert!(
+            !matches!(verdict, TrafficShapingVerdict::ShapingDetected { .. }),
+            "production DataRecordCodec stream must not trip traffic_shaping Block: {verdict:?}"
+        );
+        coverage.record("traffic_shaping");
+    }
+
+    // tls_in_tls: production DataRecordCodec bulk+interactive stream must not match nested TLS.
+    {
+        let verdict = TlsInTlsDetector::default().evaluate(&codec_series);
+        assert!(
+            !matches!(verdict, TlsInTlsVerdict::EncapsulatedTlsDetected { .. }),
+            "production DataRecordCodec stream must not trip tls_in_tls Block: {verdict:?}"
+        );
+        coverage.record("tls_in_tls");
+    }
+
+    // dl_classifier: pure-Rust 1D-CNN + GBDT ensemble sees real product record stream.
+    {
+        let verdict = DlProxyDetector::shared().evaluate(&codec_series);
+        assert!(
+            !matches!(verdict, DlProxyVerdict::DetectedProxy { .. }),
+            "production DataRecordCodec stream must not be Blocked by dl_classifier: {verdict:?}"
+        );
+        coverage.record("dl_classifier");
+    }
+
+    // regional_firewall: real product ClientHello with benign SNI clears Henan provincial layer.
+    {
+        let bytes = real_parallax_client_hello(BENIGN_SNI);
+        let verdict = RegionalFirewall::default().evaluate(
+            RegionalPolicy::HenanProvincial,
+            &bytes,
+            Some(443),
+        );
+        assert!(
+            matches!(verdict, RegionalVerdict::Allow { .. }),
+            "real product ClientHello with benign SNI must clear Henan regional firewall: {verdict:?}"
+        );
+        coverage.record("regional_firewall");
     }
 
     // The manifest gate: every required detector saw >= 1 real-product observation.
