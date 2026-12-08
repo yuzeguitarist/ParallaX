@@ -2127,7 +2127,8 @@ impl ClientMuxPool {
         // No Verified UDP path: the mux stays on TCP, byte-identical to before.
         let limits = self.limits;
         let (server_read, server_write) = server.into_split();
-        let (seal_to_server, open_from_server) = data_session.into_data_codecs();
+        let (mut seal_to_server, open_from_server) = data_session.into_data_codecs();
+        seal_to_server.set_tls_in_tls_shaping(self.traffic.tls_in_tls_shaping);
         let channel_capacity = stream_limit
             .saturating_mul(limits.frame_channel_per_stream)
             .max(1);
@@ -3037,6 +3038,8 @@ async fn handle_local_connection_with_cid(
                 return Err(err);
             }
         };
+    let initial_inner_tls_ch =
+        crate::traffic::TlsInTlsShaper::looks_like_tls_client_hello(&initial_payload);
     let connect_request = ConnectRequest {
         host: request.host,
         port: request.port,
@@ -3063,6 +3066,8 @@ async fn handle_local_connection_with_cid(
         data_session,
         chunk_size,
         cover: CoverTrafficProfile::from_config(traffic),
+        tls_in_tls_shaping: traffic.tls_in_tls_shaping,
+        initial_inner_tls_ch,
         retained_quic,
         reachability,
         cid,
@@ -4224,6 +4229,8 @@ struct ClientRelay {
     data_session: ClientDataSession,
     chunk_size: usize,
     cover: CoverTrafficProfile,
+    tls_in_tls_shaping: bool,
+    initial_inner_tls_ch: bool,
     /// Retained QUIC fast-plane endpoint + connection when the probe was Verified.
     /// `Some` => carry the relay over a reliable bidi stream (the client is the
     /// bidi opener); `None` => the relay stays on the TCP record legs exactly as
@@ -4263,13 +4270,19 @@ impl ClientRelay {
             data_session,
             chunk_size,
             cover,
+            tls_in_tls_shaping,
+            initial_inner_tls_ch,
             retained_quic,
             reachability,
             cid,
         } = self;
         let mut local_write = Some(local_write);
         let local_buf = vec![0_u8; relay_read_buffer_len(chunk_size)];
-        let (seal_to_server, open_from_server) = data_session.into_data_codecs();
+        let (mut seal_to_server, open_from_server) = data_session.into_data_codecs();
+        seal_to_server.set_tls_in_tls_shaping(tls_in_tls_shaping);
+        if initial_inner_tls_ch {
+            seal_to_server.note_initial_inner_tls_client_hello();
+        }
 
         // Shared idle backstop for the relay (main's DoS hardening). Without it a
         // server that goes silent (e.g. an on-path adversary holding the single

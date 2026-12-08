@@ -544,25 +544,6 @@ mod kani_proofs {
         }
         let _ = PaddingProfile::unpadded_len(&buf[..len]);
     }
-
-    #[kani::proof]
-    fn tls_in_tls_shaper_never_exceeds_max_extra_pad() {
-        use super::TlsInTlsShaper;
-        use rand::{rngs::StdRng, SeedableRng};
-
-        let mut shaper = TlsInTlsShaper::new(kani::any());
-        let mut buf = [0_u8; 16];
-        for b in buf.iter_mut() {
-            *b = kani::any();
-        }
-        let len: usize = kani::any();
-        kani::assume(len <= buf.len());
-        let max_extra: usize = kani::any();
-        kani::assume(max_extra <= 16_383);
-        let mut rng = StdRng::seed_from_u64(42);
-        let pad = shaper.extra_pad_for_record(&buf[..len], max_extra, &mut rng);
-        assert!(pad <= max_extra);
-    }
 }
 
 #[cfg(test)]
@@ -962,5 +943,25 @@ mod tests {
         let pad_fin2 = c2s.extra_pad_for_record(&fin2, 15_000, &mut rng);
         assert!((1_100..=2_900).contains(&(fin2.len() + pad_fin2)));
         assert_eq!(c2s.extra_pad_for_record(&fin2, 15_000, &mut rng), 0);
+    }
+
+    #[test]
+    fn tls_in_tls_shaper_never_exceeds_max_extra_pad() {
+        let mut rng = StdRng::seed_from_u64(404);
+        let iters = if cfg!(miri) { 64 } else { 1000 };
+        for i in 0..iters {
+            let mut shaper = TlsInTlsShaper::new(i % 2 == 0);
+            let len = rng.gen_range(0_usize..=64);
+            let mut buf: Vec<u8> = (0..len).map(|_| rng.gen::<u8>()).collect();
+            if len >= 6 && rng.gen_bool(0.5) {
+                buf[0] = 0x16;
+                buf[1] = 0x03;
+                buf[2] = rng.gen_range(0x01..=0x03);
+                buf[5] = if i % 2 == 0 { 0x01 } else { 0x02 };
+            }
+            let max_extra = rng.gen_range(0_usize..=16_383);
+            let pad = shaper.extra_pad_for_record(&buf, max_extra, &mut rng);
+            assert!(pad <= max_extra);
+        }
     }
 }

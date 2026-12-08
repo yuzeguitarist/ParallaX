@@ -140,8 +140,6 @@ pub struct ClientDataSession {
     pq_mode: PqMode,
     data_aead: DataAeadPolicy,
     pq_identity_binding: Option<[u8; 32]>,
-    tls_in_tls_shaping: bool,
-    initial_inner_tls_ch: bool,
 }
 
 pub struct PendingPqRekey {
@@ -187,8 +185,6 @@ impl ClientDataSession {
             pq_mode: PqMode::Legacy,
             data_aead,
             pq_identity_binding: None,
-            tls_in_tls_shaping: traffic.tls_in_tls_shaping,
-            initial_inner_tls_ch: false,
         };
         session.keys.protect_secret_memory();
         session.seal_to_server.protect_secret_memory();
@@ -305,9 +301,6 @@ impl ClientDataSession {
     where
         R: RngCore + CryptoRng + rand::Rng + ?Sized,
     {
-        if crate::traffic::TlsInTlsShaper::looks_like_tls_client_hello(&request.initial_payload) {
-            self.initial_inner_tls_ch = true;
-        }
         request.protect_plaintext_memory();
         let payload = Zeroizing::new(request.encode()?);
         // C3: snap the CONNECT record onto a randomly chosen browser-magnitude
@@ -427,12 +420,7 @@ impl ClientDataSession {
         self.seal_to_server.max_plaintext_len()
     }
 
-    pub fn into_data_codecs(mut self) -> (DataRecordCodec, DataRecordCodec) {
-        self.seal_to_server
-            .set_tls_in_tls_shaping(self.tls_in_tls_shaping);
-        if self.initial_inner_tls_ch {
-            self.seal_to_server.note_initial_inner_tls_client_hello();
-        }
+    pub fn into_data_codecs(self) -> (DataRecordCodec, DataRecordCodec) {
         (self.seal_to_server, self.open_from_server)
     }
 

@@ -197,12 +197,12 @@ impl Conv1dProxyNet {
         for t in 0..l {
             for oc in 0..C1_OUT {
                 let mut sum = self.b1[oc];
-                for ic in 0..IN_CH {
-                    for k in 0..K1 {
-                        let ti = t as isize + k as isize - pad1 as isize;
-                        if ti >= 0 && (ti as usize) < l {
+                for k in 0..K1 {
+                    let ti = t as isize + k as isize - pad1 as isize;
+                    if ti >= 0 && (ti as usize) < l {
+                        for (ic, &x) in seq.data[ti as usize].iter().enumerate() {
                             let w_idx = (oc * IN_CH + ic) * K1 + k;
-                            sum += self.w1[w_idx] * seq.data[ti as usize][ic];
+                            sum += self.w1[w_idx] * x;
                         }
                     }
                 }
@@ -275,11 +275,11 @@ impl Conv1dProxyNet {
         for t in 0..l {
             for oc in 0..C1_OUT {
                 let mut sum = self.b1[oc];
-                for ic in 0..IN_CH {
-                    for k in 0..K1 {
-                        let ti = t as isize + k as isize - pad1 as isize;
-                        if ti >= 0 && (ti as usize) < l {
-                            sum += self.w1[(oc * IN_CH + ic) * K1 + k] * seq.data[ti as usize][ic];
+                for k in 0..K1 {
+                    let ti = t as isize + k as isize - pad1 as isize;
+                    if ti >= 0 && (ti as usize) < l {
+                        for (ic, &x) in seq.data[ti as usize].iter().enumerate() {
+                            sum += self.w1[(oc * IN_CH + ic) * K1 + k] * x;
                         }
                     }
                 }
@@ -413,12 +413,12 @@ impl Conv1dProxyNet {
                 }
                 let dz = da1[t * C1_OUT + oc];
                 g.b1[oc] += dz;
-                for ic in 0..IN_CH {
-                    for k in 0..K1 {
-                        let ti = t as isize + k as isize - pad1 as isize;
-                        if ti >= 0 && (ti as usize) < l {
+                for k in 0..K1 {
+                    let ti = t as isize + k as isize - pad1 as isize;
+                    if ti >= 0 && (ti as usize) < l {
+                        for (ic, &x) in seq.data[ti as usize].iter().enumerate() {
                             let w_idx = (oc * IN_CH + ic) * K1 + k;
-                            g.w1[w_idx] += dz * seq.data[ti as usize][ic];
+                            g.w1[w_idx] += dz * x;
                         }
                     }
                 }
@@ -1040,14 +1040,22 @@ fn build_training_corpus(seed: u64) -> (Vec<Vec<LengthObservation>>, Vec<u8>, us
 fn synth_benign_web_browse(rng: &mut StdRng) -> Vec<LengthObservation> {
     let base = Instant::now();
     let mut t_us = 0u64;
+    // Span both domestic CDN (14-65 ms) and direct cross-border/trans-Pacific
+    // HTTPS browsing (90-190 ms) so the 1D-CNN cannot use high RTT alone as a
+    // proxy shortcut.
+    let base_rtt_us = if rng.gen_bool(0.45) {
+        rng.gen_range(90_000..=190_000)
+    } else {
+        rng.gen_range(14_000..=65_000)
+    };
     let mut out = Vec::with_capacity(44);
-    for _ in 0..5 {
-        // H2 control + HEADERS request burst (1-3 C2S records).
+    for _ in 0..6 {
+        // H2/H1 request burst (1-3 C2S records).
         for _ in 0..rng.gen_range(1..=3) {
-            let len = if rng.gen_bool(0.45) {
-                rng.gen_range(28..=96)
+            let len = if rng.gen_bool(0.4) {
+                rng.gen_range(28..=140)
             } else {
-                rng.gen_range(240..=780)
+                rng.gen_range(240..=920)
             };
             out.push(LengthObservation {
                 length: len,
@@ -1057,12 +1065,13 @@ fn synth_benign_web_browse(rng: &mut StdRng) -> Vec<LengthObservation> {
             t_us += rng.gen_range(100..=2_500);
         }
         // Network RTT before response burst.
-        t_us += rng.gen_range(14_000..=65_000);
-        // S2C response burst (mix of H2 headers + full 16401 / medium DATA).
-        for _ in 0..rng.gen_range(3..=8) {
+        let jitter = rng.gen_range(0..=(base_rtt_us / 5).max(1));
+        t_us += base_rtt_us + jitter;
+        // S2C response burst (mix of single-record 10-15KB resources and multi-record 16401 bursts).
+        for _ in 0..rng.gen_range(1..=8) {
             let len = match rng.gen_range(0..10) {
                 0..=4 => 16401,
-                5..=7 => rng.gen_range(1200..=8500),
+                5..=7 => rng.gen_range(1800..=14_800),
                 _ => rng.gen_range(80..=900),
             };
             out.push(LengthObservation {
@@ -1072,7 +1081,7 @@ fn synth_benign_web_browse(rng: &mut StdRng) -> Vec<LengthObservation> {
             });
             t_us += rng.gen_range(80..=4_000);
         }
-        t_us += rng.gen_range(20_000..=180_000);
+        t_us += rng.gen_range(15_000..=180_000);
     }
     out
 }
@@ -1080,6 +1089,11 @@ fn synth_benign_web_browse(rng: &mut StdRng) -> Vec<LengthObservation> {
 fn synth_benign_interactive_api(rng: &mut StdRng) -> Vec<LengthObservation> {
     let base = Instant::now();
     let mut t_us = 0u64;
+    let base_rtt_us = if rng.gen_bool(0.45) {
+        rng.gen_range(90_000..=190_000)
+    } else {
+        rng.gen_range(12_000..=75_000)
+    };
     let mut out = Vec::with_capacity(42);
     for _ in 0..6 {
         // Browser XHR / fetch / GraphQL request burst (1-3 C2S records, no 16401).
@@ -1097,12 +1111,13 @@ fn synth_benign_interactive_api(rng: &mut StdRng) -> Vec<LengthObservation> {
             t_us += rng.gen_range(120..=3_500);
         }
         // Network RTT before JSON / HTML fragment response burst.
-        t_us += rng.gen_range(12_000..=85_000);
-        for _ in 0..rng.gen_range(3..=7) {
+        let jitter = rng.gen_range(0..=(base_rtt_us / 5).max(1));
+        t_us += base_rtt_us + jitter;
+        for _ in 0..rng.gen_range(1..=7) {
             let len = match rng.gen_range(0..10) {
                 0..=3 => rng.gen_range(80..=520),
                 4..=7 => rng.gen_range(650..=4200),
-                _ => rng.gen_range(4500..=11500),
+                _ => rng.gen_range(4500..=14_600),
             };
             out.push(LengthObservation {
                 length: len,
@@ -1111,7 +1126,7 @@ fn synth_benign_interactive_api(rng: &mut StdRng) -> Vec<LengthObservation> {
             });
             t_us += rng.gen_range(90..=5_500);
         }
-        t_us += rng.gen_range(25_000..=220_000);
+        t_us += rng.gen_range(20_000..=220_000);
     }
     out
 }
