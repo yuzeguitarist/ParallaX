@@ -14,7 +14,7 @@ use crate::{
         },
     },
     tls::record::{self, TLS_CONTENT_APPLICATION_DATA, TLS_LEGACY_VERSION},
-    traffic::{PaddingProfile, TrafficError},
+    traffic::{PaddingProfile, TlsInTlsShaper, TrafficError},
 };
 
 /// Maximum on-wire TLS record payload (the record `length` field: encrypted
@@ -85,6 +85,7 @@ pub struct DataRecordCodec {
     aead: AeadCodec,
     padding: PaddingProfile,
     aad: &'static [u8],
+    tls_in_tls_shaper: Option<TlsInTlsShaper>,
 }
 
 #[cfg(test)]
@@ -340,7 +341,32 @@ mod kani_proofs {
 
 impl DataRecordCodec {
     pub fn new(aead: AeadCodec, padding: PaddingProfile, aad: &'static [u8]) -> Self {
-        Self { aead, padding, aad }
+        Self {
+            aead,
+            padding,
+            aad,
+            tls_in_tls_shaper: None,
+        }
+    }
+
+    /// Enable or disable handshake-only anti-TLS-in-TLS shaping on steady-state
+    /// data records emitted by this codec. Disabled by default so handshake,
+    /// CONNECT, and unit-test codecs remain unchanged until the relay activates
+    /// it.
+    pub fn set_tls_in_tls_shaping(&mut self, enabled: bool) {
+        self.tls_in_tls_shaper = if enabled {
+            Some(TlsInTlsShaper::new(self.aad == CLIENT_TO_SERVER_AAD))
+        } else {
+            None
+        };
+    }
+
+    /// Inform an active client-side shaper that a single-stream CONNECT's 0-RTT
+    /// `initial_payload` already carried an inner TLS ClientHello.
+    pub fn note_initial_inner_tls_client_hello(&mut self) {
+        if let Some(shaper) = self.tls_in_tls_shaper.as_mut() {
+            shaper.note_initial_client_hello();
+        }
     }
 
     pub fn protect_secret_memory(&self) {
@@ -448,7 +474,22 @@ impl DataRecordCodec {
             return Err(err);
         }
         let payload_len = out.len() - ciphertext_start;
-        self.padding.apply_suffix_into(payload_len, rng, out);
+        let max_extra_pad =
+            OUTER_TLS_RECORD_LIMIT.saturating_sub(AEAD_TAG_LEN + PADDING_LEN_FIELD + payload_len);
+        let extra_pad = match self.tls_in_tls_shaper.as_mut() {
+            Some(shaper) => {
+                shaper.extra_pad_for_record(&out[ciphertext_start..], max_extra_pad, rng)
+            }
+            None => 0,
+        };
+        if extra_pad > 0 {
+            let total_pad = extra_pad
+                .max(usize::from(self.padding.min_len()))
+                .min(max_extra_pad);
+            self.padding.write_exact_padding_suffix(total_pad, rng, out);
+        } else {
+            self.padding.apply_suffix_into(payload_len, rng, out);
+        }
         let padded_len = out.len() - ciphertext_start;
         if padded_len + AEAD_TAG_LEN > OUTER_TLS_RECORD_LIMIT {
             out[ciphertext_start..].zeroize();
@@ -3744,5 +3785,73 @@ mod tests {
                 bands_seen.len()
             );
         }
+    }
+
+    #[test]
+    fn tls_in_tls_shaping_is_decode_transparent_and_preserves_16401_bulk() {
+        let key = [0x51_u8; KEY_LEN];
+        let nonce = [0x62_u8; NONCE_LEN];
+        let padding = PaddingProfile::new(0, 0).unwrap();
+        let mut c_enc =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, CLIENT_TO_SERVER_AAD);
+        let mut c_dec =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, CLIENT_TO_SERVER_AAD);
+        c_enc.set_tls_in_tls_shaping(true);
+
+        let mut s_enc =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, SERVER_TO_CLIENT_AAD);
+        let mut s_dec =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, SERVER_TO_CLIENT_AAD);
+        s_enc.set_tls_in_tls_shaping(true);
+
+        let mut rng = StdRng::seed_from_u64(0x715_1715);
+
+        // Turn 0: Inner ClientHello (512 B) -> expanded to [2500, 5400] + 18 overhead.
+        let mut inner_ch = vec![0xAA; 512];
+        inner_ch[0] = 0x16;
+        inner_ch[1] = 0x03;
+        inner_ch[2] = 0x01;
+        inner_ch[3..5].copy_from_slice(&507u16.to_be_bytes());
+        inner_ch[5] = 0x01;
+        let rec_ch = c_enc.seal(&inner_ch, &mut rng).unwrap();
+        let hdr_ch = record::parse_header(&rec_ch).unwrap();
+        assert!(hdr_ch.payload_len >= 2_500 && hdr_ch.payload_len <= OUTER_TLS_RECORD_LIMIT);
+        assert_eq!(c_dec.open(&rec_ch).unwrap(), inner_ch);
+
+        // Turn 1: Inner ServerHello + Cert (4100 B) -> expanded to [8600, 14800] + 18.
+        let mut inner_sh = vec![0xBB; 4_100];
+        inner_sh[0] = 0x16;
+        inner_sh[1] = 0x03;
+        inner_sh[2] = 0x03;
+        inner_sh[3..5].copy_from_slice(&120u16.to_be_bytes());
+        inner_sh[5] = 0x02;
+        let rec_sh = s_enc.seal(&inner_sh, &mut rng).unwrap();
+        let hdr_sh = record::parse_header(&rec_sh).unwrap();
+        assert!(hdr_sh.payload_len >= 8_600 && hdr_sh.payload_len <= OUTER_TLS_RECORD_LIMIT);
+        assert_eq!(s_dec.open(&rec_sh).unwrap(), inner_sh);
+
+        // Turn 2: Inner ClientFinished (120 B) -> expanded to [1100, 2900] + 18.
+        let inner_fin = vec![0x17; 120];
+        let rec_fin = c_enc.seal(&inner_fin, &mut rng).unwrap();
+        let hdr_fin = record::parse_header(&rec_fin).unwrap();
+        assert!(hdr_fin.payload_len >= 1_100 && hdr_fin.payload_len <= OUTER_TLS_RECORD_LIMIT);
+        assert_eq!(c_dec.open(&rec_fin).unwrap(), inner_fin);
+
+        // Post-handshake bulk download stays at exact native 16401 full records!
+        let bulk = vec![0x42; 64 * 1024];
+        let bulk_recs = s_enc.seal_chunks(&bulk, &mut rng).unwrap();
+        assert!(bulk_recs.len() >= 4);
+        for rec in &bulk_recs[..bulk_recs.len() - 1] {
+            let hdr = record::parse_header(rec).unwrap();
+            assert_eq!(
+                hdr.payload_len, OUTER_TLS_RECORD_LIMIT,
+                "post-handshake bulk records must preserve exact 16401 full framing"
+            );
+        }
+        let mut recovered = Vec::new();
+        for rec in &bulk_recs {
+            recovered.extend_from_slice(&s_dec.open(rec).unwrap());
+        }
+        assert_eq!(recovered, bulk);
     }
 }

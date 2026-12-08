@@ -2812,6 +2812,11 @@ where
     let connect_record = seal_to_server
         .seal(&connect_payload, &mut OsRng)
         .map_err(|err| io::Error::other(err.to_string()))?;
+    seal_to_server.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
+    if crate::traffic::TlsInTlsShaper::looks_like_tls_client_hello(&connect_request.initial_payload)
+    {
+        seal_to_server.note_initial_inner_tls_client_hello();
+    }
     // Both request writes and the response read share one deadline, including
     // time spent waiting for stream credit and for the target to connect.
     let open_deadline = tokio::time::Instant::now() + CLIENT_ESTABLISH_TIMEOUT;
