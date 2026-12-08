@@ -729,9 +729,30 @@ fn seal_config(
         config.display()
     );
 
+    // Merge into an existing bundle rather than clobbering it. Inspect the
+    // destination under the publication locks before creating a host key.
+    let existing_bundle = match fs::symlink_metadata(&bundle_path) {
+        Ok(_) => Some(secret_store::read_bundle(&bundle_path).with_context(|| {
+            format!(
+                "refusing to overwrite unreadable sealed bundle {}",
+                bundle_path.display()
+            )
+        })?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", bundle_path.display()))
+        }
+    };
     let host_key_bytes = match secret_store::load_host_key(host_key) {
         Ok(key) => key,
         Err(secret_store::SealError::HostKeyMissing { path }) => {
+            anyhow::ensure!(
+                existing_bundle.is_none(),
+                "cannot re-seal {} without its original host key at {}; restore the original key \
+                 before retrying",
+                bundle_path.display(),
+                path.display()
+            );
             match secret_store::create_host_key(host_key) {
                 Ok(key) => {
                     println!("Created host keyfile: {}", path.display());
@@ -748,24 +769,7 @@ fn seal_config(
     // Keep the host key's current buffer protected for the whole seal.
     process_hardening::protect_secret_bytes("cli.seal.host_key", host_key_bytes.as_slice());
 
-    // Merge into an existing bundle rather than clobbering it, so sealing one
-    // config never silently drops entries another config sealed into the same
-    // bundle. A present-but-unreadable bundle aborts the seal (don't overwrite a
-    // bundle we can't parse — it may hold other live secrets).
-    let mut bundle = match fs::symlink_metadata(&bundle_path) {
-        Ok(_) => secret_store::read_bundle(&bundle_path).with_context(|| {
-            format!(
-                "refusing to overwrite unreadable sealed bundle {}",
-                bundle_path.display()
-            )
-        })?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            secret_store::SealedBundle::default()
-        }
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to inspect {}", bundle_path.display()))
-        }
-    };
+    let mut bundle = existing_bundle.unwrap_or_default();
     secret_store::seal_into(
         &mut bundle,
         &host_key_bytes,
@@ -2267,6 +2271,72 @@ mod tests {
                 assert!(dir.path().join("second.toml.secrets.enc").exists());
             }
             std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seal_requires_the_original_key_for_an_existing_bundle() {
+        let _env_guard = HOST_KEY_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.toml");
+        let second = dir.path().join("second.toml");
+        let bundle = dir.path().join("shared.enc");
+        let host_key = dir.path().join("host.key");
+        let backup_key = dir.path().join("backup.key");
+        for path in [&first, &second] {
+            let generated = generate_config_template(
+                "127.0.0.1:0",
+                "127.0.0.1:1080",
+                "example.com:443",
+                "example.com:443",
+                "example.com",
+            )
+            .unwrap();
+            write_secret_file(path, &generated.server).unwrap();
+        }
+        let expected_first = Config::load(&first).unwrap();
+        let expected_second = Config::load(&second).unwrap();
+        seal_config(&first, Some(&bundle), Some(&host_key), false).unwrap();
+        let sealed_first = fs::read(&first).unwrap();
+        let inline_second = crate::config::read_secret_config_file(&second).unwrap();
+        let sealed_bundle = fs::read(&bundle).unwrap();
+        fs::rename(&host_key, &backup_key).unwrap();
+
+        let result = seal_config(&second, Some(&bundle), Some(&host_key), false);
+        assert!(result.is_err());
+        assert!(!host_key.exists(), "seal created a replacement host key");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("original host key"));
+        assert!(fs::read(&first).unwrap() == sealed_first);
+        assert!(
+            crate::config::read_secret_config_file(&second)
+                .unwrap()
+                .as_str()
+                == inline_second.as_str()
+        );
+        assert!(fs::read(&bundle).unwrap() == sealed_bundle);
+
+        fs::rename(&backup_key, &host_key).unwrap();
+        seal_config(&second, Some(&bundle), Some(&host_key), false).unwrap();
+        std::env::set_var(crate::secret_store::HOST_KEY_ENV, &host_key);
+        let actual_first = Config::load(&first);
+        let actual_second = Config::load(&second);
+        std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
+        for (actual, expected) in [
+            (actual_first, expected_first),
+            (actual_second, expected_second),
+        ] {
+            for (actual, expected) in actual
+                .unwrap()
+                .secret_sources()
+                .iter()
+                .zip(expected.secret_sources())
+            {
+                assert!(actual.source.as_b64() == expected.source.as_b64());
+            }
         }
     }
 
