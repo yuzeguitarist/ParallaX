@@ -61,6 +61,11 @@ if command == "systemctl":
         raise SystemExit(1)
     elif args[0] == "show":
         print("User=parallax\nDescription=ParallaX")
+elif command == "mkdir":
+    lock = root / "run/parallax-deploy-lock"
+    if args != ["-m", "0700", "--", str(lock)]:
+        raise SystemExit("unexpected mkdir arguments: " + repr(args))
+    lock.mkdir(mode=0o700)
 elif command in ("rm", "rmdir"):
     for arg in args:
         if arg.startswith("-"):
@@ -94,14 +99,15 @@ class UninstallStopTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="parallax-uninstall-stop-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
+        (self.root / "run").mkdir()
         self.commands_dir = self.root / "commands"
         self.commands_dir.mkdir()
         for command in ("cat", "grep", "dirname", "readlink", "awk", "sort", "tr"):
             (self.commands_dir / command).symlink_to(shutil.which(command))
         stub = self.put("stub", f"#!{sys.executable}\n{STUB}")
         stub.chmod(0o755)
-        for command in ("systemctl", "ufw", "sysctl", "snap", "id", "userdel", "rm", "rmdir"):
+        for command in ("systemctl", "ufw", "sysctl", "snap", "id", "userdel", "mkdir", "rm", "rmdir"):
             (self.commands_dir / command).symlink_to(stub)
         self.put("states.json", json.dumps({"parallax.service": "active running"}))
         self.artifacts = [
@@ -127,7 +133,7 @@ class UninstallStopTests(unittest.TestCase):
     def run_payload(self, **options):
         # Keep utility lookup hermetic, including the payload's usual sbin paths.
         script = self.remote_script.replace('export PATH="$PATH:/usr/sbin:/sbin"', 'export PATH="$PATH"')
-        script = re.sub(r"/(?:etc/|var/lib/|usr/local/lib/|run/systemd/|usr/lib/systemd/|lib/systemd/)",
+        script = re.sub(r"/(?:etc/|var/lib/|usr/local/lib/|run/systemd/|run/parallax-deploy-lock|usr/lib/systemd/|lib/systemd/)",
                         lambda match: f"{self.root}{match[0]}", script)
         env = {
             **os.environ, "PATH": str(self.commands_dir), "VPS_ROOT": str(self.root),
@@ -136,13 +142,19 @@ class UninstallStopTests(unittest.TestCase):
             "SERVICE_NAME": "parallax", "REMOVE_USER": "1", "REMOVE_PARCA_AGENT": "1",
             "FAIL_STOP": "", "FAIL_INVENTORY": "", **options,
         }
+        log = self.root / "commands.jsonl"
+        log.unlink(missing_ok=True)
         # Regular stdin avoids blocking Python writes to small macOS pipes.
         with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as script_input:
             script_input.write(script)
             script_input.seek(0)
             self.result = run_bounded_command([self.bash, "-s"], env=env, stdin=script_input)
-        log = self.root / "commands.jsonl"
-        self.commands = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        commands = [json.loads(line) for line in log.read_text().splitlines()]
+        lock = self.root / "run/parallax-deploy-lock"
+        self.assertEqual(commands[0], ["mkdir", "-m", "0700", "--", str(lock)])
+        self.assertEqual(commands[-1], ["rmdir", "--", str(lock)])
+        self.assertFalse(lock.exists())
+        self.commands = commands[1:-1]
 
     def assert_aborted_intact(self):
         self.assertNotEqual(self.result.returncode, 0, self.result.stdout + self.result.stderr)
