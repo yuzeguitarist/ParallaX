@@ -45,7 +45,7 @@ pub use crate::tls::safari26::ServerCertVerifier;
 /// Version of this module's public contract. An embedder pins the value it was
 /// written against and fails its build on a mismatch; see `EMBEDDING.md` for the
 /// bump policy and changelog.
-pub const API_VERSION: u32 = 8;
+pub const API_VERSION: u32 = 9;
 
 /// Datagrams an association buffers toward the embedder before dropping.
 const UDP_ASSOCIATION_QUEUE: usize = 64;

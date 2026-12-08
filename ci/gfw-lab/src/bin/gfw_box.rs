@@ -128,8 +128,12 @@ struct FlowAcc {
     first_flight: Vec<u8>,
     /// Server->client first bytes (for the strong pipeline's ServerHello / MB-R).
     first_flight_s2c: Vec<u8>,
+    /// Timestamps of first C2S and first S2C bytes (for transport handshake RTT).
+    first_c2s_at: Option<Instant>,
+    first_s2c_at: Option<Instant>,
     /// Every relayed record as (len, c2s, t_ms) — the censor-visible length /
-    /// timing series that feeds burst statistics. Bounded to keep JSON small.
+    /// timing series that feeds burst statistics and traffic-shaping detectors.
+    /// Bounded to keep JSON small.
     records: Vec<(usize, bool, f64)>,
 }
 
@@ -185,6 +189,9 @@ struct UdpCounters {
     reordered: AtomicU64,
     duplicated: AtomicU64,
 }
+
+/// Bounded UDP/QUIC datagram capture log `(len, is_c2s, t_ms)`.
+type UdpTraceLog = Arc<Mutex<Vec<(usize, bool, f64)>>>;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -243,6 +250,19 @@ async fn run_adversary(args: AdversaryArgs) -> Result<()> {
         //    flow may be.)
         let blocked = minimal_client_hello("relay7.shadowsocks.io");
         emit_flow(&args.target, &blocked).await;
+
+        // 5) Naive constant-size 512B traffic-shaping proxy control: starts with
+        //    a valid ClientHello (so H1/H2 do not fire) followed by 20 fixed-size
+        //    512 B TLS ApplicationData records — exercises the traffic-shaping
+        //    constant-size detector on the live wire.
+        let mut shaped = minimal_client_hello("www.cloudflare.com");
+        for _ in 0..20 {
+            shaped.extend_from_slice(&[0x17, 0x03, 0x03, 0x02, 0x00]); // 512 B record
+            let mut body = vec![0u8; 512];
+            rng.fill(&mut body[..]);
+            shaped.extend_from_slice(&body);
+        }
+        emit_flow(&args.target, &shaped).await;
     }
     // Give the relay a moment to record the flows before it is asked to report.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -272,6 +292,8 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
 
     let flows: FlowRegistry = Arc::new(Mutex::new(Vec::new()));
     let udp = Arc::new(UdpCounters::default());
+    let udp_trace: UdpTraceLog = Arc::new(Mutex::new(Vec::new()));
+    let relay_started = Instant::now();
 
     // Bind BEFORE announcing readiness so the orchestrator's log-grep cannot
     // race ahead of an actually-listening socket.
@@ -288,8 +310,10 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
         eprintln!("gfw-box udp relay listening: listen={ul} upstream={uu}");
         let profile = profile.clone();
         let udp = Arc::clone(&udp);
+        let udp_trace = Arc::clone(&udp_trace);
         tokio::spawn(async move {
-            if let Err(e) = run_udp_relay(ingress, uu, profile, udp).await {
+            if let Err(e) = run_udp_relay(ingress, uu, profile, udp, udp_trace, relay_started).await
+            {
                 eprintln!("gfw-box udp relay ended: {e:#}");
             }
         });
@@ -347,7 +371,7 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(400)).await;
     write_report(&args.report, &profile, &flows, &udp)?;
     if let Some(path) = &args.capture {
-        write_capture(path, &args.role, &profile.name, &flows)?;
+        write_capture(path, &args.role, &profile.name, &flows, &udp_trace)?;
     }
     Ok(())
 }
@@ -355,15 +379,31 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
 /// Write a full replayable capture (ClientHello, server first records, and the
 /// record length/timing series) so the strong-pipeline replay test can judge
 /// these exact live flows with the repo's GfwSimulator detectors.
-fn write_capture(path: &str, role: &str, profile_name: &str, flows: &FlowRegistry) -> Result<()> {
+fn write_capture(
+    path: &str,
+    role: &str,
+    profile_name: &str,
+    flows: &FlowRegistry,
+    udp_trace: &UdpTraceLog,
+) -> Result<()> {
     use gfw_lab::report::{to_hex, CaptureFile, CaptureRecord, CaptureTrace};
     let accs: Vec<Arc<Mutex<FlowAcc>>> = flows.lock().unwrap().clone();
+    let mut udp_records: Vec<CaptureRecord> = udp_trace
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|&(len, c2s, t_ms)| CaptureRecord { len, c2s, t_ms })
+        .collect();
     let mut traces = Vec::new();
     for acc in &accs {
         let g = acc.lock().unwrap();
         if g.first_flight.is_empty() {
             continue; // nothing sent -> nothing to replay
         }
+        let handshake_rtt_ms = match (g.first_c2s_at, g.first_s2c_at) {
+            (Some(c), Some(s)) if s >= c => Some(s.duration_since(c).as_secs_f64() * 1000.0),
+            _ => None,
+        };
         traces.push(CaptureTrace {
             role: role.to_string(),
             link_profile: profile_name.to_string(),
@@ -375,6 +415,8 @@ fn write_capture(path: &str, role: &str, profile_name: &str, flows: &FlowRegistr
                 .iter()
                 .map(|&(len, c2s, t_ms)| CaptureRecord { len, c2s, t_ms })
                 .collect(),
+            handshake_rtt_ms,
+            udp_datagrams: std::mem::take(&mut udp_records),
         });
     }
     let file = CaptureFile {
@@ -457,6 +499,10 @@ fn snapshot(acc: &Arc<Mutex<FlowAcc>>) -> FlowObservation {
         .start
         .map(|s| s.elapsed().as_secs_f64() * 1000.0)
         .unwrap_or(0.0);
+    let handshake_rtt_ms = match (g.first_c2s_at, g.first_s2c_at) {
+        (Some(c), Some(s)) if s >= c => Some(s.duration_since(c).as_secs_f64() * 1000.0),
+        _ => None,
+    };
     FlowObservation {
         flow_id: g.flow_id,
         client_addr: g.client_addr.clone(),
@@ -468,6 +514,8 @@ fn snapshot(acc: &Arc<Mutex<FlowAcc>>) -> FlowObservation {
         segments_s2c: g.segments_s2c,
         c2s_gaps_ms: g.c2s_gaps_ms.clone(),
         first_flight: g.first_flight.clone(),
+        records: g.records.clone(),
+        handshake_rtt_ms,
     }
 }
 
@@ -565,6 +613,7 @@ where
                         a.bytes_c2s += n as u64;
                         a.segments_c2s += 1;
                         let now = Instant::now();
+                        a.first_c2s_at.get_or_insert(now);
                         if let Some(prev) = a.last_c2s {
                             a.c2s_gaps_ms
                                 .push(now.duration_since(prev).as_secs_f64() * 1000.0);
@@ -578,6 +627,7 @@ where
                     Direction::S2C => {
                         a.bytes_s2c += n as u64;
                         a.segments_s2c += 1;
+                        a.first_s2c_at.get_or_insert_with(Instant::now);
                         if a.first_flight_s2c.len() < FIRST_FLIGHT_CAP {
                             let take = (FIRST_FLIGHT_CAP - a.first_flight_s2c.len()).min(n);
                             a.first_flight_s2c.extend_from_slice(&chunk[..take]);
@@ -605,6 +655,8 @@ async fn run_udp_relay(
     upstream: SocketAddr,
     profile: LinkProfile,
     counters: Arc<UdpCounters>,
+    udp_trace: UdpTraceLog,
+    started: Instant,
 ) -> Result<()> {
     let ingress = Arc::new(ingress);
     // client_addr -> upstream socket dedicated to that client.
@@ -621,6 +673,12 @@ async fn run_udp_relay(
             }
         };
         let datagram = buf[..n].to_vec();
+        {
+            let mut log = udp_trace.lock().unwrap();
+            if log.len() < MAX_CAPTURE_RECORDS {
+                log.push((n, true, started.elapsed().as_secs_f64() * 1000.0));
+            }
+        }
 
         // Get-or-create the dedicated upstream socket for this client.
         let up = {
@@ -647,6 +705,8 @@ async fn run_udp_relay(
                         client,
                         profile.clone(),
                         Arc::clone(&counters),
+                        Arc::clone(&udp_trace),
+                        started,
                     );
                     s
                 }
@@ -736,12 +796,20 @@ fn spawn_udp_return_pump(
     client: SocketAddr,
     profile: LinkProfile,
     counters: Arc<UdpCounters>,
+    udp_trace: UdpTraceLog,
+    started: Instant,
 ) {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         // Note: UDP has no EOF — `Ok(0)` is a legitimate zero-length datagram,
         // so it is forwarded like any other; only a socket error ends the pump.
         while let Ok(n) = upstream_sock.recv(&mut buf).await {
+            {
+                let mut log = udp_trace.lock().unwrap();
+                if log.len() < MAX_CAPTURE_RECORDS {
+                    log.push((n, false, started.elapsed().as_secs_f64() * 1000.0));
+                }
+            }
             forward_datagram_impaired(
                 UdpDest::Client(Arc::clone(&ingress), client),
                 buf[..n].to_vec(),

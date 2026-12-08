@@ -14,7 +14,7 @@ use crate::{
         },
     },
     tls::record::{self, TLS_CONTENT_APPLICATION_DATA, TLS_LEGACY_VERSION},
-    traffic::{PaddingProfile, TrafficError},
+    traffic::{PaddingProfile, TlsInTlsShaper, TrafficError},
 };
 
 /// Maximum on-wire TLS record payload (the record `length` field: encrypted
@@ -85,6 +85,7 @@ pub struct DataRecordCodec {
     aead: AeadCodec,
     padding: PaddingProfile,
     aad: &'static [u8],
+    tls_in_tls_shaper: Option<TlsInTlsShaper>,
 }
 
 #[cfg(test)]
@@ -340,7 +341,32 @@ mod kani_proofs {
 
 impl DataRecordCodec {
     pub fn new(aead: AeadCodec, padding: PaddingProfile, aad: &'static [u8]) -> Self {
-        Self { aead, padding, aad }
+        Self {
+            aead,
+            padding,
+            aad,
+            tls_in_tls_shaper: None,
+        }
+    }
+
+    /// Enable or disable handshake-only anti-TLS-in-TLS shaping on steady-state
+    /// data records emitted by this codec. Disabled by default so handshake,
+    /// CONNECT, and unit-test codecs remain unchanged until the relay activates
+    /// it.
+    pub fn set_tls_in_tls_shaping(&mut self, enabled: bool) {
+        self.tls_in_tls_shaper = if enabled {
+            Some(TlsInTlsShaper::new(self.aad == CLIENT_TO_SERVER_AAD))
+        } else {
+            None
+        };
+    }
+
+    /// Inform an active client-side shaper that a single-stream CONNECT's 0-RTT
+    /// `initial_payload` already carried an inner TLS ClientHello.
+    pub fn note_initial_inner_tls_client_hello(&mut self) {
+        if let Some(shaper) = self.tls_in_tls_shaper.as_mut() {
+            shaper.note_initial_client_hello();
+        }
     }
 
     pub fn protect_secret_memory(&self) {
@@ -448,7 +474,22 @@ impl DataRecordCodec {
             return Err(err);
         }
         let payload_len = out.len() - ciphertext_start;
-        self.padding.apply_suffix_into(payload_len, rng, out);
+        let max_extra_pad =
+            OUTER_TLS_RECORD_LIMIT.saturating_sub(AEAD_TAG_LEN + PADDING_LEN_FIELD + payload_len);
+        let extra_pad = match self.tls_in_tls_shaper.as_mut() {
+            Some(shaper) => {
+                shaper.extra_pad_for_record(&out[ciphertext_start..], max_extra_pad, rng)
+            }
+            None => 0,
+        };
+        if extra_pad > 0 {
+            let total_pad = extra_pad
+                .max(usize::from(self.padding.min_len()))
+                .min(max_extra_pad);
+            self.padding.write_exact_padding_suffix(total_pad, rng, out);
+        } else {
+            self.padding.apply_suffix_into(payload_len, rng, out);
+        }
         let padded_len = out.len() - ciphertext_start;
         if padded_len + AEAD_TAG_LEN > OUTER_TLS_RECORD_LIMIT {
             out[ciphertext_start..].zeroize();
@@ -1040,6 +1081,24 @@ impl DataRecordCodec {
         let nonce_base = unwind_guard.0.nonce_base();
         let aad = self.aad;
         let padding = self.padding;
+        // Compute handshake-only anti-TLS-in-TLS padding sequentially before
+        // parallel dispatch so per-stream state transitions (e.g. ClientHello ->
+        // pending ClientFinished) match `seal_records_into`. Lazily allocates
+        // only when a record in this batch actually needs extra padding.
+        let extra_pads = self.tls_in_tls_shaper.as_mut().and_then(|shaper| {
+            let mut pads: Option<Vec<usize>> = None;
+            let mut off = 0;
+            for (idx, &len) in record_lens.iter().enumerate() {
+                let max_extra =
+                    OUTER_TLS_RECORD_LIMIT.saturating_sub(AEAD_TAG_LEN + PADDING_LEN_FIELD + len);
+                let pad = shaper.extra_pad_for_record(&plaintext[off..off + len], max_extra, rng);
+                if pad > 0 {
+                    pads.get_or_insert_with(|| vec![0; record_count])[idx] = pad;
+                }
+                off += len;
+            }
+            pads
+        });
         #[cfg(test)]
         let panic_group = PARALLEL_SEAL_PANIC_GROUP.with(|group| group.take());
 
@@ -1050,8 +1109,12 @@ impl DataRecordCodec {
             let records_here = (record_count - next_record).div_ceil(group_count - group);
             let record_end = next_record + records_here;
             let lens = record_lens[next_record..record_end].to_vec();
+            let group_extra_pads = extra_pads.as_ref().and_then(|pads| {
+                let slice = &pads[next_record..record_end];
+                slice.iter().any(|&p| p > 0).then(|| slice.to_vec())
+            });
             let span: usize = lens.iter().sum();
-            let prepared = padding.max_len() == 0;
+            let prepared = padding.max_len() == 0 && group_extra_pads.is_none();
             let group_plaintext = if prepared {
                 prepare_unpadded_records(&plaintext[byte_offset..byte_offset + span], &lens)
             } else {
@@ -1073,6 +1136,7 @@ impl DataRecordCodec {
                     group_base_sequence,
                     group_plaintext,
                     &lens,
+                    group_extra_pads.as_deref(),
                     seed,
                     prepared,
                 )
@@ -1255,7 +1319,7 @@ impl DataRecordCodec {
 
 /// One record's plaintext source, either borrowed or already staged in `out`.
 enum WorkerRecord<'a> {
-    Plaintext(&'a [u8]),
+    Plaintext { bytes: &'a [u8], extra_pad: usize },
     Prepared { start: usize, len: usize },
 }
 
@@ -1304,7 +1368,10 @@ where
 {
     let prepared = matches!(record, WorkerRecord::Prepared { .. });
     let (record_start, ciphertext_end) = match record {
-        WorkerRecord::Plaintext(plaintext) => {
+        WorkerRecord::Plaintext {
+            bytes: plaintext,
+            extra_pad,
+        } => {
             let start = out.len();
             out.extend_from_slice(&[
                 TLS_CONTENT_APPLICATION_DATA,
@@ -1314,7 +1381,16 @@ where
                 0,
             ]);
             out.extend_from_slice(plaintext);
-            padding.apply_suffix_into(plaintext.len(), rng, out);
+            if extra_pad > 0 {
+                let max_extra_pad = OUTER_TLS_RECORD_LIMIT
+                    .saturating_sub(AEAD_TAG_LEN + PADDING_LEN_FIELD + plaintext.len());
+                let total_pad = extra_pad
+                    .max(usize::from(padding.min_len()))
+                    .min(max_extra_pad);
+                padding.write_exact_padding_suffix(total_pad, rng, out);
+            } else {
+                padding.apply_suffix_into(plaintext.len(), rng, out);
+            }
             (start, out.len())
         }
         WorkerRecord::Prepared { start, len } => (
@@ -1382,21 +1458,31 @@ fn seal_records_segment(
     base_sequence: u64,
     mut plaintext: Zeroizing<Vec<u8>>,
     record_lens: &[usize],
+    extra_pads: Option<&[usize]>,
     seed: u64,
     prepared: bool,
 ) -> Result<Vec<u8>, DataRecordError> {
     let mut rng = StdRng::seed_from_u64(seed);
+    let extra_pad_bytes: usize = extra_pads.map_or(0, |pads| pads.iter().sum());
     let mut out = Zeroizing::new(if prepared {
         std::mem::take(&mut *plaintext)
     } else {
-        Vec::with_capacity(plaintext.len() + record_lens.len() * record_overhead(padding))
+        Vec::with_capacity(
+            plaintext.len() + record_lens.len() * record_overhead(padding) + extra_pad_bytes,
+        )
     });
     let mut offset = 0;
     for (index, &len) in record_lens.iter().enumerate() {
+        let extra_pad = extra_pads
+            .and_then(|pads| pads.get(index).copied())
+            .unwrap_or(0);
         let record = if prepared {
             WorkerRecord::Prepared { start: offset, len }
         } else {
-            WorkerRecord::Plaintext(&plaintext[offset..offset + len])
+            WorkerRecord::Plaintext {
+                bytes: &plaintext[offset..offset + len],
+                extra_pad,
+            }
         };
         seal_one_record_into(
             cipher,
@@ -2899,6 +2985,7 @@ mod tests {
                 base + next_record as u64,
                 Zeroizing::new(plaintext[offset..offset + span].to_vec()),
                 lens,
+                None,
                 seed,
                 false,
             ));
@@ -3744,5 +3831,237 @@ mod tests {
                 bands_seen.len()
             );
         }
+    }
+
+    #[test]
+    fn tls_in_tls_shaping_is_decode_transparent_and_preserves_16401_bulk() {
+        let key = [0x51_u8; KEY_LEN];
+        let nonce = [0x62_u8; NONCE_LEN];
+        let padding = PaddingProfile::new(0, 0).unwrap();
+        let mut c_enc =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, CLIENT_TO_SERVER_AAD);
+        let mut c_dec =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, CLIENT_TO_SERVER_AAD);
+        c_enc.set_tls_in_tls_shaping(true);
+
+        let mut s_enc =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, SERVER_TO_CLIENT_AAD);
+        let mut s_dec =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, SERVER_TO_CLIENT_AAD);
+        s_enc.set_tls_in_tls_shaping(true);
+
+        let mut rng = StdRng::seed_from_u64(0x715_1715);
+
+        // Turn 0: Inner ClientHello (512 B) -> expanded to [2500, 5400] + 18 overhead.
+        let mut inner_ch = vec![0xAA; 512];
+        inner_ch[0] = 0x16;
+        inner_ch[1] = 0x03;
+        inner_ch[2] = 0x01;
+        inner_ch[3..5].copy_from_slice(&507u16.to_be_bytes());
+        inner_ch[5] = 0x01;
+        let rec_ch = c_enc.seal(&inner_ch, &mut rng).unwrap();
+        let hdr_ch = record::parse_header(&rec_ch).unwrap();
+        assert!(hdr_ch.payload_len >= 2_500 && hdr_ch.payload_len <= OUTER_TLS_RECORD_LIMIT);
+        assert_eq!(c_dec.open(&rec_ch).unwrap(), inner_ch);
+
+        // Turn 1: Inner ServerHello + Cert (4100 B) -> expanded to [8600, 14800] + 18.
+        let mut inner_sh = vec![0xBB; 4_100];
+        inner_sh[0] = 0x16;
+        inner_sh[1] = 0x03;
+        inner_sh[2] = 0x03;
+        inner_sh[3..5].copy_from_slice(&120u16.to_be_bytes());
+        inner_sh[5] = 0x02;
+        let rec_sh = s_enc.seal(&inner_sh, &mut rng).unwrap();
+        let hdr_sh = record::parse_header(&rec_sh).unwrap();
+        assert!(hdr_sh.payload_len >= 8_600 && hdr_sh.payload_len <= OUTER_TLS_RECORD_LIMIT);
+        assert_eq!(s_dec.open(&rec_sh).unwrap(), inner_sh);
+
+        // Turn 2: Inner ClientFinished (120 B) -> expanded to [1100, 2900] + 18.
+        let inner_fin = vec![0x17; 120];
+        let rec_fin = c_enc.seal(&inner_fin, &mut rng).unwrap();
+        let hdr_fin = record::parse_header(&rec_fin).unwrap();
+        assert!(hdr_fin.payload_len >= 1_100 && hdr_fin.payload_len <= OUTER_TLS_RECORD_LIMIT);
+        assert_eq!(c_dec.open(&rec_fin).unwrap(), inner_fin);
+
+        // Post-handshake bulk download stays at exact native 16401 full records!
+        let bulk = vec![0x42; 64 * 1024];
+        let bulk_recs = s_enc.seal_chunks(&bulk, &mut rng).unwrap();
+        assert!(bulk_recs.len() >= 4);
+        for rec in &bulk_recs[..bulk_recs.len() - 1] {
+            let hdr = record::parse_header(rec).unwrap();
+            assert_eq!(
+                hdr.payload_len, OUTER_TLS_RECORD_LIMIT,
+                "post-handshake bulk records must preserve exact 16401 full framing"
+            );
+        }
+        let mut recovered = Vec::new();
+        for rec in &bulk_recs {
+            recovered.extend_from_slice(&s_dec.open(rec).unwrap());
+        }
+        assert_eq!(recovered, bulk);
+    }
+
+    #[test]
+    fn seal_records_into_parallel_shapes_mixed_handshake_and_bulk_batch() {
+        let key = [0x73_u8; KEY_LEN];
+        let nonce = [0x84_u8; NONCE_LEN];
+        let padding = PaddingProfile::new(0, 0).unwrap();
+        let pool = test_pool();
+
+        let encode_mux_data = |stream_id: u32, body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(13 + body.len());
+            out.extend_from_slice(b"PX1M");
+            out.extend_from_slice(&stream_id.to_be_bytes());
+            out.push(2); // MuxFrameKind::Data
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        };
+
+        // 1) Client-side mixed batch: 3 bulk records on stream 1 + inner ClientHello on stream 2
+        //    + inner ClientFinished on stream 2 (all sealed together via parallel path).
+        let bulk_body = vec![0x33; 16_000];
+        let bulk_rec = encode_mux_data(1, &bulk_body);
+        let mut inner_ch = vec![0xAA; 512];
+        inner_ch[0] = 0x16;
+        inner_ch[1] = 0x03;
+        inner_ch[2] = 0x01;
+        inner_ch[3..5].copy_from_slice(&507u16.to_be_bytes());
+        inner_ch[5] = 0x01;
+        let ch_rec = encode_mux_data(2, &inner_ch);
+        let fin_rec = encode_mux_data(2, &[0x17; 120]);
+        let post_fin_rec = encode_mux_data(2, &[0x17; 180]);
+
+        let mut plaintext = Vec::new();
+        let mut lens = Vec::new();
+        for rec in [&bulk_rec, &bulk_rec, &ch_rec, &bulk_rec, &fin_rec] {
+            plaintext.extend_from_slice(rec);
+            lens.push(rec.len());
+        }
+
+        let mut c_par =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, CLIENT_TO_SERVER_AAD);
+        let mut c_ser =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, CLIENT_TO_SERVER_AAD);
+        let mut c_dec =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, CLIENT_TO_SERVER_AAD);
+        c_par.set_tls_in_tls_shaping(true);
+        c_ser.set_tls_in_tls_shaping(true);
+
+        let mut par_out = Vec::new();
+        let mut ser_out = Vec::new();
+        c_par
+            .seal_records_into_parallel(
+                &pool,
+                &plaintext,
+                &lens,
+                &mut StdRng::seed_from_u64(0xCAFE),
+                &mut par_out,
+            )
+            .unwrap();
+        c_ser
+            .seal_records_into(
+                &plaintext,
+                &lens,
+                &mut StdRng::seed_from_u64(0xCAFE),
+                &mut ser_out,
+            )
+            .unwrap();
+
+        let parse_payload_lens = |wire: &[u8]| -> Vec<usize> {
+            let mut res = Vec::new();
+            let mut off = 0;
+            while off < wire.len() {
+                let hdr = record::parse_header(&wire[off..]).unwrap();
+                res.push(hdr.payload_len);
+                off += record::TLS_HEADER_LEN + hdr.payload_len;
+            }
+            res
+        };
+        let par_lens = parse_payload_lens(&par_out);
+        let ser_lens = parse_payload_lens(&ser_out);
+        assert_eq!(par_lens.len(), 5);
+        assert_eq!(ser_lens.len(), 5);
+        // Bulk records stay unpadded (plaintext + 18 overhead).
+        let expected_bulk = bulk_rec.len() + PADDING_LEN_FIELD + AEAD_TAG_LEN;
+        assert_eq!(par_lens[0], expected_bulk);
+        assert_eq!(par_lens[1], expected_bulk);
+        assert_eq!(par_lens[3], expected_bulk);
+        // ClientHello (idx 2) and ClientFinished (idx 4) are both shaped in parallel path!
+        assert!(
+            (2_500..=OUTER_TLS_RECORD_LIMIT).contains(&par_lens[2]),
+            "parallel path must shape ClientHello: got {}",
+            par_lens[2]
+        );
+        assert!(
+            (1_100..=3_000).contains(&par_lens[4]),
+            "parallel path must update/consume pending ClientFinished state: got {}",
+            par_lens[4]
+        );
+        // Decode-transparency across the entire mixed parallel batch.
+        let mut recovered = Vec::new();
+        c_dec
+            .open_concat_records(&mut par_out, &mut recovered)
+            .unwrap();
+        assert_eq!(recovered, plaintext);
+
+        // Next record on stream 2 must NOT be shaped again (pending-Finished was consumed).
+        let mut after = Vec::new();
+        c_par
+            .seal_into(
+                &post_fin_rec,
+                &mut StdRng::seed_from_u64(0xBEEF),
+                &mut after,
+            )
+            .unwrap();
+        assert_eq!(
+            record::parse_header(&after).unwrap().payload_len,
+            post_fin_rec.len() + PADDING_LEN_FIELD + AEAD_TAG_LEN
+        );
+
+        // 2) Server-side mixed batch: 3 bulk records + inner ServerHello on stream 2.
+        let mut inner_sh = vec![0xBB; 3_200];
+        inner_sh[0] = 0x16;
+        inner_sh[1] = 0x03;
+        inner_sh[2] = 0x03;
+        inner_sh[3..5].copy_from_slice(&120u16.to_be_bytes());
+        inner_sh[5] = 0x02;
+        let sh_rec = encode_mux_data(2, &inner_sh);
+
+        let mut s_plain = Vec::new();
+        let mut s_lens = Vec::new();
+        for rec in [&bulk_rec, &sh_rec, &bulk_rec, &bulk_rec] {
+            s_plain.extend_from_slice(rec);
+            s_lens.push(rec.len());
+        }
+        let mut s_par =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, SERVER_TO_CLIENT_AAD);
+        let mut s_dec =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, SERVER_TO_CLIENT_AAD);
+        s_par.set_tls_in_tls_shaping(true);
+        let mut s_out = Vec::new();
+        s_par
+            .seal_records_into_parallel(
+                &pool,
+                &s_plain,
+                &s_lens,
+                &mut StdRng::seed_from_u64(0x5EED),
+                &mut s_out,
+            )
+            .unwrap();
+        let s_wire_lens = parse_payload_lens(&s_out);
+        assert_eq!(s_wire_lens[0], expected_bulk);
+        assert!(
+            (8_600..=OUTER_TLS_RECORD_LIMIT).contains(&s_wire_lens[1]),
+            "parallel path must shape ServerHello: got {}",
+            s_wire_lens[1]
+        );
+        assert_eq!(s_wire_lens[2], expected_bulk);
+        assert_eq!(s_wire_lens[3], expected_bulk);
+        let mut s_recovered = Vec::new();
+        s_dec
+            .open_concat_records(&mut s_out, &mut s_recovered)
+            .unwrap();
+        assert_eq!(s_recovered, s_plain);
     }
 }

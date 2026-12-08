@@ -43,7 +43,7 @@ MAX_FLOWS = 4096
 MAX_PENDING_RANGES = 4096
 AXES = ("capture_group", "site", "workload", "day", "network")
 MATCH_FIELDS = ("workload", "site", "day", "network", "vantage")
-MODELS = ("centroid", "logistic", "random_forest")
+MODELS = ("centroid", "gbdt", "mlp_dl", "logistic", "random_forest")
 
 
 class EvidenceError(ValueError):
@@ -353,6 +353,43 @@ def quantile(values, fraction):
     return ordered[min(len(ordered) - 1, int(fraction * (len(ordered) - 1)))]
 
 
+def _shannon_entropy(values):
+    if not values:
+        return 0.0
+    counts = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    total = float(len(values))
+    return -sum((c / total) * math.log2(c / total) for c in counts.values())
+
+
+def _tls_in_tls_similarity(data):
+    """USENIX'24 3-turn directional flight similarity (C2S -> S2C -> C2S)."""
+    flights = []
+    last_t = None
+    for t_us, direction, _, length in data:
+        if flights and flights[-1][0] == direction and (t_us - last_t) <= 35_000:
+            flights[-1][1] += length
+            flights[-1][2] = max(flights[-1][2], length)
+        else:
+            flights.append([direction, length, length])
+        last_t = t_us
+    best = 0.0
+    for idx in range(max(0, len(flights) - 2)):
+        d0, b0, _ = flights[idx]
+        d1, b1, m1 = flights[idx + 1]
+        d2, b2, _ = flights[idx + 2]
+        if not (d0 == 0 and d1 == 1 and d2 == 0):
+            continue
+        if (200 <= b0 <= 1500 and 1400 <= b1 <= 8000 and 36 <= b2 <= 600
+                and m1 <= 6000 and b1 >= 2.0 * max(1, b0) and b1 >= 4.0 * max(1, b2)):
+            err = (abs(math.log(b0) - math.log(540.0))
+                   + abs(math.log(b1) - math.log(3200.0))
+                   + abs(math.log(b2) - math.log(110.0))) / 3.0
+            best = max(best, math.exp(-1.15 * err))
+    return best
+
+
 def features(records):
     data = [r for r in records if r[2] == 23]
     require(data and all(any(r[1] == d for r in data) for d in (0, 1)),
@@ -363,6 +400,8 @@ def features(records):
         selected = [r for r in data if r[1] == direction]
         lengths = [r[3] for r in selected]
         gaps = [b[0] - a[0] for a, b in zip(selected, selected[1:])]
+        mean_gap = statistics.mean(gaps) if gaps else 0.0
+        sd_gap = statistics.pstdev(gaps) if len(gaps) >= 2 else 0.0
         result[prefix + "_log_bytes"] = math.log1p(sum(lengths))
         result[prefix + "_mean_length"] = statistics.mean(lengths)
         result[prefix + "_sd_length"] = statistics.pstdev(lengths)
@@ -370,8 +409,19 @@ def features(records):
             result[f"{prefix}_length_p{int(fraction*100)}"] = quantile(lengths, fraction)
         result[prefix + "_tiny_fraction"] = sum(n < 100 for n in lengths) / len(lengths)
         result[prefix + "_full_fraction"] = sum(n == 16401 for n in lengths) / len(lengths)
-        result[prefix + "_log_mean_iat"] = math.log1p(statistics.mean(gaps) if gaps else 0)
+        result[prefix + "_length_entropy_bits"] = _shannon_entropy(lengths)
+        result[prefix + "_log_mean_iat"] = math.log1p(mean_gap)
         result[prefix + "_log_p90_iat"] = math.log1p(quantile(gaps, .9) if gaps else 0)
+        result[prefix + "_iat_cv"] = (sd_gap / mean_gap) if mean_gap > 1e-6 else 0.0
+    all_lengths = [r[3] for r in data]
+    counts = {}
+    for length in all_lengths:
+        counts[length] = counts.get(length, 0) + 1
+    result["modal_size_concentration"] = max(counts.values()) / len(all_lengths)
+    non_full = [n for n in all_lengths if 0 < n < 16000]
+    result["mod64_quantization_frac"] = (
+        sum(n % 64 == 0 for n in non_full) / len(non_full) if non_full else 0.0
+    )
     runs = []
     for record in data:
         if runs and runs[-1][0] == record[1]:
@@ -379,7 +429,13 @@ def features(records):
         else:
             runs.append([record[1], 1])
     result["mean_direction_run"] = statistics.mean(run[1] for run in runs)
+    result["direction_run_len1_frac"] = sum(run[1] == 1 for run in runs) / len(runs)
+    transitions = len(data) - 1
+    result["markov_same_dir_prob"] = (
+        sum(a[1] == b[1] for a, b in zip(data, data[1:])) / transitions if transitions > 0 else 0.0
+    )
     result["down_record_fraction"] = sum(r[1] == 1 for r in data) / len(data)
+    result["tls_in_tls_max_sim"] = _tls_in_tls_similarity(data)
     require(all(math.isfinite(value) for value in result.values()), "nonfinite features")
     return result
 
@@ -394,9 +450,135 @@ def auc(scored):
                for s in positive) / (len(positive) * len(negative))
 
 
+def _sigmoid(z):
+    if z >= 0:
+        return 1.0 / (1.0 + math.exp(-z))
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
+
+
+def _fit_gbdt(train, rounds=16, lr=0.25):
+    xs = [row["x"] for row in train]
+    ys = [row["y"] for row in train]
+    n, dim = len(xs), len(xs[0])
+    p0 = min(0.95, max(0.05, sum(ys) / n))
+    base = math.log(p0 / (1.0 - p0))
+    f_vals = [base] * n
+    stumps = []
+    for _ in range(rounds):
+        grad = [ys[i] - _sigmoid(f_vals[i]) for i in range(n)]
+        hess = [max(1e-4, _sigmoid(f_vals[i]) * (1.0 - _sigmoid(f_vals[i]))) for i in range(n)]
+        tg, th = sum(grad), sum(hess)
+        base_score = (tg * tg) / (th + 1.0)
+        best = None
+        for feat in range(dim):
+            order = sorted(range(n), key=lambda idx: xs[idx][feat])
+            gl = hl = 0.0
+            for pos in range(n - 1):
+                i, j = order[pos], order[pos + 1]
+                gl += grad[i]
+                hl += hess[i]
+                if abs(xs[j][feat] - xs[i][feat]) < 1e-12:
+                    continue
+                gr, hr = tg - gl, th - hl
+                gain = (gl * gl) / (hl + 1.0) + (gr * gr) / (hr + 1.0) - base_score
+                if best is None or gain > best[0]:
+                    lv = max(-3.0, min(3.0, gl / (hl + 1.0)))
+                    rv = max(-3.0, min(3.0, gr / (hr + 1.0)))
+                    best = (gain, feat, 0.5 * (xs[i][feat] + xs[j][feat]), lv, rv)
+        if best is None or best[0] <= 1e-7:
+            break
+        _, feat, thr, lv, rv = best
+        for i in range(n):
+            f_vals[i] += lr * (lv if xs[i][feat] <= thr else rv)
+        stumps.append((feat, thr, lv, rv))
+
+    def predict(row):
+        x = row["x"]
+        logit = base + sum(lr * (lv if x[f] <= thr else rv) for f, thr, lv, rv in stumps)
+        return _sigmoid(logit)
+
+    return predict
+
+
+def _fit_mlp_dl(train, seed, hidden=12, epochs=45, lr=0.04, l2=1e-3):
+    """Stdlib-only 2-layer neural network (Linear->ReLU->Linear->Sigmoid) with Adam."""
+    columns = list(zip(*(row["x"] for row in train)))
+    means = [statistics.mean(col) for col in columns]
+    scales = [statistics.pstdev(col) or 1.0 for col in columns]
+    xs = [[(v - m) / s for v, m, s in zip(row["x"], means, scales)] for row in train]
+    ys = [float(row["y"]) for row in train]
+    n, dim = len(xs), len(means)
+    rng = random.Random(seed)
+    s1 = math.sqrt(2.0 / max(1, dim))
+    s2 = math.sqrt(2.0 / hidden)
+    w1 = [[rng.uniform(-s1, s1) for _ in range(dim)] for _ in range(hidden)]
+    b1 = [0.0] * hidden
+    w2 = [rng.uniform(-s2, s2) for _ in range(hidden)]
+    b2 = 0.0
+    mw1 = [[0.0] * dim for _ in range(hidden)]
+    vw1 = [[0.0] * dim for _ in range(hidden)]
+    mb1 = [0.0] * hidden
+    vb1 = [0.0] * hidden
+    mw2 = [0.0] * hidden
+    vw2 = [0.0] * hidden
+    mb2 = vb2 = 0.0
+    inv_n = 1.0 / n
+
+    for step in range(1, epochs + 1):
+        gw1 = [[0.0] * dim for _ in range(hidden)]
+        gb1 = [0.0] * hidden
+        gw2 = [0.0] * hidden
+        gb2 = 0.0
+        for x, y in zip(xs, ys):
+            z1 = [b1[j] + sum(w1[j][i] * x[i] for i in range(dim)) for j in range(hidden)]
+            h = [z if z > 0.0 else 0.0 for z in z1]
+            logit = b2 + sum(w2[j] * h[j] for j in range(hidden))
+            dl = _sigmoid(logit) - y
+            gb2 += dl
+            for j in range(hidden):
+                gw2[j] += dl * h[j]
+                if z1[j] > 0.0:
+                    dz = dl * w2[j]
+                    gb1[j] += dz
+                    for i in range(dim):
+                        gw1[j][i] += dz * x[i]
+        b1_corr = 1.0 - 0.9 ** step
+        b2_corr = 1.0 - 0.999 ** step
+        for j in range(hidden):
+            for i in range(dim):
+                g = gw1[j][i] * inv_n + l2 * w1[j][i]
+                mw1[j][i] = 0.9 * mw1[j][i] + 0.1 * g
+                vw1[j][i] = 0.999 * vw1[j][i] + 0.001 * g * g
+                w1[j][i] -= lr * (mw1[j][i] / b1_corr) / (math.sqrt(vw1[j][i] / b2_corr) + 1e-8)
+            g = gb1[j] * inv_n
+            mb1[j] = 0.9 * mb1[j] + 0.1 * g
+            vb1[j] = 0.999 * vb1[j] + 0.001 * g * g
+            b1[j] -= lr * (mb1[j] / b1_corr) / (math.sqrt(vb1[j] / b2_corr) + 1e-8)
+            g = gw2[j] * inv_n + l2 * w2[j]
+            mw2[j] = 0.9 * mw2[j] + 0.1 * g
+            vw2[j] = 0.999 * vw2[j] + 0.001 * g * g
+            w2[j] -= lr * (mw2[j] / b1_corr) / (math.sqrt(vw2[j] / b2_corr) + 1e-8)
+        g = gb2 * inv_n
+        mb2 = 0.9 * mb2 + 0.1 * g
+        vb2 = 0.999 * vb2 + 0.001 * g * g
+        b2 -= lr * (mb2 / b1_corr) / (math.sqrt(vb2 / b2_corr) + 1e-8)
+
+    def predict(row):
+        x = [(v - m) / s for v, m, s in zip(row["x"], means, scales)]
+        h = [max(0.0, b1[j] + sum(w1[j][i] * x[i] for i in range(dim))) for j in range(hidden)]
+        return _sigmoid(b2 + sum(w2[j] * h[j] for j in range(hidden)))
+
+    return predict
+
+
 def model_backend(name):
     if name == "centroid":
         return {"name": "standardized_linear_centroid_v1", "version": "stdlib-v1"}
+    if name == "gbdt":
+        return {"name": "gradient_boosted_stumps_v1", "version": "stdlib-v1"}
+    if name == "mlp_dl":
+        return {"name": "relu_mlp_neural_net_v1", "version": "stdlib-v1"}
     try:
         import sklearn
         import numpy
@@ -408,6 +590,10 @@ def model_backend(name):
 def fit(train, backend="centroid", seed=20261104):
     require(all(any(row["y"] == label for row in train) for label in (0, 1)),
             "training requires both classes")
+    if backend == "gbdt":
+        return _fit_gbdt(train)
+    if backend == "mlp_dl":
+        return _fit_mlp_dl(train, seed)
     if backend != "centroid":
         model_backend(backend)
         if backend == "logistic":

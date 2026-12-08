@@ -44,6 +44,13 @@ pub enum TcpResetReason {
     DualMbReinforcement,
     ActiveProberConfirmed,
     BurstStatisticsAnomaly,
+    TrafficShapingAnomaly,
+    TlsInTlsDetected,
+    CrossLayerRttDiscrepancy,
+    DlProxyClassifier,
+    RegionalFirewallReset,
+    MaatRuleMatch,
+    CrossFlowFanOut,
     ResidualBlock,
 }
 
@@ -51,6 +58,7 @@ pub enum TcpResetReason {
 pub enum UdpDropReason {
     QuicSniBlocklist,
     QuicInitialDecryptFailed,
+    QuicTimingAnomaly,
     ResidualBlock,
 }
 
@@ -141,6 +149,14 @@ pub struct BlockingPolicy {
     pub enforce_known_proxy_fingerprint: bool,
     pub enforce_active_probe_confirmation: bool,
     pub enforce_burst_anomaly: bool,
+    pub enforce_traffic_shaping: bool,
+    pub enforce_tls_in_tls: bool,
+    pub enforce_cross_layer_rtt: bool,
+    pub enforce_dl_classifier: bool,
+    pub enforce_regional_firewall: bool,
+    pub enforce_cross_flow: bool,
+    pub enforce_quic_timing: bool,
+    pub enforce_maat_rules: bool,
     pub residual_block_seconds: u64,
 }
 
@@ -154,6 +170,14 @@ impl Default for BlockingPolicy {
             enforce_known_proxy_fingerprint: true,
             enforce_active_probe_confirmation: true,
             enforce_burst_anomaly: true,
+            enforce_traffic_shaping: true,
+            enforce_tls_in_tls: true,
+            enforce_cross_layer_rtt: true,
+            enforce_dl_classifier: true,
+            enforce_regional_firewall: true,
+            enforce_cross_flow: true,
+            enforce_quic_timing: true,
+            enforce_maat_rules: true,
             residual_block_seconds: 180,
         }
     }
@@ -169,6 +193,14 @@ impl BlockingPolicy {
             enforce_known_proxy_fingerprint: false,
             enforce_active_probe_confirmation: false,
             enforce_burst_anomaly: false,
+            enforce_traffic_shaping: false,
+            enforce_tls_in_tls: false,
+            enforce_cross_layer_rtt: false,
+            enforce_dl_classifier: false,
+            enforce_regional_firewall: false,
+            enforce_cross_flow: false,
+            enforce_quic_timing: false,
+            enforce_maat_rules: false,
             residual_block_seconds: 0,
         }
     }
@@ -231,5 +263,13 @@ mod tests {
         assert!(!p.enforce_known_proxy_fingerprint);
         assert!(!p.enforce_active_probe_confirmation);
         assert!(!p.enforce_burst_anomaly);
+        assert!(!p.enforce_traffic_shaping);
+        assert!(!p.enforce_tls_in_tls);
+        assert!(!p.enforce_cross_layer_rtt);
+        assert!(!p.enforce_dl_classifier);
+        assert!(!p.enforce_regional_firewall);
+        assert!(!p.enforce_cross_flow);
+        assert!(!p.enforce_quic_timing);
+        assert!(!p.enforce_maat_rules);
     }
 }

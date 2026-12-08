@@ -807,6 +807,14 @@ pub struct TrafficConfig {
     /// off preserves the codec's existing maximum record budget.
     #[serde(default)]
     pub tcp_mux_record_profile: TcpMuxRecordProfile,
+    /// Handshake-only anti-TLS-in-TLS shaping (USENIX Security 2024 defense):
+    /// expands only the 2–3 outer data records carrying an inner TLS handshake
+    /// (`ClientHello`, `ServerHello+Cert`, `ClientFinished`) into browser-like
+    /// HTTP/2 size bands while leaving non-TLS traffic and all post-handshake
+    /// bulk records completely unpadded at native `16401`-byte framing.
+    /// Decode-transparent via the existing 2-byte per-record padding trailer.
+    #[serde(default = "default_true")]
+    pub tls_in_tls_shaping: bool,
 }
 
 impl Default for TrafficConfig {
@@ -820,6 +828,7 @@ impl Default for TrafficConfig {
             cover_max_interval_ms: default_cover_max_interval_ms(),
             max_concurrent_streams: default_max_concurrent_streams(),
             tcp_mux_record_profile: TcpMuxRecordProfile::Off,
+            tls_in_tls_shaping: default_true(),
         }
     }
 }
@@ -2525,6 +2534,9 @@ authorized_sni = ["example.com"]
         assert_eq!(traffic.cover_max_interval_ms, 0);
         assert_eq!(traffic.max_concurrent_streams, 4);
         assert_eq!(traffic.tcp_mux_record_profile, TcpMuxRecordProfile::Off);
+        assert!(traffic.tls_in_tls_shaping);
+        let disabled: TrafficConfig = toml::from_str("tls_in_tls_shaping = false").unwrap();
+        assert!(!disabled.tls_in_tls_shaping);
     }
 
     #[test]

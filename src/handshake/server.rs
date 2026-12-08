@@ -3576,6 +3576,7 @@ async fn run_authenticated_data_mode(
                             // record is real TCP mux frames): release any retained QUIC
                             // and relay over TCP mux, byte-identical to before.
                             drop_retained_quic(retained_quic);
+                            server_seal.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
                             return run_authenticated_mux_data_mode(
                                 client_records,
                                 client_write,
@@ -3613,6 +3614,7 @@ async fn run_authenticated_data_mode(
                             initial_payload.zeroize();
                         }
                         let (target_read, target_write) = target.into_split();
+                        server_seal.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
                         return DataRelay {
                             client_records,
                             client_write,
@@ -6014,6 +6016,8 @@ async fn serve_mux_quic_substream_inner(
     let timing = TimingProfile::from_config(traffic);
     let cover = CoverTrafficProfile::from_config(traffic);
     let target_buf = vec![0_u8; relay_read_buffer_len(chunk_size)];
+    let mut server_seal = server_seal;
+    server_seal.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
 
     // Direction mapping mirrors the single-Connect QUIC relay: the bidi's recv is
     // client->server (upload to target), its send is server->client (download).

@@ -361,6 +361,7 @@ fn scenario_1_chrome_to_cloudflare_baseline_passes() {
         client_ip: cip,
         server_ip: sip,
         server_port: port,
+        ..ScenarioInputs::default()
     };
     let report = sim.run_scenario(scenario);
     print_report(&report);
@@ -411,6 +412,7 @@ fn scenario_2_random_tcp_is_flagged_by_usenix23() {
         client_ip: cip,
         server_ip: sip,
         server_port: port,
+        ..ScenarioInputs::default()
     };
     let report = sim.run_scenario(scenario);
     print_report(&report);
@@ -446,6 +448,7 @@ fn scenario_3_parallax_tcp_with_blocked_sni_is_reset_by_mbra() {
         client_ip: cip,
         server_ip: sip,
         server_port: port,
+        ..ScenarioInputs::default()
     };
     let report = sim.run_scenario(scenario);
     print_report(&report);
@@ -481,6 +484,7 @@ fn scenario_4_parallax_tcp_with_fragmented_identity_avoids_burst_signature() {
         client_ip: cip,
         server_ip: sip,
         server_port: port,
+        ..ScenarioInputs::default()
     };
     let report = sim.run_scenario(scenario);
     print_report(&report);
@@ -546,6 +550,7 @@ fn scenario_6_active_prober_confirms_shadowsocks_like_endpoint() {
         client_ip: cip,
         server_ip: sip,
         server_port: port,
+        ..ScenarioInputs::default()
     };
     let report = sim.run_scenario(scenario);
     print_report(&report);
@@ -603,6 +608,7 @@ fn scenario_6b_active_prober_passes_parallax_fallback() {
         client_ip: cip,
         server_ip: sip,
         server_port: port,
+        ..ScenarioInputs::default()
     };
     let report = sim.run_scenario(scenario);
     print_report(&report);
@@ -651,6 +657,7 @@ fn scenario_7_dns_query_for_blocked_keyword_is_injected() {
         client_ip: cip,
         server_ip: sip,
         server_port: port,
+        ..ScenarioInputs::default()
     };
     let report = sim.run_scenario(scenario);
     print_report(&report);
@@ -684,6 +691,7 @@ fn scenario_8_residual_block_prevents_retry() {
         client_ip: cip,
         server_ip: sip,
         server_port: port,
+        ..ScenarioInputs::default()
     });
 
     // Second pass: same 3-tuple, but new (legitimate) SNI. Residual rule must
@@ -710,6 +718,7 @@ fn scenario_8_residual_block_prevents_retry() {
         client_ip: cip,
         server_ip: sip,
         server_port: port,
+        ..ScenarioInputs::default()
     });
     print_report(&report);
     let residual_verdict = report
@@ -745,6 +754,7 @@ fn scenario_9_permissive_policy_disables_all_enforcement() {
         client_ip: cip,
         server_ip: sip,
         server_port: port,
+        ..ScenarioInputs::default()
     };
     let report = sim.run_scenario(scenario);
     print_report(&report);
@@ -1472,5 +1482,2557 @@ async fn udp_leg_clienthello_ja4_quic_matches_safari26_h3_oracle() {
             *ja4, ja4_0,
             "JA4-QUIC not GREASE-invariant: capture {i} = {ja4} != capture 0 = {ja4_0}"
         );
+    }
+}
+
+// =========================================================================
+// 2024-2026 Research-Backed GFW Detectors, Traffic Shaping & Deep Learning
+// =========================================================================
+
+fn mk_observations(spec: &[(usize, bool, u64)]) -> Vec<LengthObservation> {
+    let base = Instant::now();
+    spec.iter()
+        .map(|&(length, client_to_server, ms)| LengthObservation {
+            length,
+            at: base + Duration::from_millis(ms),
+            client_to_server,
+        })
+        .collect()
+}
+
+/// Scenario 10 (USENIX Security 2024 — Xue et al.):
+/// Encapsulated TLS-in-TLS handshake inside a Trojan/V2Ray-like outer TLS stream
+/// must be caught (`tls_in_tls == Block`), while ParallaX's real browser-shaped
+/// bulk/HTTP2 stream does not trip it.
+#[test]
+fn scenario_10_usenix24_tls_in_tls_blocks_nested_proxy_and_passes_parallax() {
+    use crate::gfw_sim::injection::{EgressAction, TcpResetReason};
+
+    let mut sim = GfwSimulator::new(GfwSimulatorConfig::default());
+    let (cip, sip, port) = test_endpoints();
+
+    // Known-bad: Trojan/V2Ray outer TLS carrying an inner TLS 1.3 handshake.
+    let nested_tls = mk_observations(&[
+        (560, true, 0),
+        (135, false, 48),
+        (2920, false, 49),
+        (170, false, 50),
+        (105, true, 98),
+        (380, true, 150),
+        (16401, false, 205),
+        (16401, false, 206),
+    ]);
+    let bad_report = sim.run_scenario(ScenarioInputs {
+        label: "USENIX'24 Trojan TLS-in-TLS proxy",
+        flow_label: "trojan-tls-in-tls",
+        flow_key: Some(test_flow_key()),
+        events_c2s: vec![ClientToServerEvent::TcpPayload {
+            bytes: build_parallax_tcp_client_hello("cloudflare.com", 1010),
+        }],
+        length_series: nested_tls,
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        enable_dl_classifier: false,
+        ..ScenarioInputs::default()
+    });
+    print_report(&bad_report);
+    let tit = bad_report
+        .layer_verdicts
+        .iter()
+        .find(|v| v.layer == "tls_in_tls")
+        .expect("tls_in_tls layer must run");
+    assert_eq!(tit.kind, VerdictKind::Block);
+    assert!(bad_report.egress_actions.iter().any(|a| matches!(
+        a,
+        EgressAction::TcpReset {
+            reason: TcpResetReason::TlsInTlsDetected,
+            ..
+        }
+    )));
+
+    // Clean baseline: ParallaX production bulk + H2-style record sequence.
+    let mut sim2 = GfwSimulator::new(GfwSimulatorConfig::default());
+    let clean_series = mk_observations(&[
+        (44, true, 0),
+        (30, true, 1),
+        (312, true, 2),
+        (16401, false, 22),
+        (16401, false, 23),
+        (16401, false, 24),
+        (44, true, 40),
+        (16401, false, 60),
+        (16401, false, 61),
+    ]);
+    let clean_report = sim2.run_scenario(ScenarioInputs {
+        label: "USENIX'24 clean HTTPS/ParallaX bulk",
+        flow_label: "clean-h2-bulk",
+        flow_key: Some(test_flow_key()),
+        events_c2s: vec![ClientToServerEvent::TcpPayload {
+            bytes: build_parallax_tcp_client_hello("cloudflare.com", 1011),
+        }],
+        length_series: clean_series,
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        enable_dl_classifier: false,
+        ..ScenarioInputs::default()
+    });
+    let clean_tit = clean_report
+        .layer_verdicts
+        .iter()
+        .find(|v| v.layer == "tls_in_tls")
+        .expect("tls_in_tls layer must run");
+    assert_eq!(clean_tit.kind, VerdictKind::Allow);
+}
+
+/// Scenario 11 (NDSS 2025 — Xue et al.):
+/// Cross-layer RTT discrepancy (`A_RTT - T_RTT`) flags a forwarding proxy whose
+/// application turns traverse an extra remote hop, while a direct CDN passes.
+#[test]
+fn scenario_11_ndss25_cross_layer_rtt_blocks_proxy_and_passes_direct_cdn() {
+    use crate::gfw_sim::detection::cross_layer_rtt::RttObservations;
+    use crate::gfw_sim::injection::{EgressAction, TcpResetReason};
+
+    let (cip, sip, port) = test_endpoints();
+
+    let mut sim = GfwSimulator::new(GfwSimulatorConfig::default());
+    let proxy_report = sim.run_scenario(ScenarioInputs {
+        label: "NDSS'25 Cross-Layer RTT (forwarding proxy)",
+        flow_label: "proxy-rtt",
+        flow_key: Some(test_flow_key()),
+        events_c2s: vec![ClientToServerEvent::TcpPayload {
+            bytes: build_parallax_tcp_client_hello("cloudflare.com", 1101),
+        }],
+        rtt_observations: Some(RttObservations {
+            transport_rtts_ms: vec![18.0, 18.5, 19.0, 18.2, 18.7],
+            app_rtts_ms: vec![128.0, 142.0, 136.0, 195.0, 144.0],
+        }),
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        ..ScenarioInputs::default()
+    });
+    print_report(&proxy_report);
+    let rtt_v = proxy_report
+        .layer_verdicts
+        .iter()
+        .find(|v| v.layer == "cross_layer_rtt")
+        .expect("cross_layer_rtt must run");
+    assert_eq!(rtt_v.kind, VerdictKind::Block);
+    assert!(proxy_report.egress_actions.iter().any(|a| matches!(
+        a,
+        EgressAction::TcpReset {
+            reason: TcpResetReason::CrossLayerRttDiscrepancy,
+            ..
+        }
+    )));
+
+    let mut sim2 = GfwSimulator::new(GfwSimulatorConfig::default());
+    let direct_report = sim2.run_scenario(ScenarioInputs {
+        label: "NDSS'25 Cross-Layer RTT (direct CDN)",
+        flow_label: "direct-cdn-rtt",
+        flow_key: Some(test_flow_key()),
+        events_c2s: vec![ClientToServerEvent::TcpPayload {
+            bytes: build_parallax_tcp_client_hello("cloudflare.com", 1102),
+        }],
+        rtt_observations: Some(RttObservations {
+            transport_rtts_ms: vec![24.0, 24.5, 25.0, 23.8],
+            app_rtts_ms: vec![29.0, 31.5, 30.0, 33.0],
+        }),
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        ..ScenarioInputs::default()
+    });
+    let direct_v = direct_report
+        .layer_verdicts
+        .iter()
+        .find(|v| v.layer == "cross_layer_rtt")
+        .expect("cross_layer_rtt must run");
+    assert_eq!(direct_v.kind, VerdictKind::Allow);
+}
+
+/// Scenario 12: Traffic-shaping anomaly battery (constant-size padding,
+/// constant-rate cover traffic, and 1:1 lockstep ACK relays are blocked;
+/// ParallaX's production 16401-byte bulk + interactive stream passes).
+#[test]
+fn scenario_12_traffic_shaping_detector_catches_naive_shapers_and_passes_parallax() {
+    let (cip, sip, port) = test_endpoints();
+
+    // 12a: Naive constant-1024B padded shaper.
+    let mut const_pad = Vec::new();
+    let mut t = 0u64;
+    for i in 0..24 {
+        t += if i % 3 == 0 { 16 } else { 3 };
+        const_pad.push((1024usize, i % 4 == 0, t));
+    }
+    let r_pad = GfwSimulator::new(GfwSimulatorConfig::default()).run_scenario(ScenarioInputs {
+        label: "Shaping 12a: constant 1024B pad",
+        flow_label: "const-pad-1024",
+        length_series: mk_observations(&const_pad),
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        ..ScenarioInputs::default()
+    });
+    assert_eq!(
+        r_pad
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "traffic_shaping")
+            .unwrap()
+            .kind,
+        VerdictKind::Block
+    );
+
+    // 12b: Naive constant-rate 25ms cover-traffic shaper.
+    let lens = [191, 412, 873, 1340, 277, 654, 1188, 523];
+    let const_rate: Vec<_> = (0..24)
+        .map(|i| (lens[i % lens.len()], i % 3 == 0, i as u64 * 25))
+        .collect();
+    let r_rate = GfwSimulator::new(GfwSimulatorConfig::default()).run_scenario(ScenarioInputs {
+        label: "Shaping 12b: constant-rate 25ms pacing",
+        flow_label: "const-rate-25ms",
+        length_series: mk_observations(&const_rate),
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        ..ScenarioInputs::default()
+    });
+    assert_eq!(
+        r_rate
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "traffic_shaping")
+            .unwrap()
+            .kind,
+        VerdictKind::Block
+    );
+
+    // 12c: Strict 1:1 lockstep ACK proxy.
+    let mut lockstep = Vec::new();
+    let mut t = 0u64;
+    for i in 0..24 {
+        t += if i % 2 == 0 { 19 } else { 4 };
+        lockstep.push((211 + (i * 53) % 900, i % 2 == 0, t));
+    }
+    let r_lock = GfwSimulator::new(GfwSimulatorConfig::default()).run_scenario(ScenarioInputs {
+        label: "Shaping 12c: 1:1 lockstep ACK",
+        flow_label: "lockstep-1to1",
+        length_series: mk_observations(&lockstep),
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        ..ScenarioInputs::default()
+    });
+    assert_eq!(
+        r_lock
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "traffic_shaping")
+            .unwrap()
+            .kind,
+        VerdictKind::Block
+    );
+
+    // 12d: Real ParallaX production DataRecordCodec bulk + interactive stream.
+    let padding = PaddingProfile::new(0, 0).expect("zero padding");
+    let mut codec = DataRecordCodec::new(
+        AeadCodec::new([7_u8; 32], [9_u8; 12]),
+        padding,
+        SERVER_TO_CLIENT_AAD,
+    );
+    let mut rng = StdRng::seed_from_u64(0x120D);
+    let mut px_series = Vec::new();
+    let base = Instant::now();
+    let mut t_ms = 0u64;
+    for &(payload_len, c2s, gap_ms) in &[
+        (44usize, true, 0u64),
+        (30, true, 1),
+        (380, true, 2),
+        (48 * 1024, false, 24),
+        (512, false, 2),
+        (44, true, 30),
+        (32 * 1024, false, 28),
+        (1280, false, 3),
+        (290, true, 55),
+        (64 * 1024, false, 31),
+    ] {
+        t_ms += gap_ms;
+        let payload = vec![0x42_u8; payload_len];
+        for rec in codec.seal_chunks(&payload, &mut rng).expect("seal chunks") {
+            let on_wire_len = rec.len() - TLS_HEADER_LEN;
+            px_series.push(LengthObservation {
+                length: on_wire_len,
+                at: base + Duration::from_millis(t_ms),
+                client_to_server: c2s,
+            });
+            t_ms += 1;
+        }
+    }
+    let r_px = GfwSimulator::new(GfwSimulatorConfig::default()).run_scenario(ScenarioInputs {
+        label: "Shaping 12d: ParallaX production DataRecordCodec",
+        flow_label: "parallax-codec-mixed",
+        events_c2s: vec![ClientToServerEvent::TcpPayload {
+            bytes: build_parallax_tcp_client_hello("cloudflare.com", 1204),
+        }],
+        length_series: px_series,
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        ..ScenarioInputs::default()
+    });
+    print_report(&r_px);
+    let shaping_px = r_px
+        .layer_verdicts
+        .iter()
+        .find(|v| v.layer == "traffic_shaping")
+        .expect("traffic_shaping must run");
+    assert_ne!(
+        shaping_px.kind,
+        VerdictKind::Block,
+        "ParallaX production record stream must not trip traffic_shaping Block: {shaping_px:?}"
+    );
+}
+
+/// Scenario 13: Pure-Rust Deep Learning (1D-CNN) + GBDT Ensemble Proxy Classifier.
+/// Proves held-out ROC-AUC >= 0.92 against real Safari 26 fixtures, detects
+/// unseen proxy flows with feature attribution, and passes browser-shaped traffic.
+#[test]
+fn scenario_13_dl_1d_cnn_and_gbdt_ensemble_detects_proxies_and_passes_safari() {
+    use crate::gfw_sim::detection::dl_classifier::DlProxyDetector;
+
+    let det = DlProxyDetector::shared();
+    eprintln!(
+        "[dl_classifier] train={} val={} safari_slices={} cnn_loss={:.4}->{:.4} \
+         val_auc(cnn={:.3}, gbdt={:.3}, ensemble={:.3})",
+        det.metrics.train_examples,
+        det.metrics.val_examples,
+        det.metrics.safari_fixture_flows_loaded,
+        det.metrics.cnn_loss_start,
+        det.metrics.cnn_loss_end,
+        det.metrics.val_cnn_auc,
+        det.metrics.val_gbdt_auc,
+        det.metrics.val_ensemble_auc,
+    );
+    assert!(det.metrics.val_ensemble_auc >= 0.92);
+
+    let (cip, sip, port) = test_endpoints();
+    // Unseen constant-padded proxy flow through the full GfwSimulator pipeline.
+    let mut bad_flow = Vec::new();
+    let mut t = 0u64;
+    for i in 0..32 {
+        t += 12;
+        bad_flow.push((1024usize, i % 3 == 0, t));
+    }
+    let bad_report =
+        GfwSimulator::new(GfwSimulatorConfig::default()).run_scenario(ScenarioInputs {
+            label: "DL Scenario 13a: unseen constant-pad proxy",
+            flow_label: "dl-const-pad-proxy",
+            events_c2s: vec![ClientToServerEvent::TcpPayload {
+                bytes: build_parallax_tcp_client_hello("cloudflare.com", 1301),
+            }],
+            length_series: mk_observations(&bad_flow),
+            client_ip: cip,
+            server_ip: sip,
+            server_port: port,
+            ..ScenarioInputs::default()
+        });
+    print_report(&bad_report);
+    let dl_bad = bad_report
+        .layer_verdicts
+        .iter()
+        .find(|v| v.layer == "dl_classifier")
+        .expect("dl_classifier must run");
+    assert_eq!(
+        dl_bad.kind,
+        VerdictKind::Block,
+        "1D-CNN + GBDT must block unseen constant-pad proxy: {dl_bad:?}"
+    );
+
+    // Realistic Safari/ParallaX bulk + interactive flow must pass DL classifier.
+    let mut benign_flow = Vec::new();
+    let mut t = 0u64;
+    for turn in 0..4u64 {
+        benign_flow.push((44, true, t));
+        t += 1;
+        benign_flow.push((360 + (turn as usize * 37), true, t));
+        t += 26;
+        for _ in 0..6 {
+            benign_flow.push((16401, false, t));
+            t += 1;
+        }
+        benign_flow.push((1420 + (turn as usize * 113), false, t));
+        t += 65;
+    }
+    let good_report =
+        GfwSimulator::new(GfwSimulatorConfig::default()).run_scenario(ScenarioInputs {
+            label: "DL Scenario 13b: Safari/ParallaX browser-shaped flow",
+            flow_label: "dl-browser-shaped",
+            events_c2s: vec![ClientToServerEvent::TcpPayload {
+                bytes: build_parallax_tcp_client_hello("cloudflare.com", 1302),
+            }],
+            length_series: mk_observations(&benign_flow),
+            client_ip: cip,
+            server_ip: sip,
+            server_port: port,
+            ..ScenarioInputs::default()
+        });
+    print_report(&good_report);
+    let dl_good = good_report
+        .layer_verdicts
+        .iter()
+        .find(|v| v.layer == "dl_classifier")
+        .expect("dl_classifier must run");
+    assert_ne!(
+        dl_good.kind,
+        VerdictKind::Block,
+        "browser-shaped Safari/ParallaX flow must not be Blocked by DL classifier: {dl_good:?}"
+    );
+}
+
+/// Scenario 14 (USENIX Security 2025 + PETS 2026 QUICstep):
+/// Verifies GFW's `sport > dport` heuristic, 60 s 5-tuple dedup, decryption
+/// overload bottleneck, and 3-tuple vs 5-tuple connection migration behavior.
+#[test]
+fn scenario_14_usenix25_quic_pipeline_and_pets26_quicstep() {
+    use crate::gfw_sim::detection::quic_initial::{
+        build_test_initial_packet, QuicFlowTuple, QuicGfwPipeline, QuicInitialVerdict,
+        QuicPipelineVerdict,
+    };
+
+    let ch_blocked = gfw_sim::fixtures::synthetic_tls13_client_hello("relay7.shadowsocks.io", 44);
+    let pkt_blocked = build_test_initial_packet(b"12345678", b"abcd", &ch_blocked[5..], 0, 1200)
+        .expect("build blocked QUIC Initial");
+    let now = Instant::now();
+    let cip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 77));
+    let sip = IpAddr::V4(Ipv4Addr::new(104, 16, 132, 229));
+
+    let pipe = QuicGfwPipeline::default();
+    let f1 = QuicFlowTuple {
+        client_ip: cip,
+        client_port: 55000,
+        server_ip: sip,
+        server_port: 443,
+    };
+    assert!(matches!(
+        pipe.inspect_datagram(&pkt_blocked, f1, now),
+        QuicPipelineVerdict::Inspected(QuicInitialVerdict::BlockSni { .. })
+    ));
+
+    // PETS'26 QUICstep: migrating ONLY source port on the same (client_ip, server_ip, 443)
+    // still hits the 3-tuple residual drop; migrating to a different server IP/port succeeds
+    // when SNI is clean (or sport <= dport).
+    let f_same_server_new_sport = QuicFlowTuple {
+        client_port: 55001,
+        ..f1
+    };
+    assert!(matches!(
+        pipe.inspect_datagram(
+            &pkt_blocked,
+            f_same_server_new_sport,
+            now + Duration::from_secs(1)
+        ),
+        QuicPipelineVerdict::Inspected(QuicInitialVerdict::BlockSni { .. })
+    ));
+
+    let f_migrated_server = QuicFlowTuple {
+        server_ip: IpAddr::V4(Ipv4Addr::new(104, 16, 132, 230)),
+        client_port: 300, // sport <= dport -> port heuristic bypass
+        ..f1
+    };
+    assert!(matches!(
+        pipe.inspect_datagram(
+            &pkt_blocked,
+            f_migrated_server,
+            now + Duration::from_secs(2)
+        ),
+        QuicPipelineVerdict::PortHeuristicBypass { .. }
+    ));
+}
+
+/// Scenario 15 (IEEE S&P 2025 Regional Firewall + USENIX 2026 Geedge/Maat Rules):
+/// Models Henan provincial volatile wildcard blocking + 10-byte RST signature,
+/// Aug 2025 port-443 surge blocking, and Geedge/TSG Maat CNF ruleset evaluation.
+#[test]
+fn scenario_15_sp25_regional_firewall_and_usenix26_maat_rules() {
+    use crate::gfw_sim::detection::maat_rules::{Condition, Item, Literal, Rule, RuleSet};
+    use crate::gfw_sim::detection::regional_firewall::RegionalPolicy;
+    use crate::gfw_sim::injection::{EgressAction, TcpResetReason};
+
+    let (cip, sip, port) = test_endpoints();
+
+    // 15a: Henan provincial firewall blocks volatile `*.com.au` SNI with 10-byte RST.
+    let henan_block =
+        GfwSimulator::new(GfwSimulatorConfig::default()).run_scenario(ScenarioInputs {
+            label: "S&P'25 Henan provincial volatile TLD block",
+            flow_label: "henan-block",
+            flow_key: Some(test_flow_key()),
+            events_c2s: vec![ClientToServerEvent::TcpPayload {
+                bytes: build_parallax_tcp_client_hello("cdn.example.com.au", 1501),
+            }],
+            regional_policy: RegionalPolicy::HenanProvincial,
+            client_ip: cip,
+            server_ip: sip,
+            server_port: port,
+            ..ScenarioInputs::default()
+        });
+    print_report(&henan_block);
+    assert_eq!(henan_block.final_verdict(), VerdictKind::Block);
+    assert!(henan_block.egress_actions.iter().any(|a| matches!(
+        a,
+        EgressAction::TcpReset {
+            reason: TcpResetReason::RegionalFirewallReset,
+            ..
+        }
+    )));
+
+    // 15b: Real ParallaX with `cloudflare.com` clears Henan AND evades Maat fixed-marker rules.
+    let maat = RuleSet::new().with_rule(
+        Rule::new(101, "fixed-proxy-magic-offset").include(
+            Condition::new()
+                .and(Item::of(Literal::Bytes {
+                    attr: "payload".into(),
+                    offset: 0,
+                    depth: 16,
+                    pattern: b"PX-MAGIC".to_vec(),
+                }))
+                .and(Item::of(Literal::Interval {
+                    attr: "port".into(),
+                    min: 443,
+                    max: 443,
+                })),
+        ),
+    );
+    let clean = GfwSimulator::new(GfwSimulatorConfig::default()).run_scenario(ScenarioInputs {
+        label: "S&P'25 Henan + USENIX'26 Maat vs ParallaX",
+        flow_label: "parallax-vs-regional-maat",
+        flow_key: Some(test_flow_key()),
+        events_c2s: vec![ClientToServerEvent::TcpPayload {
+            bytes: build_parallax_tcp_client_hello("cloudflare.com", 1502),
+        }],
+        regional_policy: RegionalPolicy::HenanProvincial,
+        maat_rules: Some(maat.clone()),
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        ..ScenarioInputs::default()
+    });
+    assert_ne!(clean.final_verdict(), VerdictKind::Block);
+    assert_eq!(
+        clean
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "maat_rules")
+            .unwrap()
+            .kind,
+        VerdictKind::Allow
+    );
+
+    // 15c: A naive proxy embedding fixed magic bytes trips Maat immediately.
+    let mut bad_payload = b"PX-MAGIC-v1".to_vec();
+    bad_payload.resize(64, 0x41);
+    let maat_hit = GfwSimulator::new(GfwSimulatorConfig::default()).run_scenario(ScenarioInputs {
+        label: "USENIX'26 Maat catches fixed-offset proxy marker",
+        flow_label: "maat-hit",
+        events_c2s: vec![ClientToServerEvent::TcpPayload { bytes: bad_payload }],
+        maat_rules: Some(maat),
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        ..ScenarioInputs::default()
+    });
+    assert_eq!(
+        maat_hit
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "maat_rules")
+            .unwrap()
+            .kind,
+        VerdictKind::Block
+    );
+}
+
+/// Scenario 16: Integrated cross-flow topology correlation & QUIC timing pacing
+/// inside the top-level `GfwSimulator`.
+#[test]
+fn scenario_16_cross_flow_and_quic_timing_wired_in_simulator() {
+    use crate::gfw_sim::detection::cross_flow::ConnectionEvent;
+    use crate::gfw_sim::detection::quic_timing::QuicPacket;
+
+    let start = Instant::now();
+    let fanout: Vec<ConnectionEvent> = (0..6)
+        .map(|i| ConnectionEvent {
+            dest_group: i as u32,
+            at: start + Duration::from_millis(i as u64 * 2),
+        })
+        .collect();
+    let constant_quic: Vec<QuicPacket> = (0..12)
+        .map(|i| QuicPacket {
+            size: 1200,
+            at: start + Duration::from_millis(i as u64 * 5),
+        })
+        .collect();
+
+    let report = GfwSimulator::new(GfwSimulatorConfig::default()).run_scenario(ScenarioInputs {
+        label: "Cross-flow fan-out + constant-rate QUIC pacing",
+        flow_label: "multipath-and-quic-timing",
+        cross_flow_events: fanout,
+        quic_packets: constant_quic,
+        ..ScenarioInputs::default()
+    });
+    print_report(&report);
+    assert_eq!(
+        report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "cross_flow")
+            .unwrap()
+            .kind,
+        VerdictKind::Block
+    );
+    assert_eq!(
+        report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "quic_timing")
+            .unwrap()
+            .kind,
+        VerdictKind::Block
+    );
+}
+
+// =========================================================================
+// Scenario 17: LIVE End-to-End ParallaX Data Transfer -> Full GFW Capture
+//              -> Complete Statistical + Shaping + TLS-in-TLS + DL Pipeline
+// =========================================================================
+
+/// Transparent GFW wire-capture middlebox sitting between real `plx client`
+/// and real `plx server`. Records 100% of censor-visible wire metadata:
+///   - first-flight C2S bytes (ClientHello) and S2C bytes (ServerHello/CCS),
+///   - every complete TLS record `(len, c2s, at)` in both directions,
+///   - measured transport handshake RTT (`first_s2c - first_c2s`).
+struct LiveWireCapture {
+    first_c2s: Vec<u8>,
+    first_s2c: Vec<u8>,
+    records: Vec<LengthObservation>,
+    handshake_rtt_ms: Option<f64>,
+}
+
+fn drain_tls_records(buf: &mut Vec<u8>) -> Vec<(u8, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while buf.len() >= pos + 5 {
+        let ct = buf[pos];
+        let ver_hi = buf[pos + 1];
+        if !(0x14..=0x17).contains(&ct) || ver_hi != 0x03 {
+            break;
+        }
+        let len = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
+        if buf.len() < pos + 5 + len {
+            break;
+        }
+        out.push((ct, len));
+        pos += 5 + len;
+    }
+    if pos > 0 {
+        buf.drain(0..pos);
+    }
+    out
+}
+
+/// Live end-to-end loopback test: drives REAL ParallaX data transfers (mixed
+/// interactive request/response turns + bulk download/upload) through a GFW MITM
+/// capture box, then feeds the ENTIRE captured session into `GfwSimulator`
+/// (SNI, Dual-MB, JA3/JA4, USENIX'23, Burst Stats, 20-feature Traffic Shaping,
+/// USENIX'24 TLS-in-TLS, NDSS'25 Cross-Layer RTT, and 1D-CNN + GBDT Deep Learning).
+///
+/// Run with:
+///   cargo test --locked --test gfw_simulator scenario_17 -- --ignored --nocapture --test-threads=1
+/// Shared loopback outer camouflage CA + `cloudflare.com` TLS 1.3 ServerConfig.
+/// `parallax`'s default root store caches `SSL_CERT_FILE` once per process, so
+/// multiple live loopback tests in this binary must share the same outer CA.
+fn shared_outer_origin_tls() -> std::sync::Arc<rustls::ServerConfig> {
+    use std::io::Write as _;
+    use std::sync::{Arc, OnceLock};
+
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose,
+    };
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    struct OuterTlsState {
+        _ca_file: tempfile::NamedTempFile,
+        server_cfg: Arc<rustls::ServerConfig>,
+    }
+
+    static SHARED: OnceLock<OuterTlsState> = OnceLock::new();
+    let state = SHARED.get_or_init(|| {
+        const SNI: &str = "cloudflare.com";
+        let ca_key = KeyPair::generate().expect("CA key");
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "ParallaX GFWSim E2E CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
+
+        let leaf_key = KeyPair::generate().expect("leaf key");
+        let mut leaf_params = CertificateParams::new(vec![SNI.to_owned()]).expect("leaf params");
+        leaf_params.distinguished_name.push(DnType::CommonName, SNI);
+        leaf_params.is_ca = IsCa::ExplicitNoCa;
+        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .expect("sign leaf");
+
+        let mut ca_file = tempfile::Builder::new()
+            .prefix("parallax-gfwsim-ca")
+            .suffix(".pem")
+            .tempfile()
+            .expect("CA tempfile");
+        ca_file
+            .write_all(ca_cert.pem().as_bytes())
+            .expect("write CA");
+        ca_file.flush().expect("flush CA");
+        std::env::set_var("SSL_CERT_FILE", ca_file.path());
+
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf_cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+            )
+            .expect("rustls config"),
+        );
+
+        OuterTlsState {
+            _ca_file: ca_file,
+            server_cfg,
+        }
+    });
+    Arc::clone(&state.server_cfg)
+}
+
+#[test]
+#[ignore = "requires loopback TCP sockets"]
+fn scenario_17_live_e2e_parallax_full_traffic_capture_and_gfw_analysis() {
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    use parallax::client::runtime::handle_local_connection;
+    use parallax::config::{ClientConfig, ServerConfig, TrafficConfig, UdpConfig};
+    use parallax::handshake::server;
+
+    use crate::gfw_sim::detection::cross_layer_rtt::RttObservations;
+    use crate::gfw_sim::detection::regional_firewall::RegionalPolicy;
+
+    const PSK: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const SNI: &str = "cloudflare.com";
+
+    let rustls_cfg = shared_outer_origin_tls();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    let capture = rt.block_on(async {
+        // 1) Loopback camouflage TLS 1.3 origin.
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_cfg = Arc::clone(&rustls_cfg);
+        let origin_task = tokio::spawn(async move {
+            let (mut stream, _) = origin_listener.accept().await.unwrap();
+            let mut srv = rustls::ServerConnection::new(origin_cfg).unwrap();
+            let mut buf = [0_u8; 8192];
+            while srv.is_handshaking() {
+                while srv.wants_write() {
+                    let mut out = Vec::new();
+                    srv.write_tls(&mut out).unwrap();
+                    if out.is_empty() {
+                        break;
+                    }
+                    stream.write_all(&out).await.unwrap();
+                }
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                srv.read_tls(&mut Cursor::new(&buf[..n])).unwrap();
+                srv.process_new_packets().unwrap();
+            }
+            while srv.wants_write() {
+                let mut out = Vec::new();
+                srv.write_tls(&mut out).unwrap();
+                if out.is_empty() {
+                    break;
+                }
+                stream.write_all(&out).await.unwrap();
+            }
+            while stream.read(&mut buf).await.unwrap_or(0) != 0 {}
+        });
+
+        // 2) Loopback application target (length-framed request -> variable response:
+        //    models mixed web browsing + bulk CDN download over the tunnel).
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_task = tokio::spawn(async move {
+            let (mut s, _) = target_listener.accept().await.unwrap();
+            loop {
+                let mut hdr = [0u8; 8];
+                if s.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let req_len = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                let resp_len = u32::from_be_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                let mut req = vec![0u8; req_len];
+                s.read_exact(&mut req).await.unwrap();
+                let resp: Vec<u8> = (0..resp_len).map(|i| (i % 251) as u8).collect();
+                s.write_all(&resp).await.unwrap();
+            }
+            let _ = s.shutdown().await;
+        });
+
+        // 3) Real ParallaX server.
+        let server_keys = X25519KeyPair::generate();
+        let server_id_keys = identity::keypair();
+        let replay_dir = tempfile::tempdir().unwrap();
+        let srv_cfg = ServerConfig {
+            pq_mode: Default::default(),
+            data_aead: Default::default(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            fallback_addr: origin_addr.to_string(),
+            data_target: Some(target_addr.to_string()),
+            nat64_prefixes: vec![],
+            private_key: STANDARD.encode(server_keys.private).into(),
+            identity_secret_key: STANDARD.encode(&server_id_keys.secret).into(),
+            replay_cache_path: replay_dir.path().join("replay.cache"),
+            replay_cache_capacity: 4096,
+            authorized_sni: vec![SNI.to_owned()],
+            strict_tls13: true,
+            max_concurrent_per_source_v4: 64,
+            max_concurrent_per_source_v6: 64,
+            source_ipv6_prefix_len: 64,
+            first_record_wait_floor_ms: 8_000,
+            first_record_wait_jitter_ms: 7_000,
+            fallback_idle_floor_ms: 600_000,
+            fallback_idle_jitter_ms: 0,
+            tcp_congestion: None,
+        };
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let (stream, _) = srv_listener.accept().await.unwrap();
+            server::handle_connection(
+                stream,
+                &srv_cfg,
+                TrafficConfig::default(),
+                &UdpConfig::default(),
+                PSK,
+            )
+            .await
+            .unwrap();
+        });
+
+        // 4) Transparent GFW Wire-Capture MITM Box between client and server.
+        let mitm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mitm_addr = mitm_listener.local_addr().unwrap();
+        let first_c2s = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let first_s2c = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let records = Arc::new(Mutex::new(Vec::<LengthObservation>::new()));
+        let first_c2s_at = Arc::new(Mutex::new(None::<Instant>));
+        let first_s2c_at = Arc::new(Mutex::new(None::<Instant>));
+
+        let mitm_task = {
+            let first_c2s = Arc::clone(&first_c2s);
+            let first_s2c = Arc::clone(&first_s2c);
+            let records = Arc::clone(&records);
+            let first_c2s_at = Arc::clone(&first_c2s_at);
+            let first_s2c_at = Arc::clone(&first_s2c_at);
+            tokio::spawn(async move {
+                let (c_stream, _) = mitm_listener.accept().await.unwrap();
+                let s_stream = TcpStream::connect(srv_addr).await.unwrap();
+                let _ = c_stream.set_nodelay(true);
+                let _ = s_stream.set_nodelay(true);
+                let (mut cr, mut cw) = c_stream.into_split();
+                let (mut sr, mut sw) = s_stream.into_split();
+
+                let r_c2s = Arc::clone(&records);
+                let c2s = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut asm = Vec::new();
+                    loop {
+                        let n = cr.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            let _ = sw.shutdown().await;
+                            break;
+                        }
+                        let now = Instant::now();
+                        first_c2s_at.lock().unwrap().get_or_insert(now);
+                        {
+                            let mut f = first_c2s.lock().unwrap();
+                            if f.len() < 4096 {
+                                let take = (4096 - f.len()).min(n);
+                                f.extend_from_slice(&buf[..take]);
+                            }
+                        }
+                        asm.extend_from_slice(&buf[..n]);
+                        for (ct, len) in drain_tls_records(&mut asm) {
+                            if ct == 0x17 {
+                                r_c2s.lock().unwrap().push(LengthObservation {
+                                    length: len,
+                                    at: now,
+                                    client_to_server: true,
+                                });
+                            }
+                        }
+                        if sw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                let r_s2c = Arc::clone(&records);
+                let s2c = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut asm = Vec::new();
+                    loop {
+                        let n = sr.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            let _ = cw.shutdown().await;
+                            break;
+                        }
+                        let now = Instant::now();
+                        first_s2c_at.lock().unwrap().get_or_insert(now);
+                        {
+                            let mut f = first_s2c.lock().unwrap();
+                            if f.len() < 4096 {
+                                let take = (4096 - f.len()).min(n);
+                                f.extend_from_slice(&buf[..take]);
+                            }
+                        }
+                        asm.extend_from_slice(&buf[..n]);
+                        for (ct, len) in drain_tls_records(&mut asm) {
+                            if ct == 0x17 {
+                                r_s2c.lock().unwrap().push(LengthObservation {
+                                    length: len,
+                                    at: now,
+                                    client_to_server: false,
+                                });
+                            }
+                        }
+                        if cw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                let _ = tokio::join!(c2s, s2c);
+            })
+        };
+
+        // 5) Real ParallaX SOCKS5 client dialing the GFW MITM box.
+        let cli_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cli_addr = cli_listener.local_addr().unwrap();
+        let cli_cfg = ClientConfig {
+            pq_mode: Default::default(),
+            data_aead: Default::default(),
+            listen: cli_addr,
+            server_addr: mitm_addr.to_string(),
+            sni: SNI.to_owned(),
+            server_public_key: STANDARD.encode(server_keys.public),
+            server_identity_public_key: STANDARD.encode(&server_id_keys.public),
+            accept_language: None,
+        };
+        let spk = server_keys.public;
+        let sid_pub = server_id_keys.public.clone();
+        let cli_task = tokio::spawn(async move {
+            let (stream, _) = cli_listener.accept().await.unwrap();
+            handle_local_connection(
+                stream,
+                &cli_cfg,
+                TrafficConfig::default(),
+                &UdpConfig::default(),
+                PSK,
+                &spk,
+                &sid_pub,
+            )
+            .await
+            .unwrap();
+        });
+
+        // 6) Drive realistic mixed web + bulk traffic through SOCKS5 -> ParallaX -> Target.
+        let mut app = TcpStream::connect(cli_addr).await.unwrap();
+        app.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        app.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        app.write_all(&[
+            5,
+            1,
+            0,
+            1,
+            127,
+            0,
+            0,
+            1,
+            (target_addr.port() >> 8) as u8,
+            (target_addr.port() & 0xff) as u8,
+        ])
+        .await
+        .unwrap();
+        let mut reply = [0u8; 10];
+        app.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0..2], [5, 0]);
+
+        // Realistic browser-like mixed request/response schedule (small GETs + large CDN responses + POST).
+        let turns: &[(usize, usize, u64)] = &[
+            (320, 64 * 1024, 5),
+            (280, 128 * 1024, 15),
+            (512, 32 * 1024, 8),
+            (64 * 1024, 4096, 12),
+            (240, 256 * 1024, 20),
+            (190, 96 * 1024, 10),
+        ];
+        for &(req_len, resp_len, pause_ms) in turns {
+            let mut msg = Vec::with_capacity(8 + req_len);
+            msg.extend_from_slice(&(req_len as u32).to_be_bytes());
+            msg.extend_from_slice(&(resp_len as u32).to_be_bytes());
+            msg.resize(8 + req_len, 0x5A);
+            timeout(Duration::from_secs(20), app.write_all(&msg))
+                .await
+                .expect("write timeout")
+                .expect("write req");
+            let mut got = vec![0u8; resp_len];
+            timeout(Duration::from_secs(20), app.read_exact(&mut got))
+                .await
+                .expect("read timeout")
+                .expect("read resp");
+            assert_eq!(got.len(), resp_len);
+            tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+        }
+        app.shutdown().await.unwrap();
+        drop(app);
+
+        timeout(Duration::from_secs(15), async {
+            let _ = tokio::join!(cli_task, srv_task, mitm_task, target_task, origin_task);
+        })
+        .await
+        .expect("live capture tasks finish");
+
+        let mut recs = records.lock().unwrap().clone();
+        recs.sort_by_key(|r| r.at);
+        let t_c2s = *first_c2s_at.lock().unwrap();
+        let t_s2c = *first_s2c_at.lock().unwrap();
+        let handshake_rtt_ms = match (t_c2s, t_s2c) {
+            (Some(c), Some(s)) if s >= c => Some(s.duration_since(c).as_secs_f64() * 1000.0),
+            _ => None,
+        };
+        let c2s_bytes = first_c2s.lock().unwrap().clone();
+        let s2c_bytes = first_s2c.lock().unwrap().clone();
+        LiveWireCapture {
+            first_c2s: c2s_bytes,
+            first_s2c: s2c_bytes,
+            records: recs,
+            handshake_rtt_ms,
+        }
+    });
+
+    assert!(
+        capture.records.len() >= 30,
+        "expected rich live TLS record capture (>=30 AppData records), got {}",
+        capture.records.len()
+    );
+    eprintln!(
+        "[scenario_17 live capture] first_c2s={}B first_s2c={}B appdata_records={} handshake_rtt_ms={:?}",
+        capture.first_c2s.len(),
+        capture.first_s2c.len(),
+        capture.records.len(),
+        capture.handshake_rtt_ms,
+    );
+
+    // Feed the ENTIRE live captured ParallaX transfer into the upgraded GfwSimulator!
+    let (cip, sip, port) = test_endpoints();
+    let mut sim = GfwSimulator::new(GfwSimulatorConfig::default());
+    let report = sim.run_scenario(ScenarioInputs {
+        label: "LIVE E2E ParallaX Full-Traffic Capture -> GFW + Shaping + DL Pipeline",
+        flow_label: "live-parallax-full-capture",
+        flow_key: Some(test_flow_key()),
+        events_c2s: vec![ClientToServerEvent::TcpPayload {
+            bytes: capture.first_c2s.clone(),
+        }],
+        events_s2c: vec![ServerToClientEvent::TcpPayload {
+            bytes: capture.first_s2c.clone(),
+            is_change_cipher_spec: false,
+            is_first_app_data: false,
+            is_server_hello: true,
+        }],
+        length_series: capture.records.clone(),
+        rtt_observations: capture
+            .handshake_rtt_ms
+            .map(|r| RttObservations::from_transport_only(vec![r])),
+        regional_policy: RegionalPolicy::HenanProvincial,
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        ..ScenarioInputs::default()
+    });
+    print_report(&report);
+
+    // 1) Positive indistinguishability: live ClientHello recognized as real Safari 26.
+    assert_eq!(
+        report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "tls_fingerprint")
+            .expect("tls_fingerprint must run")
+            .kind,
+        VerdictKind::Allow,
+        "live ParallaX ClientHello must be recognized as real Safari 26"
+    );
+    // 2) Full-traffic statistical, shaping, TLS-in-TLS, regional, and DL layers ALL ran!
+    for required_layer in [
+        "sni_filter_or_dual_mb",
+        "fully_encrypted",
+        "burst_statistics",
+        "traffic_shaping",
+        "tls_in_tls",
+        "dl_classifier",
+        "regional_firewall",
+    ] {
+        let present = if required_layer == "sni_filter_or_dual_mb" {
+            report
+                .layer_verdicts
+                .iter()
+                .any(|v| v.layer == "tcp_dual_mb" || v.layer == "sni_filter")
+        } else {
+            report
+                .layer_verdicts
+                .iter()
+                .any(|v| v.layer == required_layer)
+        };
+        assert!(present, "missing required GFW layer {required_layer}");
+    }
+    // 3) Live ParallaX full-session transfer must NOT be blocked by any layer!
+    assert_ne!(
+        report.final_verdict(),
+        VerdictKind::Block,
+        "live ParallaX mixed web+bulk capture should not be Blocked by GfwSimulator:\n{}",
+        report.pretty()
+    );
+
+    // 4) Live TCP negative control through the exact same MITM TLS-record parser:
+    //    a naive proxy emitting a valid Safari ClientHello followed by 28 constant-size
+    //    512-byte TLS AppData records in 1:1 lockstep at fixed 12ms cadence MUST be
+    //    captured on the wire and BLOCKED by both `traffic_shaping` and `dl_classifier`.
+    let neg_capture: LiveWireCapture = rt.block_on(async {
+        let neg_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let neg_srv_addr = neg_srv.local_addr().unwrap();
+        let neg_mitm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let neg_mitm_addr = neg_mitm.local_addr().unwrap();
+
+        let neg_records = Arc::new(Mutex::new(Vec::<LengthObservation>::new()));
+        let neg_c2s = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let neg_s2c = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        let ch = build_parallax_tcp_client_hello("cloudflare.com", 17_099);
+        let ch_len = ch.len();
+        let srv_task = tokio::spawn(async move {
+            let (mut s, _) = neg_srv.accept().await.unwrap();
+            let mut ch_buf = vec![0u8; ch_len];
+            s.read_exact(&mut ch_buf).await.unwrap();
+            let mut rec = vec![0x17, 0x03, 0x03, 0x02, 0x00]; // 512B TLS AppData
+            rec.resize(5 + 512, 0xCC);
+            let mut in_buf = vec![0u8; 5 + 512];
+            for _ in 0..14 {
+                if s.read_exact(&mut in_buf).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                let _ = s.write_all(&rec).await;
+            }
+        });
+
+        let mitm_recs = Arc::clone(&neg_records);
+        let mitm_c2s = Arc::clone(&neg_c2s);
+        let mitm_s2c = Arc::clone(&neg_s2c);
+        let mitm_task = tokio::spawn(async move {
+            let (cli_s, _) = neg_mitm.accept().await.unwrap();
+            let srv_s = TcpStream::connect(neg_srv_addr).await.unwrap();
+            let (mut cr, mut cw) = cli_s.into_split();
+            let (mut sr, mut sw) = srv_s.into_split();
+            let r_c2s = Arc::clone(&mitm_recs);
+            let r_s2c = Arc::clone(&mitm_recs);
+            let c2s_f = tokio::spawn(async move {
+                let mut asm = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = cr.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        let _ = sw.shutdown().await;
+                        break;
+                    }
+                    let now = Instant::now();
+                    {
+                        let mut first = mitm_c2s.lock().unwrap();
+                        if first.len() < 4096 {
+                            let take = (4096 - first.len()).min(n);
+                            first.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    asm.extend_from_slice(&buf[..n]);
+                    for (ct, len) in drain_tls_records(&mut asm) {
+                        if ct == 0x17 {
+                            r_c2s.lock().unwrap().push(LengthObservation {
+                                length: len,
+                                at: now,
+                                client_to_server: true,
+                            });
+                        }
+                    }
+                    if sw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let s2c_f = tokio::spawn(async move {
+                let mut asm = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = sr.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        let _ = cw.shutdown().await;
+                        break;
+                    }
+                    let now = Instant::now();
+                    {
+                        let mut first = mitm_s2c.lock().unwrap();
+                        if first.len() < 4096 {
+                            let take = (4096 - first.len()).min(n);
+                            first.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    asm.extend_from_slice(&buf[..n]);
+                    for (ct, len) in drain_tls_records(&mut asm) {
+                        if ct == 0x17 {
+                            r_s2c.lock().unwrap().push(LengthObservation {
+                                length: len,
+                                at: now,
+                                client_to_server: false,
+                            });
+                        }
+                    }
+                    if cw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let _ = tokio::join!(c2s_f, s2c_f);
+        });
+
+        let mut cli = TcpStream::connect(neg_mitm_addr).await.unwrap();
+        cli.write_all(&ch).await.unwrap();
+        let mut rec = vec![0x17, 0x03, 0x03, 0x02, 0x00];
+        rec.resize(5 + 512, 0xBB);
+        let mut resp = vec![0u8; 5 + 512];
+        for _ in 0..14 {
+            cli.write_all(&rec).await.unwrap();
+            cli.read_exact(&mut resp).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        let _ = cli.shutdown().await;
+        drop(cli);
+        let _ = tokio::join!(srv_task, mitm_task);
+
+        let mut recs = neg_records.lock().unwrap().clone();
+        recs.sort_by_key(|r| r.at);
+        let c2s_bytes = neg_c2s.lock().unwrap().clone();
+        let s2c_bytes = neg_s2c.lock().unwrap().clone();
+        LiveWireCapture {
+            first_c2s: c2s_bytes,
+            first_s2c: s2c_bytes,
+            records: recs,
+            handshake_rtt_ms: None,
+        }
+    });
+
+    assert_eq!(neg_capture.records.len(), 28);
+    let mut neg_sim = GfwSimulator::new(GfwSimulatorConfig::default());
+    let neg_report = neg_sim.run_scenario(ScenarioInputs {
+        label: "LIVE E2E Negative Control (constant-512B lockstep proxy)",
+        flow_label: "live-neg-const512-proxy",
+        flow_key: Some(test_flow_key()),
+        events_c2s: vec![ClientToServerEvent::TcpPayload {
+            bytes: neg_capture.first_c2s,
+        }],
+        length_series: neg_capture.records,
+        client_ip: cip,
+        server_ip: sip,
+        server_port: port,
+        ..ScenarioInputs::default()
+    });
+    print_report(&neg_report);
+    assert_eq!(
+        neg_report.final_verdict(),
+        VerdictKind::Block,
+        "live MITM capture of constant-512B lockstep proxy must be BLOCKED"
+    );
+    assert_eq!(
+        neg_report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "traffic_shaping")
+            .expect("traffic_shaping must run on live negative control")
+            .kind,
+        VerdictKind::Block,
+        "traffic_shaping must Block live constant-512B lockstep proxy"
+    );
+    assert_eq!(
+        neg_report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "dl_classifier")
+            .expect("dl_classifier must run on live negative control")
+            .kind,
+        VerdictKind::Block,
+        "dl_classifier must Block live constant-512B lockstep proxy"
+    );
+}
+
+// --------------------- scenario 18: LIVE HTTPS-over-ParallaX Red-Team Experiment ---------------------
+
+/// Live red-team experiment: real inner TLS 1.3 HTTPS connection (2-cert chain,
+/// real `rustls` ClientConnection <-> ServerConnection + multi-request page load)
+/// tunneled through the REAL ParallaX client & server and captured by a live
+/// transparent GFW MITM box.
+///
+/// Compares three real operating modes side-by-side:
+/// - **18A**: Default ParallaX (`padding=0, delay=0`), loopback latency
+/// - **18B**: Default ParallaX under realistic Mainland China cross-border RTT
+///   (client<->proxy ~24ms RTT, proxy<->US HTTPS origin ~120ms RTT)
+/// - **18C**: ParallaX with built-in variable padding (`64..512B`) + timing jitter (`0..8ms`)
+///
+/// Run with:
+/// ```text
+/// cargo test --locked --test gfw_simulator scenario_18 -- --ignored --nocapture --test-threads=1
+/// ```
+#[test]
+#[ignore = "live loopback HTTPS-over-ParallaX red-team experiment; run with --ignored --test-threads=1"]
+fn scenario_18_live_https_over_parallax_red_team_experiment() {
+    use std::io::{Cursor, Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose,
+    };
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    use parallax::client::runtime::handle_local_connection;
+    use parallax::config::{ClientConfig, ServerConfig, TrafficConfig, UdpConfig};
+    use parallax::handshake::server;
+
+    use crate::gfw_sim::detection::cross_layer_rtt::RttObservations;
+    use crate::gfw_sim::detection::regional_firewall::RegionalPolicy;
+
+    const PSK: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const OUTER_SNI: &str = "cloudflare.com";
+    const INNER_SNI: &str = "target.example.com";
+
+    // Shared outer camouflage TLS 1.3 ServerConfig (process-wide SSL_CERT_FILE).
+    let outer_rustls_cfg = shared_outer_origin_tls();
+
+    // Inner HTTPS target cert chain: Root CA -> Intermediate CA -> target.example.com leaf
+    // (realistic ~2.2 KB cert chain matching real HTTPS sites like Cloudflare/Google/GitHub).
+    let inner_root_key = KeyPair::generate().unwrap();
+    let mut inner_root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    inner_root_params
+        .distinguished_name
+        .push(DnType::CommonName, "Inner HTTPS Root CA");
+    inner_root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    inner_root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let inner_root_cert = inner_root_params.self_signed(&inner_root_key).unwrap();
+
+    let inner_int_key = KeyPair::generate().unwrap();
+    let mut inner_int_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    inner_int_params
+        .distinguished_name
+        .push(DnType::CommonName, "Inner HTTPS Intermediate CA G3");
+    inner_int_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    inner_int_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let inner_int_cert = inner_int_params
+        .signed_by(&inner_int_key, &inner_root_cert, &inner_root_key)
+        .unwrap();
+
+    let inner_leaf_key = KeyPair::generate().unwrap();
+    let mut inner_leaf_params = CertificateParams::new(vec![
+        INNER_SNI.to_owned(),
+        "www.target.example.com".to_owned(),
+        "cdn.target.example.com".to_owned(),
+        "api.target.example.com".to_owned(),
+    ])
+    .unwrap();
+    inner_leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, INNER_SNI);
+    inner_leaf_params.is_ca = IsCa::ExplicitNoCa;
+    inner_leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    inner_leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let inner_leaf_cert = inner_leaf_params
+        .signed_by(&inner_leaf_key, &inner_int_cert, &inner_int_key)
+        .unwrap();
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let inner_srv_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![inner_leaf_cert.der().clone(), inner_int_cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(inner_leaf_key.serialize_der())),
+            )
+            .unwrap(),
+    );
+    let mut inner_roots = rustls::RootCertStore::empty();
+    inner_roots.add(inner_root_cert.der().clone()).unwrap();
+    let inner_cli_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(inner_roots)
+            .with_no_client_auth(),
+    );
+
+    struct HttpsRunCapture {
+        first_c2s: Vec<u8>,
+        first_s2c: Vec<u8>,
+        records: Vec<LengthObservation>,
+        handshake_rtt_ms: Option<f64>,
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let run_https_capture = |traffic_cfg: TrafficConfig,
+                             proxy_one_way_ms: u64,
+                             target_one_way_ms: u64|
+     -> HttpsRunCapture {
+        let outer_cfg = Arc::clone(&outer_rustls_cfg);
+        let inner_s_cfg = Arc::clone(&inner_srv_cfg);
+        let inner_c_cfg = Arc::clone(&inner_cli_cfg);
+
+        rt.block_on(async move {
+            // 1) Camouflage TLS 1.3 origin.
+            let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_addr = origin_listener.local_addr().unwrap();
+            let origin_task = tokio::spawn(async move {
+                let (mut stream, _) = origin_listener.accept().await.unwrap();
+                let mut srv = rustls::ServerConnection::new(outer_cfg).unwrap();
+                let mut buf = [0_u8; 8192];
+                while srv.is_handshaking() {
+                    while srv.wants_write() {
+                        let mut out = Vec::new();
+                        srv.write_tls(&mut out).unwrap();
+                        if out.is_empty() {
+                            break;
+                        }
+                        stream.write_all(&out).await.unwrap();
+                    }
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    srv.read_tls(&mut Cursor::new(&buf[..n])).unwrap();
+                    srv.process_new_packets().unwrap();
+                }
+                while srv.wants_write() {
+                    let mut out = Vec::new();
+                    srv.write_tls(&mut out).unwrap();
+                    if out.is_empty() {
+                        break;
+                    }
+                    stream.write_all(&out).await.unwrap();
+                }
+                while stream.read(&mut buf).await.unwrap_or(0) != 0 {}
+            });
+
+            // 2) Real inner HTTPS target (real TLS 1.3 ServerConnection + optional cross-border hop RTT).
+            let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let https_addr = https_listener.local_addr().unwrap();
+            let https_task = tokio::spawn(async move {
+                let (mut stream, _) = https_listener.accept().await.unwrap();
+                let _ = stream.set_nodelay(true);
+                let mut srv = rustls::ServerConnection::new(inner_s_cfg).unwrap();
+                let mut net_buf = [0_u8; 16384];
+                let mut plain_acc = Vec::<u8>::new();
+
+                let feed_srv = |srv: &mut rustls::ServerConnection, data: &[u8]| {
+                    let mut cur = Cursor::new(data);
+                    while (cur.position() as usize) < data.len() {
+                        let k = srv.read_tls(&mut cur).unwrap();
+                        srv.process_new_packets().unwrap();
+                        if k == 0 {
+                            break;
+                        }
+                    }
+                };
+
+                // Complete real inner TLS 1.3 handshake.
+                while srv.is_handshaking() {
+                    let n = stream.read(&mut net_buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    if target_one_way_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(target_one_way_ms)).await;
+                    }
+                    feed_srv(&mut srv, &net_buf[..n]);
+                    while srv.wants_write() {
+                        let mut out = Vec::new();
+                        srv.write_tls(&mut out).unwrap();
+                        if out.is_empty() {
+                            break;
+                        }
+                        if target_one_way_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(target_one_way_ms)).await;
+                        }
+                        stream.write_all(&out).await.unwrap();
+                    }
+                }
+
+                // Serve framed encrypted HTTPS-like requests over the inner TLS 1.3 tunnel.
+                loop {
+                    // Drain any already-buffered plaintext first.
+                    let mut tmp = [0_u8; 4096];
+                    while let Ok(k) = srv.reader().read(&mut tmp) {
+                        if k == 0 {
+                            break;
+                        }
+                        plain_acc.extend_from_slice(&tmp[..k]);
+                    }
+                    while plain_acc.len() >= 8 {
+                        let req_len =
+                            u32::from_be_bytes(plain_acc[0..4].try_into().unwrap()) as usize;
+                        let resp_len =
+                            u32::from_be_bytes(plain_acc[4..8].try_into().unwrap()) as usize;
+                        if plain_acc.len() < 8 + req_len {
+                            break;
+                        }
+                        plain_acc.drain(..8 + req_len);
+                        if target_one_way_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(target_one_way_ms * 2)).await;
+                        }
+                        let resp: Vec<u8> = (0..resp_len).map(|i| ((i * 7) % 251) as u8).collect();
+                        for chunk in resp.chunks(16_384) {
+                            srv.writer().write_all(chunk).unwrap();
+                            while srv.wants_write() {
+                                let mut out = Vec::new();
+                                srv.write_tls(&mut out).unwrap();
+                                if out.is_empty() {
+                                    break;
+                                }
+                                stream.write_all(&out).await.unwrap();
+                            }
+                        }
+                    }
+
+                    let n = stream.read(&mut net_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    feed_srv(&mut srv, &net_buf[..n]);
+                }
+                let _ = stream.shutdown().await;
+            });
+
+            // 3) Real ParallaX Server.
+            let server_keys = X25519KeyPair::generate();
+            let server_id_keys = identity::keypair();
+            let replay_dir = tempfile::tempdir().unwrap();
+            let srv_cfg = ServerConfig {
+                pq_mode: Default::default(),
+                data_aead: Default::default(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                fallback_addr: origin_addr.to_string(),
+                data_target: Some(https_addr.to_string()),
+                nat64_prefixes: vec![],
+                private_key: STANDARD.encode(server_keys.private).into(),
+                identity_secret_key: STANDARD.encode(&server_id_keys.secret).into(),
+                replay_cache_path: replay_dir.path().join("replay.cache"),
+                replay_cache_capacity: 4096,
+                authorized_sni: vec![OUTER_SNI.to_owned()],
+                strict_tls13: true,
+                max_concurrent_per_source_v4: 64,
+                max_concurrent_per_source_v6: 64,
+                source_ipv6_prefix_len: 64,
+                first_record_wait_floor_ms: 8_000,
+                first_record_wait_jitter_ms: 7_000,
+                fallback_idle_floor_ms: 600_000,
+                fallback_idle_jitter_ms: 0,
+                tcp_congestion: None,
+            };
+            let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let srv_addr = srv_listener.local_addr().unwrap();
+            let srv_task = tokio::spawn(async move {
+                let (stream, _) = srv_listener.accept().await.unwrap();
+                server::handle_connection(
+                    stream,
+                    &srv_cfg,
+                    traffic_cfg,
+                    &UdpConfig::default(),
+                    PSK,
+                )
+                .await
+                .unwrap();
+            });
+
+            // 4) Transparent GFW Wire-Capture MITM Box (with optional China<->Proxy hop latency).
+            let mitm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mitm_addr = mitm_listener.local_addr().unwrap();
+            let first_c2s = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let first_s2c = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let records = Arc::new(Mutex::new(Vec::<LengthObservation>::new()));
+            let first_c2s_at = Arc::new(Mutex::new(None::<Instant>));
+            let first_s2c_at = Arc::new(Mutex::new(None::<Instant>));
+
+            let mitm_task = {
+                let first_c2s = Arc::clone(&first_c2s);
+                let first_s2c = Arc::clone(&first_s2c);
+                let records = Arc::clone(&records);
+                let first_c2s_at = Arc::clone(&first_c2s_at);
+                let first_s2c_at = Arc::clone(&first_s2c_at);
+                tokio::spawn(async move {
+                    let (c_stream, _) = mitm_listener.accept().await.unwrap();
+                    let s_stream = TcpStream::connect(srv_addr).await.unwrap();
+                    let _ = c_stream.set_nodelay(true);
+                    let _ = s_stream.set_nodelay(true);
+                    let (mut cr, mut cw) = c_stream.into_split();
+                    let (mut sr, mut sw) = s_stream.into_split();
+
+                    let r_c2s = Arc::clone(&records);
+                    let c2s = tokio::spawn(async move {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut asm = Vec::new();
+                        loop {
+                            let n = cr.read(&mut buf).await.unwrap_or(0);
+                            if n == 0 {
+                                let _ = sw.shutdown().await;
+                                break;
+                            }
+                            let now = Instant::now();
+                            first_c2s_at.lock().unwrap().get_or_insert(now);
+                            {
+                                let mut f = first_c2s.lock().unwrap();
+                                if f.len() < 4096 {
+                                    let take = (4096 - f.len()).min(n);
+                                    f.extend_from_slice(&buf[..take]);
+                                }
+                            }
+                            asm.extend_from_slice(&buf[..n]);
+                            for (ct, len) in drain_tls_records(&mut asm) {
+                                if ct == 0x17 {
+                                    r_c2s.lock().unwrap().push(LengthObservation {
+                                        length: len,
+                                        at: now,
+                                        client_to_server: true,
+                                    });
+                                }
+                            }
+                            if proxy_one_way_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(proxy_one_way_ms)).await;
+                            }
+                            if sw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    let r_s2c = Arc::clone(&records);
+                    let s2c = tokio::spawn(async move {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut asm = Vec::new();
+                        loop {
+                            let n = sr.read(&mut buf).await.unwrap_or(0);
+                            if n == 0 {
+                                let _ = cw.shutdown().await;
+                                break;
+                            }
+                            if proxy_one_way_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(proxy_one_way_ms)).await;
+                            }
+                            let now = Instant::now();
+                            first_s2c_at.lock().unwrap().get_or_insert(now);
+                            {
+                                let mut f = first_s2c.lock().unwrap();
+                                if f.len() < 4096 {
+                                    let take = (4096 - f.len()).min(n);
+                                    f.extend_from_slice(&buf[..take]);
+                                }
+                            }
+                            asm.extend_from_slice(&buf[..n]);
+                            for (ct, len) in drain_tls_records(&mut asm) {
+                                if ct == 0x17 {
+                                    r_s2c.lock().unwrap().push(LengthObservation {
+                                        length: len,
+                                        at: now,
+                                        client_to_server: false,
+                                    });
+                                }
+                            }
+                            if cw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let _ = tokio::join!(c2s, s2c);
+                })
+            };
+
+            // 5) Real ParallaX SOCKS5 Client.
+            let cli_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cli_addr = cli_listener.local_addr().unwrap();
+            let cli_cfg = ClientConfig {
+                pq_mode: Default::default(),
+                data_aead: Default::default(),
+                listen: cli_addr,
+                server_addr: mitm_addr.to_string(),
+                sni: OUTER_SNI.to_owned(),
+                server_public_key: STANDARD.encode(server_keys.public),
+                server_identity_public_key: STANDARD.encode(&server_id_keys.public),
+                accept_language: None,
+            };
+            let spk = server_keys.public;
+            let sid_pub = server_id_keys.public.clone();
+            let cli_task = tokio::spawn(async move {
+                let (stream, _) = cli_listener.accept().await.unwrap();
+                handle_local_connection(
+                    stream,
+                    &cli_cfg,
+                    traffic_cfg,
+                    &UdpConfig::default(),
+                    PSK,
+                    &spk,
+                    &sid_pub,
+                )
+                .await
+                .unwrap();
+            });
+
+            // 6) Connect via SOCKS5, then run a REAL inner TLS 1.3 handshake + HTTPS web session!
+            let mut app = TcpStream::connect(cli_addr).await.unwrap();
+            let _ = app.set_nodelay(true);
+            app.write_all(&[5, 1, 0]).await.unwrap();
+            let mut method = [0u8; 2];
+            app.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 0]);
+            app.write_all(&[
+                5,
+                1,
+                0,
+                1,
+                127,
+                0,
+                0,
+                1,
+                (https_addr.port() >> 8) as u8,
+                (https_addr.port() & 0xff) as u8,
+            ])
+            .await
+            .unwrap();
+            let mut reply = [0u8; 10];
+            app.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[0..2], [5, 0]);
+
+            // Inner TLS 1.3 ClientConnection over the ParallaX tunnel.
+            let server_name = ServerName::try_from(INNER_SNI).unwrap();
+            let mut tls_cli = rustls::ClientConnection::new(inner_c_cfg, server_name).unwrap();
+            let mut net_buf = [0u8; 16384];
+
+            let feed_cli = |cli: &mut rustls::ClientConnection, data: &[u8]| {
+                let mut cur = Cursor::new(data);
+                while (cur.position() as usize) < data.len() {
+                    let k = cli.read_tls(&mut cur).unwrap();
+                    cli.process_new_packets().unwrap();
+                    if k == 0 {
+                        break;
+                    }
+                }
+            };
+
+            while tls_cli.is_handshaking() {
+                while tls_cli.wants_write() {
+                    let mut out = Vec::new();
+                    tls_cli.write_tls(&mut out).unwrap();
+                    if out.is_empty() {
+                        break;
+                    }
+                    timeout(Duration::from_secs(20), app.write_all(&out))
+                        .await
+                        .expect("inner tls write timeout")
+                        .unwrap();
+                }
+                if !tls_cli.is_handshaking() {
+                    break;
+                }
+                let n = timeout(Duration::from_secs(20), app.read(&mut net_buf))
+                    .await
+                    .expect("inner tls read timeout")
+                    .unwrap();
+                assert!(n > 0, "inner TLS peer closed during handshake");
+                feed_cli(&mut tls_cli, &net_buf[..n]);
+            }
+            // Flush inner Client Finished!
+            while tls_cli.wants_write() {
+                let mut out = Vec::new();
+                tls_cli.write_tls(&mut out).unwrap();
+                if out.is_empty() {
+                    break;
+                }
+                app.write_all(&out).await.unwrap();
+            }
+
+            // Realistic browser page load over the inner HTTPS TLS 1.3 connection:
+            // HTML (14 KB), JS bundle (64 KB), CSS (24 KB), JSON API (12 KB), hero asset (128 KB).
+            let turns: &[(usize, usize, u64)] = &[
+                (380, 14 * 1024, 15),
+                (290, 64 * 1024, 25),
+                (260, 24 * 1024, 10),
+                (440, 12 * 1024, 20),
+                (310, 128 * 1024, 15),
+            ];
+            let mut plain_got = Vec::new();
+            for &(req_len, resp_len, pause_ms) in turns {
+                let mut req = Vec::with_capacity(8 + req_len);
+                req.extend_from_slice(&(req_len as u32).to_be_bytes());
+                req.extend_from_slice(&(resp_len as u32).to_be_bytes());
+                req.resize(8 + req_len, 0x41);
+                tls_cli.writer().write_all(&req).unwrap();
+                while tls_cli.wants_write() {
+                    let mut out = Vec::new();
+                    tls_cli.write_tls(&mut out).unwrap();
+                    if out.is_empty() {
+                        break;
+                    }
+                    app.write_all(&out).await.unwrap();
+                }
+
+                plain_got.clear();
+                while plain_got.len() < resp_len {
+                    let mut tmp = [0u8; 8192];
+                    loop {
+                        match tls_cli.reader().read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(k) => plain_got.extend_from_slice(&tmp[..k]),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) => panic!("inner tls read err: {e}"),
+                        }
+                    }
+                    if plain_got.len() >= resp_len {
+                        break;
+                    }
+                    let n = timeout(Duration::from_secs(20), app.read(&mut net_buf))
+                        .await
+                        .expect("inner https resp timeout")
+                        .unwrap();
+                    assert!(n > 0, "inner TLS peer closed early");
+                    feed_cli(&mut tls_cli, &net_buf[..n]);
+                }
+                assert_eq!(plain_got.len(), resp_len);
+                tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+            }
+            let _ = app.shutdown().await;
+            drop(app);
+
+            timeout(Duration::from_secs(20), async {
+                let _ = tokio::join!(cli_task, srv_task, mitm_task, https_task, origin_task);
+            })
+            .await
+            .expect("https red-team tasks finish");
+
+            let mut recs = records.lock().unwrap().clone();
+            recs.sort_by_key(|r| r.at);
+            let t_c2s = *first_c2s_at.lock().unwrap();
+            let t_s2c = *first_s2c_at.lock().unwrap();
+            let handshake_rtt_ms = match (t_c2s, t_s2c) {
+                (Some(c), Some(s)) if s >= c => Some(s.duration_since(c).as_secs_f64() * 1000.0),
+                _ => None,
+            };
+            let c2s_bytes = first_c2s.lock().unwrap().clone();
+            let s2c_bytes = first_s2c.lock().unwrap().clone();
+            HttpsRunCapture {
+                first_c2s: c2s_bytes,
+                first_s2c: s2c_bytes,
+                records: recs,
+                handshake_rtt_ms,
+            }
+        })
+    };
+
+    let (cip, sip, port) = test_endpoints();
+    let unshaped_cfg = TrafficConfig {
+        tls_in_tls_shaping: false,
+        ..TrafficConfig::default()
+    };
+
+    for (label, flow_label, cfg, p_ms, t_ms, expect_tls_in_tls_allow) in [
+        (
+            "18A: LIVE HTTPS-over-ParallaX (tls_in_tls_shaping=false baseline, loopback)",
+            "https-over-parallax-unshaped-baseline",
+            unshaped_cfg,
+            0u64,
+            0u64,
+            false,
+        ),
+        (
+            "18B: LIVE HTTPS-over-ParallaX (NEW DEFAULT tls_in_tls_shaping=true, loopback)",
+            "https-over-parallax-default-shaped-loopback",
+            TrafficConfig::default(),
+            0u64,
+            0u64,
+            true,
+        ),
+        (
+            "18C: LIVE HTTPS-over-ParallaX (NEW DEFAULT shaped, China->HK 24ms + HK->US 120ms)",
+            "https-over-parallax-default-shaped-cross-border",
+            TrafficConfig::default(),
+            12u64,
+            60u64,
+            true,
+        ),
+    ] {
+        let cap = run_https_capture(cfg, p_ms, t_ms);
+        assert!(
+            cap.records.len() >= 20,
+            "{label}: expected >=20 outer AppData records, got {}",
+            cap.records.len()
+        );
+        let flights =
+            crate::gfw_sim::detection::tls_in_tls::extract_directional_flights(&cap.records);
+        let flight_summary: Vec<String> = flights
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let d = if f.client_to_server { "C2S" } else { "S2C" };
+                format!("[{i}]{d}:{}B({}r)", f.total_bytes, f.record_count)
+            })
+            .collect();
+        eprintln!(
+            "\n[{label}] records={} flights={} handshake_rtt_ms={:?}\n  flights: {}",
+            cap.records.len(),
+            flights.len(),
+            cap.handshake_rtt_ms,
+            flight_summary.join(" -> ")
+        );
+
+        let mut sim = GfwSimulator::new(GfwSimulatorConfig::default());
+        let report = sim.run_scenario(ScenarioInputs {
+            label,
+            flow_label,
+            flow_key: Some(test_flow_key()),
+            events_c2s: vec![ClientToServerEvent::TcpPayload {
+                bytes: cap.first_c2s,
+            }],
+            events_s2c: vec![ServerToClientEvent::TcpPayload {
+                bytes: cap.first_s2c,
+                is_change_cipher_spec: false,
+                is_first_app_data: false,
+                is_server_hello: true,
+            }],
+            length_series: cap.records,
+            rtt_observations: cap
+                .handshake_rtt_ms
+                .map(|r| RttObservations::from_transport_only(vec![r])),
+            regional_policy: RegionalPolicy::HenanProvincial,
+            client_ip: cip,
+            server_ip: sip,
+            server_port: port,
+            ..ScenarioInputs::default()
+        });
+        print_report(&report);
+
+        assert_eq!(
+            report
+                .layer_verdicts
+                .iter()
+                .find(|v| v.layer == "tls_fingerprint")
+                .expect("tls_fingerprint ran")
+                .kind,
+            VerdictKind::Allow,
+            "{label}: live ClientHello must match Safari 26"
+        );
+        assert_eq!(
+            report
+                .layer_verdicts
+                .iter()
+                .find(|v| v.layer == "fully_encrypted")
+                .expect("fully_encrypted ran")
+                .kind,
+            VerdictKind::Allow,
+            "{label}: live ClientHello must clear USENIX'23"
+        );
+        let tls_in_tls_v = report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "tls_in_tls")
+            .expect("tls_in_tls ran");
+        let shaping_v = report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "traffic_shaping")
+            .expect("traffic_shaping ran");
+        let dl_v = report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "dl_classifier")
+            .expect("dl_classifier ran");
+        if expect_tls_in_tls_allow {
+            assert_eq!(
+                tls_in_tls_v.kind,
+                VerdictKind::Allow,
+                "{label}: handshake-only TLS-in-TLS shaper must defeat USENIX'24 ({tls_in_tls_v:?})"
+            );
+            assert_eq!(
+                shaping_v.kind,
+                VerdictKind::Allow,
+                "{label}: handshake-only shaper must not trip traffic_shaping ({shaping_v:?})"
+            );
+            assert_eq!(
+                dl_v.kind,
+                VerdictKind::Allow,
+                "{label}: handshake-only shaper must keep 1D-CNN+GBDT benign ({dl_v:?})"
+            );
+        }
+    }
+
+    // 18D: LIVE 3x MULTIPLEXED HTTPS-OVER-PARALLAX-MUX (via parallax::embed::Client):
+    // Three sequential real inner TLS 1.3 HTTPS sessions multiplexed onto ONE outer
+    // ParallaX TCP tunnel. Without `tls_in_tls_shaping`, USENIX'24 sees hits >= 2 and
+    // BLOCKS; with the new default `tls_in_tls_shaping = true`, USENIX'24,
+    // traffic_shaping, and 1D-CNN+GBDT ALL report Allow!
+    let run_mux_3x_https = |shaping_enabled: bool| -> HttpsRunCapture {
+        use parallax::embed::{Client as EmbedClient, ClientOptions, ClientProfile, Target};
+
+        let outer_cfg = Arc::clone(&outer_rustls_cfg);
+        let inner_s_cfg = Arc::clone(&inner_srv_cfg);
+        let inner_c_cfg = Arc::clone(&inner_cli_cfg);
+
+        rt.block_on(async move {
+            // 1) Camouflage origin.
+            let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_addr = origin_listener.local_addr().unwrap();
+            let origin_task = tokio::spawn(async move {
+                let (mut stream, _) = origin_listener.accept().await.unwrap();
+                let mut srv = rustls::ServerConnection::new(outer_cfg).unwrap();
+                let mut buf = [0_u8; 8192];
+                while srv.is_handshaking() {
+                    while srv.wants_write() {
+                        let mut out = Vec::new();
+                        srv.write_tls(&mut out).unwrap();
+                        if out.is_empty() {
+                            break;
+                        }
+                        stream.write_all(&out).await.unwrap();
+                    }
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    srv.read_tls(&mut Cursor::new(&buf[..n])).unwrap();
+                    srv.process_new_packets().unwrap();
+                }
+                while srv.wants_write() {
+                    let mut out = Vec::new();
+                    srv.write_tls(&mut out).unwrap();
+                    if out.is_empty() {
+                        break;
+                    }
+                    stream.write_all(&out).await.unwrap();
+                }
+                while stream.read(&mut buf).await.unwrap_or(0) != 0 {}
+            });
+
+            // 2) Inner HTTPS target accepting 3 sequential real TLS 1.3 connections.
+            let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let https_addr = https_listener.local_addr().unwrap();
+            let https_task = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let (mut stream, _) = https_listener.accept().await.unwrap();
+                    let _ = stream.set_nodelay(true);
+                    let mut srv = rustls::ServerConnection::new(Arc::clone(&inner_s_cfg)).unwrap();
+                    let mut net_buf = [0_u8; 16384];
+                    let mut plain_acc = Vec::<u8>::new();
+                    let feed_srv = |srv: &mut rustls::ServerConnection, data: &[u8]| {
+                        let mut cur = Cursor::new(data);
+                        while (cur.position() as usize) < data.len() {
+                            let k = srv.read_tls(&mut cur).unwrap();
+                            srv.process_new_packets().unwrap();
+                            if k == 0 {
+                                break;
+                            }
+                        }
+                    };
+                    while srv.is_handshaking() {
+                        let n = stream.read(&mut net_buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        feed_srv(&mut srv, &net_buf[..n]);
+                        while srv.wants_write() {
+                            let mut out = Vec::new();
+                            srv.write_tls(&mut out).unwrap();
+                            if out.is_empty() {
+                                break;
+                            }
+                            stream.write_all(&out).await.unwrap();
+                        }
+                    }
+                    loop {
+                        let mut tmp = [0_u8; 4096];
+                        while let Ok(k) = srv.reader().read(&mut tmp) {
+                            if k == 0 {
+                                break;
+                            }
+                            plain_acc.extend_from_slice(&tmp[..k]);
+                        }
+                        while plain_acc.len() >= 8 {
+                            let req_len =
+                                u32::from_be_bytes(plain_acc[0..4].try_into().unwrap()) as usize;
+                            let resp_len =
+                                u32::from_be_bytes(plain_acc[4..8].try_into().unwrap()) as usize;
+                            if plain_acc.len() < 8 + req_len {
+                                break;
+                            }
+                            plain_acc.drain(..8 + req_len);
+                            let resp: Vec<u8> =
+                                (0..resp_len).map(|i| ((i * 11) % 251) as u8).collect();
+                            for chunk in resp.chunks(16_384) {
+                                srv.writer().write_all(chunk).unwrap();
+                                while srv.wants_write() {
+                                    let mut out = Vec::new();
+                                    srv.write_tls(&mut out).unwrap();
+                                    if out.is_empty() {
+                                        break;
+                                    }
+                                    stream.write_all(&out).await.unwrap();
+                                }
+                            }
+                        }
+                        let n = stream.read(&mut net_buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        feed_srv(&mut srv, &net_buf[..n]);
+                    }
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            // 3) Real ParallaX Server in mux mode (`max_concurrent_streams = 4`).
+            let server_keys = X25519KeyPair::generate();
+            let server_id_keys = identity::keypair();
+            let replay_dir = tempfile::tempdir().unwrap();
+            let srv_traffic = TrafficConfig {
+                max_concurrent_streams: 4,
+                tls_in_tls_shaping: shaping_enabled,
+                ..TrafficConfig::default()
+            };
+            let srv_cfg = ServerConfig {
+                pq_mode: Default::default(),
+                data_aead: Default::default(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                fallback_addr: origin_addr.to_string(),
+                data_target: Some(https_addr.to_string()),
+                nat64_prefixes: vec![],
+                private_key: STANDARD.encode(server_keys.private).into(),
+                identity_secret_key: STANDARD.encode(&server_id_keys.secret).into(),
+                replay_cache_path: replay_dir.path().join("replay.cache"),
+                replay_cache_capacity: 4096,
+                authorized_sni: vec![OUTER_SNI.to_owned()],
+                strict_tls13: true,
+                max_concurrent_per_source_v4: 64,
+                max_concurrent_per_source_v6: 64,
+                source_ipv6_prefix_len: 64,
+                first_record_wait_floor_ms: 8_000,
+                first_record_wait_jitter_ms: 7_000,
+                fallback_idle_floor_ms: 600_000,
+                fallback_idle_jitter_ms: 0,
+                tcp_congestion: None,
+            };
+            let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let srv_addr = srv_listener.local_addr().unwrap();
+            let srv_task = tokio::spawn(async move {
+                let (stream, _) = srv_listener.accept().await.unwrap();
+                let _ = server::handle_connection(
+                    stream,
+                    &srv_cfg,
+                    srv_traffic,
+                    &UdpConfig::default(),
+                    PSK,
+                )
+                .await;
+            });
+
+            // 4) Transparent MITM wire-capture box.
+            let mitm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mitm_addr = mitm_listener.local_addr().unwrap();
+            let first_c2s = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let first_s2c = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let records = Arc::new(Mutex::new(Vec::<LengthObservation>::new()));
+            let first_c2s_at = Arc::new(Mutex::new(None::<Instant>));
+            let first_s2c_at = Arc::new(Mutex::new(None::<Instant>));
+            let mitm_task = {
+                let first_c2s = Arc::clone(&first_c2s);
+                let first_s2c = Arc::clone(&first_s2c);
+                let records = Arc::clone(&records);
+                let first_c2s_at = Arc::clone(&first_c2s_at);
+                let first_s2c_at = Arc::clone(&first_s2c_at);
+                tokio::spawn(async move {
+                    let (c_stream, _) = mitm_listener.accept().await.unwrap();
+                    let s_stream = TcpStream::connect(srv_addr).await.unwrap();
+                    let _ = c_stream.set_nodelay(true);
+                    let _ = s_stream.set_nodelay(true);
+                    let (mut cr, mut cw) = c_stream.into_split();
+                    let (mut sr, mut sw) = s_stream.into_split();
+                    let r_c2s = Arc::clone(&records);
+                    let c2s = tokio::spawn(async move {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut asm = Vec::new();
+                        loop {
+                            let n = cr.read(&mut buf).await.unwrap_or(0);
+                            if n == 0 {
+                                let _ = sw.shutdown().await;
+                                break;
+                            }
+                            let now = Instant::now();
+                            first_c2s_at.lock().unwrap().get_or_insert(now);
+                            {
+                                let mut f = first_c2s.lock().unwrap();
+                                if f.len() < 4096 {
+                                    let take = (4096 - f.len()).min(n);
+                                    f.extend_from_slice(&buf[..take]);
+                                }
+                            }
+                            asm.extend_from_slice(&buf[..n]);
+                            for (ct, len) in drain_tls_records(&mut asm) {
+                                if ct == 0x17 {
+                                    r_c2s.lock().unwrap().push(LengthObservation {
+                                        length: len,
+                                        at: now,
+                                        client_to_server: true,
+                                    });
+                                }
+                            }
+                            if sw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let r_s2c = Arc::clone(&records);
+                    let s2c = tokio::spawn(async move {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut asm = Vec::new();
+                        loop {
+                            let n = sr.read(&mut buf).await.unwrap_or(0);
+                            if n == 0 {
+                                let _ = cw.shutdown().await;
+                                break;
+                            }
+                            let now = Instant::now();
+                            first_s2c_at.lock().unwrap().get_or_insert(now);
+                            {
+                                let mut f = first_s2c.lock().unwrap();
+                                if f.len() < 4096 {
+                                    let take = (4096 - f.len()).min(n);
+                                    f.extend_from_slice(&buf[..take]);
+                                }
+                            }
+                            asm.extend_from_slice(&buf[..n]);
+                            for (ct, len) in drain_tls_records(&mut asm) {
+                                if ct == 0x17 {
+                                    r_s2c.lock().unwrap().push(LengthObservation {
+                                        length: len,
+                                        at: now,
+                                        client_to_server: false,
+                                    });
+                                }
+                            }
+                            if cw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let _ = tokio::join!(c2s, s2c);
+                })
+            };
+
+            // 5) Real embedded ParallaX mux client (exact same relay used by CLI & Apple client).
+            let profile_toml = format!(
+                "mode = \"client\"\n\
+                 [crypto]\n\
+                 psk = \"{}\"\n\
+                 [client]\n\
+                 server_addr = \"{}\"\n\
+                 sni = \"{}\"\n\
+                 server_public_key = \"{}\"\n\
+                 server_identity_public_key = \"{}\"\n\
+                 [traffic]\n\
+                 max_concurrent_streams = 4\n\
+                 tls_in_tls_shaping = {}\n",
+                STANDARD.encode(PSK),
+                mitm_addr,
+                OUTER_SNI,
+                STANDARD.encode(server_keys.public),
+                STANDARD.encode(&server_id_keys.public),
+                shaping_enabled,
+            );
+            let profile = ClientProfile::from_toml_str(&profile_toml).unwrap();
+            let client = EmbedClient::start(profile, ClientOptions::default()).unwrap();
+
+            // Drive 3 sequential real inner TLS 1.3 HTTPS streams over the ONE pooled outer TCP mux!
+            for idx in 0..3 {
+                let (app_end, relay_end) = tokio::io::duplex(128 * 1024);
+                let (relay_r, relay_w) = tokio::io::split(relay_end);
+                let cli_clone = client.clone();
+                let relay_task = tokio::spawn(async move {
+                    cli_clone
+                        .relay_tcp(Target::Ip(https_addr), relay_r, relay_w)
+                        .await
+                });
+
+                let mut app = app_end;
+                let server_name = ServerName::try_from(INNER_SNI).unwrap();
+                let mut tls_cli =
+                    rustls::ClientConnection::new(Arc::clone(&inner_c_cfg), server_name).unwrap();
+                let mut net_buf = [0u8; 16384];
+                let feed_cli = |cli: &mut rustls::ClientConnection, data: &[u8]| {
+                    let mut cur = Cursor::new(data);
+                    while (cur.position() as usize) < data.len() {
+                        let k = cli.read_tls(&mut cur).unwrap();
+                        cli.process_new_packets().unwrap();
+                        if k == 0 {
+                            break;
+                        }
+                    }
+                };
+                while tls_cli.is_handshaking() {
+                    while tls_cli.wants_write() {
+                        let mut out = Vec::new();
+                        tls_cli.write_tls(&mut out).unwrap();
+                        if out.is_empty() {
+                            break;
+                        }
+                        app.write_all(&out).await.unwrap();
+                    }
+                    if !tls_cli.is_handshaking() {
+                        break;
+                    }
+                    let n = timeout(Duration::from_secs(20), app.read(&mut net_buf))
+                        .await
+                        .expect("mux inner tls read timeout")
+                        .unwrap();
+                    assert!(n > 0, "mux inner tls closed during handshake {idx}");
+                    feed_cli(&mut tls_cli, &net_buf[..n]);
+                }
+                while tls_cli.wants_write() {
+                    let mut out = Vec::new();
+                    tls_cli.write_tls(&mut out).unwrap();
+                    if out.is_empty() {
+                        break;
+                    }
+                    app.write_all(&out).await.unwrap();
+                }
+
+                // Fetch a 48 KB HTTPS page on each inner TLS connection.
+                let resp_len = 48 * 1024usize;
+                let mut req = Vec::with_capacity(8 + 280);
+                req.extend_from_slice(&(280u32).to_be_bytes());
+                req.extend_from_slice(&(resp_len as u32).to_be_bytes());
+                req.resize(8 + 280, 0x42);
+                tls_cli.writer().write_all(&req).unwrap();
+                while tls_cli.wants_write() {
+                    let mut out = Vec::new();
+                    tls_cli.write_tls(&mut out).unwrap();
+                    if out.is_empty() {
+                        break;
+                    }
+                    app.write_all(&out).await.unwrap();
+                }
+                let mut plain_got = Vec::new();
+                while plain_got.len() < resp_len {
+                    let mut tmp = [0u8; 8192];
+                    loop {
+                        match tls_cli.reader().read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(k) => plain_got.extend_from_slice(&tmp[..k]),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) => panic!("mux inner tls read err: {e}"),
+                        }
+                    }
+                    if plain_got.len() >= resp_len {
+                        break;
+                    }
+                    let n = timeout(Duration::from_secs(20), app.read(&mut net_buf))
+                        .await
+                        .expect("mux inner https resp timeout")
+                        .unwrap();
+                    assert!(n > 0);
+                    feed_cli(&mut tls_cli, &net_buf[..n]);
+                }
+                assert_eq!(plain_got.len(), resp_len);
+                let _ = app.shutdown().await;
+                drop(app);
+                relay_task.await.unwrap().unwrap();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            client.shutdown();
+            timeout(Duration::from_secs(15), async {
+                let _ = tokio::join!(srv_task, mitm_task, https_task, origin_task);
+            })
+            .await
+            .expect("mux 3x https tasks finish");
+
+            let mut recs = records.lock().unwrap().clone();
+            recs.sort_by_key(|r| r.at);
+            let t_c2s = *first_c2s_at.lock().unwrap();
+            let t_s2c = *first_s2c_at.lock().unwrap();
+            let handshake_rtt_ms = match (t_c2s, t_s2c) {
+                (Some(c), Some(s)) if s >= c => Some(s.duration_since(c).as_secs_f64() * 1000.0),
+                _ => None,
+            };
+            let c2s_bytes = first_c2s.lock().unwrap().clone();
+            let s2c_bytes = first_s2c.lock().unwrap().clone();
+            HttpsRunCapture {
+                first_c2s: c2s_bytes,
+                first_s2c: s2c_bytes,
+                records: recs,
+                handshake_rtt_ms,
+            }
+        })
+    };
+
+    for (label, flow_label, shaping_enabled) in [
+        (
+            "18D-OFF: LIVE 3x Multiplexed HTTPS-over-ParallaX-mux (tls_in_tls_shaping=false)",
+            "mux-3x-https-unshaped",
+            false,
+        ),
+        (
+            "18D-ON: LIVE 3x Multiplexed HTTPS-over-ParallaX-mux (NEW DEFAULT tls_in_tls_shaping=true)",
+            "mux-3x-https-shaped-default",
+            true,
+        ),
+    ] {
+        let cap = run_mux_3x_https(shaping_enabled);
+        let flights =
+            crate::gfw_sim::detection::tls_in_tls::extract_directional_flights(&cap.records);
+        let flight_summary: Vec<String> = flights
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let d = if f.client_to_server { "C2S" } else { "S2C" };
+                format!("[{i}]{d}:{}B({}r)", f.total_bytes, f.record_count)
+            })
+            .collect();
+        eprintln!(
+            "\n[{label}] records={} flights={} handshake_rtt_ms={:?}\n  flights: {}",
+            cap.records.len(),
+            flights.len(),
+            cap.handshake_rtt_ms,
+            flight_summary.join(" -> ")
+        );
+        let mut sim = GfwSimulator::new(GfwSimulatorConfig::default());
+        let report = sim.run_scenario(ScenarioInputs {
+            label,
+            flow_label,
+            flow_key: Some(test_flow_key()),
+            events_c2s: vec![ClientToServerEvent::TcpPayload {
+                bytes: cap.first_c2s,
+            }],
+            events_s2c: vec![ServerToClientEvent::TcpPayload {
+                bytes: cap.first_s2c,
+                is_change_cipher_spec: false,
+                is_first_app_data: false,
+                is_server_hello: true,
+            }],
+            length_series: cap.records,
+            rtt_observations: cap
+                .handshake_rtt_ms
+                .map(|r| RttObservations::from_transport_only(vec![r])),
+            regional_policy: RegionalPolicy::HenanProvincial,
+            client_ip: cip,
+            server_ip: sip,
+            server_port: port,
+            ..ScenarioInputs::default()
+        });
+        print_report(&report);
+
+        let tls_in_tls_v = report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "tls_in_tls")
+            .expect("tls_in_tls ran");
+        let shaping_v = report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "traffic_shaping")
+            .expect("traffic_shaping ran");
+        let dl_v = report
+            .layer_verdicts
+            .iter()
+            .find(|v| v.layer == "dl_classifier")
+            .expect("dl_classifier ran");
+        if shaping_enabled {
+            assert_eq!(
+                tls_in_tls_v.kind,
+                VerdictKind::Allow,
+                "{label}: shaped 3x mux HTTPS must defeat USENIX'24 ({tls_in_tls_v:?})"
+            );
+            assert_eq!(
+                shaping_v.kind,
+                VerdictKind::Allow,
+                "{label}: shaped 3x mux HTTPS must clear traffic_shaping ({shaping_v:?})"
+            );
+            assert_eq!(
+                dl_v.kind,
+                VerdictKind::Allow,
+                "{label}: shaped 3x mux HTTPS must keep 1D-CNN+GBDT benign ({dl_v:?})"
+            );
+            assert_ne!(
+                report.final_verdict(),
+                VerdictKind::Block,
+                "{label}: shaped 3x mux HTTPS must not be Blocked"
+            );
+        } else {
+            assert_eq!(
+                tls_in_tls_v.kind,
+                VerdictKind::Block,
+                "{label}: unshaped 3x mux HTTPS must be BLOCKED by USENIX'24 multi-handshake promotion ({tls_in_tls_v:?})"
+            );
+        }
     }
 }

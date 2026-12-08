@@ -27,6 +27,27 @@ pub struct FlowFeatures {
     pub first_flight_popcount_per_byte: f64,
     pub first_flight_printable_fraction: f64,
     pub first_flight_longest_printable_run: usize,
+    /// Post-handshake TLS record-level traffic-shaping & statistical telemetry.
+    #[serde(default)]
+    pub record_count_c2s: usize,
+    #[serde(default)]
+    pub record_count_s2c: usize,
+    #[serde(default)]
+    pub record_length_entropy_bits: f64,
+    #[serde(default)]
+    pub modal_record_len: usize,
+    #[serde(default)]
+    pub modal_record_concentration: f64,
+    #[serde(default)]
+    pub mean_direction_run: f64,
+    #[serde(default)]
+    pub direction_run_len1_frac: f64,
+    #[serde(default)]
+    pub iat_cv: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub tls_in_tls_score: f64,
     /// TLS ClientHello inspection of the first flight.
     pub client_hello: ClientHelloInfo,
     pub verdict: FlowVerdict,
@@ -159,6 +180,14 @@ pub struct CaptureTrace {
     pub first_flight_c2s_hex: String,
     pub first_flight_s2c_hex: String,
     pub records: Vec<CaptureRecord>,
+    /// Diagnostic TLS first-flight turnaround (time from first C2S application
+    /// byte read by gfw-box to first S2C response byte, ms). Because gfw-box is
+    /// a userspace TCP proxy, this is NOT a raw TCP SYN/SYN-ACK RTT measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_rtt_ms: Option<f64>,
+    /// Optional UDP/QUIC datagram capture for QUIC timing/shaping replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub udp_datagrams: Vec<CaptureRecord>,
 }
 
 /// The capture file a gfw-box writes for a whole measurement window.
