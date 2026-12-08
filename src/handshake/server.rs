@@ -740,30 +740,31 @@ async fn build_quic_carrier(
     // Persistent single-use anti-replay for accepted origin-splice markers (issue
     // #74): a sibling `.marker` of the auth-handshake replay cache, keyed by the same
     // PSK, with a window >= the marker freshness window so a captured marker stays
-    // replay-protected for as long as it is valid. A cache-load failure degrades to
-    // the in-memory first-sighting cache (lost on restart) rather than failing the
-    // carrier, mirroring the 0-RTT cache's failure handling.
-    let marker_replay_guard = {
-        let mpath = marker_replay_cache_path(&server.replay_cache_path);
-        match ReplayCache::load_or_create_authenticated_with_window(
-            &mpath,
-            server.replay_cache_capacity,
-            psk,
-            MARKER_REPLAY_WINDOW_SECS,
-        ) {
-            Ok(cache) => Some(Arc::new(
-                crate::transport::udp::marker_replay::MarkerReplayGuard::new(cache),
-            )),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "marker replay cache load failed; falling back to in-memory \
-                     first-sighting (not persistent across restart)"
-                );
-                None
-            }
+    // replay-protected for as long as it is valid. If the journal cannot be
+    // loaded, leave the optional stable carrier disabled.
+    let mpath = marker_replay_cache_path(&server.replay_cache_path);
+    match mpath.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "marker replay journal must be a regular file",
+            )
+            .into());
         }
-    };
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let marker_cache = ReplayCache::load_or_create_authenticated_with_window(
+        &mpath,
+        server.replay_cache_capacity,
+        psk,
+        MARKER_REPLAY_WINDOW_SECS,
+    )
+    .map_err(|err| io::Error::other(format!("marker replay journal unavailable: {err}")))?;
+    let marker_replay_guard = Some(Arc::new(
+        crate::transport::udp::marker_replay::MarkerReplayGuard::new(marker_cache),
+    ));
     let config = crate::transport::udp::server_config_stable(
         cert,
         key,
@@ -980,9 +981,8 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         // address (UDP), with the ticket key and replay guard if available. It marker-
         // terminates authenticated clients and splices every other Initial verbatim
         // to the camouflage origin's UDP :443, so the stable QUIC port mirrors the
-        // real origin to an active prober. A resolve/bind failure degrades to no
-        // carrier (the plane stays on the per-session path) rather than failing the
-        // server.
+        // real origin to an active prober. If carrier startup fails, the server
+        // continues to relay over TCP.
         match build_quic_carrier(
             &server,
             psk.as_slice(),
@@ -1000,7 +1000,7 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "stable QUIC carrier unavailable; UDP fast plane stays on the per-session path"
+                    "stable QUIC carrier unavailable; relaying over TCP"
                 );
             }
         }
@@ -2892,7 +2892,9 @@ async fn run_authenticated_data_mode(
                         return relay_admitted_fallback(client, "", pending,
                             Some(PredialedOrigin::Ready(fallback)), &mut admission).await;
                     }
-                    Err(err) if is_clean_close(&err) => return Ok(()),
+                    Err(err) if client_records.at_record_boundary() && is_clean_close(&err) => {
+                        return Ok(());
+                    }
                     Err(err) => return Err(HandshakeServerError::Io(err)),
                 };
                 log_record_read(
@@ -3166,7 +3168,9 @@ async fn run_authenticated_data_mode(
                         {
                             Ok(result) => match result {
                                 Ok(()) => {}
-                                Err(err) if is_clean_close(&err) => return Ok(()),
+                                Err(err) if client_records.at_record_boundary() && is_clean_close(&err) => {
+                                    return Ok(());
+                                }
                                 Err(err) => return Err(HandshakeServerError::Io(err)),
                             },
                             Err(_) => {
@@ -3349,7 +3353,9 @@ async fn run_authenticated_data_mode(
                                     };
                                     match ack_read {
                                         Ok(Ok(())) => {}
-                                        Ok(Err(err)) if is_clean_close(&err) => return Ok(()),
+                                        Ok(Err(err)) if client_records.at_record_boundary() && is_clean_close(&err) => {
+                                            return Ok(());
+                                        }
                                         Ok(Err(err)) => return Err(HandshakeServerError::Io(err)),
                                         Err(_) => {
                                             tracing::warn!(
@@ -3487,7 +3493,7 @@ async fn run_authenticated_data_mode(
                             {
                                 Ok(res) => match res {
                                     Ok(()) => {}
-                                    Err(err) if is_clean_close(&err) => {
+                                    Err(err) if client_records.at_record_boundary() && is_clean_close(&err) => {
                                         drop_retained_quic(retained_quic.take());
                                         return Ok(());
                                     }
@@ -6112,7 +6118,7 @@ where
         };
         match read_result {
             Ok(()) => {}
-            Err(err) if is_clean_close(&err) => {
+            Err(err) if client_records.is_clean_close(&err) => {
                 streams.teardown().await;
                 return Ok(());
             }
@@ -6206,6 +6212,7 @@ async fn process_server_mux_frame(
 ) -> Result<(), HandshakeServerError> {
     match frame.kind {
         MuxFrameKind::Open => {
+            let is_udp = UdpAssociateRequest::has_magic(frame.payload);
             // Drop finished tasks so a stream_id whose task just exited (target EOF /
             // idle) is not treated as a live duplicate below.
             streams.prune_finished();
@@ -6227,13 +6234,23 @@ async fn process_server_mux_frame(
                     max_streams = context.max_streams,
                     "mux stream cap reached; resetting"
                 );
+                if is_udp && context.fixed_data_target.is_none() {
+                    // Older clients cache a statusless reset as UDP unsupported.
+                    downlink
+                        .send_control(DownlinkControl::Frame(MuxFrame {
+                            stream_id: frame.stream_id,
+                            kind: MuxFrameKind::Data,
+                            payload: UdpAssociateStatus::Refused.encode().to_vec(),
+                        }))
+                        .await?;
+                }
                 downlink.reset_unregistered(frame.stream_id).await?;
                 return Ok(());
             }
             // A PX1A Open is a datagram stream (SPEC §6.7): same slot accounting and
             // admission as a CONNECT stream, its own relay task and drop-not-wait
             // upload policy.
-            if UdpAssociateRequest::has_magic(frame.payload) {
+            if is_udp {
                 let (upload_tx, upload_rx) =
                     mpsc::channel::<Zeroizing<Vec<u8>>>(SERVER_MUX_UDP_UPLOAD_CHANNEL);
                 let stream_id = frame.stream_id;
@@ -6540,9 +6557,8 @@ async fn server_mux_udp_task(
 ) {
     let association = async {
         if ctx.fixed_data_target {
-            // An operator-fixed target is a TCP service. Reset with no status so
-            // the client marks UDP unsupported on this server; never forward the
-            // request bytes anywhere.
+            // An operator-fixed target is a TCP service. Reset with no status
+            // to report UDP unsupported for this attempt.
             tracing::debug!(
                 cid = ctx.cid,
                 stream_id,
@@ -7883,7 +7899,7 @@ where
             .map_err(|_| HandshakeServerError::Timeout)?;
         match read {
             Ok(()) => {}
-            Err(err) if is_clean_close(&err) => return Ok(()),
+            Err(err) if io.client_records.is_clean_close(&err) => return Ok(()),
             Err(err) => return Err(HandshakeServerError::Io(err)),
         };
         log_record_read(
@@ -8562,12 +8578,8 @@ fn log_outer_write(
     }
 }
 
-// TCP-leg clean-close predicate: a peer FIN (`UnexpectedEof`), the proxy's
-// graceful-close RST convention (`ConnectionReset`), or `BrokenPipe`. Used by
-// the TCP-only fallback/relay/mux reader loops. The QUIC fast-plane legs do NOT
-// use this — they go through `LegReader::is_clean_close`, which (unlike TCP)
-// treats a `RESET_STREAM`-derived `ConnectionReset` as a truncation, not a clean
-// close. See `transport::leg`.
+// Camouflage and handshake close convention. Relay readers use the stricter
+// record-boundary and reset checks in `LegReader::is_clean_close`.
 fn is_clean_close(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -13213,6 +13225,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn udp_open_at_stream_cap_sends_refused_status_before_reset() {
+        let traffic = TrafficConfig::default();
+        let context = ServerMuxContext {
+            fixed_data_target: None,
+            nat64_prefixes: &[],
+            timing: TimingProfile::from_config(traffic),
+            cover: CoverTrafficProfile::from_config(traffic),
+            chunk_size: max_plaintext_len(traffic.max_padding),
+            max_streams: 0,
+            admission: None,
+            cid: 1,
+            target_write_timeout: MUX_TARGET_WRITE_TIMEOUT,
+            idle_timeout: fallback_idle_timeout(),
+        };
+        let (downlink, mut scheduler) = server_mux_downlink(0);
+        let pool = MuxPayloadPool::with_capacity(1024);
+        let mut streams = ServerMuxStreams::new();
+        let request = udp_request("192.0.2.1:53".parse().unwrap());
+        process_server_mux_frame(
+            MuxFrameRef {
+                stream_id: 1,
+                kind: MuxFrameKind::Open,
+                payload: &request,
+            },
+            &mut streams,
+            &downlink,
+            context,
+            &pool,
+        )
+        .await
+        .unwrap();
+
+        assert!(streams.tasks.is_empty());
+        let frames = drain_downlink(&mut scheduler);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].kind, MuxFrameKind::Data);
+        assert_eq!(frames[0].stream_id, 1);
+        assert_eq!(
+            UdpAssociateStatus::decode(&frames[0].payload),
+            Ok(UdpAssociateStatus::Refused)
+        );
+        assert_eq!(frames[1].kind, MuxFrameKind::Reset);
+        assert_eq!(frames[1].stream_id, 1);
+    }
+
+    #[tokio::test]
     async fn mux_reset_keeps_slot_until_aborted_task_closes() {
         let traffic = TrafficConfig::default();
         let context = ServerMuxContext {
@@ -14403,6 +14461,10 @@ mod tests {
 
         async fn try_read_record_into(&mut self, _buf: &mut Vec<u8>) -> Option<io::Result<()>> {
             None
+        }
+
+        fn is_clean_close(&self, err: &io::Error) -> bool {
+            err.kind() == io::ErrorKind::UnexpectedEof
         }
     }
 
@@ -16033,6 +16095,35 @@ mod tests {
         assert!(fallback
             .to_string_lossy()
             .ends_with("parallax-replay.cache.marker"));
+    }
+
+    #[tokio::test]
+    async fn stable_quic_carrier_requires_a_readable_marker_journal() {
+        let server_keys = X25519KeyPair::generate();
+        let identity_keys = identity::keypair();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = authenticated_server_config(
+            "127.0.0.1:9".parse().unwrap(),
+            &server_keys,
+            &identity_keys,
+            dir.path().join("parallax-replay.cache"),
+        );
+        config.listen = "127.0.0.1:0".parse().unwrap();
+
+        assert!(build_quic_carrier_for_test(&config, PSK).await.is_ok());
+        std::fs::create_dir(marker_replay_cache_path(&config.replay_cache_path)).unwrap();
+        let Err(error) = build_quic_carrier_for_test(&config, PSK).await else {
+            panic!("a directory cannot be used as the marker journal");
+        };
+        assert!(error.to_string().contains("marker replay journal"));
+
+        #[cfg(unix)]
+        {
+            let journal = marker_replay_cache_path(&config.replay_cache_path);
+            std::fs::remove_dir(&journal).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("missing.cache"), journal).unwrap();
+            assert!(build_quic_carrier_for_test(&config, PSK).await.is_err());
+        }
     }
 
     #[test]

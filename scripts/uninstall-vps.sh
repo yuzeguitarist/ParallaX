@@ -20,7 +20,7 @@ Options:
   --remote-bin <path>              Remote plx binary path. Defaults to /usr/local/bin/plx.
   --remote-config <path>           Remote server config path. Defaults to /etc/parallax/parallax.toml.
   --service-name <name>            systemd service name. Defaults to parallax.
-  --local-dir <path>               Local deploy directory. Defaults to target/parallax-deploy/<host>/.
+  --local-dir <path>               Local deploy directory. Defaults to generations for the selected instance.
   --remove-local                   Remove the local deploy directory. Default.
   --keep-local                     Keep the local deploy directory.
   --remove-bbr                     Remove ParallaX BBR + socket-buffer sysctl persistence files. Default.
@@ -138,11 +138,32 @@ shell_quote() {
 repo_root() {
   local script_dir
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  cd "$script_dir/.." && pwd
+  cd -P -- "$script_dir/.." && pwd -P
 }
 
-safe_name() {
-  printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'
+local_instance_dir() {
+  local digest port=${SSH_PORT#"${SSH_PORT%%[!0]*}"}
+  local hash_command=(sha256sum)
+  if ! command -v sha256sum >/dev/null 2>&1; then hash_command=(shasum -a 256); fi
+  digest=$(printf '%s\0%s\0%s' "$SSH_TARGET" "$port" "$SERVICE_NAME" | "${hash_command[@]}") || \
+    die "could not hash the local deployment identity"
+  printf '%s/target/parallax-deploy/instance-%s' "$ROOT" "${digest%% *}"
+}
+
+lock_local_config_directory() {
+  local directory=$1 fd=$2 base=${1%/*} lock_path="$1.lock"
+  need_cmd python3
+  ( umask 077; mkdir -p -- "$base" )
+  [[ -d "$base" && ! -L "$base" && -O "$base" ]] || die "invalid local deploy directory: $base"
+  if [[ -e "$lock_path" || -L "$lock_path" ]]; then
+    [[ -f "$lock_path" && ! -L "$lock_path" && -O "$lock_path" ]] || die "invalid deployment lock: $lock_path"
+  fi
+  ( umask 077; : >>"$lock_path" )
+  # Match deploy-vps.sh and retain the same lock inode after config removal.
+  if [[ "$fd" == 9 ]]; then exec 9>>"$lock_path"; else exec 8>>"$lock_path"; fi
+  if ! python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$fd"; then
+    die "could not lock local deployment directory $directory. Check for another deployment or uninstall."
+  fi
 }
 
 need_cmd() {
@@ -210,17 +231,19 @@ absolute_local_path() {
 }
 
 validate_local_dir_for_removal() {
-  local dir=$1 base
-  base="$ROOT/target/parallax-deploy"
+  local dir=$1 ancestor=$LOCAL_DEPLOY_BASE
   [[ -n "$dir" ]] || die "local directory is empty"
   [[ "$dir" != "/" ]] || die "refusing to remove /"
-  [[ "$dir" != "$HOME" ]] || die "refusing to remove HOME"
+  [[ "$dir" != "$HOME" && ! "$dir" -ef "$HOME" ]] || die "refusing to remove HOME"
   [[ "$dir" != "$ROOT" ]] || die "refusing to remove repository root"
-  [[ "$dir" != "$base" ]] || die "refusing to remove the whole deploy directory"
-  [[ "$dir" != *"/../"* && "$dir" != *"/.." && "$dir" != "../"* && "$dir" != ".." ]] || \
-    die "refusing to remove a path containing '..': $dir"
+  [[ -d "$dir" && ! -L "$dir" ]] || die "refusing to remove anything other than a real local directory: $dir"
+  while [[ "$ancestor" != / ]]; do
+    [[ ! "$dir" -ef "$ancestor" ]] || die "refusing to remove the whole deploy directory"
+    ancestor=${ancestor%/*}
+    ancestor=${ancestor:-/}
+  done
 
-  if [[ "$dir" == "$base"/* ]]; then
+  if [[ -n "$LOCAL_MANAGED_DIR" ]]; then
     return 0
   fi
   if [[ -f "$dir/parallax.client.toml" || -f "$dir/parallax.server.toml" ]]; then
@@ -231,9 +254,53 @@ validate_local_dir_for_removal() {
 
 set_default_local_dir() {
   if [[ -z "$LOCAL_DIR" ]]; then
-    LOCAL_DIR="$ROOT/target/parallax-deploy/$(safe_name "$SSH_TARGET")"
+    LOCAL_DIR=$(local_instance_dir)
   else
     LOCAL_DIR="$(absolute_local_path "$LOCAL_DIR")"
+  fi
+}
+
+managed_config_directory() {
+  local directory=$1 parent
+  # Inode equality handles aliases on case-insensitive filesystems as well.
+  while [[ "$directory" != / ]]; do
+    parent=${directory%/*}
+    parent=${parent:-/}
+    if [[ "$parent" -ef "$LOCAL_DEPLOY_BASE" ]]; then
+      printf '%s' "$directory"
+      return 0
+    fi
+    directory=$parent
+  done
+}
+
+prepare_local_uninstall() {
+  [[ "$REMOVE_LOCAL" == "1" ]] || return 0
+  local instance requested=${LOCAL_DIR%"${LOCAL_DIR##*[!/]}"}
+  case "$requested/" in
+    */../*|*/./) die "refusing to remove a local directory with an unsafe path: $LOCAL_DIR" ;;
+  esac
+  [[ ! -L "$requested" ]] || die "refusing to remove a local directory symlink: $LOCAL_DIR"
+  require_no_control "--local-dir" "$LOCAL_DIR"
+
+  instance=$(local_instance_dir)
+  LOCAL_DEPLOY_BASE=${instance%/*}
+  if [[ "$DRY_RUN" == "1" ]]; then
+    if [[ -d "$LOCAL_DIR" ]]; then LOCAL_DIR=$(cd -P -- "$LOCAL_DIR" && pwd -P); fi
+  else
+    # Hold the selected instance lock before contacting the remote service.
+    lock_local_config_directory "$instance" 9
+    LOCAL_DIR=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]) + "/")' "$LOCAL_DIR")
+    LOCAL_DIR=${LOCAL_DIR%/}
+    require_no_control "resolved --local-dir" "$LOCAL_DIR"
+  fi
+  if [[ -d "$LOCAL_DEPLOY_BASE" ]]; then LOCAL_DEPLOY_BASE=$(cd -P -- "$LOCAL_DEPLOY_BASE" && pwd -P); fi
+  LOCAL_MANAGED_DIR=$(managed_config_directory "$LOCAL_DIR")
+  if [[ -e "$LOCAL_DIR" ]]; then validate_local_dir_for_removal "$LOCAL_DIR"; fi
+  # An override can select a legacy directory or another instance's generation.
+  # Lock its top-level directory too, even if the generation is not present yet.
+  if [[ "$DRY_RUN" == "0" && -n "$LOCAL_MANAGED_DIR" && ! "$LOCAL_MANAGED_DIR.lock" -ef "$instance.lock" ]]; then
+    lock_local_config_directory "$LOCAL_MANAGED_DIR" 8
   fi
 }
 
@@ -869,6 +936,29 @@ remove_service_user() {
   fi
 }
 
+# Share the VPS-wide deployment lock before inspecting or mutating managed files.
+deployment_lock=/run/parallax-deploy-lock
+if ! run_root mkdir -m 0700 -- "$deployment_lock"; then
+  echo "Could not acquire $deployment_lock on this VPS. Check for an active deployment or uninstall, or an interrupted operation that needs recovery." >&2
+  exit 1
+fi
+release_deployment_lock() {
+  run_root rmdir -- "$deployment_lock" || echo "Could not release $deployment_lock." >&2
+}
+trap release_deployment_lock EXIT
+trap "exit 129" HUP
+trap "exit 130" INT
+trap "exit 143" TERM
+for path in "$REMOTE_BIN" "$REMOTE_CONFIG"; do
+  canonical=$(run_root readlink -f -- "$path" 2>/dev/null) || canonical=$path
+  case "$canonical/" in
+    "$deployment_lock/"*)
+      echo "Refusing to remove a path inside the deployment lock: $path" >&2
+      exit 1
+      ;;
+  esac
+done
+
 remove_parallax_service
 inspect_other_instances
 remove_remote_files
@@ -897,6 +987,13 @@ echo "Remote ParallaX uninstall finished."'
 
 local_uninstall() {
   [[ "$REMOVE_LOCAL" == "1" ]] || return 0
+  # Legacy deployments grouped credentials by host, regardless of service or port.
+  local legacy_dir
+  legacy_dir="$ROOT/target/parallax-deploy/$(printf '%s' "$SSH_TARGET" | tr -c 'A-Za-z0-9_.-' '_')"
+  if [[ -d "$legacy_dir" && ( -L "${LOCAL_DIR%/}" || ! "$legacy_dir" -ef "$LOCAL_DIR" ) ]]; then
+    warn "Keeping the legacy config directory $(shell_quote "$legacy_dir"). Use --local-dir $(shell_quote "$legacy_dir") to select it explicitly."
+  fi
+
   if [[ ! -e "$LOCAL_DIR" ]]; then
     log "local config directory not found: $LOCAL_DIR"
     return 0
@@ -995,6 +1092,7 @@ fi
 
 print_plan
 confirm_or_exit
+prepare_local_uninstall
 remote_uninstall
 local_uninstall
 

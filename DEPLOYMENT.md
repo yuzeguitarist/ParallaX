@@ -40,19 +40,23 @@ bash scripts/deploy-vps.sh root@YOUR_VPS_IP cloudflare.com
 
 That command will:
 
-1. generate fresh local configs under `target/parallax-deploy/<host>/`;
-2. validate the server and client configs (`plx check`);
-3. probe the camouflage target (`plx probe`);
-4. build a Linux `plx` binary locally;
-5. enable and verify TCP BBR + `fq` on the VPS;
-6. upload the binary, `parallax.server.toml`, and the generated `parallax.service` unit to the VPS;
-7. install and restart `parallax.service` through systemd.
+1. Generate a fresh config pair under `target/parallax-deploy/`, grouped by SSH target, SSH port, and service name.
+2. Validate the server and client configs (`plx check`).
+3. Probe the camouflage target (`plx probe`).
+4. Build a Linux `plx` binary locally and use Python 3 to read Cargo's artifact path.
+5. Upload the binary, `parallax.server.toml`, and the generated `parallax.service` unit to the VPS.
+6. Verify that the uploaded executable runs on the VPS and seal the candidate config.
+7. Enable and verify TCP BBR + `fq` on the VPS.
+8. Install and restart `parallax.service` through systemd.
 
-The generated client config stays local at:
-
-```text
-target/parallax-deploy/<host>/parallax.client.toml
-```
+The script prints the exact path to the local `parallax.client.toml`. The VPS
+needs `runuser` from util-linux to run the candidate as the unprivileged service
+user. Sealing is required unless `--no-seal` is passed explicitly. An activation error triggers
+restoration of the previous deployment files and a restart if the old unit had
+been running. Deploy and uninstall share `/run/parallax-deploy-lock` on the VPS.
+A forced kill can leave it behind. Check the service and any staged recovery
+files before removing a stale lock. Local config cleanup also requires Python 3
+and holds the same local lock as deployment until it finishes.
 
 The uploaded server config is installed at:
 
@@ -365,10 +369,12 @@ bash scripts/deploy-vps.sh \
   --server-addr YOUR_VPS_IP:443
 ```
 
-`--reuse-config` reuses the already-generated configs under
-`target/parallax-deploy/<host>/` instead of regenerating them. It requires both
-`parallax.server.toml` and `parallax.client.toml` to still exist there and aborts
-if the deploy directory was removed; it does not fetch anything back from the VPS.
+`--reuse-config` selects the most recently deployed config generation for the
+same SSH target, SSH port, and service name. Both local TOML files must still
+exist. On port 22 with service name `parallax`, it can also read a legacy
+host-only directory. New generations preserve earlier config pairs. In a checkout,
+one process at a time can deploy an instance. If SSH does not report the outcome,
+the candidate files remain available at the path printed by the script.
 
 For unattended / CI use:
 
@@ -388,7 +394,7 @@ bash scripts/deploy-vps.sh --non-interactive \
 After the VPS deploy finishes, run this on the local machine:
 
 ```bash
-plx client -c target/parallax-deploy/<host>/parallax.client.toml
+plx client -c /path/printed/by/deploy/parallax.client.toml
 ```
 
 It listens on:

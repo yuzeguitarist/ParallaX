@@ -20,7 +20,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -57,8 +57,14 @@ pub enum SealError {
     HostKeyMalformed,
     #[error("host keyfile {path:?} already exists; refusing to overwrite")]
     HostKeyExists { path: PathBuf },
+    #[error(
+        "host-key directory {path:?} must have a trusted owner and disallow group/world writes"
+    )]
+    HostKeyDirectory { path: PathBuf },
     #[error("sealed bundle is missing, malformed, or has an unsupported version")]
     BundleMalformed,
+    #[error("sealed bundle exceeds the {limit}-byte read limit")]
+    BundleTooLarge { limit: u64 },
     #[error("sealed reference must name an entry, e.g. \"parallax.secrets.enc#psk\"")]
     EntryUnspecified,
     #[error("sealed bundle has no entry named {field:?}")]
@@ -157,6 +163,7 @@ pub fn load_host_key(over: Option<&Path>) -> Result<Zeroizing<[u8; 32]>, SealErr
         crate::config::ConfigError::Read(io) => SealError::Io(io),
         _ => SealError::HostKeyMalformed,
     })?;
+    check_host_key_dir(file_parent(&path), false)?;
     let decoded = Zeroizing::new(
         STANDARD
             .decode(text.trim())
@@ -181,14 +188,8 @@ pub fn load_host_key(over: Option<&Path>) -> Result<Zeroizing<[u8; 32]>, SealErr
 /// one so a re-run of `plx seal` never silently orphans already-sealed bundles.
 pub fn create_host_key(over: Option<&Path>) -> Result<Zeroizing<[u8; 32]>, SealError> {
     let path = host_key_path(over);
-    if path.exists() {
-        return Err(SealError::HostKeyExists { path });
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            ensure_host_key_dir(parent)?;
-        }
-    }
+    let parent = file_parent(&path);
+    ensure_host_key_dir(parent)?;
 
     let mut key = Zeroizing::new([0_u8; 32]);
     OsRng.fill_bytes(key.as_mut_slice());
@@ -201,100 +202,91 @@ pub fn create_host_key(over: Option<&Path>) -> Result<Zeroizing<[u8; 32]>, SealE
     Ok(key)
 }
 
-/// Ensure the directory that will hold the host keyfile exists with
-/// least-privilege permissions. A missing directory (the common first-run
-/// `/var/lib/parallax` case, which also stores the sealed bundle and replay
-/// cache) is created 0700 — a plain `create_dir_all` under the default umask
-/// would yield a world-listable 0755 dir. Whether pre-existing or freshly
-/// created, the final component is opened `O_NOFOLLOW | O_DIRECTORY` and
-/// fstat-verified through the fd, mirroring `runtime_guard::ensure_state_dir`:
-/// `Path::is_dir()` follows symlinks, so a metadata-based fast path would let
-/// a planted symlink pass and `host.key` would land inside the attacker-chosen
-/// target. A pre-existing directory's mode is left untouched (its mode is the
-/// operator's decision — chmod'ing e.g. `.` for a relative `--host-key` would
-/// be hostile), with a best-effort warning when it is not owned by the current
-/// user or grants group/world write.
-fn ensure_host_key_dir(dir: &Path) -> Result<(), SealError> {
+pub(crate) fn file_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        fs::File::open(_dir)?.sync_all()?;
+    }
+    Ok(())
+}
 
-        let euid = rustix::process::geteuid().as_raw();
-        // Probe the final component with O_NOFOLLOW | O_DIRECTORY — never
-        // `is_dir()`, which follows symlinks. An existing real directory
-        // opens; a planted symlink fails closed with ELOOP (ENOTDIR on
-        // macOS) and a non-directory with ENOTDIR; only a genuinely missing
-        // directory falls through to creation below.
-        match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(dir)
-        {
-            Ok(dir_file) => {
-                let metadata = dir_file.metadata().map_err(SealError::Io)?;
-                let uid = metadata.uid();
-                let mode = metadata.permissions().mode() & 0o777;
-                if uid != euid || mode & 0o022 != 0 {
-                    tracing::warn!(
-                        dir = %dir.display(),
-                        uid,
-                        euid,
-                        mode = %format_args!("{mode:o}"),
-                        "host-key directory is not an owner-only directory of the current \
-                         user; whoever can write it can replace the host key or sealed bundle"
-                    );
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(SealError::Io(std::io::Error::new(
-                    err.kind(),
-                    format!(
-                        "host-key directory {} could not be opened without following \
-                         symlinks: {err}",
-                        dir.display()
-                    ),
-                )));
-            }
-        }
+fn check_host_key_dir(_dir: &Path, _allow_sticky: bool) -> Result<(), SealError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
 
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(SealError::Io)?;
-
-        let dir_file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(dir)
-            .map_err(SealError::Io)?;
-        let metadata = dir_file.metadata().map_err(SealError::Io)?;
-        let uid = metadata.uid();
-        if !metadata.is_dir() || uid != euid {
-            return Err(SealError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
+        if !fs::symlink_metadata(_dir).map_err(SealError::Io)?.is_dir() {
+            return Err(SealError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
                 format!(
-                    "host-key directory {} is not a euid-owned directory (uid={uid}, euid={euid})",
-                    dir.display()
+                    "host-key directory {} must be a real directory",
+                    _dir.display()
                 ),
             )));
         }
-        // fchmod through the validated handle: exactly 0700 regardless of umask.
-        dir_file
-            .set_permissions(fs::Permissions::from_mode(0o700))
-            .map_err(SealError::Io)?;
-        Ok(())
+        let absolute = std::path::absolute(_dir).map_err(SealError::Io)?;
+        let canonical = _dir.canonicalize().map_err(SealError::Io)?;
+        let euid = rustix::process::geteuid().as_raw();
+        // Check both the supplied and resolved paths. This allows trusted
+        // system aliases such as macOS /var but rejects a writable alias parent.
+        for path in [absolute.as_path(), canonical.as_path()] {
+            for (index, ancestor) in path.ancestors().enumerate() {
+                let metadata = fs::symlink_metadata(ancestor).map_err(SealError::Io)?;
+                let trusted_owner = metadata.uid() == 0 || metadata.uid() == euid;
+                let sticky_allowed = (index > 0 || _allow_sticky) && metadata.mode() & 0o1000 != 0;
+                // Checking directory metadata needs search access only. A
+                // symlink's mode has no effect; its owner must be trusted.
+                if !trusted_owner
+                    || (metadata.is_dir() && metadata.mode() & 0o022 != 0 && !sticky_allowed)
+                {
+                    return Err(SealError::HostKeyDirectory {
+                        path: ancestor.to_path_buf(),
+                    });
+                }
+            }
+        }
     }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir).map_err(SealError::Io)
+    Ok(())
+}
+
+fn ensure_host_key_dir(dir: &Path) -> Result<(), SealError> {
+    // Track missing ancestors so their new directory entries can be synced.
+    let mut missing = Vec::new();
+    for path in dir.ancestors().filter(|path| !path.as_os_str().is_empty()) {
+        match fs::symlink_metadata(path) {
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => missing.push(path),
+            Err(err) => return Err(SealError::Io(err)),
+        }
     }
+    if let Some(path) = missing.last() {
+        // Validate the existing prefix before creating any directories there.
+        check_host_key_dir(file_parent(path), true)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir).map_err(SealError::Io)?;
+        for path in missing.into_iter().rev() {
+            sync_dir(file_parent(path)).map_err(SealError::Io)?;
+        }
+    }
+    check_host_key_dir(dir, false)
 }
 
 fn write_owner_only(path: &Path, contents: &[u8]) -> Result<(), SealError> {
     use std::io::Write as _;
+    let parent = file_parent(path);
+    let staged = parent.join(format!(".parallax-host-key.{:016x}.tmp", OsRng.next_u64()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -306,9 +298,24 @@ fn write_owner_only(path: &Path, contents: &[u8]) -> Result<(), SealError> {
         // side effect of the exclusivity flag.
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options.open(path).map_err(SealError::Io)?;
-    file.write_all(contents).map_err(SealError::Io)?;
-    Ok(())
+    let mut file = options.open(&staged).map_err(SealError::Io)?;
+    let result = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    // Publish the fully written key without replacing a key created by a
+    // concurrent seal using a different bundle. A reader never sees a partial key.
+    let result = result.and_then(|()| fs::hard_link(&staged, path));
+    let cleanup = fs::remove_file(staged);
+    result.map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            SealError::HostKeyExists {
+                path: path.to_path_buf(),
+            }
+        } else {
+            SealError::Io(err)
+        }
+    })?;
+    cleanup.map_err(SealError::Io)?;
+    sync_dir(parent).map_err(SealError::Io)
 }
 
 fn derive_kek(host_key: &[u8; 32], salt: &[u8], field: &str) -> Zeroizing<[u8; 32]> {
@@ -434,6 +441,15 @@ pub fn bundle_to_toml(bundle: &SealedBundle) -> String {
     toml::to_string(bundle).expect("sealed bundle always serializes")
 }
 
+pub(crate) fn checked_bundle_to_toml(bundle: &SealedBundle) -> Result<String, SealError> {
+    let text = bundle_to_toml(bundle);
+    let limit = crate::config::MAX_CONFIG_FILE_BYTES;
+    if text.len() as u64 > limit {
+        return Err(SealError::BundleTooLarge { limit });
+    }
+    Ok(text)
+}
+
 /// Seal `(field, base64-secret)` pairs into an existing bundle, in place. New
 /// fields are added; an existing field is re-sealed (overwritten); entries not
 /// named in `secrets` are retained.
@@ -503,12 +519,7 @@ pub fn open_sealed_reference(
     let (path_part, fragment) = split_fragment(spec);
     let field = fragment.ok_or(SealError::EntryUnspecified)?;
     let bundle = read_bundle(&resolve_path(base, path_part))?;
-    let entry = bundle
-        .entries
-        .get(field)
-        .ok_or_else(|| SealError::EntryMissing {
-            field: field.to_owned(),
-        })?;
+    let entry = bundle_entry(&bundle, field)?;
     let host_key = load_host_key(over)?;
     // `load_host_key` protected its own buffer, but returning the Copy array
     // moved the key to this frame and page protection does not follow a move;
@@ -516,6 +527,25 @@ pub fn open_sealed_reference(
     crate::process_hardening::protect_secret_bytes("secret_store.host_key", host_key.as_slice());
     let aad = entry_aad(bundle.version, &bundle.id, field);
     open_entry(&host_key, field, &aad, entry)
+}
+
+pub(crate) fn open_bundle_entry(
+    bundle: &SealedBundle,
+    host_key: &[u8; 32],
+    field: &str,
+) -> Result<Zeroizing<String>, SealError> {
+    let entry = bundle_entry(bundle, field)?;
+    let aad = entry_aad(bundle.version, &bundle.id, field);
+    open_entry(host_key, field, &aad, entry)
+}
+
+fn bundle_entry<'a>(bundle: &'a SealedBundle, field: &str) -> Result<&'a SealedEntry, SealError> {
+    bundle
+        .entries
+        .get(field)
+        .ok_or_else(|| SealError::EntryMissing {
+            field: field.to_owned(),
+        })
 }
 
 #[cfg(test)]
@@ -660,6 +690,63 @@ mod tests {
         assert!(matches!(
             create_host_key(Some(&path)),
             Err(SealError::HostKeyExists { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_key_directory_permissions_apply_to_creation_and_loading() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state").join("secret");
+        let path = dir.join("host.key");
+        let key = create_host_key(Some(&path)).unwrap();
+        assert!(load_host_key(Some(&path)).unwrap().as_slice() == key.as_slice());
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(matches!(
+            load_host_key(Some(&path)),
+            Err(SealError::HostKeyDirectory { .. })
+        ));
+        let other_path = dir.join("other.key");
+        assert!(matches!(
+            create_host_key(Some(&other_path)),
+            Err(SealError::HostKeyDirectory { .. })
+        ));
+        assert!(!other_path.exists());
+    }
+
+    #[test]
+    fn bundle_writer_and_reader_share_the_same_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bundle.enc");
+        let limit = crate::config::MAX_CONFIG_FILE_BYTES;
+        let mut bundle = SealedBundle::default();
+        bundle.entries.insert(
+            "entry".to_owned(),
+            SealedEntry {
+                salt: String::new(),
+                nonce: String::new(),
+                ciphertext: String::new(),
+            },
+        );
+        let overhead = bundle_to_toml(&bundle).len();
+        bundle.entries.get_mut("entry").unwrap().ciphertext = "a".repeat(limit as usize - overhead);
+        let at_limit = checked_bundle_to_toml(&bundle).unwrap();
+        assert_eq!(at_limit.len() as u64, limit);
+        fs::write(&path, at_limit).unwrap();
+        assert!(read_bundle(&path).is_ok());
+
+        bundle
+            .entries
+            .get_mut("entry")
+            .unwrap()
+            .ciphertext
+            .push('a');
+        assert!(matches!(
+            checked_bundle_to_toml(&bundle),
+            Err(SealError::BundleTooLarge { limit: bound }) if bound == limit
         ));
     }
 

@@ -170,6 +170,9 @@ enum Command {
         /// /var/lib/parallax/host.key). Created if it does not exist.
         #[arg(long)]
         host_key: Option<PathBuf>,
+        /// Remove the dedicated init-generated sidecar after sealing. Use only if this config is its sole consumer.
+        #[arg(long)]
+        remove_generated_sidecar: bool,
     },
 }
 
@@ -257,7 +260,13 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
             config,
             output,
             host_key,
-        } => seal_config(&config, output.as_deref(), host_key.as_deref())?,
+            remove_generated_sidecar,
+        } => seal_config(
+            &config,
+            output.as_deref(),
+            host_key.as_deref(),
+            remove_generated_sidecar,
+        )?,
     }
     Ok(())
 }
@@ -557,7 +566,28 @@ fn seal_config(
     config: &Path,
     output: Option<&Path>,
     host_key: Option<&Path>,
+    remove_generated_sidecar: bool,
 ) -> anyhow::Result<()> {
+    let config_dir = secret_store::file_parent(config);
+    let bundle_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
+        let mut path = config.as_os_str().to_owned();
+        path.push(".secrets.enc");
+        PathBuf::from(path)
+    });
+    // Both names can be atomically replaced, so lock their stable parent
+    // directories. Order locks to avoid deadlock when seals use both directories.
+    let mut directories = [
+        config_dir.canonicalize()?,
+        secret_store::file_parent(&bundle_path).canonicalize()?,
+    ];
+    directories.sort();
+    let _first_lock = lock_seal_directory(&directories[0])?;
+    let _second_lock = if same_file(&directories[0], &directories[1]) {
+        None
+    } else {
+        Some(lock_seal_directory(&directories[1])?)
+    };
+
     // Resolve the secrets, find their sidecars, and rewrite the config from the
     // same permission-checked snapshot. It can contain inline secrets.
     let original = crate::config::read_secret_config_file(config)
@@ -567,15 +597,6 @@ fn seal_config(
     let unresolved: Config = toml::from_str(original.as_str())
         .map_err(|_| anyhow::anyhow!("failed to re-parse {}", config.display()))?;
 
-    let config_dir = config
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let bundle_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
-        let mut path = config.as_os_str().to_owned();
-        path.push(".secrets.enc");
-        PathBuf::from(path)
-    });
     let used_host_key = secret_store::host_key_path(host_key);
     let runtime_host_key = secret_store::host_key_path(None);
     let mut retained = vec![config, bundle_path.as_path(), used_host_key.as_path()];
@@ -596,7 +617,33 @@ fn seal_config(
         );
         retained.push(path);
     }
-    let plaintext_sidecars = unresolved.referenced_secret_files();
+    let plaintext_sidecars: Vec<_> = unresolved
+        .referenced_secret_files()
+        .iter()
+        .map(|path| secret_store::resolve_path(config_dir, path))
+        .collect();
+    anyhow::ensure!(
+        !same_file(&bundle_path, config)
+            && !same_file(&bundle_path, &used_host_key)
+            && !same_file(&bundle_path, &runtime_host_key)
+            && !plaintext_sidecars
+                .iter()
+                .any(|path| same_file(&bundle_path, path)),
+        "the sealed bundle must be separate from the config, host key and plaintext sidecars"
+    );
+    let dedicated_sidecar = if remove_generated_sidecar {
+        let sidecar = generated_plaintext_sidecar(config, &unresolved, &cfg)
+            .context("--remove-generated-sidecar requires the dedicated init-generated plaintext sidecar on Unix")?;
+        anyhow::ensure!(
+            plaintext_sidecars.len() == 1 && plaintext_sidecars[0] == sidecar.path
+                && !retained.iter().any(|keep| same_file(&sidecar.path, keep))
+                && !same_file(&sidecar.path, &runtime_host_key),
+            "--remove-generated-sidecar requires a single sidecar separate from the config, bundle and keys"
+        );
+        Some(sidecar)
+    } else {
+        None
+    };
     drop(unresolved);
 
     // Hold the resolved secrets in Zeroizing so the plaintext base64 is scrubbed
@@ -637,6 +684,11 @@ fn seal_config(
             .iter()
             .map(|(field, entry)| (*field, entry.as_str())),
     ));
+    anyhow::ensure!(
+        rewritten.len() as u64 <= crate::config::MAX_CONFIG_FILE_BYTES,
+        "rewritten config for {} exceeds the config read limit",
+        config.display()
+    );
     let check: Config = toml::from_str(rewritten.as_str()).map_err(|_| {
         anyhow::anyhow!(
             "rewritten config for {} is not valid TOML",
@@ -677,32 +729,47 @@ fn seal_config(
         config.display()
     );
 
+    // Merge into an existing bundle rather than clobbering it. Inspect the
+    // destination under the publication locks before creating a host key.
+    let existing_bundle = match fs::symlink_metadata(&bundle_path) {
+        Ok(_) => Some(secret_store::read_bundle(&bundle_path).with_context(|| {
+            format!(
+                "refusing to overwrite unreadable sealed bundle {}",
+                bundle_path.display()
+            )
+        })?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", bundle_path.display()))
+        }
+    };
     let host_key_bytes = match secret_store::load_host_key(host_key) {
         Ok(key) => key,
         Err(secret_store::SealError::HostKeyMissing { path }) => {
-            let key = secret_store::create_host_key(host_key)?;
-            println!("Created host keyfile: {}", path.display());
-            key
+            anyhow::ensure!(
+                existing_bundle.is_none(),
+                "cannot re-seal {} without its original host key at {}; restore the original key \
+                 before retrying",
+                bundle_path.display(),
+                path.display()
+            );
+            match secret_store::create_host_key(host_key) {
+                Ok(key) => {
+                    println!("Created host keyfile: {}", path.display());
+                    key
+                }
+                Err(secret_store::SealError::HostKeyExists { .. }) => {
+                    secret_store::load_host_key(host_key)?
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
         Err(err) => return Err(err.into()),
     };
     // Keep the host key's current buffer protected for the whole seal.
     process_hardening::protect_secret_bytes("cli.seal.host_key", host_key_bytes.as_slice());
 
-    // Merge into an existing bundle rather than clobbering it, so sealing one
-    // config never silently drops entries another config sealed into the same
-    // bundle. A present-but-unreadable bundle aborts the seal (don't overwrite a
-    // bundle we can't parse — it may hold other live secrets).
-    let mut bundle = if bundle_path.exists() {
-        secret_store::read_bundle(&bundle_path).with_context(|| {
-            format!(
-                "refusing to overwrite unreadable sealed bundle {}",
-                bundle_path.display()
-            )
-        })?
-    } else {
-        secret_store::SealedBundle::default()
-    };
+    let mut bundle = existing_bundle.unwrap_or_default();
     secret_store::seal_into(
         &mut bundle,
         &host_key_bytes,
@@ -723,12 +790,55 @@ fn seal_config(
     // The bundle is ciphertext, but write it 0600 + O_NOFOLLOW + atomically: the
     // default 0644 would expose salts/nonces/field names and a pre-planted symlink
     // could redirect the write.
-    write_secret_file_overwrite(&bundle_path, &secret_store::bundle_to_toml(&bundle))?;
-    write_secret_file_overwrite(config, rewritten.as_str())?;
+    let bundle_text = secret_store::checked_bundle_to_toml(&bundle)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
 
-    // Remove the plaintext sidecars the secrets were read from: leaving them on
-    // disk keeps the directory a bearer credential, which defeats sealing.
-    let removed = remove_referenced_sidecars(config_dir, plaintext_sidecars, &retained);
+        // Windows cannot flush a read-only handle. Newly created keys are
+        // already synchronized through the writable handle used to create them.
+        crate::util::fs::open_regular_file(&used_host_key)?
+            .sync_all()
+            .with_context(|| format!("failed to sync host key {}", used_host_key.display()))?;
+        let key_dir = secret_store::file_parent(&used_host_key);
+        if let Err(err) = secret_store::sync_dir(key_dir) {
+            let metadata = fs::metadata(key_dir)?;
+            let euid = rustix::process::geteuid().as_raw();
+            // A trusted key directory can allow lookup without allowing this
+            // process to publish keys. That key is already provisioned.
+            let can_publish = euid == 0 || (metadata.uid() == euid && metadata.mode() & 0o200 != 0);
+            if err.kind() != std::io::ErrorKind::PermissionDenied || can_publish {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to sync the directory for {}",
+                        used_host_key.display()
+                    )
+                });
+            }
+        }
+    }
+    write_secret_file_overwrite(&bundle_path, &bundle_text)?;
+    let persisted = secret_store::read_bundle(&bundle_path)?;
+    anyhow::ensure!(
+        secret_store::bundle_to_toml(&persisted) == bundle_text,
+        "sealed bundle changed while verifying {}",
+        bundle_path.display()
+    );
+    let persisted_key = secret_store::load_host_key(host_key)?;
+    for ((_, entry), (_, expected)) in entries.iter().zip(&secrets) {
+        let opened = secret_store::open_bundle_entry(&persisted, &persisted_key, entry)?;
+        anyhow::ensure!(
+            opened.as_str() == expected.as_str(),
+            "sealed secret verification failed for {entry}"
+        );
+    }
+    write_secret_file_overwrite(config, rewritten.as_str())?;
+    let installed = crate::config::read_secret_config_file(config)?;
+    anyhow::ensure!(
+        installed.as_str() == rewritten.as_str(),
+        "sealed config changed while verifying {}",
+        config.display()
+    );
 
     println!(
         "Sealed {} secret(s) into {}",
@@ -739,8 +849,35 @@ fn seal_config(
         "Rewrote {} to reference the sealed bundle.",
         config.display()
     );
-    for path in &removed {
+    if let Some(sidecar) = dedicated_sidecar {
+        let path = sidecar.path;
+        anyhow::ensure!(
+            sidecar_identity(&path).ok().flatten() == Some(sidecar.identity)
+                && crate::config::read_secret_config_file(&path)
+                    .is_ok_and(|current| current.as_str() == sidecar.contents.as_str()),
+            "the sealed config was verified, but plaintext sidecar {} changed before removal",
+            path.display()
+        );
+        fs::remove_file(&path).with_context(|| {
+            format!(
+                "the sealed config was verified, but could not remove plaintext sidecar {}; remove it manually after checking its references",
+                path.display()
+            )
+        })?;
+        secret_store::sync_dir(secret_store::file_parent(&path)).with_context(|| {
+            format!(
+                "the sealed config was verified, but could not sync removal of plaintext sidecar {}",
+                path.display()
+            )
+        })?;
         println!("Removed plaintext secret sidecar: {}", path.display());
+    } else {
+        for path in &plaintext_sidecars {
+            eprintln!(
+                "WARNING: retained plaintext secret sidecar {}; remove it only after confirming no config uses it.",
+                path.display()
+            );
+        }
     }
 
     // Warn if the host key lives somewhere the runtime won't look: `plx seal
@@ -771,24 +908,85 @@ fn seal_config(
     Ok(())
 }
 
-/// Delete plaintext sidecars for the sealed secrets. Returns paths actually removed.
-fn remove_referenced_sidecars(
-    config_dir: &Path,
-    reference_paths: Vec<String>,
-    retained: &[&Path],
-) -> Vec<PathBuf> {
-    let mut removed = Vec::new();
-    for reference in reference_paths {
-        let path = secret_store::resolve_path(config_dir, &reference);
-        // Preserve files still needed by the sealed config, including aliases.
-        if retained.iter().any(|keep| same_file(&path, keep)) {
-            continue;
-        }
-        if path.exists() && fs::remove_file(&path).is_ok() {
-            removed.push(path);
+fn lock_seal_directory(dir: &Path) -> anyhow::Result<fs::File> {
+    #[cfg(unix)]
+    let file = fs::File::open(dir);
+    #[cfg(not(unix))]
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".parallax-seal.lock"));
+    let file = file.with_context(|| format!("failed to open a seal lock in {}", dir.display()))?;
+    file.lock()
+        .with_context(|| format!("failed to lock {} for sealing", dir.display()))?;
+    Ok(file)
+}
+
+struct GeneratedSidecar {
+    path: PathBuf,
+    identity: (u64, u64),
+    contents: Zeroizing<String>,
+}
+
+/// Recognize the dedicated file written by `init` for this config's default
+/// name. Custom references, files with unconsumed values and aliases stay on disk.
+#[cfg(unix)]
+fn generated_plaintext_sidecar(
+    config: &Path,
+    unresolved: &Config,
+    resolved: &Config,
+) -> Option<GeneratedSidecar> {
+    let (config_name, secret_name) = match unresolved.mode {
+        Mode::Server => ("parallax.server.toml", SERVER_SECRETS_FILE),
+        Mode::Client => ("parallax.client.toml", CLIENT_SECRETS_FILE),
+    };
+    if config.file_name()? != config_name {
+        return None;
+    }
+    for field in unresolved.secret_sources() {
+        let (path, fragment) = secret_store::split_fragment(field.source.file_reference()?);
+        if path != secret_name || fragment != Some(field.seal_key) {
+            return None;
         }
     }
-    removed
+    let path = secret_store::file_parent(config).join(secret_name);
+    let identity = sidecar_identity(&path).ok().flatten()?;
+    let actual = crate::config::read_secret_config_file(&path).ok()?;
+    let psk = resolved.crypto.psk.as_b64();
+    let expected = match resolved.mode {
+        Mode::Server => {
+            let server = resolved.server.as_ref()?;
+            render_server_secrets(
+                psk,
+                server.private_key.as_b64(),
+                server.identity_secret_key.as_b64(),
+            )
+        }
+        Mode::Client => render_client_secrets(psk),
+    };
+    (actual.as_str() == expected.as_str()).then_some(GeneratedSidecar {
+        path,
+        identity,
+        contents: actual,
+    })
+}
+
+#[cfg(not(unix))]
+fn generated_plaintext_sidecar(_: &Path, _: &Config, _: &Config) -> Option<GeneratedSidecar> {
+    None
+}
+
+fn sidecar_identity(_path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(_path)?;
+        Ok((metadata.is_file() && metadata.nlink() == 1).then(|| (metadata.dev(), metadata.ino())))
+    }
+    #[cfg(not(unix))]
+    Ok(None)
 }
 
 /// Build the reference a sealed config should use to find its bundle. A relative
@@ -902,14 +1100,15 @@ fn print_config_template(
     )?;
     println!(
         "# ===== server parallax.toml =====\n{}# ===== client parallax.toml =====\n{}",
-        generated.server, generated.client
+        generated.server.as_str(),
+        generated.client.as_str(),
     );
     Ok(())
 }
 
 struct GeneratedConfig {
-    server: String,
-    client: String,
+    server: Zeroizing<String>,
+    client: Zeroizing<String>,
 }
 
 fn toml_basic_string(value: &str) -> String {
@@ -961,6 +1160,9 @@ fn render_inline_config(
     km: &InitKeyMaterial,
     pq_mode: PqMode,
 ) -> GeneratedConfig {
+    let psk = Zeroizing::new(toml_basic_string(&km.psk));
+    let private = Zeroizing::new(toml_basic_string(&km.server_private));
+    let identity_secret = Zeroizing::new(toml_basic_string(&km.identity_secret));
     render_config_pair(
         server_listen,
         client_listen,
@@ -970,10 +1172,10 @@ fn render_inline_config(
         &km.server_public,
         &km.identity_public,
         // Inline variant: each secret is its base64 value, quoted in-place.
-        &toml_basic_string(&km.psk),
-        &toml_basic_string(&km.server_private),
-        &toml_basic_string(&km.identity_secret),
-        &toml_basic_string(&km.psk),
+        &psk,
+        &private,
+        &identity_secret,
+        &psk,
         pq_mode,
     )
 }
@@ -982,9 +1184,9 @@ fn render_inline_config(
 /// referenced variants.
 struct InitKeyMaterial {
     psk: Zeroizing<String>,
-    server_private: String,
+    server_private: Zeroizing<String>,
     server_public: String,
-    identity_secret: String,
+    identity_secret: Zeroizing<String>,
     identity_public: String,
 }
 
@@ -1018,9 +1220,9 @@ fn generate_init_key_material(slh_keys: Option<slh::KeyPair>) -> anyhow::Result<
     };
     Ok(InitKeyMaterial {
         psk: Zeroizing::new(STANDARD.encode(psk.as_slice())),
-        server_private: STANDARD.encode(server_keys.private),
+        server_private: Zeroizing::new(STANDARD.encode(server_keys.private.as_slice())),
         server_public: STANDARD.encode(server_keys.public),
-        identity_secret,
+        identity_secret: Zeroizing::new(identity_secret),
         identity_public,
     })
 }
@@ -1059,7 +1261,7 @@ fn render_config_pair(
         String::new()
     };
 
-    let server = format!(
+    let server = Zeroizing::new(format!(
         r#"mode = "server"
 
 [crypto]
@@ -1083,9 +1285,9 @@ replay_cache_path = "{DEFAULT_REPLAY_CACHE_PATH}"
 authorized_sni = [{sni}]
 strict_tls13 = true
 "#
-    );
+    ));
 
-    let client = format!(
+    let client = Zeroizing::new(format!(
         r#"mode = "client"
 
 [crypto]
@@ -1107,7 +1309,7 @@ server_addr = {server_addr}
 server_public_key = "{server_public}"
 server_identity_public_key = "{identity_public}"
 "#
-    );
+    ));
 
     GeneratedConfig { server, client }
 }
@@ -1161,8 +1363,16 @@ fn write_secret_file(path: &Path, contents: &str) -> anyhow::Result<()> {
     let mut file = options
         .open(path)
         .with_context(|| format!("failed to create {}", path.display()))?;
-    file.write_all(contents.as_bytes())
-        .with_context(|| format!("failed to write {}", path.display()))?;
+    if let Err(err) = file.write_all(contents.as_bytes()) {
+        drop(file);
+        fs::remove_file(path).with_context(|| {
+            format!(
+                "failed to clean up {} after write error: {err}",
+                path.display()
+            )
+        })?;
+        return Err(err).with_context(|| format!("failed to write {}", path.display()));
+    }
     Ok(())
 }
 
@@ -1173,11 +1383,7 @@ fn write_secret_file(path: &Path, contents: &str) -> anyhow::Result<()> {
 /// or the complete new one, never a truncated config, and a pre-planted symlink
 /// at the target is replaced rather than followed.
 fn write_secret_file_overwrite(path: &Path, contents: &str) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let parent = secret_store::file_parent(path);
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1193,16 +1399,17 @@ fn write_secret_file_overwrite(path: &Path, contents: &str) -> anyhow::Result<()
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
 
+    let mut file = options
+        .open(&tmp)
+        .with_context(|| format!("failed to create {}", tmp.display()))?;
     let write = (|| -> anyhow::Result<()> {
-        let mut file = options
-            .open(&tmp)
-            .with_context(|| format!("failed to create {}", tmp.display()))?;
         file.write_all(contents.as_bytes())
             .with_context(|| format!("failed to write {}", tmp.display()))?;
         file.sync_all()
             .with_context(|| format!("failed to fsync {}", tmp.display()))?;
         Ok(())
     })();
+    drop(file);
     if let Err(err) = write {
         let _ = fs::remove_file(&tmp);
         return Err(err);
@@ -1213,16 +1420,17 @@ fn write_secret_file_overwrite(path: &Path, contents: &str) -> anyhow::Result<()
         return Err(anyhow::Error::new(err)
             .context(format!("failed to atomically replace {}", path.display())));
     }
-    Ok(())
+    secret_store::sync_dir(parent)
+        .with_context(|| format!("failed to sync the directory for {}", path.display()))
 }
 
 /// Config files plus the separate secret sidecars they reference (leak-safe
 /// default for `plx init`).
 struct ReferencedConfig {
-    server: String,
-    client: String,
-    server_secrets: String,
-    client_secrets: String,
+    server: Zeroizing<String>,
+    client: Zeroizing<String>,
+    server_secrets: Zeroizing<String>,
+    client_secrets: Zeroizing<String>,
 }
 
 const SERVER_SECRETS_FILE: &str = "parallax.server.secrets.toml";
@@ -1257,27 +1465,30 @@ fn generate_referenced_config(
         pq_mode,
     );
 
-    let server_secrets = format!(
-        "# ParallaX SERVER secrets — SENSITIVE. Keep mode 0600. Never commit, never paste.\n\
-         psk = \"{}\"\n\
-         private_key = \"{}\"\n\
-         identity_secret_key = \"{}\"\n",
-        km.psk.as_str(),
-        km.server_private,
-        km.identity_secret,
-    );
-    let client_secrets = format!(
-        "# ParallaX CLIENT secrets — SENSITIVE. Keep mode 0600. Never commit, never paste.\n\
-         psk = \"{}\"\n",
-        km.psk.as_str(),
-    );
-
+    let server_secrets = render_server_secrets(&km.psk, &km.server_private, &km.identity_secret);
+    let client_secrets = render_client_secrets(&km.psk);
     ReferencedConfig {
         server,
         client,
         server_secrets,
         client_secrets,
     }
+}
+
+fn render_server_secrets(psk: &str, private_key: &str, identity_secret: &str) -> Zeroizing<String> {
+    Zeroizing::new(format!(
+        "# ParallaX SERVER secrets — SENSITIVE. Keep mode 0600. Never commit, never paste.\n\
+         psk = \"{psk}\"\n\
+         private_key = \"{private_key}\"\n\
+         identity_secret_key = \"{identity_secret}\"\n",
+    ))
+}
+
+fn render_client_secrets(psk: &str) -> Zeroizing<String> {
+    Zeroizing::new(format!(
+        "# ParallaX CLIENT secrets — SENSITIVE. Keep mode 0600. Never commit, never paste.\n\
+         psk = \"{psk}\"\n",
+    ))
 }
 
 fn write_referenced_init_files(output: &Path, generated: &ReferencedConfig) -> anyhow::Result<()> {
@@ -1323,7 +1534,8 @@ fn write_referenced_init_files(output: &Path, generated: &ReferencedConfig) -> a
          directory), and keep the client files on this machine. Add *.secrets.toml to .gitignore."
     );
     println!(
-        "Tip: on the VPS, run `plx seal -c parallax.server.toml` to machine-bind the secrets."
+        "Tip: on the VPS, run `plx seal -c parallax.server.toml` to machine-bind the secrets. \
+         Add --remove-generated-sidecar only if this config is the sidecar's sole consumer."
     );
     Ok(())
 }
@@ -1568,8 +1780,8 @@ mod tests {
         let server_path = dir.path().join("parallax.server.toml");
         fs::write(&server_path, "existing").unwrap();
         let generated = GeneratedConfig {
-            server: "server".to_owned(),
-            client: "client".to_owned(),
+            server: "server".to_owned().into(),
+            client: "client".to_owned().into(),
         };
 
         let err = write_init_files(dir.path(), &generated).unwrap_err();
@@ -1807,8 +2019,8 @@ mod tests {
         let err = write_init_files(
             &missing,
             &GeneratedConfig {
-                server: "server".to_owned(),
-                client: "client".to_owned(),
+                server: "server".to_owned().into(),
+                client: "client".to_owned().into(),
             },
         )
         .unwrap_err();
@@ -1922,7 +2134,7 @@ mod tests {
         let host_key = dir.path().join("host.key");
         std::env::set_var(crate::secret_store::HOST_KEY_ENV, &host_key);
 
-        seal_config(&server_path, None, None).unwrap();
+        seal_config(&server_path, None, None, false).unwrap();
 
         let bundle_path = dir.path().join("parallax.server.toml.secrets.enc");
         assert!(bundle_path.exists());
@@ -1968,7 +2180,7 @@ mod tests {
         let host_key = dir.path().join("host.key");
         std::env::set_var(crate::secret_store::HOST_KEY_ENV, &host_key);
 
-        seal_config(&server_path, None, None).unwrap();
+        seal_config(&server_path, None, None, false).unwrap();
         let bundle_path = dir.path().join("parallax.server.toml.secrets.enc");
         let bundle_id = |path: &Path| -> String {
             let value: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
@@ -1979,7 +2191,7 @@ mod tests {
         // Re-seal into the SAME bundle: the documented rollback guarantee
         // ("each bundle has a fresh id") requires the id to rotate here, so a
         // superseded entry from the first bundle cannot be spliced back in.
-        seal_config(&server_path, None, None).unwrap();
+        seal_config(&server_path, None, None, false).unwrap();
         assert_ne!(
             bundle_id(&bundle_path),
             first_id,
@@ -2016,7 +2228,7 @@ mod tests {
                 .unwrap();
                 write_secret_file(path, &generated.server).unwrap();
                 expected.push(Config::load(path).unwrap());
-                seal_config(path, output, None).unwrap();
+                seal_config(path, output, None, false).unwrap();
             }
             assert_ne!(
                 expected[0].crypto.psk.as_b64(),
@@ -2038,7 +2250,7 @@ mod tests {
 
             // Re-sealing and replacing one config's inline keys must preserve
             // the other config, including when --output deliberately shares a bundle.
-            seal_config(&first_path, output, None).unwrap();
+            seal_config(&first_path, output, None, false).unwrap();
             assert_secrets(&first_path, &expected[0]);
             assert_secrets(&second_path, &expected[1]);
             let rotated = generate_config_template(
@@ -2051,7 +2263,7 @@ mod tests {
             .unwrap();
             write_secret_file_overwrite(&first_path, &rotated.server).unwrap();
             let rotated = Config::load(&first_path).unwrap();
-            seal_config(&first_path, output, None).unwrap();
+            seal_config(&first_path, output, None, false).unwrap();
             assert_secrets(&first_path, &rotated);
             assert_secrets(&second_path, &expected[1]);
             if !shared_output {
@@ -2059,6 +2271,166 @@ mod tests {
                 assert!(dir.path().join("second.toml.secrets.enc").exists());
             }
             std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seal_requires_the_original_key_for_an_existing_bundle() {
+        let _env_guard = HOST_KEY_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.toml");
+        let second = dir.path().join("second.toml");
+        let bundle = dir.path().join("shared.enc");
+        let host_key = dir.path().join("host.key");
+        let backup_key = dir.path().join("backup.key");
+        for path in [&first, &second] {
+            let generated = generate_config_template(
+                "127.0.0.1:0",
+                "127.0.0.1:1080",
+                "example.com:443",
+                "example.com:443",
+                "example.com",
+            )
+            .unwrap();
+            write_secret_file(path, &generated.server).unwrap();
+        }
+        let expected_first = Config::load(&first).unwrap();
+        let expected_second = Config::load(&second).unwrap();
+        seal_config(&first, Some(&bundle), Some(&host_key), false).unwrap();
+        let sealed_first = fs::read(&first).unwrap();
+        let inline_second = crate::config::read_secret_config_file(&second).unwrap();
+        let sealed_bundle = fs::read(&bundle).unwrap();
+        fs::rename(&host_key, &backup_key).unwrap();
+
+        let result = seal_config(&second, Some(&bundle), Some(&host_key), false);
+        assert!(result.is_err());
+        assert!(!host_key.exists(), "seal created a replacement host key");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("original host key"));
+        assert!(fs::read(&first).unwrap() == sealed_first);
+        assert!(
+            crate::config::read_secret_config_file(&second)
+                .unwrap()
+                .as_str()
+                == inline_second.as_str()
+        );
+        assert!(fs::read(&bundle).unwrap() == sealed_bundle);
+
+        fs::rename(&backup_key, &host_key).unwrap();
+        seal_config(&second, Some(&bundle), Some(&host_key), false).unwrap();
+        std::env::set_var(crate::secret_store::HOST_KEY_ENV, &host_key);
+        let actual_first = Config::load(&first);
+        let actual_second = Config::load(&second);
+        std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
+        for (actual, expected) in [
+            (actual_first, expected_first),
+            (actual_second, expected_second),
+        ] {
+            for (actual, expected) in actual
+                .unwrap()
+                .secret_sources()
+                .iter()
+                .zip(expected.secret_sources())
+            {
+                assert!(actual.source.as_b64() == expected.source.as_b64());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_seals_keep_every_config_loadable() {
+        let _env_guard = HOST_KEY_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let host_key = dir.path().join("host.key");
+        let bundle_path = dir.path().join("shared.enc");
+        let mut configs = Vec::new();
+        for instance in ["one", "two"] {
+            let instance_dir = dir.path().join(instance);
+            fs::create_dir(&instance_dir).unwrap();
+            let config = instance_dir.join("server.toml");
+            let generated = generate_config_template(
+                "127.0.0.1:0",
+                "127.0.0.1:1080",
+                "example.com:443",
+                "example.com:443",
+                "example.com",
+            )
+            .unwrap();
+            write_secret_file(&config, &generated.server).unwrap();
+            configs.push((Config::load(&config).unwrap(), config));
+        }
+
+        let start = std::sync::Barrier::new(configs.len());
+        std::thread::scope(|scope| {
+            for (_, config) in &configs {
+                let (start, bundle_path, host_key) = (&start, &bundle_path, &host_key);
+                scope.spawn(move || {
+                    start.wait();
+                    seal_config(config, Some(bundle_path), Some(host_key), false).unwrap();
+                });
+            }
+        });
+
+        std::env::set_var(crate::secret_store::HOST_KEY_ENV, &host_key);
+        for (expected, path) in configs {
+            let actual = Config::load(path).unwrap();
+            for (actual, expected) in actual
+                .secret_sources()
+                .iter()
+                .zip(expected.secret_sources())
+            {
+                assert!(actual.source.as_b64() == expected.source.as_b64());
+            }
+        }
+        std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seal_preserves_shared_sidecars_including_the_init_generated_name() {
+        let _env_guard = HOST_KEY_ENV_LOCK.lock().unwrap();
+        for sidecar_name in [SERVER_SECRETS_FILE, "shared.toml"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_init_config(
+                "example.com",
+                "203.0.113.10:443",
+                "0.0.0.0:443",
+                "127.0.0.1:1080",
+                dir.path(),
+                InitOptions::default(),
+            )
+            .unwrap();
+            let server = dir.path().join("parallax.server.toml");
+            let client = dir.path().join("parallax.client.toml");
+            let host_key = dir.path().join("host.key");
+            let sidecar = dir.path().join(sidecar_name);
+            if sidecar_name != SERVER_SECRETS_FILE {
+                fs::rename(dir.path().join(SERVER_SECRETS_FILE), &sidecar).unwrap();
+                let original = crate::config::read_secret_config_file(&server).unwrap();
+                write_secret_file_overwrite(
+                    &server,
+                    &original.replace(SERVER_SECRETS_FILE, sidecar_name),
+                )
+                .unwrap();
+                assert!(seal_config(&server, None, Some(&host_key), true).is_err());
+            }
+            let original = crate::config::read_secret_config_file(&client).unwrap();
+            write_secret_file_overwrite(
+                &client,
+                &original.replace(CLIENT_SECRETS_FILE, sidecar_name),
+            )
+            .unwrap();
+            let expected = Config::load(&client).unwrap();
+
+            seal_config(&server, None, Some(&host_key), false).unwrap();
+
+            assert!(sidecar.is_file());
+            let loaded = Config::load(&client).unwrap();
+            assert!(loaded.crypto.psk.as_b64() == expected.crypto.psk.as_b64());
         }
     }
 
@@ -2103,6 +2475,7 @@ mod tests {
                 &config_path,
                 shared_output.then_some(legacy_path.as_path()),
                 None,
+                false,
             )
             .unwrap();
             for path in [&config_path, &other_path] {
@@ -2129,6 +2502,7 @@ mod tests {
                 &config_path,
                 shared_output.then_some(legacy_path.as_path()),
                 None,
+                false,
             )
             .unwrap();
             let other = Config::load(&other_path).unwrap();
@@ -2172,7 +2546,7 @@ mod tests {
                 .unwrap();
                 write_secret_file(&staged_config, &generated.server).unwrap();
                 let expected = Config::load(&staged_config).unwrap();
-                seal_config(&staged_config, None, None).unwrap();
+                seal_config(&staged_config, None, None, false).unwrap();
                 fs::copy(&staged_bundle, &final_bundle).unwrap();
                 fs::copy(&staged_config, &final_config).unwrap();
                 fs::remove_dir_all(&staging).unwrap();
@@ -2231,7 +2605,7 @@ mod tests {
         ] {
             fs::write(&config, &config_text).unwrap();
             assert!(Config::load(&config).is_ok());
-            let err = seal_config(&config, Some(&bundle), Some(&host_key)).unwrap_err();
+            let err = seal_config(&config, Some(&bundle), Some(&host_key), false).unwrap_err();
             assert!(err.to_string().contains("could not rewrite these secrets"));
             assert!(fs::read_to_string(&config).unwrap() == config_text);
             assert!(fs::read(&sidecar).unwrap() == original_sidecar);
@@ -2280,30 +2654,35 @@ mod tests {
         let bundle_dir = dir.path().join("vault");
         fs::create_dir(&bundle_dir).unwrap();
         let bundle_path = bundle_dir.join("parallax.secrets.enc");
-        let host_key = dir.path().join("host.key");
-        seal_config(&server_path, Some(&bundle_path), Some(&host_key)).unwrap();
+        let key_dir = dir.path().join("keys");
+        let host_key = key_dir.join("host.key");
+        secret_store::create_host_key(Some(&host_key)).unwrap();
+        fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o100)).unwrap();
+        let result = seal_config(&server_path, Some(&bundle_path), Some(&host_key), false);
+        fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
 
         // The rewritten reference must keep the directory (absolute), not drop it.
         let rewritten = fs::read_to_string(&server_path).unwrap();
         let expected = bundle_path.canonicalize().unwrap();
         assert!(
             rewritten.contains(&format!("{}#config-", expected.display())),
-            "sealed reference must retain the bundle directory: {rewritten}"
+            "sealed reference must retain the bundle directory"
         );
 
         // And it still resolves back to the original PSK.
         std::env::set_var(crate::secret_store::HOST_KEY_ENV, &host_key);
         let after = Config::load(&server_path).unwrap();
         std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
-        assert_eq!(after.crypto.psk.as_b64(), psk_b64);
+        assert!(
+            after.crypto.psk.as_b64() == psk_b64,
+            "the resolved PSK differs"
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn seal_default_referenced_flow_removes_plaintext_sidecar() {
-        // Regression for the P0 leak: `plx seal` on the DEFAULT referenced-sidecar
-        // layout must delete the plaintext `*.secrets.toml`, not just rewrite the
-        // config — otherwise the directory stays a bearer credential.
+    fn seal_can_remove_the_init_generated_sidecar_on_request() {
         let _env_guard = HOST_KEY_ENV_LOCK.lock().unwrap();
         let dir = absolute_fixture_dir();
         write_init_config(
@@ -2338,17 +2717,19 @@ mod tests {
         // Keep the package's link count at one so the CLI gets to check the alias.
         std::os::unix::fs::symlink(&absolute, &alias).unwrap();
         let host_key = dir.path().join("host.key");
-        assert!(seal_config(&server_path, Some(&alias), Some(&host_key))
-            .unwrap_err()
-            .to_string()
-            .contains("Absolute key file must be separate"));
+        assert!(
+            seal_config(&server_path, Some(&alias), Some(&host_key), true)
+                .unwrap_err()
+                .to_string()
+                .contains("Absolute key file must be separate")
+        );
         assert!(!host_key.exists());
-        assert!(seal_config(&server_path, None, Some(&alias))
+        assert!(seal_config(&server_path, None, Some(&alias), true)
             .unwrap_err()
             .to_string()
             .contains("Absolute key file must be separate"));
         std::env::set_var(crate::secret_store::HOST_KEY_ENV, &alias);
-        let seal_result = seal_config(&server_path, None, Some(&host_key));
+        let seal_result = seal_config(&server_path, None, Some(&host_key), true);
         std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
         assert!(seal_result
             .unwrap_err()
@@ -2358,12 +2739,12 @@ mod tests {
         assert!(fs::read_to_string(&absolute).unwrap() == original_key);
         assert!(fs::read_to_string(&alias).unwrap() == original_key);
         fs::remove_file(alias).unwrap();
-        seal_config(&server_path, None, Some(&host_key)).unwrap();
+        seal_config(&server_path, None, Some(&host_key), true).unwrap();
 
         // The plaintext sidecar is gone, and the bundle exists in its place.
         assert!(
             !sidecar.exists(),
-            "plx seal must remove the plaintext sidecar in the default flow"
+            "explicit cleanup must remove the dedicated plaintext sidecar"
         );
         assert!(dir.path().join("parallax.server.toml.secrets.enc").exists());
 
@@ -2425,7 +2806,7 @@ mod tests {
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
         let inactive = dir.path().join(SERVER_SECRETS_FILE);
         let inactive_bytes = fs::read(&inactive).unwrap();
-        seal_config(&config, None, Some(&host_key)).unwrap();
+        seal_config(&config, None, Some(&host_key), false).unwrap();
         assert_eq!(fs::read(&host_key).unwrap(), original_key);
         assert_eq!(fs::read(&alias).unwrap(), original_key);
         assert_eq!(fs::read(&inactive).unwrap(), inactive_bytes);
@@ -2460,7 +2841,7 @@ mod tests {
         let host_key = dir.path().join("host.key");
         // Seal so the config now references a host-bound bundle.
         std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
-        seal_config(&server_path, None, Some(&host_key)).unwrap();
+        seal_config(&server_path, None, Some(&host_key), false).unwrap();
 
         // Host key NOT discoverable (env unset, default path absent in tests):
         // check degrades to structure-only and succeeds.

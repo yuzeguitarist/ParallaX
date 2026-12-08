@@ -965,9 +965,6 @@ struct ClientMuxHandle {
     /// A datagram build skipped QUIC on purpose. The first byte demand can
     /// warm QUIC alongside it even without an outage in the circuit breaker.
     quic_deferred: bool,
-    /// Set once the server refused a UDP association on this session without a
-    /// PX1A status, i.e. it predates PX1A: later associations fail fast.
-    udp_unsupported: Arc<AtomicBool>,
 }
 
 /// Liveness of a TCP mux session's carrier, shared by its reader, writer, and
@@ -2124,7 +2121,6 @@ impl ClientMuxPool {
                 health: Arc::new(MuxCarrierHealth::new()),
                 epoch: birth,
                 quic_deferred: false,
-                udp_unsupported: Arc::new(AtomicBool::new(false)),
             });
         }
 
@@ -2195,7 +2191,6 @@ impl ClientMuxPool {
             health,
             epoch: birth,
             quic_deferred: tcp_udp.is_some(),
-            udp_unsupported: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -2530,10 +2525,9 @@ pub(crate) fn next_client_connection_id() -> u64 {
 /// Why a UDP association could not be opened.
 #[derive(Debug)]
 pub(crate) enum UdpOpenError {
-    /// The server does not relay UDP: it predates `PX1A`, relays only to an
-    /// operator-fixed target, or returned no usable association status.
+    /// The peer gave no usable PX1A status for this attempt.
     Unsupported,
-    /// The server refused this target (resolution, egress policy, socket).
+    /// The server refused this association (capacity, resolution, policy, socket).
     Refused,
     Runtime(ClientRuntimeError),
 }
@@ -2584,9 +2578,6 @@ impl ClientMuxPool {
             .map_err(|err| ClientRuntimeError::Io(io::Error::other(err.to_string())))?;
         // PX1A needs an authenticated TCP mux, even while QUIC handles bytes.
         let (mux, slot) = self.acquire_slot(true).await?;
-        if mux.udp_unsupported.load(Ordering::Relaxed) {
-            return Err(UdpOpenError::Unsupported);
-        }
         let MuxCarrier::Tcp {
             frame_tx,
             register_tx,
@@ -2644,11 +2635,7 @@ impl ClientMuxPool {
             Ok(Some(DownloadEvent(status))) => match UdpAssociateStatus::decode(&status) {
                 Ok(UdpAssociateStatus::Accepted) => Ok(association),
                 Ok(UdpAssociateStatus::Refused) => Err(UdpOpenError::Refused),
-                Err(_) => {
-                    // Bytes that are not a PX1A status: not a PX1A server.
-                    mux.udp_unsupported.store(true, Ordering::Relaxed);
-                    Err(UdpOpenError::Unsupported)
-                }
+                Err(_) => Err(UdpOpenError::Unsupported),
             },
             // The stream ended before any status.
             Ok(None) if !mux.is_reusable() => Err(ClientRuntimeError::Io(io::Error::new(
@@ -2657,12 +2644,9 @@ impl ClientMuxPool {
             ))
             .into()),
             Ok(None) => {
-                // A RESET with no PX1A status: this server does not relay UDP.
+                // Legacy peers can also close the stream without a status when
+                // temporarily full. Classify just this attempt.
                 association.finished = true;
-                let _ = association
-                    .register_tx
-                    .try_send(ClientStreamControl::Deregister(stream_id));
-                mux.udp_unsupported.store(true, Ordering::Relaxed);
                 Err(UdpOpenError::Unsupported)
             }
             Err(_) => Err(ClientRuntimeError::Io(io::Error::new(
@@ -2733,7 +2717,7 @@ impl ClientUdpAssociation {
 
     /// Ends the association cleanly: `FIN` to the server, which answers `FIN`.
     pub(crate) async fn close(mut self) {
-        self.finished = true;
+        // Keep Drop armed in case cancellation interrupts either send.
         let _ = self
             .frame_tx
             .send(MuxFrame {
@@ -2746,6 +2730,7 @@ impl ClientUdpAssociation {
             .register_tx
             .send(ClientStreamControl::Deregister(self.stream_id))
             .await;
+        self.finished = true;
     }
 }
 
@@ -7741,7 +7726,6 @@ mod tests {
             health: Arc::new(MuxCarrierHealth::new()),
             epoch: 0,
             quic_deferred: false,
-            udp_unsupported: Arc::new(AtomicBool::new(false)),
         };
         (handle, frame_rx, register_rx)
     }
@@ -7769,6 +7753,104 @@ mod tests {
             ClientRelayLimits::STANDARD,
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn udp_open_retries_after_a_statusless_reset() {
+        let pool = mux_admission_test_pool();
+        let (handle, mut frames, mut controls) = dummy_mux_handle();
+        pool.inner.lock().await.sessions.push(handle);
+
+        timeout(Duration::from_secs(2), async {
+            for attempt in 0..2 {
+                let open = pool.open_udp("example.invalid".to_owned(), 53, 4);
+                let peer = async {
+                    let Some(ClientStreamControl::RegisterDatagrams(reg)) = controls.recv().await
+                    else {
+                        panic!("expected a new UDP registration");
+                    };
+                    let frame = frames.recv().await.unwrap();
+                    assert_eq!(frame.kind, MuxFrameKind::Open);
+                    assert_eq!(frame.stream_id, reg.stream_id);
+                    if attempt == 0 {
+                        reg.terminal.set(DownloadOutcome::Reset);
+                    } else {
+                        reg.events
+                            .send(DownloadEvent(
+                                UdpAssociateStatus::Accepted.encode().to_vec(),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                };
+                let (result, ()) = tokio::join!(open, peer);
+                if attempt == 0 {
+                    assert!(matches!(result, Err(UdpOpenError::Unsupported)));
+                } else {
+                    result.unwrap().close().await;
+                }
+            }
+        })
+        .await
+        .expect("both attempts must reach the same carrier");
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn udp_close_cancelled_while_deregistering_releases_both_routes() {
+        use std::{
+            future::{poll_fn, Future as _},
+            task::Poll,
+        };
+
+        let (frame_tx, mut frames) = mpsc::channel(2);
+        let (register_tx, mut controls) = mpsc::channel(1);
+        assert!(register_tx
+            .try_send(ClientStreamControl::Deregister(3))
+            .is_ok());
+        let (_events_tx, events) = mpsc::channel(1);
+        let slots = Arc::new(Semaphore::new(1));
+        let association = ClientUdpAssociation {
+            stream_id: 1,
+            frame_tx,
+            register_tx,
+            events,
+            terminal: StreamTerminal::new(),
+            payload_pool: MuxPayloadPool::with_capacity(1024),
+            max_datagram: 1024,
+            dropped_inbound: Arc::new(AtomicU64::new(0)),
+            dropped_outbound: AtomicU64::new(0),
+            _slot: MuxStreamPermit::new(
+                slots.clone().try_acquire_owned().unwrap(),
+                &Arc::new(MuxPoolSignals::new()),
+            ),
+            finished: false,
+        };
+        let mut close = Box::pin(association.close());
+        poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(frames.try_recv().unwrap().kind, MuxFrameKind::Fin);
+        drop(close);
+        assert_eq!(slots.available_permits(), 1);
+        assert!(matches!(
+            controls.try_recv().unwrap(),
+            ClientStreamControl::Deregister(3)
+        ));
+        let (reset, deregister) = timeout(Duration::from_secs(2), async {
+            tokio::join!(frames.recv(), controls.recv())
+        })
+        .await
+        .expect("cancelled close must complete teardown");
+        let reset = reset.unwrap();
+        assert_eq!(reset.kind, MuxFrameKind::Reset);
+        assert_eq!(reset.stream_id, 1);
+        assert!(matches!(
+            deregister,
+            Some(ClientStreamControl::Deregister(1))
+        ));
     }
 
     #[tokio::test]
@@ -8189,6 +8271,10 @@ mod tests {
         }
         async fn try_read_record_into(&mut self, _buf: &mut Vec<u8>) -> Option<io::Result<()>> {
             None
+        }
+
+        fn is_clean_close(&self, _err: &io::Error) -> bool {
+            false
         }
     }
 
@@ -9391,6 +9477,8 @@ mod tests {
     /// BYTE-EXACT over the QUIC fast-plane stream. The `QUIC_LEG_BYTES_WRITTEN`
     /// instrument confirms application data actually traversed the QUIC stream
     /// (it would stay flat if the relay had silently fallen back to TCP).
+    /// An existing client profile with the minimum UDP payload setting still
+    /// receives the server's full-size QUIC packets.
     #[tokio::test]
     #[ignore = "requires loopback UDP+TCP sockets"]
     async fn socks_relay_round_trips_large_payload_over_quic_stream() {
@@ -9429,7 +9517,10 @@ mod tests {
             parallax_addr,
             &server_keys,
             &server_identity_keys,
-            enabled_udp,
+            UdpConfig {
+                max_udp_payload_bytes: Some(crate::config::MIN_UDP_PAYLOAD_BYTES),
+                ..enabled_udp
+            },
         )
         .await;
 
@@ -10499,8 +10590,7 @@ mod tests {
 
     /// A server that relays only to an operator-fixed target answers PX1A with a
     /// statusless Reset — what a pre-PX1A server does too. The client reports
-    /// Unsupported, remembers it for the session (the next attempt needs no round
-    /// trip), and the session itself keeps relaying TCP streams.
+    /// Unsupported for each attempt, and the session keeps relaying TCP streams.
     #[tokio::test]
     #[ignore = "requires loopback TCP sockets"]
     async fn embedded_udp_association_is_unsupported_after_a_statusless_reset() {
@@ -10537,16 +10627,11 @@ mod tests {
             "{:?}",
             first.err()
         );
-        let started = Instant::now();
         let second = pool.open_udp("192.0.2.1".to_owned(), 53, 4).await;
         assert!(
             matches!(second, Err(UdpOpenError::Unsupported)),
             "{:?}",
             second.err()
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "a cached Unsupported must not wait for another server round trip"
         );
 
         // The statusless Reset cost one stream, not the session.
@@ -12336,7 +12421,7 @@ mod tests {
                 PSK,
                 &SERVER_PUBLIC,
                 sni,
-                timeout
+                timeout,
             ),
         );
         assert!(

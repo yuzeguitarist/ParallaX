@@ -198,7 +198,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) {
 #[test]
 fn api_version_is_pinned() {
     assert_eq!(
-        API_VERSION, 7,
+        API_VERSION, 8,
         "bump EMBEDDING.md's changelog with this value"
     );
 }
@@ -266,6 +266,53 @@ fn profiles_reject_secret_references_and_non_client_configs() {
     ));
     let bad_key = base.replace(&STANDARD.encode(keys.x25519.public), "AAAA");
     assert!(ClientProfile::from_toml_str(&bad_key).is_err());
+}
+
+#[test]
+fn profile_errors_keep_invalid_input_out_of_diagnostics() {
+    const VALUE: &str = "test-profile-value";
+    let keys = ServerKeys::generate();
+    let base = profile_toml("198.51.100.7:443", &keys, 4);
+    let cases = [
+        (
+            base.replace(
+                "max_concurrent_streams = 4",
+                &format!("max_concurrent_streams = \"{VALUE}\""),
+            ),
+            ConfigError::EmbeddedProfileShape,
+            VALUE,
+        ),
+        (
+            base.replace("198.51.100.7:443", VALUE),
+            ConfigError::EmbeddedInvalidAddress {
+                field: "client.server_addr",
+            },
+            VALUE,
+        ),
+        (
+            base.replace("[client]\n", "[client]\nlisten = \"192.0.2.2:8080\"\n"),
+            ConfigError::EmbeddedUnsafeListen,
+            "192.0.2.2",
+        ),
+        (
+            base.replace(&STANDARD.encode(keys.x25519.public), VALUE),
+            ConfigError::InvalidBytes {
+                field: "client.server_public_key",
+            },
+            VALUE,
+        ),
+    ];
+    for (profile, expected, input) in cases {
+        let error = ClientProfile::from_toml_str(&profile).expect_err("invalid profile");
+        assert!(matches!(&error, EmbedError::Profile(_)));
+        assert_eq!(
+            error.to_string(),
+            format!("invalid client profile: {expected}")
+        );
+        assert!(!format!("{error:?}").contains(input));
+        let source = std::error::Error::source(&error).expect("sanitized configuration error");
+        assert!(source.source().is_none());
+    }
 }
 
 #[test]
