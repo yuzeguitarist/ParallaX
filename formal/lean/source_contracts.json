@@ -93,7 +93,7 @@
       {"id": "client_exchange_checks", "path": "src/handshake/client.rs", "function": "apply_server_key_exchange_record", "sha256": "5a74e279e3b6adda47b767f54fe29871a50e90df0cda5260c5c29155bb1b35e3"},
       {"id": "client_runtime_exchange_checks", "path": "src/client/runtime.rs", "function": "apply_server_key_exchange_record_blocking", "sha256": "a54bd59b7855d30d5c7111aaf50246467232f7c0a93731406ab979d858dba9c3"},
       {"id": "client_runtime_identity_check", "path": "src/client/runtime.rs", "function": "verify_server_identity_payload_blocking", "sha256": "df74301ca47a837b43e9548b38b498524dfeb757960ca2be2189263b74d3da74"},
-      {"id": "client_runtime_authentication_gate", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "086afcd49507f2e75219a332ea3e81555aeac39596e6fcbf500ccce8d2294e1d"}
+      {"id": "client_runtime_authentication_gate", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "4107df8fbb20f211d56c621e7799f8c361b4bb5a0ab46b212af22b212cf0d21b"}
     ]
   },
   "absolute_identity": {

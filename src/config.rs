@@ -921,10 +921,10 @@ pub struct UdpConfig {
     /// LIVE. Happy-Eyeballs UDP probe timeout before committing to TCP-only.
     #[serde(default = "default_udp_probe_timeout_ms")]
     pub probe_timeout_ms: u16,
-    /// LIVE. Maximum UDP payload the client or server QUIC carrier parses
-    /// locally. The default is 2048 bytes. The server's origin relay can forward
-    /// larger datagrams without parsing them. The minimum is the 1200-byte
-    /// Initial size from RFC 9000 §14.1.
+    /// LIVE on servers. Maximum UDP payload the server QUIC carrier parses
+    /// locally. The default is 2048 bytes. The origin relay can forward larger
+    /// datagrams without parsing them. The minimum is the 1200-byte Initial size
+    /// from RFC 9000 §14.1. Clients use the default parse limit.
     #[serde(default)]
     pub max_udp_payload_bytes: Option<u32>,
     /// LIVE. Explicit SO_SNDBUF for the UDP carrier socket, in bytes. `None`/`0`
@@ -981,8 +981,8 @@ impl Default for UdpConfig {
     }
 }
 
-/// Default maximum UDP payload accepted by the local QUIC parser when
-/// `udp.max_udp_payload_bytes` is unset.
+/// Maximum UDP payload accepted by the client QUIC parser and by the server
+/// QUIC parser when `udp.max_udp_payload_bytes` is unset.
 pub const DEFAULT_MAX_UDP_PAYLOAD_BYTES: u32 = 2048;
 
 /// Lower bound for `udp.max_udp_payload_bytes`: the RFC 9000 §14.1 minimum Initial
@@ -1028,8 +1028,8 @@ impl UdpConfig {
         Ok(())
     }
 
-    /// The effective maximum UDP payload read per datagram (the inbound recv-buffer
-    /// ceiling), resolving `max_udp_payload_bytes` to its default when unset. Always
+    /// The server's effective per-datagram QUIC parse limit, resolving
+    /// `max_udp_payload_bytes` to its default when unset. Always
     /// `>= MIN_UDP_PAYLOAD_BYTES` (enforced by [`Self::validate`]).
     pub fn effective_max_udp_payload(&self) -> usize {
         self.max_udp_payload_bytes

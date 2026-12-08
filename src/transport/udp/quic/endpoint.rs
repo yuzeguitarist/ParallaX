@@ -548,26 +548,15 @@ pub struct Endpoint {
 impl Endpoint {
     /// Bind a client endpoint (no server config: it never accepts).
     pub async fn client(bind: SocketAddr) -> io::Result<Endpoint> {
-        Self::client_with_max_udp_payload(bind, MAX_UDP_PAYLOAD).await
-    }
-
-    pub(crate) async fn client_with_max_udp_payload(
-        bind: SocketAddr,
-        max_udp_payload: usize,
-    ) -> io::Result<Endpoint> {
-        Self::bind(bind, None, max_udp_payload).await
+        Self::bind(bind, None).await
     }
 
     /// Bind a server endpoint that accepts connections with `config`.
     pub async fn server(bind: SocketAddr, config: Arc<ServerConfig>) -> io::Result<Endpoint> {
-        Self::bind(bind, Some(config), MAX_UDP_PAYLOAD).await
+        Self::bind(bind, Some(config)).await
     }
 
-    async fn bind(
-        bind: SocketAddr,
-        server: Option<Arc<ServerConfig>>,
-        client_max_udp_payload: usize,
-    ) -> io::Result<Endpoint> {
+    async fn bind(bind: SocketAddr, server: Option<Arc<ServerConfig>>) -> io::Result<Endpoint> {
         let socket = Arc::new(UdpSocket::bind(bind).await?);
         // Apply any process-wide explicit SO_SNDBUF/SO_RCVBUF (wire-invisible kernel
         // tuning for high-BDP links). A no-op unless an operator opted in; see
@@ -611,7 +600,6 @@ impl Endpoint {
             initial_budget: (Instant::now(), 256),
             receive_budget: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             server,
-            client_max_udp_payload,
             accept_tx,
             connect_rx,
             close_rx,
@@ -839,7 +827,6 @@ struct Driver {
     initial_budget: (Instant, usize),
     receive_budget: Arc<std::sync::atomic::AtomicUsize>,
     server: Option<Arc<ServerConfig>>,
-    client_max_udp_payload: usize,
     accept_tx: mpsc::UnboundedSender<Arc<ConnShared>>,
     connect_rx: mpsc::UnboundedReceiver<ConnectRequest>,
     close_rx: mpsc::UnboundedReceiver<(u64, Vec<u8>)>,
@@ -852,10 +839,10 @@ struct Driver {
 }
 
 impl Driver {
-    /// The effective inbound per-datagram parse limit.
+    /// The server may configure its local parse limit. Clients use the built-in
+    /// limit because peers do not negotiate a configurable client receive cap.
     fn recv_cap(&self) -> usize {
         match self.server.as_ref().map(|c| c.max_udp_payload) {
-            None => self.client_max_udp_payload,
             Some(n) if n != 0 => n,
             _ => MAX_UDP_PAYLOAD,
         }
@@ -2123,7 +2110,6 @@ mod tests {
             marker_replay: HashMap::new(),
             pending: HashMap::new(),
             server,
-            client_max_udp_payload: MAX_UDP_PAYLOAD,
             dirty: Arc::new(Mutex::new(HashSet::new())),
             deadlines: BTreeSet::new(),
             conn_deadlines: HashMap::new(),
@@ -2139,14 +2125,6 @@ mod tests {
             #[cfg(target_os = "linux")]
             gso_scratch: Vec::new(),
         }
-    }
-
-    #[tokio::test]
-    async fn client_driver_uses_its_configured_datagram_parse_limit() {
-        let mut client = test_driver(None).await;
-        assert_eq!(client.recv_cap(), MAX_UDP_PAYLOAD);
-        client.client_max_udp_payload = 4096;
-        assert_eq!(client.recv_cap(), 4096);
     }
 
     #[tokio::test]
@@ -3540,7 +3518,6 @@ mod tests {
             marker_replay: HashMap::new(),
             pending: HashMap::new(),
             server: None,
-            client_max_udp_payload: MAX_UDP_PAYLOAD,
             dirty: Arc::new(Mutex::new(HashSet::new())),
             deadlines: BTreeSet::new(),
             conn_deadlines: HashMap::new(),

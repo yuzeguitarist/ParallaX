@@ -250,7 +250,7 @@ mismatch. The Apple client does this at compile time.
 | 5 | The opt-in QUIC carrier uses one RTT-aware deadline for negotiation. A probe that times out reports `Unreachable` over TCP. An established QUIC mux schedules eligible business streams in rotation and, with cover traffic disabled, can send one bounded upload batch before response headers arrive. `Standard` can use larger QUIC relay windows on long-RTT paths. A detected QUIC path stall returns a relay error and directs new work to TCP. During recent use the mux pool can recover QUIC for new byte streams without closing existing TCP streams. |
 | 6 | `Client::open_udp` can establish a TCP mux for `PX1A` datagrams when the pool has only QUIC sessions. Byte-stream activity can establish or recover QUIC alongside a TCP datagram carrier. |
 | 7 | Client profiles can pin the cipher for inner TCP data through `client.data_aead`. The AES-GCM receiver enforces the inner record size limit and the same per-key record budget as the sender. Each embedded client owns its QUIC resumption ticket and discards an expired ticket before connecting. |
-| 8 | Profile diagnostics omit submitted values. A TCP carrier that closes during a record reports a relay failure. `open_udp` can retry on a live session after an ambiguous reset, and a server at capacity returns `UdpRefused`. The experimental QUIC client honors `udp.max_udp_payload_bytes`. |
+| 8 | Profile diagnostics omit submitted values. A TCP carrier that closes during a record reports a relay failure. `open_udp` can retry on a live session after an ambiguous reset, and a server at capacity returns `UdpRefused`. |
 
 ## 10. Known limits
 

@@ -88,7 +88,6 @@ class FormalModelTests(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text((plx_formal.ROOT / relative).read_text())
             runtime = root / "src/client/runtime.rs"
-            plx_formal.check_probe_status_bytes(root)
             source = runtime.read_text()
             outcome = "outcome: crate::transport::udp::probe::ProbeOutcome::Unreachable,"
             self.assertEqual(source.count(outcome), 1)

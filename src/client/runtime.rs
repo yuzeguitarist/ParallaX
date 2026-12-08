@@ -3217,12 +3217,6 @@ struct ClientProbeResult {
     retained: Option<RetainedClientQuic>,
 }
 
-#[derive(Clone, Copy)]
-struct ClientProbeLimits {
-    timeout: std::time::Duration,
-    max_udp_payload: usize,
-}
-
 /// Current Unix time in milliseconds, for `obfuscated_ticket_age` and the ticket
 /// age epoch. A pre-1970 clock (impossible in practice) clamps to 0.
 fn current_unix_millis() -> u64 {
@@ -3287,11 +3281,19 @@ async fn run_client_udp_probe(
     psk: &[u8],
     server_public: &[u8; 32],
     sni: &str,
-    limits: ClientProbeLimits,
+    probe_timeout: std::time::Duration,
 ) -> ClientProbeResult {
     timeout(
-        limits.timeout,
-        run_client_udp_probe_inner(server, offer, reachability, psk, server_public, sni, limits),
+        probe_timeout,
+        run_client_udp_probe_inner(
+            server,
+            offer,
+            reachability,
+            psk,
+            server_public,
+            sni,
+            probe_timeout,
+        ),
     )
     .await
     .unwrap_or(ClientProbeResult {
@@ -3307,7 +3309,7 @@ async fn run_client_udp_probe_inner(
     psk: &[u8],
     server_public: &[u8; 32],
     sni: &str,
-    limits: ClientProbeLimits,
+    probe_timeout: std::time::Duration,
 ) -> ClientProbeResult {
     use crate::transport::udp::probe::ProbeOutcome;
     let failed = || ClientProbeResult {
@@ -3326,19 +3328,18 @@ async fn run_client_udp_probe_inner(
     } else {
         "[::]:0"
     };
-    let Ok(endpoint) =
-        crate::transport::udp::quic::endpoint::Endpoint::client_with_max_udp_payload(
-            bind.parse().expect("valid wildcard bind address"),
-            limits.max_udp_payload,
-        )
-        .await
+    let Ok(endpoint) = crate::transport::udp::endpoint::bind_client_endpoint_accept_any(
+        bind.parse().expect("valid wildcard bind address"),
+    )
+    .await
     else {
         return failed();
     };
     // Emit the covert auth marker in ClientHello.random so the server's stable-:443
     // carrier marker-terminates us (every unmarked Initial it splices to the real
     // origin). The marker binds the shared PSK to an ECDH with the server's static
-    // X25519 key; an unauthenticated prober cannot forge it.
+    // X25519 key; an unauthenticated prober cannot forge it. Overrides the
+    // accept-any default config installed by the bind helper.
     endpoint.set_default_client_config(std::sync::Arc::new(
         crate::tls::quic::ClientConfig::new(
             std::sync::Arc::new(crate::tls::quic::AcceptAnyServerCert),
@@ -3408,7 +3409,7 @@ async fn run_client_udp_probe_inner(
             &nonce,
             psk,
             &offer.offer_id,
-            limits.timeout,
+            probe_timeout,
         )
         .await
         .unwrap_or(ProbeOutcome::Failed);
@@ -3444,7 +3445,7 @@ async fn run_client_udp_probe_inner(
             sni,
             psk,
             &offer.offer_id,
-            limits.timeout,
+            probe_timeout,
         )
         .await
         .unwrap_or(ProbeOutcome::Failed);
@@ -3683,10 +3684,7 @@ async fn establish_authenticated_data_session_inner(
                         psk,
                         server_public,
                         &config.sni,
-                        ClientProbeLimits {
-                            timeout: probe_timeout,
-                            max_udp_payload: udp.effective_max_udp_payload(),
-                        },
+                        probe_timeout,
                     )
                     .await;
                     (offer.offer_id, probe)
@@ -9479,6 +9477,8 @@ mod tests {
     /// BYTE-EXACT over the QUIC fast-plane stream. The `QUIC_LEG_BYTES_WRITTEN`
     /// instrument confirms application data actually traversed the QUIC stream
     /// (it would stay flat if the relay had silently fallen back to TCP).
+    /// An existing client profile with the minimum UDP payload setting still
+    /// receives the server's full-size QUIC packets.
     #[tokio::test]
     #[ignore = "requires loopback UDP+TCP sockets"]
     async fn socks_relay_round_trips_large_payload_over_quic_stream() {
@@ -9517,7 +9517,10 @@ mod tests {
             parallax_addr,
             &server_keys,
             &server_identity_keys,
-            enabled_udp,
+            UdpConfig {
+                max_udp_payload_bytes: Some(crate::config::MIN_UDP_PAYLOAD_BYTES),
+                ..enabled_udp
+            },
         )
         .await;
 
@@ -12257,18 +12260,7 @@ mod tests {
         let (_, probe) = timeout(Duration::from_secs(5), async {
             tokio::join!(
                 serve,
-                run_client_udp_probe(
-                    &tcp,
-                    &offer,
-                    &reachability,
-                    &psk,
-                    &[0x55; 32],
-                    sni,
-                    ClientProbeLimits {
-                        timeout: budget,
-                        max_udp_payload: UdpConfig::default().effective_max_udp_payload(),
-                    },
-                ),
+                run_client_udp_probe(&tcp, &offer, &reachability, &psk, &[0x55; 32], sni, budget),
             )
         })
         .await
@@ -12326,10 +12318,7 @@ mod tests {
         // marker (cold-start terminates everyone); any server_public works here.
         const SERVER_PUBLIC: [u8; 32] = [0x55; 32];
         let sni = "localhost";
-        let limits = ClientProbeLimits {
-            timeout: Duration::from_secs(5),
-            max_udp_payload: UdpConfig::default().effective_max_udp_payload(),
-        };
+        let timeout = Duration::from_secs(5);
 
         // Real 0-RTT server endpoint (production builder).
         let guard = Arc::new(ReplayCacheGuard::new(
@@ -12387,7 +12376,7 @@ mod tests {
                 PSK,
                 &SERVER_PUBLIC,
                 sni,
-                limits,
+                timeout
             ),
         );
         assert!(
@@ -12413,7 +12402,7 @@ mod tests {
                 PSK,
                 &SERVER_PUBLIC,
                 sni,
-                limits,
+                timeout,
             ),
         );
         assert!(matches!(other_probe.outcome, ProbeOutcome::Verified { .. }));
@@ -12432,7 +12421,7 @@ mod tests {
                 PSK,
                 &SERVER_PUBLIC,
                 sni,
-                limits,
+                timeout,
             ),
         );
         assert!(
