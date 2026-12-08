@@ -53,8 +53,10 @@ The script prints the exact path to the local `parallax.client.toml`. The VPS
 needs `runuser` from util-linux to run the candidate as the unprivileged service
 user. Sealing is required unless `--no-seal` is passed explicitly. An activation error triggers
 restoration of the previous deployment files and a restart if the old unit had
-been running. A forced kill can leave `/run/parallax-deploy-lock` behind. Check
-the service and any staged recovery files before removing a stale lock.
+been running. Deploy and uninstall share `/run/parallax-deploy-lock` on the VPS.
+A forced kill can leave it behind. Check the service and any staged recovery
+files before removing a stale lock. Local config cleanup also requires Python 3
+and holds the same local lock as deployment until it finishes.
 
 The uploaded server config is installed at:
 

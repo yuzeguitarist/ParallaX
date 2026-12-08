@@ -4,6 +4,7 @@ Run with: python3 -m unittest discover -s tests -p test_uninstall_vps.py
 """
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -89,6 +90,8 @@ if command in ("rm", "rmdir"):
             path.unlink(missing_ok=True)
 elif command == "systemctl":
     units = json.loads((root / "loaded.json").read_text())
+    if args[0] == "stop" and os.environ.get("FAIL_STOP"):
+        raise SystemExit(1)
     if args[0] == "list-unit-files":
         if (root / "etc/systemd/system" / args[-1]).exists():
             print(args[-1], "enabled")
@@ -190,6 +193,88 @@ class UninstallShellCompatibilityTests(unittest.TestCase):
             self.assertNotIn(warning, removed_legacy.stderr)
             self.assertFalse(legacy.exists())
 
+    def test_local_removal_respects_deployment_locks_before_ssh(self):
+        with tempfile.TemporaryDirectory(prefix="parallax-uninstall-lock-") as directory:
+            root = Path(directory).resolve()
+            script = root / "scripts" / SCRIPT.name
+            script.parent.mkdir()
+            script.write_bytes(SCRIPT.read_bytes())
+            ssh = root / "ssh"
+            ssh.write_text("#!/bin/sh\ntouch \"$CAPTURE\"\ncat >/dev/null\n")
+            ssh.chmod(0o755)
+            capture = root / "ssh-called"
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "CAPTURE": str(capture)}
+
+            base = root / "target/parallax-deploy"
+            instance_id = hashlib.sha256(b"\0".join((b"root@sandbox.invalid", b"22", b"parallax"))).hexdigest()
+            selected = base / f"instance-{instance_id}"
+            legacy = base / "root_sandbox.invalid"
+            other = base / f"instance-{'a' * 64}"
+            generation = other / "config.ABC123"
+            selected.mkdir(parents=True)
+            legacy.mkdir()
+            generation.mkdir(parents=True)
+            alias = root / "deploy-alias"
+            alias.symlink_to(base, target_is_directory=True)
+            legacy_link = root / "legacy-link"
+            legacy_link.symlink_to(legacy, target_is_directory=True)
+            command = ["/bin/bash", str(script), "--host", "root@sandbox.invalid", "--yes", "--no-sudo"]
+
+            dry_run = run_bounded_command([*command, "--dry-run"], env=env)
+            self.assertEqual(dry_run.returncode, 0, dry_run.stdout + dry_run.stderr)
+            self.assertFalse(selected.with_suffix(".lock").exists())
+            self.assertFalse(capture.exists())
+
+            locked_targets = [(selected, []), (legacy, ["--local-dir", str(legacy)]),
+                              (other, ["--local-dir", str(alias / other.name / generation.name)])]
+            case_alias = base.with_name(base.name.upper())
+            if case_alias.is_dir():
+                locked_targets.append((other, ["--local-dir", str(case_alias / other.name / generation.name)]))
+            for path, target in locked_targets:
+                with self.subTest(path=path):
+                    lock_path = path.parent / f"{path.name}.lock"
+                    with lock_path.open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        result = run_bounded_command([*command, *target], env=env)
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("could not lock local deployment directory", result.stderr)
+                        self.assertIn(f"/{path.name}.", result.stderr)
+                        self.assertFalse(capture.exists())
+                        self.assertTrue(path.is_dir())
+
+            lock_path = selected.with_suffix(".lock")
+            # A config-shaped ancestor or spelling aliases must not remove lock files.
+            (base.parent / "parallax.client.toml").touch()
+            unsafe_targets = [lock_path, f"{alias}/", f"{base}/./", base.parent, f"{legacy_link}///"]
+            if case_alias.is_dir():
+                unsafe_targets.append(case_alias)
+            for unsafe in unsafe_targets:
+                result = run_bounded_command([*command, "--local-dir", str(unsafe)], env=env)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(capture.exists())
+                self.assertTrue(lock_path.is_file())
+                self.assertTrue(legacy.is_dir())
+
+            home = root / "home/users"
+            home.mkdir(parents=True)
+            (home / "parallax.client.toml").touch()
+            home_alias = root / "home-alias"
+            home_alias.symlink_to(home.parent, target_is_directory=True)
+            home_env = {**env, "HOME": str(home_alias / home.name)}
+            result = run_bounded_command([*command, "--local-dir", home_env["HOME"]], env=home_env)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("refusing to remove HOME", result.stderr)
+            self.assertTrue(home.is_dir())
+            self.assertFalse(capture.exists())
+
+            identity = lock_path.stat().st_ino
+            target = ["--local-dir", str(case_alias / selected.name)] if case_alias.is_dir() else []
+            result = run_bounded_command([*command, *target], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(capture.exists())
+            self.assertFalse(selected.exists())
+            self.assertEqual(lock_path.stat().st_ino, identity)
+
     def test_help_and_banner_literal_output_in_both_shells(self):
         source = SCRIPT.read_text()
         definitions = source.split('\nSSH_TARGET=""\n', 1)[0]
@@ -246,6 +331,7 @@ class UninstallVpsTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="parallax-uninstall-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        (self.root / "run").mkdir()
         self.put("loaded.json", "{}")
         stub = self.put("stub", f"#!/usr/bin/env python3\n{STUB}")
         stub.chmod(0o755)
@@ -286,10 +372,10 @@ class UninstallVpsTests(unittest.TestCase):
         return path
 
     def sandbox_paths(self, text):
-        return re.sub(r"/(?:etc/|var/lib/|usr/local/lib/|usr/local/bin/|run/systemd/|usr/lib/systemd/|lib/systemd/|opt/)",
+        return re.sub(r"/(?:etc/|var/lib/|usr/local/lib/|usr/local/bin/|run/systemd/|run/parallax-deploy-lock|usr/lib/systemd/|lib/systemd/|opt/)",
                       lambda match: f"{self.root}{match[0]}", text)
 
-    def run_uninstall(self, **options):
+    def run_uninstall(self, *, expect_success=True, **options):
         script = self.sandbox_paths(self.remote_script)
         env = {
             **os.environ,
@@ -303,12 +389,32 @@ class UninstallVpsTests(unittest.TestCase):
             **options,
         }
         self.result = run_bounded_command(["bash", "-s"], input_text=script, env=env)
+        log = self.root / "commands.jsonl"
+        self.commands = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        if not expect_success:
+            self.assertNotEqual(self.result.returncode, 0, self.result.stdout + self.result.stderr)
+            return
         self.assertEqual(self.result.returncode, 0, self.result.stdout + self.result.stderr)
-        self.commands = [json.loads(line) for line in
-                         (self.root / "commands.jsonl").read_text().splitlines()]
+        self.assertFalse((self.root / "run/parallax-deploy-lock").exists())
         self.assertFalse((self.root / "etc/systemd/system/parallax.service").exists())
         self.assertIn(["systemctl", "stop", "parallax.service"], self.commands)
         self.assertIn(["systemctl", "daemon-reload"], self.commands)
+
+    def test_locked_vps_preserves_service_and_lock(self):
+        lock = self.root / "run/parallax-deploy-lock"
+        lock.mkdir(mode=0o700)
+        self.run_uninstall(expect_success=False)
+        self.assertIn("Could not acquire", self.result.stderr)
+        self.assertEqual(self.commands, [])
+        self.assertTrue(lock.is_dir())
+        self.assertTrue((self.root / "etc/systemd/system/parallax.service").is_file())
+        self.assertTrue((self.root / "var/lib/parallax/host.key").is_file())
+
+    def test_failed_uninstall_releases_its_lock(self):
+        self.run_uninstall(expect_success=False, FAIL_STOP="1")
+        self.assertIn("could not stop parallax.service", self.result.stderr)
+        self.assertFalse((self.root / "run/parallax-deploy-lock").exists())
+        self.assertTrue((self.root / "etc/systemd/system/parallax.service").is_file())
 
     def assert_shared_kept(self):
         for path in self.shared:

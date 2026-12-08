@@ -285,7 +285,25 @@ if (
 else
   [[ "$?" == 97 ]]
 fi
+[[ -f "$instance.lock" && ! -e "$instance/.deploy.lock" ]]
 lock_local_instance "$instance"
+''').encode()
+        for shell in SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as folder:
+                env = {**os.environ, **VALUES, "ROOT": folder}
+                run_bash(shell, ["-s"], script=program, env=env)
+                self.assertIn("Check for another deployment", (Path(folder) / "concurrent.stderr").read_text())
+
+    def test_selecting_a_legacy_config_holds_its_directory_lock(self):
+        program = (self.functions + '''
+SSH_PORT=22
+SERVICE_NAME=parallax
+instance=$(local_instance_dir)
+lock_local_instance "$instance"
+select_local_config_generation "$instance"
+legacy="$ROOT/target/parallax-deploy/root_example.invalid"
+[[ "$DEPLOY_DIR" == "$legacy" ]]
+if (lock_local_config_directory "$legacy" 9) 2>"$ROOT/concurrent.stderr"; then exit 96; fi
 ''').encode()
         for shell in SHELLS:
             with self.subTest(shell=shell), tempfile.TemporaryDirectory() as folder:

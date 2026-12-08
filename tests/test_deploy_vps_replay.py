@@ -22,14 +22,14 @@ SUFFIXES = ("", ".0rtt", ".marker")
 # Exact payload snapshots include the protected seal staging and cleanup paths.
 # All option combinations must retain their reviewed emitted shell content.
 PAYLOAD_SHA256 = {
-    ("0", "0", "none"): "f4c0b88c615e18edde6bb2dfa560f68ea629dadd0430a069a67022fef17139c5",
-    ("0", "0", "polar-cloud"): "7dbc28ecd1c401d4f2af15b2c2581f298efc83ac4b0ee7fe1daf680c069c027f",
-    ("0", "1", "none"): "e23b147979b1cb258fd29c85e171540a1269864ea286f9a2cbc7b8b1756b1eaa",
-    ("0", "1", "polar-cloud"): "d37446b420229f39698cb283e50f6f30aecff352ca93a4f65b2c90b65eccbd42",
-    ("1", "0", "none"): "cab1f8e7f2f94c503f041f13e1dfc0aa17f113f25ce69f2fe3939437d09cb3c9",
-    ("1", "0", "polar-cloud"): "0ecc37d7b56e534f097b6b2526d8c627d6852e398537cc9b5aa45983527824bb",
-    ("1", "1", "none"): "090c660643d89e3c6761c93433e13c7145c4079c1989184e2751b03da97c27b4",
-    ("1", "1", "polar-cloud"): "278dcb983b07b61630799ce0071d18bc6c93fb35c0f82f721635f3d39c87bf61",
+    ("0", "0", "none"): "a19b46cef51956ae9152c96938395862258bf33626b4e70bb121bda63f8c688f",
+    ("0", "0", "polar-cloud"): "8951eda4aa8f4f8c2b1cdf6624eeb0947e6d1e77b56b1626a68dbc561db6d262",
+    ("0", "1", "none"): "0780299eb08e7f38fa34393bbc08700c8df99fe0714e3a3572457bc67976a6c8",
+    ("0", "1", "polar-cloud"): "e154a6f9abb650cca8e71c39a5ba3b4d1dd413839072ad07d8cdfbf3a1d55cf6",
+    ("1", "0", "none"): "2e5146936e7a7beafd78a57fe04db227f23cf7b86782bd6685d28f522dec7ee6",
+    ("1", "0", "polar-cloud"): "0d3b1d528c6a6c5c7cf0c03f191f45d6988edb49893e268fd6d0f44b947bf689",
+    ("1", "1", "none"): "7029b4edfe60638530613a6873e21a0d261387f79d7006c663c833dcc2278f0c",
+    ("1", "1", "polar-cloud"): "6dac6e8832b61e0707adcaf584512e70d1ff4ff87873e1b15e61de0177b0a5d3",
 }
 
 
@@ -458,6 +458,7 @@ install_remote /unused /unused/server.toml /unused/parallax.service
 
     def test_locked_vps_preserves_live_service(self):
         self.assert_existing_generation_survives(vps_busy=True)
+        self.assertTrue((self.root / "run/parallax-deploy-lock").is_dir())
         self.assertFalse(any(argv[0] == "systemctl" for argv in self.commands))
 
     def test_parca_probe_uses_configured_listener(self):

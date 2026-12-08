@@ -765,23 +765,30 @@ local_instance_dir() {
   printf '%s/target/parallax-deploy/instance-%s' "$ROOT" "${digest%% *}"
 }
 
-lock_local_instance() {
-  local instance=$1 lock_path="$1/.deploy.lock"
+lock_local_config_directory() {
+  local directory=$1 fd=$2 base=${1%/*} lock_path="$1.lock"
   need_cmd python3
-  ( umask 077; mkdir -p -- "$instance" )
-  [[ -d "$instance" && ! -L "$instance" && -O "$instance" ]] || \
-    die "local instance directory must be owned by the current user and must not be a symlink: $instance"
-  chmod 0700 "$instance"
+  ( umask 077; mkdir -p -- "$base" )
+  [[ -d "$base" && ! -L "$base" && -O "$base" ]] || die "invalid local deploy directory: $base"
   if [[ -e "$lock_path" || -L "$lock_path" ]]; then
     [[ -f "$lock_path" && ! -L "$lock_path" && -O "$lock_path" ]] || die "invalid deployment lock: $lock_path"
   fi
   ( umask 077; : >>"$lock_path" )
-  # Python locks the same open file description held by this shell on FD 9.
-  # The lock covers generation selection, remote activation, and publication.
-  exec 9>>"$lock_path"
-  if ! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'; then
-    die "could not lock local deployment instance $instance. Check for another deployment of this instance."
+  # Keep the lock inode outside the directory that uninstall can remove.
+  # Python locks the open file description held by this shell until exit.
+  if [[ "$fd" == 9 ]]; then exec 9>>"$lock_path"; else exec 8>>"$lock_path"; fi
+  if ! python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$fd"; then
+    die "could not lock local deployment directory $directory. Check for another deployment or uninstall."
   fi
+}
+
+lock_local_instance() {
+  local instance=$1
+  lock_local_config_directory "$instance" 9
+  ( umask 077; mkdir -p -- "$instance" )
+  [[ -d "$instance" && ! -L "$instance" && -O "$instance" ]] || \
+    die "local instance directory must be owned by the current user and must not be a symlink: $instance"
+  chmod 0700 "$instance"
 }
 
 select_local_config_generation() {
@@ -802,6 +809,7 @@ select_local_config_generation() {
     elif [[ "$SERVICE_NAME" == parallax && "${SSH_PORT#"${SSH_PORT%%[!0]*}"}" == 22 ]]; then
       # The old host-only path carried no custom port or service identity.
       DEPLOY_DIR="$ROOT/target/parallax-deploy/$(printf '%s' "$SSH_TARGET" | tr -c 'A-Za-z0-9_.-' '_')"
+      if [[ "$DRY_RUN" == "0" ]]; then lock_local_config_directory "$DEPLOY_DIR" 8; fi
     else
       die "no previously deployed config pair for this SSH target, port, and service"
     fi
@@ -1808,11 +1816,18 @@ check_install_file() {
   check_parent_directories \"\$1\"
   check_regular_destination \"\$1\"
 }
+check_parent_directories /run/parallax-deploy-lock
+# Deployments and uninstalls share live files such as the binary and state.
+# Serialize validation, publication, and rollback even across different units.
+if ! $sudo_prefix mkdir -m 0700 -- /run/parallax-deploy-lock; then
+  echo 'Could not acquire /run/parallax-deploy-lock on this VPS. Check for an active deployment or uninstall, or an interrupted operation that needs recovery.' >&2
+  exit 1
+fi
+deployment_lock=/run/parallax-deploy-lock
 check_install_file $q_remote_bin
 check_install_file $q_remote_config
 check_install_file $q_service_path
 check_parent_directories /var/lib/parallax
-check_parent_directories /run/parallax-deploy-lock
 $seal_path_checks
 $profile_path_checks
 $bbr_path_checks
@@ -1823,13 +1838,6 @@ fi
 if [[ \"\$(uname -s)\" == Linux ]]; then
   check_install_file /etc/sysctl.d/99-parallax-netbuf.conf
 fi
-# Deployments can share the binary and state directory. Keep their live-file
-# publication and rollback serialized, even when they use different units.
-if ! $sudo_prefix mkdir -m 0700 -- /run/parallax-deploy-lock; then
-  echo 'Could not acquire /run/parallax-deploy-lock on this VPS. Check for an active deployment or an interrupted deployment that needs recovery.' >&2
-  exit 1
-fi
-deployment_lock=/run/parallax-deploy-lock
 state_owner=''
 if $sudo_prefix test -L /var/lib/parallax; then
   refuse_install_path /var/lib/parallax 'state directory must not be a symlink'
