@@ -28,8 +28,8 @@
       {"id": "sequence_reserve", "path": "src/crypto/session.rs", "function": "reserve_sequence", "sha256": "43ab84b94d37059103fcb5ac85b863e4ecec17334f4a73ecc7d38d6a45975748"},
       {"id": "sequence_serial_seal", "path": "src/crypto/session.rs", "function": "seal_in_place_detached", "sha256": "9c34ac7c13df06857f84d54a32bb5c042e414d04d6c354bfa9119ab9b4104a91"},
       {"id": "sequence_serial_open", "path": "src/crypto/session.rs", "function": "open_in_place_split", "sha256": "a6dce6ef998bedd9acb4fa66f0c8f83bcd76d582f7280771ebb2974e8f879b06"},
-      {"id": "sequence_batch_reservation", "path": "src/protocol/data.rs", "function": "seal_records_into_parallel", "sha256": "49b22fa776343f1cc651be5d13245e72a1b8a6932c3adf5027389fb8aa9ad2c0"},
-      {"id": "sequence_batch_assignment", "path": "src/protocol/data.rs", "function": "seal_records_segment", "sha256": "5cb840c8b2e19b6bc579fcb78652c2d2a8119827ade464c4c7f70c3a0e22ed60"},
+      {"id": "sequence_batch_reservation", "path": "src/protocol/data.rs", "function": "seal_records_into_parallel", "sha256": "254fe71b390d88a97898391e91064d2dded70a90b8daf852306522813424dd9f"},
+      {"id": "sequence_batch_assignment", "path": "src/protocol/data.rs", "function": "seal_records_segment", "sha256": "5b7c16ca9f8ada91560466ae5a3bf78ce6a7ecaa0a74650f0283a25cc64fdee6"},
       {"id": "sequence_batch_seal_application", "path": "src/protocol/data.rs", "function": "seal_worker_payload", "sha256": "15ed8ed18a8afba99387158bfd40aa6d1a3210eb5064c49101f1defcebd567aa"}
     ]
   },

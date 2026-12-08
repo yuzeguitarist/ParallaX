@@ -26,7 +26,7 @@ KINDS = ("protocol", "listener", "std", "loom", "shuttle")
 def selections(kind: str, replay_test: str | None = None) -> list[tuple[str, list[str], list[str]]]:
     if kind == "protocol":
         return [(name, ["cargo", "test", "--locked", "--test", name],
-                 ["--include-ignored"] if name in ("distinguisher_battery", "prober_loop") else [])
+                 ["--include-ignored"] if name in ("distinguisher_battery", "gfw_simulator", "prober_loop") else [])
                 for name in ("security_protocol_differential", "security_fault_injection",
                              "protocol_differential", "protocol_properties", "protocol_carrier",
                              "crypto_validation", "privacy_validation", "distinguisher_battery",

@@ -35,7 +35,6 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::gfw_sim::detection::burst_statistics::LengthObservation;
-use crate::gfw_sim::detection::cross_layer_rtt::RttObservations;
 use crate::gfw_sim::detection::quic_timing::QuicPacket;
 use crate::gfw_sim::detection::tcp_dual_mb::FlowKey;
 use crate::gfw_sim::injection::BlockingPolicy;
@@ -61,6 +60,7 @@ struct CaptureTrace {
     #[serde(default)]
     first_flight_s2c_hex: String,
     records: Vec<CaptureRecord>,
+    #[allow(dead_code)]
     #[serde(default)]
     handshake_rtt_ms: Option<f64>,
     #[serde(default)]
@@ -156,9 +156,11 @@ fn replay(trace: &CaptureTrace) -> ScenarioReport {
         })
         .collect();
 
-    let rtt_observations = trace
-        .handshake_rtt_ms
-        .map(|rtt| RttObservations::from_transport_only(vec![rtt]));
+    // `gfw_box` is a userspace TCP relay, so `trace.handshake_rtt_ms` measures
+    // TLS first-flight turnaround (which includes TLS processing and any
+    // camouflage origin RTT) rather than raw TCP SYN/SYN-ACK RTT. Do not feed it
+    // into `RttObservations::from_transport_only` as a transport baseline.
+    let rtt_observations = None;
     let quic_packets: Vec<QuicPacket> = trace
         .udp_datagrams
         .iter()

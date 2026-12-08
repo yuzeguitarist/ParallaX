@@ -48,7 +48,7 @@ class AssuranceControls(unittest.TestCase):
         plan = {name: (command, runtime) for name, command, runtime in assurance.selections("protocol")}
         for name in ("crypto_validation", "privacy_validation", "gfw_simulator", "ja4_census_oracle"):
             self.assertIn(name, plan)
-        for name in ("distinguisher_battery", "prober_loop"):
+        for name in ("distinguisher_battery", "gfw_simulator", "prober_loop"):
             self.assertEqual(plan[name][1], ["--include-ignored"])
         self.assertEqual(plan["production_api"][0], ["cargo", "test", "--locked", "--doc"])
         self.assertEqual(assurance.selected_tests(

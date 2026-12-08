@@ -911,6 +911,7 @@ pub struct QuicGfwPipeline {
     /// Optional per-window decryption capacity cap (`None` = unlimited).
     pub max_decrypts_per_window: Option<usize>,
     seen_flows: std::cell::RefCell<std::collections::HashMap<QuicFlowTuple, Instant>>,
+    budget_window_start: std::cell::Cell<Option<Instant>>,
     decrypts_used: std::cell::Cell<usize>,
 }
 
@@ -922,6 +923,7 @@ impl Default for QuicGfwPipeline {
             dedup_window: QUIC_FLOW_DEDUP_WINDOW,
             max_decrypts_per_window: None,
             seen_flows: std::cell::RefCell::new(std::collections::HashMap::new()),
+            budget_window_start: std::cell::Cell::new(None),
             decrypts_used: std::cell::Cell::new(0),
         }
     }
@@ -971,6 +973,18 @@ impl QuicGfwPipeline {
         }
 
         // Stage 3: Decryption-engine hardware capacity check (USENIX'25 overload).
+        // Replenish the per-window counter once `dedup_window` elapses so overload
+        // sheds traffic only during the active burst window rather than forever.
+        match self.budget_window_start.get() {
+            Some(start) if now.saturating_duration_since(start) >= self.dedup_window => {
+                self.budget_window_start.set(Some(now));
+                self.decrypts_used.set(0);
+            }
+            None => {
+                self.budget_window_start.set(Some(now));
+            }
+            Some(_) => {}
+        }
         let used = self.decrypts_used.get();
         if let Some(cap) = self.max_decrypts_per_window {
             if used >= cap {
@@ -1407,5 +1421,18 @@ mod tests {
                 decrypts_in_window: 1
             }
         );
+
+        // 4) Once the window expires, decryption budget replenishes so a fresh
+        //    blocked-SNI flow is inspected and blocked again.
+        let flow_c = QuicFlowTuple {
+            client_ip: cip,
+            client_port: 51002,
+            server_ip: sip,
+            server_port: 443,
+        };
+        assert!(matches!(
+            overloaded.inspect_datagram(&blocked_pkt, flow_c, now + QUIC_FLOW_DEDUP_WINDOW),
+            QuicPipelineVerdict::Inspected(QuicInitialVerdict::BlockSni { .. })
+        ));
     }
 }

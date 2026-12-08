@@ -240,11 +240,10 @@ impl TlsInTlsDetector {
             if f1.record_count > 10 || f0.record_count > 6 || f2.record_count > 6 {
                 continue;
             }
-            // Require a non-zero turnaround between C2S CH and S2C cert flight if
-            // timestamps are present; if followed immediately by huge continuous
-            // S2C streaming (> 32 KiB) in flight idx+3 it is far more likely a
-            // standard HTTP request/response than an inner TLS handshake (though
-            // Turn 3 + inner HTTP GET followed by response is still valid).
+            // Score the 3-turn [C2S, S2C, C2S] flight window against each TLS-in-TLS
+            // handshake template. Flight idx+3 is intentionally not filtered out when
+            // large (> 32 KiB), because Turn 3 (ClientFinished + inner HTTP GET) is
+            // legitimately followed immediately by a large S2C HTTP response.
             let mut local_best: Option<HandshakeMatch> = None;
             for tpl in HANDSHAKE_TEMPLATES {
                 if let Some(sim) = score_window(f0, f1, f2, tpl) {

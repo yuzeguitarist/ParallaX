@@ -180,8 +180,9 @@ pub struct CaptureTrace {
     pub first_flight_c2s_hex: String,
     pub first_flight_s2c_hex: String,
     pub records: Vec<CaptureRecord>,
-    /// Measured TCP handshake transport RTT (time from first C2S byte to first
-    /// S2C response byte, ms) for NDSS'25 cross-layer RTT analysis.
+    /// Diagnostic TLS first-flight turnaround (time from first C2S application
+    /// byte read by gfw-box to first S2C response byte, ms). Because gfw-box is
+    /// a userspace TCP proxy, this is NOT a raw TCP SYN/SYN-ACK RTT measurement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handshake_rtt_ms: Option<f64>,
     /// Optional UDP/QUIC datagram capture for QUIC timing/shaping replay.
