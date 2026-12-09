@@ -74,10 +74,11 @@ impl Kem for VectorizedKeygen {
     const NAME: &'static str = FrodoKem1344Aes::NAME;
 
     fn mul_add_as_plus_e_from_seed(&self, seed_a: &[u8], s: &[u16], e: &[u16], b: &mut [u16]) {
+        let (columns, _) = s.as_chunks::<{ FrodoKem1344Aes::N }>();
         self.expand_a_rows(seed_a, Self::N, &mut |first, rows| {
-            for (r, row) in rows.chunks_exact(Self::N).enumerate() {
+            let (rows, _) = rows.as_chunks::<{ FrodoKem1344Aes::N }>();
+            for (r, row) in rows.iter().enumerate() {
                 let at = (first + r) * Self::N_BAR..(first + r + 1) * Self::N_BAR;
-                let columns = s.chunks_exact(Self::N);
                 for ((out, e), column) in b[at.clone()].iter_mut().zip(&e[at]).zip(columns) {
                     *out = row
                         .iter()
