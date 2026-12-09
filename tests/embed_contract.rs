@@ -516,7 +516,7 @@ fn constrained_memory_budget_meets_the_contract() {
     let budget = MemoryProfile::Constrained.budget();
     assert!(budget.stream_steady_bytes <= 4 * 1024, "{budget:?}");
     assert!(budget.stream_peak_bytes <= 132 * 1024, "{budget:?}");
-    assert!(budget.session_bytes <= 260 * 1024, "{budget:?}");
+    assert!(budget.session_bytes <= 257 * 1024, "{budget:?}");
     assert_eq!(budget.idle_sessions, 1);
     assert!(
         !budget.crypto_pool_threads,
