@@ -425,8 +425,10 @@ pub fn tune_tcp_stream(stream: &TcpStream) -> io::Result<()> {
 /// Keeps `stream` unreadable until `bytes` are waiting. The end of the stream is
 /// readable at once, with whatever came before it. Lowering the threshold below
 /// what already waits makes the stream readable (XNU `sosetoptlock` wakes it).
+/// An error leaves the old threshold in place, which a shorter record could wait
+/// under forever, so the caller must give up the stream.
 #[cfg(target_vendor = "apple")]
-pub(crate) fn set_read_threshold(stream: &TcpStream, bytes: usize) {
+pub(crate) fn set_read_threshold(stream: &TcpStream, bytes: usize) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
     let value = libc::c_int::try_from(bytes).unwrap_or(libc::c_int::MAX);
@@ -442,12 +444,15 @@ pub(crate) fn set_read_threshold(stream: &TcpStream, bytes: usize) {
         )
     };
     if rc != 0 {
-        tracing::trace!("SO_RCVLOWAT is unavailable; waking for every segment");
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 #[cfg(not(target_vendor = "apple"))]
-pub(crate) fn set_read_threshold(_stream: &TcpStream, _bytes: usize) {}
+pub(crate) fn set_read_threshold(_stream: &TcpStream, _bytes: usize) -> io::Result<()> {
+    Ok(())
+}
 
 pub fn drain_ready_tcp_read(
     reader: &OwnedReadHalf,

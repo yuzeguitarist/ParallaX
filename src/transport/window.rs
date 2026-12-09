@@ -125,13 +125,17 @@ pub(crate) trait WindowSource: AsyncRead + Unpin + Send {
     /// Asks the source to become readable only once `bytes` are waiting, or the
     /// stream has ended. A mobile link delivers a full record in several bursts,
     /// and no byte of it can be used before the last one: without this the reader
-    /// wakes for every burst. A source that cannot wait may ignore it.
-    fn wait_for(&self, _bytes: usize) {}
+    /// wakes for every burst. A source that cannot wait may ignore it; one that
+    /// fails to change its threshold must say so, since a shorter record could
+    /// then wait under the old one forever.
+    fn wait_for(&self, _bytes: usize) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl WindowSource for OwnedReadHalf {
-    fn wait_for(&self, bytes: usize) {
-        super::tcp::set_read_threshold(self.as_ref(), bytes);
+    fn wait_for(&self, bytes: usize) -> io::Result<()> {
+        super::tcp::set_read_threshold(self.as_ref(), bytes)
     }
 }
 
@@ -204,7 +208,7 @@ where
             // may be shorter than what the last one waited for.
             let wanted = self.window.wanted()?;
             if wanted != self.waiting_for {
-                self.reader.wait_for(wanted);
+                self.reader.wait_for(wanted)?;
                 self.waiting_for = wanted;
             }
             let n = self.reader.read(self.window.spare()?).await?;
@@ -362,8 +366,8 @@ mod tests {
             }
         }
         impl WindowSource for Counted {
-            fn wait_for(&self, bytes: usize) {
-                self.0.wait_for(bytes);
+            fn wait_for(&self, bytes: usize) -> io::Result<()> {
+                self.0.wait_for(bytes)
             }
         }
 
@@ -427,7 +431,7 @@ mod tests {
         tx.set_nodelay(true).unwrap();
         let (mut read, _write) = rx.unwrap().0.into_split();
         let mut buf = [0; 4096];
-        read.wait_for(4096);
+        read.wait_for(4096).unwrap();
         tx.write_all(&[7; 500]).await.unwrap();
         sleep(Duration::from_millis(20)).await;
         assert!(
@@ -436,7 +440,7 @@ mod tests {
                 .is_err(),
             "500 bytes stay under a 4096-byte threshold"
         );
-        read.wait_for(1);
+        read.wait_for(1).unwrap();
         let n = timeout(Duration::from_secs(1), read.read(&mut buf))
             .await
             .expect("lowering the threshold must wake the reader")
