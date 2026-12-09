@@ -34,8 +34,9 @@ pub trait LocalReader: AsyncRead + Send + Unpin + 'static {
 pub trait LocalWriter: AsyncWrite + Send + Unpin + 'static {
     /// A second handle to this stream that accepts bytes without waiting.
     ///
-    /// While nothing is queued for the stream, the relay offers each download
-    /// payload to this handle straight from the decrypted record. Whatever it
+    /// On a TCP mux stream, while nothing is queued for it, the relay offers each
+    /// download payload to this handle straight from the decrypted record. A
+    /// stream on its own QUIC substream writes everything through this writer. Whatever it
     /// takes skips a heap copy, a queue slot, and a task wakeup; the rest goes
     /// through the queue and this writer, in order. The relay never writes through
     /// both handles at once, but it may call [`DirectWriter::write_now`] while

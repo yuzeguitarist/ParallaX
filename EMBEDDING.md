@@ -127,7 +127,7 @@ buffers in the OS, and the host's own halves are accounted for separately.
 | --- | --- | --- |
 | One idle stream | 272 KiB | 4 KiB |
 | One stream at full speed, both directions | 928 KiB | 132 KiB |
-| One mux session (shared by its streams) | ~5.2 MiB | 257 KiB |
+| One mux session (shared by its streams) | ~6.2 MiB | 257 KiB |
 | Idle sessions kept | 2 | 1 |
 | Crypto pool threads | one per core | none |
 
@@ -263,7 +263,7 @@ mismatch. The Apple client does this at compile time.
 | 7 | Client profiles can pin the cipher for inner TCP data through `client.data_aead`. The AES-GCM receiver enforces the inner record size limit and the same per-key record budget as the sender. Each embedded client owns its QUIC resumption ticket and discards an expired ticket before connecting. |
 | 8 | Profile diagnostics omit submitted values. A TCP carrier that closes during a record reports a relay failure. `open_udp` can retry on a live session after an ambiguous reset, and a server at capacity returns `UdpRefused`. |
 | 9 | `traffic.tls_in_tls_shaping` (default `true`) shapes only the 2–3 outer data records carrying an inner TLS handshake (`ClientHello`, `ServerHello+Cert`, `ClientFinished`) via the existing self-describing record padding trailer, leaving non-TLS traffic and post-handshake bulk `16401`-byte records unpadded and wire-compatible with older peers. |
-| 10 | `LocalWriter::direct` and `DirectWriter` let the relay hand download bytes to the host without its queue. `warm_up` moves the cryptography library's setup off the first session build. `ClientProfile::pq_mode` and `data_aead` report the profile's tier and cipher pin. `Constrained` opens and seals records in place, and its memory bounds fall to 4 KiB per idle stream, 132 KiB per busy stream, and 257 KiB per session. An Absolute profile that keeps a secret outside the file reports `EmbeddedSecretReference` before asking for its key. |
+| 10 | `LocalWriter::direct` and `DirectWriter` let the relay hand download bytes to the host without its queue. `warm_up` moves the cryptography library's setup off the first session build. `ClientProfile::pq_mode` and `data_aead` report the profile's tier and cipher pin. `Constrained` opens and seals records in place, and its memory bounds fall to 4 KiB per idle stream, 132 KiB per busy stream, and 257 KiB per session. An Absolute profile that keeps a secret outside the file reports `EmbeddedSecretReference` before asking for its key. Session bounds count sealed records whole, and `Standard`'s also the crypto pool's copies (~6.2 MiB). |
 
 ## 10. Known limits
 

@@ -37,7 +37,8 @@ use crate::{
         decode_base64_bytes, decode_key32, ClientConfig, Config, ConfigError, TrafficConfig,
         UdpConfig,
     },
-    tls::record::BUFFERED_READ_CAPACITY,
+    protocol::data::OUTER_TLS_RECORD_LIMIT,
+    tls::record::{BUFFERED_READ_CAPACITY, TLS_HEADER_LEN},
     transport::window::RecordWindow,
 };
 
@@ -197,7 +198,9 @@ pub struct MemoryBudget {
     /// One open, idle stream: its read buffer and, in Standard, the empty upload
     /// frame it holds in advance. In Constrained an idle stream allocates no upload
     /// frame; one it keeps was recycled from a busy stream and counted in that
-    /// stream's [`Self::stream_peak_bytes`].
+    /// stream's [`Self::stream_peak_bytes`]. A profile with `traffic.max_delay_ms`
+    /// set reads 16 KiB at a time in Constrained too, which adds 12 KiB to both
+    /// stream bounds.
     pub stream_steady_bytes: usize,
     /// One stream at full throughput in both directions.
     pub stream_peak_bytes: usize,
@@ -242,9 +245,12 @@ impl MemoryProfile {
                     + 2 * (limits.open_batch_bytes + MAX_FRAME_PAYLOAD)
             }
         };
-        // Sealing for the crypto pool stages the batch's plaintext first.
-        let seal_batches = if limits.parallel_aead { 2 } else { 1 };
-        let seal = seal_batches * (limits.frame_batch_limit + 1) * MAX_FRAME_PAYLOAD;
+        // A sealed record carries its header, tag and padding. In place, the
+        // outgoing batch is the only buffer; the crypto pool path also stages the
+        // plaintext, and seals each worker's share apart before copying it out.
+        let sealed_record = TLS_HEADER_LEN + OUTER_TLS_RECORD_LIMIT;
+        let seal_batches = if limits.parallel_aead { 3 } else { 1 };
+        let seal = seal_batches * (limits.frame_batch_limit + 1) * sealed_record;
         let session_bytes = receive + seal + limits.payload_pool_buffers * MAX_FRAME_PAYLOAD;
         let idle_tail = if limits.eager_payloads {
             MAX_FRAME_PAYLOAD
@@ -323,7 +329,9 @@ pub struct RelayReport {
 /// Does the cryptography library's one-time setup now, about 20 ms of CPU time
 /// that the first session build would otherwise spend (AWS-LC seeds its random
 /// generator from timing jitter). Optional, and useful once per process. Blocks
-/// the calling thread and needs no runtime.
+/// the calling thread and needs no runtime. Best effort: a CPU or random-source
+/// failure here is not reported, because the first session build meets the same
+/// failure and reports it with the session's own error.
 pub fn warm_up() {
     let _ = crate::crypto::pq::keypair();
 }
