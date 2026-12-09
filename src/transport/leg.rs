@@ -6,6 +6,7 @@ use std::{future::Future, io};
 
 use tokio::{io::AsyncWriteExt, net::tcp::OwnedWriteHalf};
 
+use super::window::{RecordWindow, WindowLegReader, WindowSource};
 use crate::tls::record::{BufferedTlsRecordReader, TlsRecordReader};
 
 /// A source of in-order AEAD records. Each read yields exactly one record.
@@ -40,6 +41,18 @@ pub(crate) trait LegReader: Send {
     /// Whether a read error marks a clean end-of-leg. A stream finish is clean
     /// only at a record boundary. A TCP RST or QUIC RESET_STREAM is an error.
     fn is_clean_close(&self, err: &io::Error) -> bool;
+
+    /// The buffer this leg receives into, for a leg that lends records out in
+    /// place. The default, `None`, means callers bring their own record buffers.
+    fn window(&mut self) -> Option<&mut RecordWindow> {
+        None
+    }
+
+    /// Waits until [`Self::window`] holds a whole record. Cancel-safe. Only
+    /// called on legs that have a window.
+    fn fill_window(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        std::future::ready(Err(io::Error::other("this leg has no record window")))
+    }
 }
 
 /// A sink for sealed record bytes (one or more concatenated TLS records in one
@@ -141,13 +154,67 @@ where
     pub(crate) fn buffered(reader: R) -> Self {
         Self(TlsRecordReader::buffered(reader))
     }
+}
 
-    /// Like [`Self::buffered`] with an explicit read-buffer capacity (the
-    /// constrained memory profile uses a smaller one).
-    pub(crate) fn buffered_with_capacity(reader: R, capacity: usize) -> Self {
-        Self(TlsRecordReader::new(tokio::io::BufReader::with_capacity(
-            capacity, reader,
-        )))
+/// A client mux session's record reader: either the buffered one, whose records
+/// are copied out so batches can go to the crypto pool, or a receive window whose
+/// records are opened in place.
+pub(crate) enum SessionLegReader<R> {
+    Buffered(TcpLegReader<R>),
+    Window(WindowLegReader<R>),
+}
+
+impl<R> SessionLegReader<R>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    /// `window_records` is the window's size in full records, or `None` for the
+    /// buffered reader.
+    pub(crate) fn new(reader: R, window_records: Option<usize>) -> Self {
+        match window_records {
+            Some(records) => Self::Window(WindowLegReader::new(reader, records)),
+            None => Self::Buffered(TcpLegReader::buffered(reader)),
+        }
+    }
+}
+
+impl<R> LegReader for SessionLegReader<R>
+where
+    R: WindowSource,
+{
+    async fn read_record_into(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Buffered(leg) => leg.read_record_into(buf).await,
+            Self::Window(leg) => leg.read_record_into(buf).await,
+        }
+    }
+
+    async fn try_read_record_into(&mut self, buf: &mut Vec<u8>) -> Option<io::Result<()>> {
+        match self {
+            Self::Buffered(leg) => leg.try_read_record_into(buf).await,
+            Self::Window(leg) => leg.try_read_record_into(buf).await,
+        }
+    }
+
+    fn is_clean_close(&self, err: &io::Error) -> bool {
+        match self {
+            Self::Buffered(leg) => leg.is_clean_close(err),
+            Self::Window(leg) => leg.is_clean_close(err),
+        }
+    }
+
+    fn window(&mut self) -> Option<&mut RecordWindow> {
+        match self {
+            Self::Buffered(leg) => leg.window(),
+            Self::Window(leg) => leg.window(),
+        }
+    }
+
+    async fn fill_window(&mut self) -> io::Result<()> {
+        match self {
+            Self::Buffered(leg) => leg.fill_window().await,
+            Self::Window(leg) => leg.fill_window().await,
+        }
     }
 }
 

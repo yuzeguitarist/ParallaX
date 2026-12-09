@@ -52,7 +52,8 @@ cipher = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
 fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256f"] }
 flate2 = "1"
-frodo-kem-rs = { version = "=0.10.0", default-features = false, features = ["frodo1344aes"] }
+# `hazmat` exposes the provider's override points; see `crypto::frodo`.
+frodo-kem-rs = { version = "=0.10.0", default-features = false, features = ["frodo1344aes", "hazmat"] }
 hkdf = "0.12"
 hmac = "0.12"
 libc = "0.2"
@@ -63,7 +64,8 @@ rcgen = "0.13"
 # sched_getcpu, prctl(PR_SET_DUMPABLE), and the TCP/socket options). Already in
 # the tree transitively; pulled in directly so those call sites drop their
 # `unsafe { libc::* }` blocks. The handful rustix does not cover stay on libc
-# (mlock/madvise, macOS PT_DENY_ATTACH, FreeBSD procctl, SO_PREFER_BUSY_POLL).
+# (mlock/madvise, macOS PT_DENY_ATTACH, FreeBSD procctl, SO_PREFER_BUSY_POLL,
+# SO_RCVLOWAT).
 rustix = { version = "1", features = ["event", "fs", "net", "param", "pipe", "process", "thread"] }
 rustls-native-certs = "0.8.3"
 rustls-pki-types = "1"

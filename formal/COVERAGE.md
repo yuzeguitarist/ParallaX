@@ -95,6 +95,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/transport/mod.rs` | not-exhaustive | module wiring |
 | `src/transport/fd_budget.rs` | not-exhaustive | atomic reservation and RAII release use bounded Loom/Shuttle models; process-wide FD ownership and OS limits are not proved |
 | `src/transport/tcp.rs` | not-exhaustive | TCP sockets and timeouts |
+| `src/transport/window.rs` | not-exhaustive | record framing in a receive window over an unbounded byte stream |
 | `src/transport/udp/auth.rs` | not-exhaustive | exporter-bound HMAC token |
 | `src/transport/udp/endpoint.rs` | not-exhaustive | UDP socket setup |
 | `src/transport/udp/h3.rs` | not-exhaustive | HTTP/3 stream I/O |

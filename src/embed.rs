@@ -37,15 +37,20 @@ use crate::{
         decode_base64_bytes, decode_key32, ClientConfig, Config, ConfigError, TrafficConfig,
         UdpConfig,
     },
+    protocol::data::OUTER_TLS_RECORD_LIMIT,
+    tls::record::{BUFFERED_READ_CAPACITY, TLS_HEADER_LEN},
+    transport::window::RecordWindow,
 };
 
-pub use crate::client::local::{LocalReader, LocalWriter};
+pub use crate::client::local::{DirectWriter, LocalReader, LocalWriter};
+pub use crate::config::DataAeadPolicy;
+pub use crate::crypto::pq::PqMode;
 pub use crate::tls::safari26::ServerCertVerifier;
 
 /// Version of this module's public contract. An embedder pins the value it was
 /// written against and fails its build on a mismatch; see `EMBEDDING.md` for the
 /// bump policy and changelog.
-pub const API_VERSION: u32 = 9;
+pub const API_VERSION: u32 = 10;
 
 /// Datagrams an association buffers toward the embedder before dropping.
 const UDP_ASSOCIATION_QUEUE: usize = 64;
@@ -148,6 +153,16 @@ impl ClientProfile {
     pub fn max_concurrent_streams(&self) -> u8 {
         self.traffic.max_concurrent_streams
     }
+
+    /// The handshake tier this profile requires. The server must use the same.
+    pub fn pq_mode(&self) -> PqMode {
+        self.config.pq_mode
+    }
+
+    /// The cipher this profile requires for inner TCP data.
+    pub fn data_aead(&self) -> DataAeadPolicy {
+        self.config.data_aead
+    }
 }
 
 impl fmt::Debug for ClientProfile {
@@ -180,12 +195,17 @@ pub enum MemoryProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MemoryBudget {
-    /// One open, idle stream: its read buffer and its pending upload tail.
+    /// One open, idle stream: its read buffer and, in Standard, the empty upload
+    /// frame it holds in advance. In Constrained an idle stream allocates no upload
+    /// frame; one it keeps was recycled from a busy stream and counted in that
+    /// stream's [`Self::stream_peak_bytes`]. A profile with `traffic.max_delay_ms`
+    /// set reads 16 KiB at a time in Constrained too, which adds 12 KiB to both
+    /// stream bounds.
     pub stream_steady_bytes: usize,
     /// One stream at full throughput in both directions.
     pub stream_peak_bytes: usize,
-    /// One mux session, shared by its streams: record reader, open and seal
-    /// batches, and the recycled payload buffers.
+    /// One mux session, shared by its streams: receive buffers, the outgoing
+    /// batch, and the recycled payload buffers.
     pub session_bytes: usize,
     /// Fully idle sessions the pool keeps open for reuse.
     pub idle_sessions: usize,
@@ -214,15 +234,31 @@ impl MemoryProfile {
             + MAX_FRAME_PAYLOAD
             + limits.frame_channel_per_stream * MAX_FRAME_PAYLOAD
             + (limits.stream_channel + 1) * MAX_FRAME_PAYLOAD;
-        let open_batch = limits.open_batch_bytes + MAX_FRAME_PAYLOAD;
-        let seal_batch = (limits.frame_batch_limit + 1) * MAX_FRAME_PAYLOAD;
-        let session_bytes = limits.record_read_buffer
-            + 2 * MAX_FRAME_PAYLOAD
-            + 2 * open_batch
-            + 2 * seal_batch
-            + limits.payload_pool_buffers * MAX_FRAME_PAYLOAD;
+        let receive = match limits.window_records {
+            // Records are opened where they were received.
+            Some(records) => RecordWindow::byte_len(records),
+            // The buffered reader, two records, and a batch of ciphertext and of
+            // plaintext.
+            None => {
+                BUFFERED_READ_CAPACITY
+                    + 2 * MAX_FRAME_PAYLOAD
+                    + 2 * (limits.open_batch_bytes + MAX_FRAME_PAYLOAD)
+            }
+        };
+        // A sealed record carries its header, tag and padding. In place, the
+        // outgoing batch is the only buffer; the crypto pool path also stages the
+        // plaintext, and seals each worker's share apart before copying it out.
+        let sealed_record = TLS_HEADER_LEN + OUTER_TLS_RECORD_LIMIT;
+        let seal_batches = if limits.parallel_aead { 3 } else { 1 };
+        let seal = seal_batches * (limits.frame_batch_limit + 1) * sealed_record;
+        let session_bytes = receive + seal + limits.payload_pool_buffers * MAX_FRAME_PAYLOAD;
+        let idle_tail = if limits.eager_payloads {
+            MAX_FRAME_PAYLOAD
+        } else {
+            0
+        };
         MemoryBudget {
-            stream_steady_bytes: read_buffer + MAX_FRAME_PAYLOAD,
+            stream_steady_bytes: read_buffer + idle_tail,
             stream_peak_bytes,
             session_bytes,
             idle_sessions: limits.max_idle_sessions,
@@ -288,6 +324,16 @@ pub struct RelayReport {
     pub bytes_up: u64,
     /// Received from the target and written to the embedder's writer.
     pub bytes_down: u64,
+}
+
+/// Does the cryptography library's one-time setup now, about 20 ms of CPU time
+/// that the first session build would otherwise spend (AWS-LC seeds its random
+/// generator from timing jitter). Optional, and useful once per process. Blocks
+/// the calling thread and needs no runtime. Best effort: a CPU or random-source
+/// failure here is not reported, because the first session build meets the same
+/// failure and reports it with the session's own error.
+pub fn warm_up() {
+    let _ = crate::crypto::pq::keypair();
 }
 
 /// A running embedded client. Cheap to clone; every clone shares one session
@@ -555,8 +601,28 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
 }
 
 impl<T: LocalWriter> LocalWriter for Counted<T> {
+    fn direct(&self) -> Option<Box<dyn DirectWriter>> {
+        Some(Box::new(CountedDirect {
+            inner: self.inner.direct()?,
+            bytes: Arc::clone(&self.bytes),
+        }))
+    }
+
     fn abort(self: Box<Self>) {
         Box::new(self.inner).abort();
+    }
+}
+
+struct CountedDirect {
+    inner: Box<dyn DirectWriter>,
+    bytes: Arc<AtomicU64>,
+}
+
+impl DirectWriter for CountedDirect {
+    fn write_now(&mut self, bytes: &[u8]) -> usize {
+        let taken = self.inner.write_now(bytes);
+        self.bytes.fetch_add(taken as u64, Ordering::Relaxed);
+        taken
     }
 }
 

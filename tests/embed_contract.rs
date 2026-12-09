@@ -8,6 +8,7 @@
 //!     profile, trusting the camouflage origin ONLY through the injected
 //!     verifier (no native root store, no `SSL_CERT_FILE`);
 //!   * the constrained client can relay concurrent streams over QUIC mux;
+//!   * a `LocalWriter` with a direct handle gets every byte once, counted;
 //!   * 64 concurrent streams keep their bytes apart;
 //!   * a rejecting verifier fails the relay;
 //!   * `network_changed` ends live sessions and the client keeps working;
@@ -26,7 +27,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -39,8 +40,8 @@ use parallax::config::{
 use parallax::crypto::session::X25519KeyPair;
 use parallax::crypto::{identity, mldsa, pq::PqMode};
 use parallax::embed::{
-    Client, ClientOptions, ClientProfile, EmbedError, LocalWriter, MemoryProfile, RelayReport,
-    ServerCertVerifier, Target, API_VERSION,
+    Client, ClientOptions, ClientProfile, DirectWriter, EmbedError, LocalWriter, MemoryProfile,
+    RelayReport, ServerCertVerifier, Target, API_VERSION,
 };
 use parallax::handshake::{client::ClientHandshakeError, server};
 use rcgen::{
@@ -198,7 +199,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) {
 #[test]
 fn api_version_is_pinned() {
     assert_eq!(
-        API_VERSION, 9,
+        API_VERSION, 10,
         "bump EMBEDDING.md's changelog with this value"
     );
 }
@@ -211,6 +212,8 @@ fn profiles_accept_inline_secrets_without_a_listener() {
     assert_eq!(profile.server_addr(), "198.51.100.7:443");
     assert_eq!(profile.sni(), SNI);
     assert_eq!(profile.max_concurrent_streams(), 4);
+    assert_eq!(profile.pq_mode(), PqMode::Legacy);
+    assert_eq!(profile.data_aead(), DataAeadPolicy::Auto);
     let debug = format!("{profile:?}");
     assert!(
         !debug.contains(&STANDARD.encode(PSK)),
@@ -344,6 +347,16 @@ fn absolute_profiles_validate_the_injected_key_without_opening_a_file() {
         "[crypto]\nabsolute_key = { file = \"/does-not-exist/absolute.toml#absolute_key\" }\n",
     );
     let key_package = physical_key_toml(ABSOLUTE_TEST_KEY);
+    // No key could make a sidecar PSK usable, so that is reported first.
+    let psk_line = format!("psk = \"{}\"", STANDARD.encode(PSK));
+    let sidecar = base.replace(&psk_line, "psk = { file = \"secrets.toml#psk\" }");
+    assert_ne!(sidecar, base);
+    assert!(matches!(
+        ClientProfile::from_toml_str(&sidecar),
+        Err(EmbedError::Profile(ConfigError::EmbeddedSecretReference {
+            field: "crypto.psk"
+        }))
+    ));
     for profile in [&base, &placeholder] {
         assert!(matches!(
             ClientProfile::from_toml_str(profile),
@@ -351,7 +364,8 @@ fn absolute_profiles_validate_the_injected_key_without_opening_a_file() {
                 ConfigError::EmbeddedAbsoluteKeyRequired
             ))
         ));
-        ClientProfile::from_toml_str_with_absolute_key(profile, &key_package).unwrap();
+        let parsed = ClientProfile::from_toml_str_with_absolute_key(profile, &key_package).unwrap();
+        assert_eq!(parsed.pq_mode(), PqMode::High);
         assert!(matches!(
             ClientProfile::from_toml_str_with_absolute_key(profile, &physical_key_toml(PSK)),
             Err(EmbedError::Profile(ConfigError::IdenticalAbsoluteSecrets))
@@ -500,9 +514,9 @@ fn disk_profile_rejects_an_absolute_key_hard_link_to_the_host_wrapping_key() {
 #[test]
 fn constrained_memory_budget_meets_the_contract() {
     let budget = MemoryProfile::Constrained.budget();
-    assert!(budget.stream_steady_bytes <= 64 * 1024, "{budget:?}");
-    assert!(budget.stream_peak_bytes <= 160 * 1024, "{budget:?}");
-    assert!(budget.session_bytes <= 512 * 1024, "{budget:?}");
+    assert!(budget.stream_steady_bytes <= 4 * 1024, "{budget:?}");
+    assert!(budget.stream_peak_bytes <= 132 * 1024, "{budget:?}");
+    assert!(budget.session_bytes <= 257 * 1024, "{budget:?}");
     assert_eq!(budget.idle_sessions, 1);
     assert!(
         !budget.crypto_pool_threads,
@@ -999,6 +1013,86 @@ fn constrained_client_relays_on_a_current_thread_runtime_through_the_injected_ve
             "the origin chain must be judged by the injected verifier"
         );
         client.shutdown();
+    });
+}
+
+/// A local application that takes download bytes without waiting, like a flow in a
+/// packet tunnel's own TCP stack. Every third offer it takes only half, so the
+/// rest comes through the writer.
+#[derive(Clone, Default)]
+struct DirectApp {
+    received: Arc<Mutex<Vec<u8>>>,
+    offers: Arc<AtomicUsize>,
+}
+
+impl DirectApp {
+    fn take(&self, bytes: &[u8]) -> usize {
+        self.received.lock().unwrap().extend_from_slice(bytes);
+        bytes.len()
+    }
+}
+
+impl DirectWriter for DirectApp {
+    fn write_now(&mut self, bytes: &[u8]) -> usize {
+        let part = self.offers.fetch_add(1, Ordering::Relaxed) % 3 == 2;
+        self.take(&bytes[..if part { bytes.len() / 2 } else { bytes.len() }])
+    }
+}
+
+impl AsyncWrite for DirectApp {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(self.take(buf)))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl LocalWriter for DirectApp {
+    fn direct(&self) -> Option<Box<dyn DirectWriter>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+#[test]
+#[ignore = "requires loopback TCP sockets"]
+fn a_direct_writer_gets_every_byte_once_and_the_report_counts_them() {
+    let fixture = Fixture::start();
+    client_runtime().block_on(async {
+        for memory in [MemoryProfile::Constrained, MemoryProfile::Standard] {
+            let client = Client::start(
+                fixture.profile(fixture.server_addr, 4),
+                ClientOptions::default()
+                    .with_memory(memory)
+                    .with_cert_verifier(fixture.verifier()),
+            )
+            .unwrap();
+            let sent = payload(1024 * 1024, 0x33);
+            let (mut upload, relay_read) = tokio::io::duplex(64 * 1024);
+            let app = DirectApp::default();
+            let target = Target::Domain("echo.invalid".to_owned(), 7);
+            let (report, ()) = timeout(Duration::from_secs(30), async {
+                tokio::join!(client.relay_tcp(target, relay_read, app.clone()), async {
+                    upload.write_all(&sent).await.unwrap();
+                    upload.shutdown().await.unwrap();
+                })
+            })
+            .await
+            .expect("relay did not finish in time");
+            assert_eq!(report.unwrap().bytes_down, sent.len() as u64);
+            assert!(*app.received.lock().unwrap() == sent);
+            assert!(app.offers.load(Ordering::Relaxed) > 3);
+            client.shutdown();
+        }
     });
 }
 

@@ -1,4 +1,7 @@
-use frodo_kem_rs::{Algorithm, Ciphertext, EncryptionKey, SharedSecret};
+use frodo_kem_rs::{
+    hazmat::{Expanded, FrodoKem1344Aes, Kem, Params, Sample},
+    Algorithm, Ciphertext, EncryptionKey, SharedSecret,
+};
 use rand::{rngs::OsRng, RngCore};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -28,16 +31,80 @@ pub(crate) struct KeyPair {
     pub(crate) secret: SecretKey,
 }
 
+/// FrodoKEM-1344-AES with key generation's matrix product arranged for SIMD.
+///
+/// The provider sums all eight columns of `A*S + E` inside one loop over a row of
+/// `A`. That reads eight distant places of `S` per element, compiles to scalar
+/// code, and took 3.0 ms of a client's 3.8 ms FrodoKEM work on an Apple M5. One
+/// dot product per column reads memory in order and vectorizes, and key generation
+/// takes 0.75 ms. The arithmetic is the same: wrapping 16-bit products and sums,
+/// with no branch or index that depends on a secret. Everything else is the
+/// provider's, and the known-answer test compares the resulting keys.
+#[derive(Default)]
+struct VectorizedKeygen(FrodoKem1344Aes);
+
+impl Params for VectorizedKeygen {
+    type Shake = <FrodoKem1344Aes as Params>::Shake;
+
+    const N: usize = FrodoKem1344Aes::N;
+    const LOG_Q: usize = FrodoKem1344Aes::LOG_Q;
+    const EXTRACTED_BITS: usize = FrodoKem1344Aes::EXTRACTED_BITS;
+    const CDF_TABLE: &'static [u16] = FrodoKem1344Aes::CDF_TABLE;
+    const CLAIMED_NIST_LEVEL: usize = FrodoKem1344Aes::CLAIMED_NIST_LEVEL;
+    const SHARED_SECRET_LENGTH: usize = FrodoKem1344Aes::SHARED_SECRET_LENGTH;
+    const BYTES_SEED_SE: usize = FrodoKem1344Aes::BYTES_SEED_SE;
+    const BYTES_SALT: usize = FrodoKem1344Aes::BYTES_SALT;
+}
+
+impl Expanded for VectorizedKeygen {
+    const METHOD: &'static str = FrodoKem1344Aes::METHOD;
+
+    fn expand_a_rows(&self, seed_a: &[u8], n: usize, f: &mut dyn FnMut(usize, &[u16])) {
+        self.0.expand_a_rows(seed_a, n, f);
+    }
+}
+
+impl Sample for VectorizedKeygen {
+    fn sample(&self, s: &mut [u16]) {
+        self.0.sample(s);
+    }
+}
+
+impl Kem for VectorizedKeygen {
+    const NAME: &'static str = FrodoKem1344Aes::NAME;
+
+    fn mul_add_as_plus_e_from_seed(&self, seed_a: &[u8], s: &[u16], e: &[u16], b: &mut [u16]) {
+        let (columns, _) = s.as_chunks::<{ FrodoKem1344Aes::N }>();
+        self.expand_a_rows(seed_a, Self::N, &mut |first, rows| {
+            let (rows, _) = rows.as_chunks::<{ FrodoKem1344Aes::N }>();
+            for (r, row) in rows.iter().enumerate() {
+                let at = (first + r) * Self::N_BAR..(first + r + 1) * Self::N_BAR;
+                for ((out, e), column) in b[at.clone()].iter_mut().zip(&e[at]).zip(columns) {
+                    *out = row
+                        .iter()
+                        .zip(column)
+                        .fold(*e, |sum, (a, s)| sum.wrapping_add(a.wrapping_mul(*s)));
+                }
+            }
+        });
+    }
+}
+
 pub(crate) fn keypair() -> Result<KeyPair, Error> {
     check_cpu()?;
     let mut seed = Zeroizing::new([0; SEED_BYTES]);
     OsRng
         .try_fill_bytes(&mut seed[..])
         .map_err(|_| Error::Randomness)?;
-    let (public, secret) = ALGORITHM.generate_keypair_from_seed(&seed[..])?;
+    keypair_from_seed(&mut seed)
+}
+
+/// Wipes `seed`. Both halves the provider returns wipe themselves on drop.
+fn keypair_from_seed(seed: &mut [u8; SEED_BYTES]) -> Result<KeyPair, Error> {
+    let (public, secret) = VectorizedKeygen::default().generate_keypair_from_seed(seed);
     Ok(KeyPair {
-        public: public.value().to_vec(),
-        secret,
+        public: public.as_ref().to_vec(),
+        secret: SecretKey::from_bytes(ALGORITHM, secret)?,
     })
 }
 
@@ -140,7 +207,11 @@ mod tests {
             "a6e4cf3fc4ca84f14e0331af35bfef41e42b13a6dae6df937f738c1857ba1ca"
         ))
         .unwrap();
-        let (public, secret) = ALGORITHM.generate_keypair_from_seed(&seed).unwrap();
+        let keys = keypair_from_seed(&mut seed.try_into().unwrap()).unwrap();
+        let (public, secret) = (
+            EncryptionKey::from_bytes(ALGORITHM, &keys.public).unwrap(),
+            keys.secret,
+        );
         let (ciphertext, shared) = public.encapsulate(&message, &salt).unwrap();
         let check_hash = |bytes, expected| {
             assert_eq!(hex::encode(Sha256::digest(bytes)), expected);
@@ -165,6 +236,21 @@ mod tests {
             decapsulate(ciphertext.value(), &secret).unwrap().as_slice(),
             shared.value()
         );
+    }
+
+    #[test]
+    fn vectorized_key_generation_matches_the_provider() {
+        for case in 0..4_u8 {
+            let mut seed = [case; SEED_BYTES];
+            for (i, byte) in seed.iter_mut().enumerate() {
+                *byte = byte.wrapping_mul(29).wrapping_add(i as u8);
+            }
+            let (public, secret) = ALGORITHM.generate_keypair_from_seed(seed).unwrap();
+            let keys = keypair_from_seed(&mut seed).unwrap();
+            assert!(keys.public == public.value());
+            assert!(keys.secret.value() == secret.value());
+            assert_eq!(seed, [0; SEED_BYTES], "the seed is wiped");
+        }
     }
 
     #[test]

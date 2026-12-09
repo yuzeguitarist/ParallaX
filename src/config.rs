@@ -1165,6 +1165,14 @@ impl Config {
         if cfg.mode != Mode::Client || cfg.server.is_some() {
             return Err(ConfigError::EmbeddedRequiresClientMode);
         }
+        // Before asking for an Absolute key: no key makes a sidecar secret usable.
+        for (field, source) in cfg.secret_sources_mut() {
+            if !source.is_inline_secret() {
+                return Err(ConfigError::EmbeddedSecretReference { field });
+            }
+            // Inline sources resolve without I/O: the text moves into `Zeroizing`.
+            source.resolve_in_place(field, Path::new("."))?;
+        }
         if cfg.pq_mode() == PqMode::High {
             if cfg.crypto.absolute_key.is_some() && cfg.absolute_key_file().is_none() {
                 return Err(ConfigError::AbsoluteKeyFileRequired);
@@ -1173,13 +1181,6 @@ impl Config {
             cfg.crypto.absolute_key = Some(parse_absolute_key_file(key)?);
         } else if absolute_key.is_some() || cfg.crypto.absolute_key.is_some() {
             return Err(ConfigError::UnexpectedAbsoluteKey);
-        }
-        for (field, source) in cfg.secret_sources_mut() {
-            if !source.is_inline_secret() {
-                return Err(ConfigError::EmbeddedSecretReference { field });
-            }
-            // Inline sources resolve without I/O: the text moves into `Zeroizing`.
-            source.resolve_in_place(field, Path::new("."))?;
         }
         cfg.validate().map_err(ConfigError::redact_embedded)?;
         Ok(cfg)
