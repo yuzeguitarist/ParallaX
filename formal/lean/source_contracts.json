@@ -50,7 +50,8 @@
       {"id": "aes_record_receive_copy", "path": "src/protocol/data.rs", "function": "open", "sha256": "0bc18e517e523c271eb6229bf22469b464a7e8f801c720d98c10d542de2675c3"},
       {"id": "aes_record_receive_owned", "path": "src/protocol/data.rs", "function": "open_owned", "sha256": "1f0b0d6ba44a11edf624a5b3eb192ecbacc27229514615a3966a53b99a599da7"},
       {"id": "aes_record_receive_in_place", "path": "src/protocol/data.rs", "function": "open_in_place", "sha256": "5b61238f1b10b36df55ce326306144ee28ef71636383d81b016daf79324a0dd1"},
-      {"id": "aes_record_receive_range", "path": "src/protocol/data.rs", "function": "open_in_place_payload_range", "sha256": "4bf2b49ab70d22af829d5a72c81a5d7a83d2cf249de336eac3bbb7d47333b010"},
+      {"id": "aes_record_receive_range", "path": "src/protocol/data.rs", "function": "open_in_place_payload_range", "sha256": "7db92406f9f582b93c6f117c56a8f92e3126e49eb5e0a5e07c2b49dbb0df43f6"},
+      {"id": "aes_record_receive_slice", "path": "src/protocol/data.rs", "function": "open_slice_in_place", "sha256": "39bf279ccb9669bc3025f04f70214dac26f8a3f6a710bb014f241aa66da2778b"},
       {"id": "aes_record_receive_serial", "path": "src/protocol/data.rs", "function": "open_concat_records_inner", "sha256": "24306850e6b07d872292d403ac1b41dc2bd76dec0e433ef964cf941acec5e439"},
       {"id": "aes_record_receive_parallel", "path": "src/protocol/data.rs", "function": "open_concat_records_parallel_inner", "sha256": "2c1bb2646552d7725f4446219f449fac57e6058b82dd808ab301d99051487528"}
     ]

@@ -843,10 +843,20 @@ impl DataRecordCodec {
         &mut self,
         record: &mut Vec<u8>,
     ) -> Result<std::ops::Range<usize>, DataRecordError> {
+        let plaintext = self.open_slice_in_place(record)?;
+        record.truncate(plaintext.end);
+        Ok(plaintext)
+    }
+
+    /// Opens the record at the front of `record` where it lies and returns the
+    /// range of its unpadded payload. Bytes after the record are not touched.
+    pub(crate) fn open_slice_in_place(
+        &mut self,
+        record: &mut [u8],
+    ) -> Result<std::ops::Range<usize>, DataRecordError> {
         let header = validate_record_header(record, 0, self.aead.suite())?;
         self.ensure_open_budget(1)?;
 
-        record.truncate(header.total_len);
         let ciphertext_start = record::TLS_HEADER_LEN;
         let plaintext_len = {
             let payload = &mut record[ciphertext_start..header.total_len];
@@ -869,9 +879,7 @@ impl DataRecordCodec {
                 }
             }
         };
-        let plaintext = ciphertext_start..ciphertext_start + plaintext_len;
-        record.truncate(plaintext.end);
-        Ok(plaintext)
+        Ok(ciphertext_start..ciphertext_start + plaintext_len)
     }
 
     pub fn rekey(&mut self, key: [u8; KEY_LEN], nonce_base: [u8; NONCE_LEN]) {

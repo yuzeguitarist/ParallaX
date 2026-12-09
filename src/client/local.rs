@@ -32,6 +32,21 @@ pub trait LocalReader: AsyncRead + Send + Unpin + 'static {
 
 /// Write half of a proxied stream: the bytes the application downloads.
 pub trait LocalWriter: AsyncWrite + Send + Unpin + 'static {
+    /// A second handle to this stream that accepts bytes without waiting.
+    ///
+    /// While nothing is queued for the stream, the relay offers each download
+    /// payload to this handle straight from the decrypted record. Whatever it
+    /// takes skips a heap copy, a queue slot, and a task wakeup; the rest goes
+    /// through the queue and this writer, in order. The relay never writes through
+    /// both handles at once, but it may call [`DirectWriter::write_now`] while
+    /// [`Self::abort`] runs on another task, or after the relay call for this
+    /// stream has returned. Both handles must stay usable until dropped, and a
+    /// `write_now` the host orders after an abort must take nothing. The default,
+    /// `None`, keeps every payload on the queue.
+    fn direct(&self) -> Option<Box<dyn DirectWriter>> {
+        None
+    }
+
     /// Ends the stream abortively. The relay calls this instead of a graceful
     /// shutdown when the server reset the stream or the download failed, so the
     /// application sees a connection error rather than a clean, complete-looking
@@ -39,6 +54,13 @@ pub trait LocalWriter: AsyncWrite + Send + Unpin + 'static {
     /// byte stream reports as a graceful close; implementations with reset
     /// semantics (TCP RST) should override it.
     fn abort(self: Box<Self>) {}
+}
+
+/// The non-waiting handle [`LocalWriter::direct`] returns.
+pub trait DirectWriter: Send + 'static {
+    /// Takes a prefix of `bytes` now and returns its length. `0` means the
+    /// stream is full or over; the queued path then waits or reports the error.
+    fn write_now(&mut self, bytes: &[u8]) -> usize;
 }
 
 impl LocalReader for OwnedReadHalf {

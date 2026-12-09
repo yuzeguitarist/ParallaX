@@ -32,7 +32,7 @@ def copy_sources(root):
 
 class LeanSourceContractTests(unittest.TestCase):
     def test_baseline_and_unrelated_edit_pass(self):
-        self.assertEqual(len(REGIONS), 49)
+        self.assertEqual(len(REGIONS), 50)
         self.assertEqual(set(check_source_contracts()), set(REGIONS))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -65,7 +65,8 @@ class LeanSourceContractTests(unittest.TestCase):
                 "header.payload_len > OUTER_TLS_RECORD_LIMIT",
                 "header.payload_len > OUTER_TLS_RECORD_LIMIT + 1",
             ),
-            ("aes_record_receive_range", "self.ensure_open_budget(1)?;", ""),
+            ("aes_record_receive_range", "self.open_slice_in_place(record)?", "self.open_unchecked(record)?"),
+            ("aes_record_receive_slice", "self.ensure_open_budget(1)?;", ""),
             ("aes_record_receive_parallel", "self.ensure_open_budget(record_count)?;", ""),
             ("wire_cipher_tag", "_ => None,", "_ => Some(CipherSuite::ChaCha20Poly1305),"),
             ("data_aead_server_selection", "data_aead.validate_for(pq_mode)?;", ""),

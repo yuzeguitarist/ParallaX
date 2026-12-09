@@ -1840,6 +1840,7 @@ pub struct MuxPayloadPool {
     free: Arc<Mutex<Vec<Vec<u8>>>>,
     buffer_capacity: usize,
     max_buffers: usize,
+    eager: bool,
 }
 
 impl MuxPayloadPool {
@@ -1848,7 +1849,16 @@ impl MuxPayloadPool {
             free: Arc::new(Mutex::new(Vec::new())),
             buffer_capacity: buffer_capacity.max(1),
             max_buffers: max_buffers.max(1),
+            eager: true,
         }
+    }
+
+    /// Whether [`Self::take`] allocates a full-sized buffer when none is recycled.
+    /// Off, it returns an unallocated one that grows with its first bytes, so a
+    /// holder that never writes costs nothing.
+    pub(crate) fn allocating_eagerly(mut self, eager: bool) -> Self {
+        self.eager = eager;
+        self
     }
 
     /// Builds a pool whose buffers hold one max-sized mux `Data` payload.
@@ -1863,7 +1873,11 @@ impl MuxPayloadPool {
                 return buf;
             }
         }
-        Vec::with_capacity(self.buffer_capacity)
+        if self.eager {
+            Vec::with_capacity(self.buffer_capacity)
+        } else {
+            Vec::new()
+        }
     }
 
     /// Returns a buffer pre-filled with `chunk`, reusing a recycled allocation.
@@ -4057,6 +4071,18 @@ mod tests {
         let _first = pool.take();
         let second = pool.take();
         assert!(second.is_empty());
+    }
+
+    #[test]
+    fn mux_payload_pool_can_leave_allocation_to_the_first_byte() {
+        let pool = MuxPayloadPool::new(16 * 1024, 4).allocating_eagerly(false);
+        assert_eq!(pool.take().capacity(), 0);
+
+        // A full-sized buffer is still recycled, a short one still is not.
+        pool.put(Vec::with_capacity(16 * 1024));
+        pool.put(pool.take_filled(b"short"));
+        assert!(pool.take().capacity() >= 16 * 1024);
+        assert_eq!(pool.take().capacity(), 0);
     }
 
     #[test]

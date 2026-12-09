@@ -139,7 +139,7 @@ const EXPECTED_UNTIMED_SERVER: usize = 14;
 /// loopback reads bounded by the loop's EOF termination and the external
 /// `client_relay_idle_watchdog`, so this is a conscious no-new-DoS bump.
 ///
-/// +1: `client_mux_reader_loop`'s `server_records.read_record_into(&mut server_record)`
+/// +1: `client_mux_reader_loop`'s server read (in its helper `read_next_record`)
 /// now shares business activity with the writer; its priority sibling
 /// `client_relay_idle_watchdog` replaces the per-read timeout and excludes Cover.
 ///
@@ -460,15 +460,31 @@ fn mux_structural_idle_bounds_are_pinned() {
     assert_ordered(
         &client,
         &[
+            // One watchdog for the whole loop: it reads the activity clock when its
+            // timer fires and re-arms itself, so it must outlive every iteration.
+            "let idle_backstop = client_relay_idle_watchdog(health.relay_activity.clone(), idle);",
+            "tokio::pin!(idle_backstop);",
+            "loop {",
             "tokio::select! {",
             "biased;",
-            "_ = client_relay_idle_watchdog(health.relay_activity.clone(), idle) => {",
+            "_ = &mut idle_backstop => {",
             "return Ok(());",
-            "result = server_records.read_record_into(&mut server_record) => result,",
+            "result = read_next_record(&mut server_records, &mut server_record) => result,",
             "if frame.kind != MuxFrameKind::Cover {",
             "bump_client_relay_activity(&health.relay_activity);",
         ],
     );
+    // `read_next_record` waits for the network without a bound of its own, also
+    // through `fill_window`, which the token scan above does not watch. The select
+    // just pinned must stay its only caller.
+    let runtime = read_production_region("src/client/runtime.rs").join("\n");
+    for (token, uses) in [("read_next_record(", 1), (".fill_window(", 1)] {
+        assert_eq!(
+            runtime.matches(token).count(),
+            uses,
+            "{token}: an idle-bounded caller must cover every use"
+        );
+    }
 
     let server = function("src/handshake/server.rs", "server_mux_client_reader_loop");
     assert_ordered(

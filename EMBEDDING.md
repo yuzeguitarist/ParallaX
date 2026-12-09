@@ -14,7 +14,7 @@ This file is the contract between this crate and its embedders. The Apple client
 builds against it; `scripts/check-apple.sh` and `tests/embed_contract.rs` keep
 it true.
 
-## 1. API (version 6)
+## 1. API (version 10)
 
 ```rust
 use parallax::embed::{Client, ClientOptions, ClientProfile, MemoryProfile, Target};
@@ -45,17 +45,19 @@ let profile = ClientProfile::from_toml_str_with_absolute_key(&client_toml, &key_
 
 | Item | Contract |
 | --- | --- |
-| `API_VERSION: u32` | `9`. See §9. |
-| `ClientProfile::from_toml_str(&str)` | Parses a Standard or Fortress client profile. The regular PSK must be inline. `file`/`env`/`sealed` references for it are rejected (`ConfigError::EmbeddedSecretReference`). `client.listen` may be omitted. `client.pq_mode` defaults to `standard` and accepts `fortress`. The aliases `legacy` and `frodo` map to those tiers. The server must use the same tier. Accessors are `server_addr()`, `sni()`, and `max_concurrent_streams()`. `Debug` never renders secrets. |
+| `API_VERSION: u32` | `10`. See §9. |
+| `ClientProfile::from_toml_str(&str)` | Parses a Standard or Fortress client profile. The regular PSK must be inline. `file`/`env`/`sealed` references for it are rejected (`ConfigError::EmbeddedSecretReference`). `client.listen` may be omitted. `client.pq_mode` defaults to `standard` and accepts `fortress`. The aliases `legacy` and `frodo` map to those tiers. The server must use the same tier. Accessors are `server_addr()`, `sni()`, `max_concurrent_streams()`, `pq_mode()` (the tier, as `PqMode`), and `data_aead()` (the cipher pin, as `DataAeadPolicy`). `Debug` never renders secrets. |
 | `ClientProfile::from_toml_str_with_absolute_key(toml: &str, key_toml: &str)` | Parses an Absolute client profile (`absolute` or `high`) and the separately provisioned in-memory package produced by `plx import-absolute-key`. `toml` contains the inline 32-byte regular PSK and may omit `crypto.absolute_key` or keep the file-reference placeholder from `plx init`. `key_toml` contains the `entropy_source = "physical-trng"` declaration and the base64 `absolute_key` entry. The parser reads only the two supplied strings and performs no filesystem I/O. It rejects a package supplied for another tier, an unmarked package, and weak or identical inputs. The declaration records the operator's assertion about the source. |
 | `ClientOptions` | `memory: MemoryProfile` (§4) and `cert_verifier: Option<Arc<dyn ServerCertVerifier>>` (§5). Builders: `with_memory`, `with_cert_verifier`. `#[non_exhaustive]`. |
+| `warm_up()` | Optional. Does the cryptography library's one-time setup, about 20 ms of CPU time that the first session build would otherwise spend. Blocks; call it once per process on a thread that may block. |
 | `Client::start(profile, options)` | Synchronous, no I/O. Must run inside a Tokio runtime (`EmbedError::NoRuntime` otherwise); any flavor. Spawns one parked warm-keeper task. |
 | `Client::relay_tcp(target, read, write)` | Relays one stream until both directions end. Returns `RelayReport { bytes_up, bytes_down }`. Cancel-safe (§6). |
 | `Client::open_udp(target)` | Opens a datagram stream over an authenticated TCP mux, including with QUIC enabled (§7). |
 | `Client::network_changed()` | Retires every session built on the previous network (§6). Any thread. |
 | `Client::shutdown()` / `is_shut_down()` | Ends every task the client started; later calls fail with `EmbedError::Shutdown`. Any thread, idempotent. Dropping the last `Client` clone does the same. |
 | `LocalReader` | `AsyncRead + Send + Unpin + 'static` plus `drain_ready(&mut self, buf, filled) -> io::Result<usize>`: append bytes readable *now* without waiting. The default (no-op) is correct; implementing it lets a burst seal as one batch, as the CLI does for sockets. |
-| `LocalWriter` | `AsyncWrite + Send + Unpin + 'static` plus `abort(self: Box<Self>)`: end the stream abortively (TCP RST). Called when the server reset the stream or the download failed; a clean end uses `shutdown()`. Default: drop. |
+| `LocalWriter` | `AsyncWrite + Send + Unpin + 'static` plus two methods with defaults. `abort(self: Box<Self>)` ends the stream abortively (TCP RST). It is called when the server reset the stream or the download failed; a clean end uses `shutdown()`. Default: drop. `direct(&self) -> Option<Box<dyn DirectWriter>>` returns a second handle that accepts bytes without waiting. Default: `None`. |
+| `DirectWriter` | `write_now(&mut self, &[u8]) -> usize`: take a prefix of the bytes now and return its length; `0` when the stream is full or over. The relay calls it from the record reader while nothing is queued for the stream, so a payload goes from the decrypted record to the application with one copy, no queue slot, and no task wakeup. Whatever it leaves goes through the queue and the `LocalWriter`, in order. After `abort` or `shutdown` it must take nothing. It must not block: it holds up every stream of the session. |
 | `ServerCertVerifier` | `verify(&self, end_entity, intermediates, server_name, now_unix_secs) -> Result<(), String>`, all DER (§5). |
 | `UdpAssociation` | `send(&self, &[u8]) -> Result<bool, _>` (never waits; `Ok(false)` = dropped), `recv(&mut self, &mut [u8]) -> Result<usize, _>`, `max_datagram_len()`, `dropped() -> UdpDrops`, `close(self)`. |
 | `EmbedError` | `Profile`, `NoRuntime`, `Shutdown`, `UdpUnsupported`, `UdpRefused`, `DatagramTooLarge { max }`, `UdpClosed`, `Relay(ClientRuntimeError)`. `#[non_exhaustive]`. Profile errors report the category, field, or location and omit submitted values. |
@@ -123,19 +125,28 @@ buffers in the OS, and the host's own halves are accounted for separately.
 
 | Bound | `Standard` (CLI) | `Constrained` (iOS) |
 | --- | --- | --- |
-| One idle stream | 272 KiB | 32 KiB |
-| One stream at full speed, both directions | 928 KiB | 144 KiB |
-| One mux session (shared by its streams) | ~5.2 MiB | 480 KiB |
+| One idle stream | 272 KiB | 4 KiB |
+| One stream at full speed, both directions | 928 KiB | 132 KiB |
+| One mux session (shared by its streams) | ~5.2 MiB | 257 KiB |
 | Idle sessions kept | 2 | 1 |
 | Crypto pool threads | one per core | none |
 
-`Constrained` shrinks the local read buffer to one record, the per-stream
-download queue to 4 frames, the upload queue to 2 frames per stream, writer
-batches to 4 frames, reader batches to 64 KiB, the session record reader to
-32 KiB, and the recycled-buffer pool to 8. Record sizes and padding are the same
-for both profiles. A session still carries
+`Constrained` shrinks the local read buffer to 4 KiB (16 KiB with
+`traffic.max_delay_ms` set, which turns off the hold that joins short reads into
+full frames), the per-stream download queue to 4 frames, the upload queue to 2
+frames per stream, writer batches to 4 frames, and the recycled-buffer pool to 8.
+A stream with nothing to send allocates no upload frame; it can only keep one
+recycled from a stream that was busy, whose peak already counted it. Record
+sizes and padding are the same for both profiles. A session still carries
 `max_concurrent_streams` streams; the pool opens more sessions under load and
 keeps at most one idle.
+
+Because no record leaves the relay's own task, `Constrained` also works in place.
+A session receives up to four full records into one window and opens each where
+the socket put it, and the writer encodes and seals frames in the outgoing
+buffer. On Apple platforms a session that holds part of a long record asks the
+kernel to wake it only when the rest has arrived (`SO_RCVLOWAT`), since a mobile
+link delivers one record in several bursts.
 
 With opt-in QUIC, both profiles start with a 2 MiB receive window per stream.
 `Constrained` keeps the 2 MiB receive window and send backlog limit. After
@@ -252,9 +263,10 @@ mismatch. The Apple client does this at compile time.
 | 7 | Client profiles can pin the cipher for inner TCP data through `client.data_aead`. The AES-GCM receiver enforces the inner record size limit and the same per-key record budget as the sender. Each embedded client owns its QUIC resumption ticket and discards an expired ticket before connecting. |
 | 8 | Profile diagnostics omit submitted values. A TCP carrier that closes during a record reports a relay failure. `open_udp` can retry on a live session after an ambiguous reset, and a server at capacity returns `UdpRefused`. |
 | 9 | `traffic.tls_in_tls_shaping` (default `true`) shapes only the 2–3 outer data records carrying an inner TLS handshake (`ClientHello`, `ServerHello+Cert`, `ClientFinished`) via the existing self-describing record padding trailer, leaving non-TLS traffic and post-handshake bulk `16401`-byte records unpadded and wire-compatible with older peers. |
+| 10 | `LocalWriter::direct` and `DirectWriter` let the relay hand download bytes to the host without its queue. `warm_up` moves the cryptography library's setup off the first session build. `ClientProfile::pq_mode` and `data_aead` report the profile's tier and cipher pin. `Constrained` opens and seals records in place, and its memory bounds fall to 4 KiB per idle stream, 132 KiB per busy stream, and 257 KiB per session. An Absolute profile that keeps a secret outside the file reports `EmbeddedSecretReference` before asking for its key. |
 
 ## 10. Known limits
 
 - A zero-length datagram cannot be carried (empty DATA is control in the mux).
-- Each `DATA` frame for a datagram is copied once into the per-stream queue; the
-  byte-stream path keeps the CLI's copy count.
+- Each `DATA` frame for a datagram is copied once into the per-stream queue. So is
+  a byte stream's, unless its `LocalWriter` has a `direct` handle that keeps up.
