@@ -61,7 +61,7 @@ jobs:
 
       # Same toolchain + warm cache as ci-pr.yml's lint job so Claude's
       # fmt/clippy/test verdicts match CI. save-if:false — restore only.
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -70,7 +70,7 @@ jobs:
           shared-key: parallax-ci
           save-if: false
 
-      - uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
+      - uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         env:
           ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
         with:
