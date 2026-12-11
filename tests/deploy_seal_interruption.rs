@@ -484,9 +484,9 @@ fn failed_activation_preserves_previous_sealed_config() {
                 let mode_idx = cmd.iter().position(|a| a == "-m").unwrap();
                 let mode = u32::from_str_radix(&cmd[mode_idx + 1], 8).unwrap();
                 assert_eq!(
-                    mode & 0o077,
-                    0,
-                    "plaintext sealing input must not grant group/other permissions: {cmd:?}"
+                    mode & 0o777,
+                    0o600,
+                    "plaintext sealing input must have exact 0600 permissions: {cmd:?}"
                 );
                 let owner_idx = cmd.iter().position(|a| a == "-o").unwrap();
                 let group_idx = cmd.iter().position(|a| a == "-g").unwrap();

@@ -107,15 +107,28 @@ maxlen_for() {
   [ -n "$v" ] && printf '%s' "$v" || printf '65536'
 }
 
-# tar a corpus dir excluding macOS cruft / dotfiles.
+# tar a corpus dir excluding macOS cruft / dotfiles, atomically and validated
+# against reader policy before returning success so partial or oversized
+# archives are never uploaded over a canonical asset.
 tar_corpus() {  # <dir> <out.tar.zst>
   local dir="$1" out="$2"
+  local tmp="${out}.tmp.$$"
+  rm -f "$tmp" "$out" 2>/dev/null || true
   # NOTE: do NOT add --exclude='.*' here. With `-C "$dir" .` every member is
   # "./<sha1>", and the glob '.*' matches that leading "./" -> it excludes the
   # ENTIRE corpus, producing a 21-byte empty archive. Only drop known cruft.
-  COPYFILE_DISABLE=1 tar --use-compress-program='zstd -19' \
+  if ! COPYFILE_DISABLE=1 tar --use-compress-program='zstd -19' \
       --exclude='.DS_Store' --exclude='._*' --exclude='.plxfuzz-tmp.*' \
-      -cf "$out" -C "$dir" . 2>/dev/null
+      -cf "$tmp" -C "$dir" . 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  if ! safe_validate_corpus_archive "$tmp" \
+      "$PLXFUZZ_MAX_FILE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_FILES"; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  mv -f "$tmp" "$out"
 }
 
 # --- race-safe release creation ------------------------------------------------
@@ -151,10 +164,19 @@ sync_owned() {  # <target>
   # a missing asset is not transient, so don't burn the retry budget (L-1).
   local seed="$WORK/seed/$t"; mkdir -p "$seed"
   local budget="$WORK/budget-$t"; printf '0\n' > "$budget"
-  if gh release download "$TAG" --repo "$REPO" --pattern "corpus-$t.tar.zst" \
-        --dir "$seed" --clobber >/dev/null 2>&1 && [ -f "$seed/corpus-$t.tar.zst" ]; then
-    safe_extract_corpus "$seed/corpus-$t.tar.zst" "$cdir" \
-      "$PLXFUZZ_MAX_FILE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_FILES" "$budget" || true
+  local dl_rc=0
+  safe_download_asset "$TAG" "corpus-$t.tar.zst" "$seed" "$REPO" || dl_rc=$?
+  if [ "$dl_rc" -eq 0 ]; then
+    if ! safe_extract_corpus "$seed/corpus-$t.tar.zst" "$cdir" \
+        "$PLXFUZZ_MAX_FILE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_FILES" "$budget"; then
+      echo "sync: owned $t REFUSING to merge/upload because existing canonical failed validation" >&2
+      rm -rf "$seed" "$budget" 2>/dev/null || true
+      return 0
+    fi
+  elif [ "$dl_rc" -ne 2 ]; then
+    echo "sync: owned $t REFUSING to merge/upload because canonical download failed (rc=$dl_rc)" >&2
+    rm -rf "$seed" "$budget" 2>/dev/null || true
+    return 0
   fi
 
   local cdir_contrib="$WORK/contrib/$t"
@@ -166,9 +188,7 @@ sync_owned() {  # <target>
   for peer in $PLXFUZZ_PEER_NODES; do
     [ "$peer" = "$NODE_ID" ] && continue
     [ "$contrib_count" -ge "$PLXFUZZ_MAX_CONTRIB_ARCHIVES" ] && break
-    gh release download "$TAG" --repo "$REPO" \
-        --pattern "contrib-$t-$peer.tar.zst" --dir "$cdir_contrib" --clobber \
-        >/dev/null 2>&1 || true
+    safe_download_asset "$TAG" "contrib-$t-$peer.tar.zst" "$cdir_contrib" "$REPO" || continue
     f="$cdir_contrib/contrib-$t-$peer.tar.zst"
     [ -f "$f" ] || continue
     contrib_count=$((contrib_count + 1))
@@ -212,9 +232,13 @@ sync_pull() {  # <target>
   local cdir="$SRC/fuzz/corpus/$t"
   mkdir -p "$cdir"
 
-  # snapshot of regular local files BEFORE touching $cdir.
+  # snapshot of regular local files BEFORE touching $cdir (NUL-delimited).
   local before="$WORK/before-$t.lst"
-  safe_list_corpus_files "$cdir" > "$before" || : > "$before"
+  if ! safe_list_corpus_files "$cdir" > "$before"; then
+    echo "sync: pull $t skipping target because local corpus listing failed" >&2
+    rm -f "$before" 2>/dev/null || true
+    return 0
+  fi
 
   # pull the canonical asset into an isolated scratch directory with strict
   # regular-file and decompressed-byte limits BEFORE overlaying $cdir.
@@ -223,8 +247,7 @@ sync_pull() {  # <target>
   local dl="$WORK/dl/$t"; mkdir -p "$dl"
   local cextract="$WORK/canon-x/$t"; mkdir -p "$cextract"
   local canon_ok=0
-  if gh release download "$TAG" --repo "$REPO" \
-        --pattern "corpus-$t.tar.zst" --dir "$dl" --clobber >/dev/null 2>&1 \
+  if safe_download_asset "$TAG" "corpus-$t.tar.zst" "$dl" "$REPO" \
      && [ -f "$dl/corpus-$t.tar.zst" ]; then
     if safe_extract_corpus "$dl/corpus-$t.tar.zst" "$cextract"; then
       canon_ok=1
@@ -234,7 +257,11 @@ sync_pull() {  # <target>
   # canonical set = verified regular files that came from the pulled asset.
   local canon="$WORK/canon-$t.lst"
   if [ "$canon_ok" -eq 1 ]; then
-    safe_list_corpus_files "$cextract" > "$canon" || : > "$canon"
+    if ! safe_list_corpus_files "$cextract" > "$canon"; then
+      echo "sync: pull $t skipping target because canonical listing failed" >&2
+      rm -rf "$dl" "$cextract" "$before" "$canon" 2>/dev/null || true
+      return 0
+    fi
   else
     : > "$canon"
   fi
@@ -244,7 +271,7 @@ sync_pull() {  # <target>
   # canonical archive so downloaded members can never replace a local file with
   # a symlink prior to publication.
   local newlist="$WORK/new-$t.lst"
-  comm -23 "$before" "$canon" > "$newlist" 2>/dev/null || : > "$newlist"
+  safe_diff_corpus_lists "$before" "$canon" "$newlist"
   local stage="$WORK/stage-$t"; mkdir -p "$stage"
   local staged_count=0
   if [ -s "$newlist" ]; then

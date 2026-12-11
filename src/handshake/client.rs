@@ -301,8 +301,38 @@ impl ClientDataSession {
     where
         R: RngCore + CryptoRng + rand::Rng + ?Sized,
     {
+        self.build_connect_record_inner(request, false, rng)
+    }
+
+    /// Like [`Self::build_connect_record`], but appends the single-stream TCP
+    /// authenticated-EOF capability trailer so peers fail closed on version
+    /// mismatch before dialing the target.
+    pub fn build_connect_record_with_auth_eof<R>(
+        &mut self,
+        request: ConnectRequest,
+        rng: &mut R,
+    ) -> Result<Vec<u8>, ClientHandshakeError>
+    where
+        R: RngCore + CryptoRng + rand::Rng + ?Sized,
+    {
+        self.build_connect_record_inner(request, true, rng)
+    }
+
+    fn build_connect_record_inner<R>(
+        &mut self,
+        request: ConnectRequest,
+        auth_eof: bool,
+        rng: &mut R,
+    ) -> Result<Vec<u8>, ClientHandshakeError>
+    where
+        R: RngCore + CryptoRng + rand::Rng + ?Sized,
+    {
         request.protect_plaintext_memory();
-        let payload = Zeroizing::new(request.encode()?);
+        let payload = Zeroizing::new(if auth_eof {
+            request.encode_with_auth_eof()?
+        } else {
+            request.encode()?
+        });
         // C3: snap the CONNECT record onto a randomly chosen browser-magnitude
         // size band so its on-wire length leaks neither the target host length
         // nor the captured 0-RTT payload size. The pad rides the existing

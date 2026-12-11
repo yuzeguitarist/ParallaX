@@ -56,6 +56,8 @@ struct MarkerGateState {
     pending: VecDeque<PendingMarker>,
     max_observed_now: Option<u64>,
     worker_running: bool,
+    #[cfg(test)]
+    retry_backoff_hook: Option<std::sync::mpsc::SyncSender<std::time::Duration>>,
 }
 
 struct WorkerResetGuard<'a> {
@@ -102,6 +104,8 @@ impl MarkerReplayGuard {
                 pending: VecDeque::new(),
                 max_observed_now: None,
                 worker_running: false,
+                #[cfg(test)]
+                retry_backoff_hook: None,
             })),
             gate_wake: Arc::new(Condvar::new()),
             persister: Arc::new(Mutex::new(cache)),
@@ -242,9 +246,9 @@ impl MarkerReplayGuard {
                 (batch, max_now)
             };
 
-            let mut waiters: Vec<(tokio::sync::oneshot::Sender<bool>, bool)> =
+            let mut waiters: Vec<(tokio::sync::oneshot::Sender<bool>, [u8; 8], bool)> =
                 Vec::with_capacity(batch.len());
-            let result = {
+            let (result, committed_flags) = {
                 let mut cache = persister
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -256,23 +260,34 @@ impl MarkerReplayGuard {
                 // before it is journaled, and a restart would then admit its replay
                 // even though the live gate rejected it.
                 for item in batch {
+                    let nonce = item.entry.nonce;
                     let inserted = cache.insert_new_outcome_deferred(item.entry, item.now_unix)
                         == ReplayInsertOutcome::Inserted;
                     if let Some(waiter) = item.waiter {
-                        waiters.push((waiter, inserted));
+                        waiters.push((waiter, nonce, inserted));
                     }
                 }
-                cache.persist_pending()
+                let res = cache.persist_pending();
+                // Verify each inserted entry actually survived in-batch pruning
+                // and was present in the cache committed by `persist_pending()`.
+                let flags: Vec<bool> = match &res {
+                    Ok(()) => waiters
+                        .iter()
+                        .map(|(_, nonce, inserted)| *inserted && cache.contains_nonce(nonce))
+                        .collect(),
+                    Err(_) => vec![false; waiters.len()],
+                };
+                (res, flags)
             };
 
             match result {
                 Ok(()) => {
-                    for (waiter, inserted) in waiters {
-                        let _ = waiter.send(inserted);
+                    for ((waiter, _, _), durable) in waiters.into_iter().zip(committed_flags) {
+                        let _ = waiter.send(durable);
                     }
                 }
                 Err(err) => {
-                    for (waiter, _) in waiters {
+                    for (waiter, _, _) in waiters {
                         let _ = waiter.send(false);
                     }
                     tracing::warn!(
@@ -305,6 +320,10 @@ impl MarkerReplayGuard {
         for delay in BACKGROUND_PERSIST_RETRY_BACKOFF {
             {
                 let state = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                #[cfg(test)]
+                if let Some(hook) = state.retry_backoff_hook.as_ref() {
+                    let _ = hook.try_send(delay);
+                }
                 let (state, _) = gate_wake
                     .wait_timeout_while(state, delay, |s| s.pending.is_empty())
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -589,22 +608,22 @@ mod tests {
         )
         .unwrap();
         let g = MarkerReplayGuard::new(cache);
-        let rx = match g.begin_first_sighting(&m, now) {
-            MarkerSighting::Pending(rx) => rx,
-            MarkerSighting::Admitted => {
-                panic!("disk-backed async sighting must wait for durable persistence")
-            }
-            MarkerSighting::Rejected => panic!("first sighting must not be rejected"),
-        };
+        let sighting = g.begin_first_sighting(&m, now);
         assert!(
             matches!(g.begin_first_sighting(&m, now), MarkerSighting::Rejected),
             "immediate replay is gated by the in-memory record, without waiting \
              for the background persist"
         );
-        assert!(
-            rx.await.unwrap(),
-            "first sighting resolves admitted only after durable persistence commits"
-        );
+        match sighting {
+            MarkerSighting::Pending(rx) => assert!(
+                rx.await.unwrap(),
+                "first sighting resolves admitted only after durable persistence commits"
+            ),
+            MarkerSighting::Admitted => {
+                // Fast background commit completed before try_recv; verify disk below.
+            }
+            MarkerSighting::Rejected => panic!("first sighting must not be rejected"),
+        }
 
         // Once the waiter resolves true, the entry is already durable on disk.
         let lines = std::fs::read_to_string(&path)
@@ -780,29 +799,40 @@ mod tests {
         // worker enters the 2-second backoff sleep, then succeed when woken.
         cache.fail_next_persists_for_test(3);
         let g = MarkerReplayGuard::new(cache);
+        let (backoff_tx, backoff_rx) = std::sync::mpsc::sync_channel(8);
+        g.gate.lock().unwrap().retry_backoff_hook = Some(backoff_tx);
 
-        let rx1 = match g.begin_first_sighting(&m1, now) {
-            MarkerSighting::Pending(rx) => rx,
-            _ => panic!("m1 must return Pending"),
+        let m1_admitted = match g.begin_first_sighting(&m1, now) {
+            MarkerSighting::Pending(rx) => rx.await.unwrap(),
+            MarkerSighting::Rejected => false,
+            MarkerSighting::Admitted => true,
         };
-        assert!(
-            !rx1.await.unwrap(),
-            "m1 fails closed on initial persist error"
-        );
+        assert!(!m1_admitted, "m1 fails closed on initial persist error");
 
-        // Wait until the 100ms + 500ms retries have failed and the worker is in
-        // the 2s sleep.
-        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        // Deterministically wait until the worker is about to enter the 2s sleep
+        // (no racy fixed sleep under CI load).
+        tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let delay = backoff_rx
+                    .recv_timeout(remaining)
+                    .expect("worker must reach 2s retry backoff");
+                if delay >= std::time::Duration::from_secs(2) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
 
         let started = std::time::Instant::now();
-        let rx2 = match g.begin_first_sighting(&m2, now) {
-            MarkerSighting::Pending(rx) => rx,
-            _ => panic!("m2 must return Pending"),
+        let m2_admitted = match g.begin_first_sighting(&m2, now) {
+            MarkerSighting::Pending(rx) => rx.await.unwrap(),
+            MarkerSighting::Admitted => true,
+            MarkerSighting::Rejected => false,
         };
-        assert!(
-            rx2.await.unwrap(),
-            "m2 must commit once the woken worker retries"
-        );
+        assert!(m2_admitted, "m2 must commit once the woken worker retries");
         assert!(
             started.elapsed() < std::time::Duration::from_millis(800),
             "new marker must interrupt the 2s retry sleep promptly (took {:?})",

@@ -200,7 +200,20 @@ function walk(node, out) {
   }
 }
 
-// Wait for fetch Promise.all microtasks to settle.
+// Phase 1 (synchronous, before fetch Promise.all microtasks settle):
+// verify the cached plx_snapshot_v1 render produced text-only DOM nodes.
+const cachedElements = [];
+for (const el of Object.values(byId)) walk(el, cachedElements);
+const cachedForbidden = cachedElements.filter((e) => ["IMG", "SCRIPT", "IFRAME"].includes(e.tagName));
+if (cachedForbidden.length) {
+  throw new Error("Cached render injected tags: " + cachedForbidden.map((e) => e.tagName).join(","));
+}
+const cachedTargetCells = cachedElements
+  .filter((e) => e.tagName === "TD" && e.className.includes("cell-target"))
+  .map((e) => e.textContent);
+const cachedNodeCards = byId.nodes.children.length;
+
+// Phase 2: Wait for fetch Promise.all microtasks to settle and validate live render.
 setImmediate(() => {
   setImmediate(() => {
     if (windowObj.__xss) {
@@ -220,6 +233,8 @@ setImmediate(() => {
     const savedKeys = Object.keys((snapObj.results[0] && snapObj.results[0].data && snapObj.results[0].data.execs_per_sec) || {});
     console.log(JSON.stringify({
       ok: true,
+      cachedTargetCells,
+      cachedNodeCards,
       targetCells,
       chartChildren: byId.chart.children.length,
       nodeCards: byId.nodes.children.length,
@@ -258,6 +273,8 @@ class FuzzDashboardSecurityTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
             result = json.loads(proc.stdout)
             self.assertTrue(result["ok"])
+            self.assertEqual(result["cachedNodeCards"], 1)
+            self.assertIn('<img src=x onerror="window.__xss=1">', result["cachedTargetCells"])
             self.assertEqual(result["nodeCards"], 3)
             self.assertEqual(result["chartChildren"], 3)
             self.assertIn('<svg/onload="window.__xss=2">', result["targetCells"])

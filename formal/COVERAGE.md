@@ -31,6 +31,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/client/local.rs` | not-exhaustive | application-side stream adapters over sockets and embedder byte streams |
 | `src/client/mod.rs` | not-exhaustive | module wiring |
 | `src/client/runtime.rs` | bounded-elsewhere | Kani checks mux activation and bounded tail append arithmetic. ParallaXSession and ParallaXZeroRtt cover control order; ParallaXIdentityChunks covers bounded PX1I caller metadata, completion/verification/CONNECT gates, and establishment failure outcomes. TCP and QUIC I/O are not proved |
+| `src/client/runtime_security_tests.rs` | not-exhaustive | test-only security regression suite for client runtime validation, teardown, and authenticated EOF |
 | `src/client/socks.rs` | not-exhaustive | SOCKS byte parser and sockets |
 | `src/concurrency.rs` | not-exhaustive | std synchronization facade; isolated Loom/Shuttle builds substitute instrumented primitives, not a whole-program OS model |
 | `src/config.rs` | not-exhaustive | config files, secrets, and OS paths |
@@ -104,7 +105,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/transport/udp/probe.rs` | not-exhaustive | ParallaXProbe classification only; the HMAC and the socket round-trip are not |
 | `src/transport/udp/quic/congestion.rs` | not-exhaustive | ParallaXBbr is the mode graph only; cwnd, bandwidth, and RTT samples are unbounded |
 | `src/transport/udp/quic/conn.rs` | bounded-elsewhere | Kani checks frame admission, ACK arithmetic, key-phase transitions and exhausted-close handling. ParallaXClose is the close and drain control only; packets, timers, and streams are not proved |
-| `src/transport/udp/quic/endpoint.rs` | not-exhaustive | ParallaXSplice covers the buffer-decide terminate/splice/drop fork, preplanted-splice override, and splice admission budget; async UDP I/O, arbitrary datagrams, and unbounded flow counts are not proved |
+| `src/transport/udp/quic/endpoint.rs` | not-exhaustive | ParallaXSplice covers the buffer-decide terminate/splice/drop fork, preplanted-splice override, and splice admission budget; the asynchronous disk-backed marker-persistence wait (`persisting` generation gate) is checked by source-correspondence and Rust unit tests rather than model-checked in ParallaXSplice; async UDP I/O, arbitrary datagrams, and unbounded flow counts are not proved |
 | `src/transport/udp/quic/frame.rs` | not-exhaustive | frame codec over unbounded payloads |
 | `src/transport/udp/quic/mod.rs` | not-exhaustive | module wiring |
 | `src/transport/udp/quic/mux.rs` | not-exhaustive | per-substream key derivation |

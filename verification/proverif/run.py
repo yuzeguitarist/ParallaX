@@ -2,6 +2,7 @@
 """Verify the mapped identity/rekey slice and require detected negative controls."""
 
 import argparse
+from bisect import bisect_right
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -138,7 +139,7 @@ def _lex_rust(text):
         if ch == "'":
             start = i
             if i + 1 < n and text[i + 1] == "\\":
-                i += 2
+                i += 1
                 while i < n and text[i] != "'":
                     if text[i] == "\\":
                         i += 2
@@ -218,7 +219,7 @@ def _match_delim_back(tokens, close_idx, open_ch, close_ch):
 def _is_cfg_attr_tokens(attr_tokens):
     if not attr_tokens:
         return False
-    # Match #[cfg(...)] / #[cfg_attr(...)] or #[core::cfg(...)] style paths.
+    # Match #[cfg(...)] or #[cfg_attr(..., cfg(...))] (or core::cfg...).
     idx = 0
     if (
         len(attr_tokens) >= 2
@@ -242,7 +243,93 @@ def _is_cfg_attr_tokens(attr_tokens):
             idx += 2
         else:
             break
-    return last_ident in ("cfg", "cfg_attr")
+    if last_ident == "cfg":
+        return True
+    if last_ident != "cfg_attr":
+        return False
+    # Inspect cfg_attr(predicate, attr1, attr2, ...): only conditionally omits
+    # the item when one of the conditional attributes is itself cfg/cfg_attr.
+    if idx >= len(attr_tokens) or attr_tokens[idx][0] != "PUNCT" or attr_tokens[idx][1] != "(":
+        return True
+    try:
+        close_idx = _match_delim(attr_tokens, idx, "(", ")")
+    except ValueError:
+        return True
+    inner = attr_tokens[idx + 1:close_idx]
+    parts = []
+    cur = []
+    depth = 0
+    for tok in inner:
+        if tok[0] == "PUNCT":
+            if tok[1] in ("(", "[", "{"):
+                depth += 1
+            elif tok[1] in (")", "]", "}"):
+                depth = max(0, depth - 1)
+            elif tok[1] == "," and depth == 0:
+                parts.append(cur)
+                cur = []
+                continue
+        cur.append(tok)
+    if cur:
+        parts.append(cur)
+    # parts[0] is the predicate; parts[1:] are the emitted attributes.
+    return any(_is_cfg_attr_tokens(part) for part in parts[1:])
+
+
+_NON_MACRO_KEYWORDS = frozenset({
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn",
+    "else", "enum", "extern", "fn", "for", "if", "impl", "in", "let", "loop",
+    "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self",
+    "static", "struct", "super", "trait", "type", "unsafe", "use", "where",
+    "while", "yield",
+})
+
+
+def _shadows_tokio_select(tokens):
+    """Return True if the file defines a local `tokio` module/alias or local `select` macro."""
+    n = len(tokens)
+    for idx, (kind, val, _s, _e) in enumerate(tokens):
+        if kind != "IDENT":
+            continue
+        if val == "mod" and idx + 1 < n and tokens[idx + 1][0] == "IDENT" and _norm_ident(tokens[idx + 1][1]) == "tokio":
+            return True
+        if val == "as" and idx + 1 < n and tokens[idx + 1][0] == "IDENT" and _norm_ident(tokens[idx + 1][1]) == "tokio":
+            return True
+        if (
+            val == "macro_rules"
+            and idx + 2 < n
+            and tokens[idx + 1][0] == "PUNCT"
+            and tokens[idx + 1][1] == "!"
+            and tokens[idx + 2][0] == "IDENT"
+            and _norm_ident(tokens[idx + 2][1]) == "select"
+        ):
+            return True
+    return False
+
+
+def _is_trusted_tokio_select(tokens, i, brace_stack, shadows_tokio):
+    if shadows_tokio or len(brace_stack) <= 1 or i < 5:
+        return False
+    if not (
+        tokens[i - 1][0] == "PUNCT"
+        and tokens[i - 1][1] == "!"
+        and tokens[i - 2][0] == "IDENT"
+        and _norm_ident(tokens[i - 2][1]) == "select"
+        and tokens[i - 3][0] == "PUNCT"
+        and tokens[i - 3][1] == ":"
+        and tokens[i - 4][0] == "PUNCT"
+        and tokens[i - 4][1] == ":"
+        and tokens[i - 5][0] == "IDENT"
+        and _norm_ident(tokens[i - 5][1]) == "tokio"
+    ):
+        return False
+    # Allow only `tokio::select!` or `::tokio::select!`, never `other::tokio::select!`.
+    if i >= 6 and tokens[i - 6][0] == "PUNCT" and tokens[i - 6][1] == ":":
+        if not (i >= 7 and tokens[i - 7][0] == "PUNCT" and tokens[i - 7][1] == ":"):
+            return False
+        if i >= 8 and tokens[i - 8][0] == "IDENT":
+            return False
+    return True
 
 
 def _analyze_scopes(tokens):
@@ -251,6 +338,7 @@ def _analyze_scopes(tokens):
     n = len(tokens)
     meta = [None] * n
     excluded_spans = []
+    shadows_tokio = _shadows_tokio_select(tokens)
 
     paren_depth = 0
     bracket_depth = 0
@@ -329,26 +417,18 @@ def _analyze_scopes(tokens):
                 and tokens[i - 1][0] == "PUNCT"
                 and tokens[i - 1][1] == "!"
                 and tokens[i - 2][0] == "IDENT"
+                and tokens[i - 2][1] not in _NON_MACRO_KEYWORDS
             )
-            is_tokio_select = (
-                prev_is_macro_bang
-                and i >= 5
-                and tokens[i - 2][1] == "select"
-                and tokens[i - 3][0] == "PUNCT"
-                and tokens[i - 3][1] == ":"
-                and tokens[i - 4][0] == "PUNCT"
-                and tokens[i - 4][1] == ":"
-                and tokens[i - 5][0] == "IDENT"
-                and tokens[i - 5][1] == "tokio"
-                and len(brace_stack) > 1
+            is_tokio_select = prev_is_macro_bang and _is_trusted_tokio_select(
+                tokens, i, brace_stack, shadows_tokio
             )
             if val == "(":
-                if (pending_macro or prev_is_macro_bang) and paren_depth == 0 and bracket_depth == 0:
+                if pending_macro or (prev_is_macro_bang and not is_tokio_select):
                     close_idx = _match_delim(tokens, i, "(", ")")
                     span_start = pending_macro_start if pending_macro else tokens[i - 2][2]
                     excluded_spans.append((span_start, tokens[close_idx][3]))
                     for k in range(i, close_idx + 1):
-                        meta[k] = (1, bracket_depth, in_cfg, True)
+                        meta[k] = (paren_depth + 1, bracket_depth, in_cfg, True)
                     pending_macro = False
                     pending_macro_start = None
                     pending_cfg = False
@@ -359,12 +439,12 @@ def _analyze_scopes(tokens):
             elif val == ")":
                 paren_depth = max(0, paren_depth - 1)
             elif val == "[":
-                if (pending_macro or prev_is_macro_bang) and paren_depth == 0 and bracket_depth == 0:
+                if pending_macro or (prev_is_macro_bang and not is_tokio_select):
                     close_idx = _match_delim(tokens, i, "[", "]")
                     span_start = pending_macro_start if pending_macro else tokens[i - 2][2]
                     excluded_spans.append((span_start, tokens[close_idx][3]))
                     for k in range(i, close_idx + 1):
-                        meta[k] = (paren_depth, 1, in_cfg, True)
+                        meta[k] = (paren_depth, bracket_depth + 1, in_cfg, True)
                     pending_macro = False
                     pending_macro_start = None
                     pending_cfg = False
@@ -416,6 +496,15 @@ def _analyze_scopes(tokens):
     return meta, excluded_spans
 
 
+def _is_arrow_gt(tokens, idx):
+    return (
+        idx > 0
+        and tokens[idx - 1][0] == "PUNCT"
+        and tokens[idx - 1][1] in ("-", "=")
+        and tokens[idx - 1][3] == tokens[idx][2]
+    )
+
+
 def _skip_generics(tokens, lt_idx):
     """Advance past a `<...>` generic parameter list, returning the index after `>`."""
     angle = 0
@@ -441,7 +530,7 @@ def _skip_generics(tokens, lt_idx):
             elif paren == 0 and bracket == 0 and brace == 0:
                 if val == "<":
                     angle += 1
-                elif val == ">":
+                elif val == ">" and not _is_arrow_gt(tokens, idx):
                     angle -= 1
                     if angle == 0:
                         return idx + 1
@@ -522,9 +611,12 @@ def _extract_fn_spans(text, name):
             continue
         idx = _match_delim(tokens, idx, "(", ")") + 1
 
-        # Scan signature tail (return type / where clause) to `{` or `;`.
+        # Scan signature tail (return type / where clause) to `{` or `;`,
+        # skipping nested generics and braced const arguments like `Foo<{ 1 + 1 }>`.
         sig_paren = 0
         sig_bracket = 0
+        sig_angle = 0
+        sig_brace = 0
         body_open = None
         while idx < n:
             tk_kind, tk_val, _ts, _te = tokens[idx]
@@ -537,12 +629,20 @@ def _extract_fn_spans(text, name):
                     sig_bracket += 1
                 elif tk_val == "]":
                     sig_bracket = max(0, sig_bracket - 1)
-                elif sig_paren == 0 and sig_bracket == 0:
-                    if tk_val == ";":
-                        body_open = None
-                        break
-                    if tk_val == "{":
+                elif tk_val == "{":
+                    if sig_paren == 0 and sig_bracket == 0 and sig_angle == 0 and sig_brace == 0:
                         body_open = idx
+                        break
+                    sig_brace += 1
+                elif tk_val == "}":
+                    sig_brace = max(0, sig_brace - 1)
+                elif sig_paren == 0 and sig_bracket == 0 and sig_brace == 0:
+                    if tk_val == "<":
+                        sig_angle += 1
+                    elif tk_val == ">" and not _is_arrow_gt(tokens, idx):
+                        sig_angle = max(0, sig_angle - 1)
+                    elif tk_val == ";" and sig_angle == 0:
+                        body_open = None
                         break
             idx += 1
         if body_open is None:
@@ -558,11 +658,21 @@ def _extract_fn_spans(text, name):
     return matches
 
 
-def _overlaps_any(start, end, spans):
-    for s_start, s_end in spans:
-        if start < s_end and end > s_start:
-            return True
-    return False
+def _merge_spans(spans):
+    valid = sorted((s, e) for s, e in spans if s < e)
+    merged = []
+    for s, e in valid:
+        if merged and s <= merged[-1][1]:
+            if e > merged[-1][1]:
+                merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _offset_in_spans(offset, merged, starts):
+    idx = bisect_right(starts, offset) - 1
+    return idx >= 0 and offset < merged[idx][1]
 
 
 def source_span(text, contract):
@@ -580,7 +690,8 @@ def source_span(text, contract):
 
     tokens, comment_spans, literal_spans = _lex_rust(text)
     _meta, excluded_spans = _analyze_scopes(tokens)
-    blocked = comment_spans + literal_spans + excluded_spans
+    merged = _merge_spans(comment_spans + literal_spans + excluded_spans)
+    starts_idx = [s for s, _e in merged]
 
     start_needle = contract["start"]
     end_needle = contract["end"]
@@ -593,7 +704,7 @@ def source_span(text, contract):
         anchor_offset = found
         while anchor_offset < found + len(start_needle) and text[anchor_offset].isspace():
             anchor_offset += 1
-        if not _overlaps_any(anchor_offset, anchor_offset + 1, blocked):
+        if not _offset_in_spans(anchor_offset, merged, starts_idx):
             starts.append(found)
         pos = found + 1
     if len(starts) != 1:
@@ -609,7 +720,7 @@ def source_span(text, contract):
         anchor_offset = found
         while anchor_offset < found + len(end_needle) and text[anchor_offset].isspace():
             anchor_offset += 1
-        if not _overlaps_any(anchor_offset, anchor_offset + 1, blocked):
+        if not _offset_in_spans(anchor_offset, merged, starts_idx):
             end = found
             break
         search_pos = found + 1

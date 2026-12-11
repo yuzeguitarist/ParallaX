@@ -935,6 +935,13 @@ impl Driver {
                             c.nudge();
                             c.wake_handles();
                         }
+                        for (peer, (_, p)) in self.persisting.drain() {
+                            decrement(&mut self.pending_sources, source_key(peer));
+                            decrement(&mut self.source_counts, source_key(peer));
+                            p.shared.core.lock().unwrap().close(code, &reason);
+                            p.shared.nudge();
+                            p.shared.wake_handles();
+                        }
                     }
                 }
                 Some((peer, persist_id, durable)) = self.marker_persists_rx.recv() => {
@@ -1063,7 +1070,11 @@ impl Driver {
             return;
         }
         if self.persisting.contains_key(&peer) {
-            if oversize {
+            let at_cap = self
+                .persisting
+                .get(&peer)
+                .is_some_and(|(_, p)| p.datagrams.len() >= MAX_PENDING_INITIALS);
+            if oversize || at_cap {
                 let (_, mut p) = self.persisting.remove(&peer).expect("persisting entry");
                 decrement(&mut self.pending_sources, source_key(peer));
                 decrement(&mut self.source_counts, source_key(peer));
@@ -1074,13 +1085,11 @@ impl Driver {
                 return;
             }
             if let Some((_, p)) = self.persisting.get_mut(&peer) {
-                if p.datagrams.len() < MAX_PENDING_INITIALS {
-                    let mut core = p.shared.core.lock().unwrap();
-                    if let Err(error) = core.handle_datagram_ecn(data, ecn, now) {
-                        close_datagram_error(&mut core, error);
-                    }
-                    p.datagrams.push(data.to_vec());
+                let mut core = p.shared.core.lock().unwrap();
+                if let Err(error) = core.handle_datagram_ecn(data, ecn, now) {
+                    close_datagram_error(&mut core, error);
                 }
+                p.datagrams.push(data.to_vec());
             }
             return;
         }
@@ -4622,6 +4631,91 @@ mod tests {
             );
         }
 
+        // Part 1b: Using a raw client UDP socket + Core::new_client, prove the
+        // server emits ZERO wire bytes (no ServerHello / Initial ACK) while
+        // marker replay persistence is paused, and emits its handshake flight
+        // only after durable commit completes.
+        {
+            let server_kp = X25519KeyPair::generate();
+            let psk = zeroize::Zeroizing::new(b"parallax-f025-zero-wire-paused-p".to_vec());
+            let path = dir.path().join("f025-zero-wire.cache");
+            let mut cache =
+                ReplayCache::load_or_create_authenticated_with_window(&path, 64, cache_key, 3600)
+                    .unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            cache.set_pause_persist_once(entered_tx, resume_rx);
+            let guard = Arc::new(MarkerReplayGuard::new(cache));
+
+            let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let origin_addr = origin.local_addr().unwrap();
+            let mut cfg = Arc::try_unwrap(server_config_marker(
+                origin_addr,
+                psk.clone(),
+                server_kp.private,
+            ))
+            .ok()
+            .expect("unique test config");
+            cfg.marker_replay_guard = Some(guard);
+            let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), Arc::new(cfg))
+                .await
+                .unwrap();
+            let server_addr = server.local_addr().unwrap();
+
+            let raw_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client_cfg = Arc::new(
+                ClientConfig::new(Arc::new(AcceptAnyServerCert), vec![b"h3".to_vec()]).with_marker(
+                    QuicMarkerConfig {
+                        psk,
+                        server_static_public: server_kp.public,
+                    },
+                ),
+            );
+            let mut core = Core::new_client(
+                client_cfg,
+                "example.com",
+                random_cid(),
+                ConnectionId::new(&[]),
+            )
+            .unwrap();
+            let now = Instant::now();
+            while let Some(datagram) = core.poll_transmit(now) {
+                raw_client.send_to(&datagram, server_addr).await.unwrap();
+            }
+
+            tokio::task::spawn_blocking(move || {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("server must enter marker replay persistence")
+            })
+            .await
+            .unwrap();
+
+            let mut wire_buf = [0u8; 2048];
+            let mut origin_buf = [0u8; 2048];
+            tokio::select! {
+                res = raw_client.recv_from(&mut wire_buf) => {
+                    panic!("server must emit zero handshake bytes before durable commit, got {res:?}");
+                }
+                res = origin.recv_from(&mut origin_buf) => {
+                    panic!("server must not splice while waiting on durable commit, got {res:?}");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+            }
+
+            let _ = resume_tx.send(());
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(5), raw_client.recv_from(&mut wire_buf))
+                    .await
+                    .expect("server must emit local handshake flight after durable commit")
+                    .unwrap();
+            assert_eq!(from, server_addr);
+            assert!(
+                n > 0,
+                "server emitted local handshake response after commit"
+            );
+        }
+
         // Part 2: Inject a persist failure and prove the server NEVER authorizes
         // locally and instead splices the Initial flight verbatim to the origin.
         {
@@ -4671,6 +4765,7 @@ mod tests {
                 ),
             ));
 
+            let failed_start = Instant::now();
             let connect_res = tokio::time::timeout(
                 Duration::from_millis(250),
                 client.connect(server_addr, "example.com"),
@@ -4680,10 +4775,15 @@ mod tests {
                 connect_res.is_err(),
                 "handshake must not succeed locally when marker replay persistence fails"
             );
-            let spliced = tokio::time::timeout(Duration::from_secs(2), orx.recv())
+            let spliced = tokio::time::timeout(Duration::from_millis(750), orx.recv())
                 .await
-                .expect("failed persist must splice the held Initial flight to origin")
+                .expect("failed persist must splice promptly (well before MARKER_PERSIST_TIMEOUT)")
                 .expect("origin channel open");
+            assert!(
+                failed_start.elapsed() < Duration::from_secs(2),
+                "splice must be driven by persist failure, not MARKER_PERSIST_TIMEOUT (took {:?})",
+                failed_start.elapsed()
+            );
             assert!(
                 spliced >= MIN_INITIAL_DATAGRAM,
                 "origin received full spliced Initial ({spliced} bytes)"

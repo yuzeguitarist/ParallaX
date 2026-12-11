@@ -4946,7 +4946,12 @@ server_identity_public_key = "{identity}"
         ));
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("client.toml");
-        write_0600(&cfg_path, &toml_text);
+        fs::write(&cfg_path, &toml_text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(matches!(
             Config::load(&cfg_path),
             Err(ConfigError::PskTooLong { max }) if max == MAX_PSK_LEN

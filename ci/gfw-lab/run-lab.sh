@@ -362,8 +362,12 @@ PY
   if [ -f "$BOX_REPORT" ]; then
     FLAGGED=$(python3 -c "import json;print(json.load(open('$BOX_REPORT'))['flagged_flows'])" 2>/dev/null || echo "?")
     TOTAL=$(python3 -c "import json;print(json.load(open('$BOX_REPORT'))['total_flows'])" 2>/dev/null || echo "?")
-    echo "   passive: $TOTAL flows, $FLAGGED flagged as proxy"
+    OMITTED=$(python3 -c "import json;print(json.load(open('$BOX_REPORT')).get('omitted_data_flows', 0))" 2>/dev/null || echo "?")
+    INCOMPLETE=$(python3 -c "import json;print(json.load(open('$BOX_REPORT')).get('incomplete_observation_flows', 0))" 2>/dev/null || echo "?")
+    echo "   passive: $TOTAL flows, $FLAGGED flagged as proxy, $OMITTED omitted, $INCOMPLETE truncated"
     [ "$FLAGGED" != "0" ] && FAIL=1
+    [ "$OMITTED" != "0" ] && FAIL=1
+    [ "$INCOMPLETE" != "0" ] && FAIL=1
   else
     echo "   !! no box report produced"; FAIL=1
   fi

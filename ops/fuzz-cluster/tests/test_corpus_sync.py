@@ -16,8 +16,8 @@ PACKAGE = Path(__file__).resolve().parents[1]
 ZSTD = shutil.which("zstd")
 
 
-def build_tar_zst(dest: Path, entries):
-    """Build a .tar.zst archive with arbitrary TarInfo entries."""
+def build_tar_bytes(entries) -> bytes:
+    """Build raw tar bytes with arbitrary TarInfo entries."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         for entry in entries:
@@ -43,13 +43,21 @@ def build_tar_zst(dest: Path, entries):
                 tf.addfile(info)
             else:
                 raise ValueError(f"unsupported kind: {kind}")
-    proc = subprocess.run(
+    return buf.getvalue()
+
+
+def compress_zst(dest: Path, raw: bytes):
+    return subprocess.run(
         [ZSTD, "-q", "-19", "-o", str(dest)],
-        input=buf.getvalue(),
+        input=raw,
         capture_output=True,
         check=True,
     )
-    return proc
+
+
+def build_tar_zst(dest: Path, entries):
+    """Build a .tar.zst archive with arbitrary TarInfo entries."""
+    return compress_zst(dest, build_tar_bytes(entries))
 
 
 @unittest.skipUnless(ZSTD, "zstd is required")
@@ -75,7 +83,7 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
     def test_safe_extract_rejects_symlinks_hardlinks_and_traversal(self):
         # F-005 regression: canonical or contrib archives must only contain flat
         # regular files; symlinks, hardlinks, subdirectories, dotfiles, and ..
-        # must be rejected before anything lands in the target directory.
+        # must be rejected before anything lands in the target directory or parent.
         secret = self.root / "secret.txt"
         secret.write_text("TOP-SECRET-PAT\n")
         good_data = b"hello-fuzz"
@@ -109,14 +117,16 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
                 res = self.run_lib(f'safe_extract_corpus "{archive}" "{dest}"')
                 self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly succeeded")
                 self.assertEqual(list(dest.iterdir()), [], f"{label} polluted destination")
+                if label == "traversal":
+                    self.assertFalse((self.root / "escape").exists(), "traversal escaped dest directory")
 
-    def test_safe_extract_enforces_decompression_and_file_budgets(self):
-        # F-018 regression: small highly-compressed zstd bombs or oversized
-        # archives must be aborted before exhausting disk space.
+    def test_safe_extract_enforces_decompression_compressed_damaged_and_file_budgets(self):
+        # F-018 regression: small highly-compressed zstd bombs, stream-level
+        # zero-padding bombs, oversized compressed assets, damaged headers, and
+        # oversized member/count archives must all fail closed.
         # 1. Single-file cap (highly compressible zero payload)
         big_file = self.root / "big-file.tar.zst"
-        build_tar_zst(big_file, [{"kind": "reg", "name": "./a" * 1, "data": b"\0" * (2 * 1024 * 1024)}])
-        # Verify compressed asset is tiny while expanded size exceeds budget.
+        build_tar_zst(big_file, [{"kind": "reg", "name": "./a", "data": b"\0" * (2 * 1024 * 1024)}])
         self.assertLess(big_file.stat().st_size, 4096)
         dest1 = self.root / "dest-big"
         dest1.mkdir()
@@ -126,7 +136,50 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         self.assertNotEqual(res1.returncode, 0)
         self.assertEqual(list(dest1.iterdir()), [])
 
-        # 2. Aggregate byte cap across multiple valid-sized files
+        # 2. True BoundedStream bomb: valid 1-byte member followed by 6 MiB of
+        #    compressed zero padding so member metadata passes but raw stream
+        #    bytes exceed max_stream_bytes (~4.1 MiB for these caps).
+        stream_bomb = self.root / "stream-bomb.tar.zst"
+        raw_valid = build_tar_bytes([{"kind": "reg", "name": "./ok", "data": b"x"}])
+        compress_zst(stream_bomb, raw_valid + (b"\x00" * (6 * 1024 * 1024)))
+        dest_bomb = self.root / "dest-stream-bomb"
+        dest_bomb.mkdir()
+        res_bomb = self.run_lib(
+            f'safe_extract_corpus "{stream_bomb}" "{dest_bomb}" 65536 131072 10'
+        )
+        self.assertNotEqual(res_bomb.returncode, 0)
+        self.assertIn("decompressed stream exceeded", res_bomb.stderr)
+        self.assertEqual(list(dest_bomb.iterdir()), [])
+
+        # 3. Compressed archive file-size cap checked BEFORE decompression.
+        oversize_comp = self.root / "oversize-comp.tar.zst"
+        build_tar_zst(oversize_comp, [{"kind": "reg", "name": "./seed", "data": os.urandom(4096)}])
+        dest_comp = self.root / "dest-comp"
+        dest_comp.mkdir()
+        res_comp = self.run_lib(
+            f'safe_extract_corpus "{oversize_comp}" "{dest_comp}" 65536 131072 10',
+            extra_env={"PLXFUZZ_MAX_COMPRESSED_BYTES": "1024"},
+        )
+        self.assertNotEqual(res_comp.returncode, 0)
+        self.assertIn("compressed archive size", res_comp.stderr)
+        self.assertEqual(list(dest_comp.iterdir()), [])
+
+        # 4. Damaged second member header must reject the whole archive rather
+        #    than committing the first-member prefix.
+        damaged = self.root / "damaged.tar.zst"
+        raw_two = bytearray(build_tar_bytes([
+            {"kind": "reg", "name": "./first", "data": b"hello"},
+            {"kind": "reg", "name": "./second", "data": b"world"},
+        ]))
+        raw_two[1024] ^= 0xFF
+        compress_zst(damaged, bytes(raw_two))
+        dest_dmg = self.root / "dest-damaged"
+        dest_dmg.mkdir()
+        res_dmg = self.run_lib(f'safe_extract_corpus "{damaged}" "{dest_dmg}"')
+        self.assertNotEqual(res_dmg.returncode, 0)
+        self.assertEqual(list(dest_dmg.iterdir()), [])
+
+        # 5. Aggregate byte cap across multiple valid-sized files
         multi_file = self.root / "multi-file.tar.zst"
         entries = [
             {"kind": "reg", "name": f"./f{i}", "data": bytes([i % 251]) * 40000}
@@ -141,7 +194,7 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         self.assertNotEqual(res2.returncode, 0)
         self.assertEqual(list(dest2.iterdir()), [])
 
-        # 3. File count cap
+        # 6. File count cap
         many_files = self.root / "many-files.tar.zst"
         build_tar_zst(
             many_files,
@@ -155,7 +208,7 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         self.assertNotEqual(res3.returncode, 0)
         self.assertEqual(list(dest3.iterdir()), [])
 
-        # 4. Valid archive within caps succeeds cleanly
+        # 7. Valid archive within caps succeeds cleanly
         good_archive = self.root / "good.tar.zst"
         payload = b"valid-input"
         sha = hashlib.sha1(payload).hexdigest()
@@ -198,32 +251,37 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         corpus_dir.mkdir(parents=True)
         (corpus_dir / local_name).write_bytes(local_payload)
 
-        # Also plant a pre-existing symlink and a mismatched-SHA1 file in corpus_dir
-        # to verify safe_stage_corpus_file rejects both directly.
+        # Exercise the production batch stager safe_stage_corpus_files directly
+        # with a valid file (positive control), a symlink, a mismatched-SHA1 file,
+        # and a FIFO (must not block!).
         stage_check = self.root / "stage-check"
         stage_check.mkdir()
         sym_name = hashlib.sha1(b"something").hexdigest()
         (corpus_dir / sym_name).symlink_to(secret)
         bad_sha_name = "0" * 40
         (corpus_dir / bad_sha_name).write_bytes(b"wrong-content")
+        fifo_name = "fifo-trap"
+        os.mkfifo(corpus_dir / fifo_name)
 
-        res_sym = self.run_lib(
-            f'safe_stage_corpus_file "{corpus_dir}" "{sym_name}" "{stage_check}"'
+        list_file = self.root / "stage-list.nul"
+        list_file.write_bytes(
+            b"\x00".join(n.encode("utf-8") for n in (local_name, sym_name, bad_sha_name, fifo_name)) + b"\x00"
         )
-        self.assertNotEqual(res_sym.returncode, 0)
-        res_sha = self.run_lib(
-            f'safe_stage_corpus_file "{corpus_dir}" "{bad_sha_name}" "{stage_check}"'
+        res_batch = self.run_lib(
+            f'safe_stage_corpus_files "{corpus_dir}" "{list_file}" "{stage_check}"'
         )
-        self.assertNotEqual(res_sha.returncode, 0)
-        self.assertEqual(list(stage_check.iterdir()), [])
+        self.assertEqual(res_batch.returncode, 0, res_batch.stderr)
+        self.assertEqual(res_batch.stdout.strip(), "1")
+        self.assertEqual([p.name for p in stage_check.iterdir()], [local_name])
+        self.assertEqual((stage_check / local_name).read_bytes(), local_payload)
         (corpus_dir / sym_name).unlink()
         (corpus_dir / bad_sha_name).unlink()
+        (corpus_dir / fifo_name).unlink()
 
         # Run real sync.sh with a mocked gh that serves the malicious canonical archive
         # and captures any uploaded contribution archive.
         etc = self.root / "etc/plxfuzz"
         etc.mkdir(parents=True)
-        # Pick the non-owner node for tls_client_hello so sync_pull runs.
         owner_out = subprocess.run(
             ["bash", "-c", f'. "{PACKAGE / "lib/shard-table.sh"}"; owner_box tls_client_hello'],
             text=True,
@@ -242,7 +300,10 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         gh_mock = mockbin / "gh"
         gh_mock.write_text(
             "#!/usr/bin/env bash\n"
-            'if [ "$1" = "release" ] && [ "$2" = "view" ]; then exit 0; fi\n'
+            'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+            '  echo \'{"assets":[{"name":"corpus-tls_client_hello.tar.zst","size":1024}]}\'\n'
+            '  exit 0\n'
+            'fi\n'
             'if [ "$1" = "release" ] && [ "$2" = "download" ]; then\n'
             '  dir="" pat=""\n'
             '  while [ "$#" -gt 0 ]; do\n'
@@ -290,11 +351,9 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        # Local file must STILL be a regular file (never replaced by symlink).
         self.assertFalse((corpus_dir / local_name).is_symlink())
         self.assertEqual((corpus_dir / local_name).read_bytes(), local_payload)
 
-        # Uploaded contrib must contain ONLY the genuine local payload, never the secret!
         uploaded = uploads / f"contrib-tls_client_hello-{peer_node}.tar.zst"
         self.assertTrue(uploaded.is_file(), "expected net-new local corpus file to be uploaded")
         decompressed = subprocess.run(
@@ -308,12 +367,111 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
             self.assertEqual(len(members), 1)
             self.assertEqual(tf.extractfile(members[0]).read(), local_payload)
 
-    def test_cmin_untar_rejects_decompression_bomb_and_symlink_archive(self):
-        # F-018 + F-005 regression exercising real cmin.sh untar().
+    def test_sync_owned_refuses_to_clobber_canonical_when_existing_canonical_fails_extraction(self):
+        # Regression: if an existing canonical archive exceeds caps or fails
+        # validation, sync_owned must NOT upload local-only files with --clobber.
+        oversized_canon = self.root / "oversized-canonical.tar.zst"
+        build_tar_zst(
+            oversized_canon,
+            [{"kind": "reg", "name": f"./c{i}", "data": b"x"} for i in range(6)],
+        )
+        src = self.root / "owner-src"
+        corpus_dir = src / "fuzz/corpus/tls_client_hello"
+        corpus_dir.mkdir(parents=True)
+        (corpus_dir / "local_seed").write_bytes(b"tiny-local")
+
+        etc = self.root / "owner-etc/plxfuzz"
+        etc.mkdir(parents=True)
+        owner_out = subprocess.run(
+            ["bash", "-c", f'. "{PACKAGE / "lib/shard-table.sh"}"; owner_box tls_client_hello'],
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        (etc / "node-id").write_text(owner_out + "\n")
+        (etc / "campaign-tag").write_text("fuzz-corpus-test\n")
+        (etc / "repo").write_text("yuzeguitarist/ParallaX\n")
+
+        uploads = self.root / "owner-uploads"
+        uploads.mkdir()
+        mockbin = self.root / "owner-mockbin"
+        mockbin.mkdir()
+        (mockbin / "gh").write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+            '  echo \'{"assets":[{"name":"corpus-tls_client_hello.tar.zst","size":512}]}\'\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "release" ] && [ "$2" = "download" ]; then\n'
+            '  dir="" pat=""\n'
+            '  while [ "$#" -gt 0 ]; do\n'
+            '    case "$1" in\n'
+            '      --dir) dir="$2"; shift 2 ;;\n'
+            '      --pattern) pat="$2"; shift 2 ;;\n'
+            '      *) shift ;;\n'
+            '    esac\n'
+            '  done\n'
+            '  if [ "$pat" = "corpus-tls_client_hello.tar.zst" ]; then\n'
+            f'    cp "{oversized_canon}" "$dir/corpus-tls_client_hello.tar.zst"\n'
+            '    exit 0\n'
+            '  fi\n'
+            '  exit 1\n'
+            'fi\n'
+            'if [ "$1" = "release" ] && [ "$2" = "upload" ]; then\n'
+            f'  cp "$4" "{uploads}/$(basename "$4")"\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 0\n'
+        )
+        (mockbin / "gh").chmod(0o755)
+        (mockbin / "flock").write_text('#!/usr/bin/env bash\nshift\nexec "$@"\n')
+        (mockbin / "flock").chmod(0o755)
+        (mockbin / "cargo").write_text('#!/usr/bin/env bash\nexit 0\n')
+        (mockbin / "cargo").chmod(0o755)
+
+        sync_src = (
+            (PACKAGE / "bin/sync.sh")
+            .read_text()
+            .replace("ETC=/etc/plxfuzz", f"ETC={etc}")
+            .replace("for t in $ALL_TARGETS; do", "for t in tls_client_hello; do")
+        )
+        sync_copy = self.root / "owner-sync.sh"
+        sync_copy.write_text(sync_src)
+        lib_dir = self.root / "lib"
+        lib_dir.mkdir(exist_ok=True)
+        shutil.copyfile(PACKAGE / "lib/shard-table.sh", lib_dir / "shard-table.sh")
+        shutil.copyfile(PACKAGE / "lib/corpus-archive.sh", lib_dir / "corpus-archive.sh")
+
+        env = os.environ.copy()
+        env["PATH"] = f"{mockbin}:{env['PATH']}"
+        env["PLXFUZZ_SRC"] = str(src)
+        env["PLXFUZZ_MAX_ARCHIVE_FILES"] = "3"
+        res = subprocess.run(
+            ["bash", str(sync_copy)],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(list(uploads.iterdir()), [], "sync_owned must NOT clobber canonical when seed extraction fails")
+        self.assertIn("REFUSING to merge/upload", res.stderr)
+
+    def test_cmin_untar_extracts_valid_and_rejects_bomb_and_symlink_without_running_main(self):
+        # F-018 + F-005 regression exercising real cmin.sh untar() without
+        # triggering cmin's main() entry point.
+        valid = self.root / "cmin-valid.tar.zst"
+        build_tar_zst(valid, [{"kind": "reg", "name": "./ok", "data": b"good-seed"}])
         bomb = self.root / "cmin-bomb.tar.zst"
         build_tar_zst(bomb, [{"kind": "reg", "name": "./big", "data": b"\0" * (2 * 1024 * 1024)}])
-        dest = self.root / "cmin-dest"
-        dest.mkdir()
+        symlink_arch = self.root / "cmin-sym.tar.zst"
+        build_tar_zst(symlink_arch, [{"kind": "symlink", "name": "./evil", "target": "/etc/passwd"}])
+
+        dest_ok = self.root / "cmin-dest-ok"
+        dest_bomb = self.root / "cmin-dest-bomb"
+        dest_sym = self.root / "cmin-dest-sym"
+        for d in (dest_ok, dest_bomb, dest_sym):
+            d.mkdir()
         cmin_copy = self.root / "cmin.sh"
         cmin_copy.write_text((PACKAGE / "bin/cmin.sh").read_text())
         lib_dir = self.root / "lib"
@@ -325,9 +483,10 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         env["PLXFUZZ_MAX_FILE_BYTES"] = "65536"
         env["PLXFUZZ_MAX_ARCHIVE_BYTES"] = "131072"
         invocation = (
-            'main() { :; }; exit() { :; }; '
-            f'source "{cmin_copy}"; '
-            f'untar "{bomb}" "{dest}"'
+            f'source "{cmin_copy}"\n'
+            f'untar "{valid}" "{dest_ok}"\n'
+            f'if untar "{bomb}" "{dest_bomb}"; then exit 91; fi\n'
+            f'if untar "{symlink_arch}" "{dest_sym}"; then exit 92; fi\n'
         )
         res = subprocess.run(
             ["bash", "-c", invocation],
@@ -336,14 +495,16 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
             capture_output=True,
             timeout=30,
         )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(list(dest.iterdir()), [], "cmin untar must not leave bomb files on disk")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual((dest_ok / "ok").read_bytes(), b"good-seed")
+        self.assertEqual(list(dest_bomb.iterdir()), [], "cmin untar must not leave bomb files on disk")
+        self.assertEqual(list(dest_sym.iterdir()), [], "cmin untar must not leave symlink files on disk")
 
-    def test_aggregate_target_budget_caps_multi_archive_extraction_and_overlay_resists_symlinks(self):
+    def test_aggregate_target_budget_and_overlay_symlinks_fifo_and_long_names(self):
         # F-018 + F-005 regression: multiple individually-valid archives must
         # respect one shared PLXFUZZ_MAX_TARGET_BYTES budget, and
-        # safe_overlay_corpus must skip symlinks without aborting or leaking
-        # temporary dotfiles.
+        # safe_overlay_corpus must skip symlinks & FIFOs without blocking,
+        # handle 255-byte NAME_MAX filenames, and leave zero .plxfuzz-tmp.* artifacts.
         a1 = self.root / "a1.tar.zst"
         a2 = self.root / "a2.tar.zst"
         build_tar_zst(a1, [{"kind": "reg", "name": "./p1", "data": b"A" * 4000}])
@@ -374,14 +535,15 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         self.assertTrue((dest / "p1").is_file())
         self.assertFalse((dest / "p2").exists(), "second archive exceeding aggregate target budget must be rejected")
 
-        # Overlay source containing a symlink + a valid regular file must copy
-        # the valid file cleanly and leave zero .plxfuzz-tmp.* artifacts.
         src = self.root / "overlay-src"
         dst = self.root / "overlay-dst"
         src.mkdir()
         dst.mkdir()
+        long_name = "f" * 255
         (src / "good").write_bytes(b"ok")
+        (src / long_name).write_bytes(b"max-name")
         (src / "badlink").symlink_to("/etc/hosts")
+        os.mkfifo(src / "fifo-entry")
         res2 = subprocess.run(
             [
                 "bash",
@@ -394,7 +556,9 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         )
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertEqual((dst / "good").read_bytes(), b"ok")
+        self.assertEqual((dst / long_name).read_bytes(), b"max-name")
         self.assertFalse((dst / "badlink").exists())
+        self.assertFalse((dst / "fifo-entry").exists())
         self.assertEqual([p.name for p in dst.iterdir() if p.name.startswith(".")], [])
 
 

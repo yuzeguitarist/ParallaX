@@ -600,6 +600,36 @@ class CompletionAndLoggingSecurityTests(unittest.TestCase):
                 finally:
                     trickle.close()
 
+                # Slowloris header-trickle regression: trickling incomplete
+                # request headers 1 byte every 0.15s must STILL hit the absolute
+                # wall-clock deadline and release the handler slot.
+                hdr_trickle = socket.create_connection(("127.0.0.1", port), timeout=2)
+                try:
+                    hdr_trickle.settimeout(3.0)
+                    hdr_trickle.sendall(b"GET /health HTTP/1.1\r\nX-Slow: ")
+                    started = relay.time.monotonic()
+                    closed = False
+                    for _ in range(15):
+                        try:
+                            hdr_trickle.sendall(b"a")
+                        except OSError:
+                            closed = True
+                            break
+                        if relay.time.monotonic() - started > 1.8:
+                            break
+                        relay.time.sleep(0.15)
+                    if not closed:
+                        try:
+                            leftover = hdr_trickle.recv(256)
+                            closed = leftover == b"" or b"408" in leftover
+                        except OSError:
+                            closed = True
+                    elapsed = relay.time.monotonic() - started
+                    self.assertTrue(closed, "header-trickle connection was not closed by deadline")
+                    self.assertLess(elapsed, 2.5, f"header trickle exceeded wall deadline ({elapsed:.2f}s)")
+                finally:
+                    hdr_trickle.close()
+
                 # After stalled handlers release their slots, normal requests succeed.
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
                 try:
@@ -642,6 +672,7 @@ class CompletionAndLoggingSecurityTests(unittest.TestCase):
                     {"trial": "bad_errs", "errors": [{"nested": 1}]},
                     {"trial": "bad_num", "completed": True},
                     {"trial": "bad_prof", "profile": "evil"},
+                    {"trial": "huge_elapsed", "elapsed_ms": 10**400},
                 ):
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
                     conn.request("POST", "/done", body=json.dumps(bad).encode(),

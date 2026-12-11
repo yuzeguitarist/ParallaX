@@ -41,6 +41,9 @@ pub struct FlowObservation {
     pub first_flight: Vec<u8>,
     /// Captured TLS records `(payload_len, is_c2s, t_ms)`.
     pub records: Vec<(usize, bool, f64)>,
+    /// True when the shared sample budget prevented recording one or more
+    /// observed TLS records for this flow, making shaping analysis incomplete.
+    pub record_budget_exhausted: bool,
     /// Measured transport handshake RTT (first C2S -> first S2C byte, ms).
     pub handshake_rtt_ms: Option<f64>,
 }
@@ -120,6 +123,9 @@ pub fn analyze_flow(obs: &FlowObservation) -> FlowFeatures {
         && shape.modal_record_concentration >= 0.90;
     if constant_nonfull_shaper {
         flags.push("shaping_constant_nonfull_size".to_string());
+    }
+    if obs.record_budget_exhausted {
+        flags.push("record_samples_truncated".to_string());
     }
     // Informational shaping signals (recorded in reports for longitudinal review;
     // not hard-blocking on synthetic workloads such as fixed-cadence VoIP/api-poll).
@@ -358,6 +364,7 @@ mod tests {
             c2s_gaps_ms: vec![],
             first_flight: first,
             records: vec![],
+            record_budget_exhausted: false,
             handshake_rtt_ms: None,
         }
     }

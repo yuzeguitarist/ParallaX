@@ -135,6 +135,10 @@ struct FlowAcc {
     /// timing series that feeds burst statistics and traffic-shaping detectors.
     /// Bounded to keep JSON small.
     records: Vec<(usize, bool, f64)>,
+    /// True once this flow was admitted to the flow registry on first client data.
+    retained: bool,
+    /// True when the shared sample budget denied recording an observed TLS record.
+    record_budget_exhausted: bool,
 }
 
 /// Cap on recorded records per flow (keeps the capture JSON bounded while still
@@ -180,11 +184,21 @@ impl SampleBudget {
     }
 
     fn try_take(&self) -> bool {
-        self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                (cur < self.limit).then_some(cur + 1)
-            })
-            .is_ok()
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            if cur >= self.limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     #[cfg(test)]
@@ -193,15 +207,22 @@ impl SampleBudget {
     }
 }
 
+#[derive(Default)]
+struct FlowRegistryInner {
+    flows: Vec<Arc<Mutex<FlowAcc>>>,
+    omitted_data_flows: usize,
+}
+
 /// Shared registry of all flow accumulators seen this window.
-type FlowRegistry = Arc<Mutex<Vec<Arc<Mutex<FlowAcc>>>>>;
+type FlowRegistry = Arc<Mutex<FlowRegistryInner>>;
 
 fn register_flow(flows: &FlowRegistry, acc: Arc<Mutex<FlowAcc>>, max_flows: usize) -> bool {
     let mut guard = flows.lock().unwrap();
-    if guard.len() >= max_flows {
+    if guard.flows.len() >= max_flows {
+        guard.omitted_data_flows += 1;
         return false;
     }
-    guard.push(acc);
+    guard.flows.push(acc);
     true
 }
 
@@ -215,7 +236,7 @@ impl FlowAcc {
         budget: &SampleBudget,
     ) {
         let n = chunk.len();
-        if self.seg_sizes.len() < budget.max_seg_samples && budget.try_take() {
+        if self.retained && self.seg_sizes.len() < budget.max_seg_samples && budget.try_take() {
             self.seg_sizes.push(n as f64);
         }
         let t_ms = self
@@ -226,8 +247,12 @@ impl FlowAcc {
         record_asm.extend_from_slice(chunk);
         let is_c2s = dir == Direction::C2S;
         for rec_len in drain_tls_record_lens(record_asm) {
-            if self.records.len() < MAX_CAPTURE_RECORDS && budget.try_take() {
-                self.records.push((rec_len, is_c2s, t_ms));
+            if self.retained && self.records.len() < MAX_CAPTURE_RECORDS {
+                if budget.try_take() {
+                    self.records.push((rec_len, is_c2s, t_ms));
+                } else {
+                    self.record_budget_exhausted = true;
+                }
             }
         }
         // Bound the reassembly buffer if the stream is not TLS-framed
@@ -241,7 +266,10 @@ impl FlowAcc {
                 self.segments_c2s += 1;
                 self.first_c2s_at.get_or_insert(now);
                 if let Some(prev) = self.last_c2s {
-                    if self.c2s_gaps_ms.len() < budget.max_gap_samples && budget.try_take() {
+                    if self.retained
+                        && self.c2s_gaps_ms.len() < budget.max_gap_samples
+                        && budget.try_take()
+                    {
                         self.c2s_gaps_ms
                             .push(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
                     }
@@ -411,7 +439,7 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
     let profile = LinkProfile::preset(&args.profile)
         .with_context(|| format!("unknown link profile: {}", args.profile))?;
 
-    let flows: FlowRegistry = Arc::new(Mutex::new(Vec::new()));
+    let flows: FlowRegistry = Arc::new(Mutex::new(FlowRegistryInner::default()));
     let sample_budget = SampleBudget::new(MAX_TOTAL_SAMPLES);
     let udp = Arc::new(UdpCounters::default());
     let udp_trace: UdpTraceLog = Arc::new(Mutex::new(Vec::new()));
@@ -513,7 +541,7 @@ fn write_capture(
     udp_trace: &UdpTraceLog,
 ) -> Result<()> {
     use gfw_lab::report::{to_hex, CaptureFile, CaptureRecord, CaptureTrace};
-    let accs: Vec<Arc<Mutex<FlowAcc>>> = flows.lock().unwrap().clone();
+    let accs: Vec<Arc<Mutex<FlowAcc>>> = flows.lock().unwrap().flows.clone();
     let mut udp_records: Vec<CaptureRecord> = udp_trace
         .lock()
         .unwrap()
@@ -605,15 +633,9 @@ async fn handle_conn(
         start: Some(Instant::now()),
         ..Default::default()
     }));
-    // Register the accumulator immediately (subject to MAX_RETAINED_FLOWS) so an
-    // open, long-lived flow is still analysed when the report is written.
-    // Unretained overflow flows use a zero-sample budget so they cannot drain
-    // the shared process-wide sample budget away from retained flows.
-    let flow_budget = if register_flow(&flows, Arc::clone(&acc), MAX_RETAINED_FLOWS) {
-        sample_budget
-    } else {
-        SampleBudget::with_per_flow(0, 0, 0)
-    };
+    // Register lazily on the first client-to-server chunk so silent connections
+    // cannot exhaust MAX_RETAINED_FLOWS; if the cap is reached, omitted data
+    // flows are counted explicitly in the report and fail the lab gate.
 
     // client -> server (this is the direction the censor fingerprints first)
     let c2s = spawn_direction(
@@ -621,7 +643,8 @@ async fn handle_conn(
         sw,
         profile.clone(),
         Arc::clone(&acc),
-        flow_budget.clone(),
+        Some(Arc::clone(&flows)),
+        sample_budget.clone(),
         Direction::C2S,
     );
     // server -> client
@@ -630,7 +653,8 @@ async fn handle_conn(
         cw,
         profile.clone(),
         Arc::clone(&acc),
-        flow_budget,
+        None,
+        sample_budget,
         Direction::S2C,
     );
 
@@ -662,6 +686,7 @@ fn snapshot(acc: &Arc<Mutex<FlowAcc>>) -> FlowObservation {
         c2s_gaps_ms: g.c2s_gaps_ms.clone(),
         first_flight: g.first_flight.clone(),
         records: g.records.clone(),
+        record_budget_exhausted: g.record_budget_exhausted,
         handshake_rtt_ms,
     }
 }
@@ -681,6 +706,7 @@ fn spawn_direction<R, W>(
     mut writer: W,
     profile: LinkProfile,
     acc: Arc<Mutex<FlowAcc>>,
+    register_on_first_chunk: Option<FlowRegistry>,
     sample_budget: SampleBudget,
     dir: Direction,
 ) -> tokio::task::JoinHandle<()>
@@ -729,6 +755,7 @@ where
         // RECORD-oriented (what burst-statistics expects), not a function of
         // arbitrary TCP read-chunk coalescing.
         let mut record_asm: Vec<u8> = Vec::new();
+        let mut pending_registry = register_on_first_chunk;
         loop {
             let n = match reader.read(&mut buf).await {
                 Ok(0) => break,
@@ -736,12 +763,19 @@ where
                 Err(_) => break,
             };
             let chunk = &buf[..n];
-            let now = Instant::now();
+            let enqueued = Instant::now();
+            if let Some(flows) = pending_registry.take() {
+                let admitted = register_flow(&flows, Arc::clone(&acc), MAX_RETAINED_FLOWS);
+                if admitted {
+                    acc.lock().unwrap().retained = true;
+                }
+            }
             {
                 let mut a = acc.lock().unwrap();
-                a.record_chunk(dir, chunk, now, &mut record_asm, &sample_budget);
+                let obs_now = Instant::now();
+                a.record_chunk(dir, chunk, obs_now, &mut record_asm, &sample_budget);
             }
-            if tx.send((chunk.to_vec(), now)).await.is_err() {
+            if tx.send((chunk.to_vec(), enqueued)).await.is_err() {
                 break;
             }
         }
@@ -780,7 +814,7 @@ impl UdpPeerTable {
 
     fn get_touch(&self, client: &SocketAddr, now_ms: u64) -> Option<Arc<UdpSocket>> {
         let entry = self.entries.get(client)?;
-        entry.last_active_ms.store(now_ms, Ordering::Relaxed);
+        entry.last_active_ms.fetch_max(now_ms, Ordering::Relaxed);
         Some(Arc::clone(&entry.socket))
     }
 
@@ -1007,7 +1041,7 @@ fn spawn_udp_return_pump(args: UdpReturnPumpArgs) -> tokio::task::JoinHandle<()>
         // so it is forwarded like any other; only a socket error ends the pump.
         while let Ok(n) = upstream_sock.recv(&mut buf).await {
             let now_ms = started.elapsed().as_millis() as u64;
-            last_active_ms.store(now_ms, Ordering::Relaxed);
+            last_active_ms.fetch_max(now_ms, Ordering::Relaxed);
             {
                 let mut log = udp_trace.lock().unwrap();
                 if log.len() < MAX_CAPTURE_RECORDS {
@@ -1030,7 +1064,10 @@ fn write_report(
     flows: &FlowRegistry,
     udp: &Arc<UdpCounters>,
 ) -> Result<()> {
-    let accs: Vec<Arc<Mutex<FlowAcc>>> = flows.lock().unwrap().clone();
+    let (accs, omitted_data_flows) = {
+        let g = flows.lock().unwrap();
+        (g.flows.clone(), g.omitted_data_flows)
+    };
     // Only analyse flows that actually delivered a client first flight. A
     // connection accepted but still silent (warm-pool/idle, or caught in the
     // shutdown grace) carries no signal a censor could classify.
@@ -1039,6 +1076,10 @@ fn write_report(
         .map(snapshot)
         .filter(|o| !o.first_flight.is_empty())
         .collect();
+    let incomplete_observation_flows = observations
+        .iter()
+        .filter(|o| o.record_budget_exhausted)
+        .count();
     let features: Vec<FlowFeatures> = observations.iter().map(analyze_flow).collect();
     let flagged = features
         .iter()
@@ -1049,6 +1090,8 @@ fn write_report(
         link_profile: profile.clone(),
         total_flows: features.len(),
         flagged_flows: flagged,
+        omitted_data_flows,
+        incomplete_observation_flows,
         flows: features,
         udp_datagrams_forwarded: udp.forwarded.load(Ordering::Relaxed),
         udp_datagrams_dropped: udp.dropped.load(Ordering::Relaxed),
@@ -1058,10 +1101,15 @@ fn write_report(
     let json = serde_json::to_string_pretty(&report)?;
     std::fs::write(path, json).with_context(|| format!("write report {path}"))?;
     eprintln!(
-        "gfw-box report: {} flows, {} flagged as proxy -> {}",
+        "gfw-box report: {} flows, {} flagged as proxy, {} omitted, {} truncated -> {}",
         report.total_flows,
         report.flagged_flows,
-        if report.flagged_flows == 0 {
+        report.omitted_data_flows,
+        report.incomplete_observation_flows,
+        if report.flagged_flows == 0
+            && report.omitted_data_flows == 0
+            && report.incomplete_observation_flows == 0
+        {
             "INDISTINGUISHABLE"
         } else {
             "DISTINGUISHABLE"
@@ -1362,7 +1410,7 @@ mod tests {
         // F-014 regression: repeated reads and repeated connections must never
         // grow seg_sizes, c2s_gaps_ms, or FlowRegistry beyond their configured caps
         // while keeping scalar byte/segment counters exact.
-        let flows: FlowRegistry = Arc::new(Mutex::new(Vec::new()));
+        let flows: FlowRegistry = Arc::new(Mutex::new(FlowRegistryInner::default()));
         let budget = SampleBudget::with_per_flow(25, 10, 8);
         let start = Instant::now();
         let mut record_asm = Vec::new();
@@ -1370,6 +1418,7 @@ mod tests {
         let acc = Arc::new(Mutex::new(FlowAcc {
             flow_id: 1,
             start: Some(start),
+            retained: true,
             ..Default::default()
         }));
         assert!(register_flow(&flows, Arc::clone(&acc), 2));
@@ -1395,6 +1444,7 @@ mod tests {
         let acc2 = Arc::new(Mutex::new(FlowAcc {
             flow_id: 2,
             start: Some(start),
+            retained: true,
             ..Default::default()
         }));
         assert!(register_flow(&flows, Arc::clone(&acc2), 2));
@@ -1412,16 +1462,30 @@ mod tests {
         assert_eq!(acc2.lock().unwrap().segments_s2c, 20);
         assert_eq!(budget.used(), 25);
 
-        // Third flow exceeds max_flows=2 and is not retained in FlowRegistry.
+        // Feeding a TLS record after budget exhaustion marks record_budget_exhausted
+        // so the report/lab gate never mistakes missing samples for a clean shaping pass.
+        let tls_rec = [0x17, 0x03, 0x03, 0x00, 0x02, 0xaa, 0xbb];
+        let mut rec_asm = Vec::new();
+        acc2.lock().unwrap().record_chunk(
+            Direction::C2S,
+            &tls_rec,
+            start + Duration::from_millis(30),
+            &mut rec_asm,
+            &budget,
+        );
+        assert!(acc2.lock().unwrap().record_budget_exhausted);
+
+        // Third flow exceeds max_flows=2: not retained and counted in omitted_data_flows.
         let acc3 = Arc::new(Mutex::new(FlowAcc::default()));
         assert!(!register_flow(&flows, acc3, 2));
-        assert_eq!(flows.lock().unwrap().len(), 2);
+        assert_eq!(flows.lock().unwrap().flows.len(), 2);
+        assert_eq!(flows.lock().unwrap().omitted_data_flows, 1);
     }
 
     #[tokio::test]
     async fn udp_peer_table_caps_admission_and_reaps_idle_return_pumps() {
         // F-015 regression: UDP peer mappings are bounded and idle peers are
-        // reaped with their return-pump tasks aborted.
+        // reaped with their return-pump tasks aborted (releasing their sockets).
         let mut table = UdpPeerTable::new(2, Duration::from_millis(50));
         let addr1: SocketAddr = "127.0.0.1:40001".parse().unwrap();
         let addr2: SocketAddr = "127.0.0.1:40002".parse().unwrap();
@@ -1429,41 +1493,77 @@ mod tests {
 
         let make_entry = |now_ms: u64| async move {
             let sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+            let weak_sock = Arc::downgrade(&sock);
             let pump_sock = Arc::clone(&sock);
             let pump = tokio::spawn(async move {
                 let mut buf = [0u8; 16];
                 let _ = pump_sock.recv(&mut buf).await;
             });
-            UdpPeerEntry {
-                socket: sock,
-                last_active_ms: Arc::new(AtomicU64::new(now_ms)),
-                return_pump: pump,
-            }
+            (
+                UdpPeerEntry {
+                    socket: sock,
+                    last_active_ms: Arc::new(AtomicU64::new(now_ms)),
+                    return_pump: pump,
+                },
+                weak_sock,
+            )
         };
 
+        let (entry1, weak1) = make_entry(10).await;
+        let (entry2, weak2) = make_entry(20).await;
+        let (entry3_reject, _) = make_entry(30).await;
+
         assert!(table.can_admit(10));
-        assert!(table.insert(addr1, make_entry(10).await));
+        assert!(table.insert(addr1, entry1));
         assert!(table.can_admit(20));
-        assert!(table.insert(addr2, make_entry(20).await));
+        assert!(table.insert(addr2, entry2));
         assert_eq!(table.len(), 2);
 
         // At t=30ms both peers are active -> 3rd peer is rejected before bind.
         assert!(!table.can_admit(30));
-        assert!(!table.insert(addr3, make_entry(30).await));
+        assert!(!table.insert(addr3, entry3_reject));
         assert_eq!(table.len(), 2);
 
-        // Touch addr2 at t=45ms so only addr1 expires at t=65ms.
+        // Monotonic touch: out-of-order older timestamp must NOT regress last_active_ms.
         assert!(table.get_touch(&addr2, 45).is_some());
+        assert!(table.get_touch(&addr2, 10).is_some());
         assert!(table.can_admit(65));
         assert_eq!(table.len(), 1);
         assert!(table.get_touch(&addr1, 65).is_none());
         assert!(table.get_touch(&addr2, 65).is_some());
 
+        // Evicted addr1's return pump must abort and release its socket reference.
+        let mut released1 = false;
+        for _ in 0..50 {
+            if weak1.upgrade().is_none() {
+                released1 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            released1,
+            "evicted UDP peer return pump did not release its socket"
+        );
+
         // Admitting addr3 succeeds in the reclaimed slot; reaping at t=200ms
-        // clears all idle peers.
-        assert!(table.insert(addr3, make_entry(65).await));
+        // clears all idle peers and aborts their pumps too.
+        let (entry3, weak3) = make_entry(65).await;
+        assert!(table.insert(addr3, entry3));
         assert_eq!(table.len(), 2);
         assert_eq!(table.reap_idle(200), 2);
         assert_eq!(table.len(), 0);
+        let mut released_rest = false;
+        for _ in 0..50 {
+            if weak2.upgrade().is_none() && weak3.upgrade().is_none() {
+                released_rest = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            released_rest,
+            "reaped UDP peer return pumps did not release sockets"
+        );
     }
 }

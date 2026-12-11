@@ -105,6 +105,8 @@ def validate_cargo_config_document(document, location):
     require(not document.get("source"), f"Unreviewed Cargo source replacement is prohibited: {location}")
     require(not document.get("patch") and not document.get("replace"),
             f"Unreviewed Cargo [patch]/[replace] override is prohibited: {location}")
+    require(not document.get("paths"),
+            f"Unreviewed Cargo paths override is prohibited: {location}")
     aliases = document.get("alias")
     if aliases is not None:
         require(isinstance(aliases, dict) and "vet" not in aliases,
@@ -198,20 +200,30 @@ def validate_cargo_config(root=ROOT, env=None):
         validate_cargo_config_document(document, str(candidate))
 
 
+def _validated_external_binary(candidate, name, root_resolved):
+    try:
+        candidate_dir = candidate.parent.resolve(strict=True)
+        resolved = candidate.resolve(strict=True)
+    except OSError as error:
+        raise ValueError(f"Unresolvable {name} executable: {candidate}") from error
+    invocation_path = candidate_dir / candidate.name
+    require(not invocation_path.is_relative_to(root_resolved),
+            f"{name} executable must reside outside the repository: {invocation_path}")
+    require(not resolved.is_relative_to(root_resolved),
+            f"{name} executable must reside outside the repository: {resolved}")
+    require(resolved.is_file() and os.access(resolved, os.X_OK),
+            f"{name} executable is not an executable regular file: {resolved}")
+    return invocation_path
+
+
 def resolve_trusted_binary(name, root, explicit=None, env=None):
     root_resolved = Path(root).resolve()
     env = os.environ if env is None else env
     if explicit is not None:
         explicit_path = Path(explicit)
-        try:
-            resolved = explicit_path.resolve(strict=True)
-        except OSError as error:
-            raise ValueError(f"Trusted {name} executable not found: {explicit_path}") from error
-        require(resolved.is_file() and os.access(resolved, os.X_OK),
-                f"{name} executable is not an executable regular file: {resolved}")
-        require(not resolved.is_relative_to(root_resolved),
-                f"{name} executable must reside outside the repository: {resolved}")
-        return resolved
+        if not (explicit_path.exists() or explicit_path.is_symlink()):
+            raise ValueError(f"Trusted {name} executable not found: {explicit_path}")
+        return _validated_external_binary(explicit_path, name, root_resolved)
 
     candidates = []
     cargo_home = Path(env["CARGO_HOME"]) if env.get("CARGO_HOME") else Path.home() / ".cargo"
@@ -222,14 +234,7 @@ def resolve_trusted_binary(name, root, explicit=None, env=None):
     for candidate in candidates:
         if not (candidate.exists() or candidate.is_symlink()):
             continue
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError as error:
-            raise ValueError(f"Unresolvable {name} executable: {candidate}") from error
-        require(not resolved.is_relative_to(root_resolved),
-                f"{name} executable must reside outside the repository: {resolved}")
-        if resolved.is_file() and os.access(resolved, os.X_OK):
-            return resolved
+        return _validated_external_binary(candidate, name, root_resolved)
     if name == "cargo-vet":
         raise ValueError("Install cargo-vet 0.10.3 with --locked")
     raise ValueError(f"Trusted {name} executable not found")

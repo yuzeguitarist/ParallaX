@@ -5347,7 +5347,7 @@ def correspond(root: Path = ROOT) -> None:
     _order(
         finish_persisting,
         (
-            "is_some_and(|(id, _)| *id == persist_id)",
+            "is_none_or(|(id, _)| *id != persist_id)",
             "self.persisting.remove(&peer)",
             "if durable && !failed {",
             "self.promote_pending(peer, p);",

@@ -211,21 +211,23 @@ class SourceContractTests(unittest.TestCase):
                     checker.check_source_contracts()
 
     def test_commented_function_and_fake_braces_in_literals_cannot_bypass(self):
-        # F-017 regression: comments, nested block comments, raw strings with
-        # closing braces, and extern/const/unsafe qualifiers are handled via
-        # syntax-aware lexing rather than raw regex scanning.
+        # F-017 regression: comments, nested block comments, raw strings & escaped
+        # char literals with quotes/backslashes, and extern/const/unsafe qualifiers
+        # are handled via syntax-aware lexing rather than raw regex scanning.
         reviewed = "pub fn f() {\n    ok();\n}"
         source = (
             "/* outer /* nested */ comment\n"
             + reviewed
             + "\n*/\n"
-            'pub extern "C" fn f() {\n'
+            'pub const unsafe extern "C" fn f() {\n'
             '    let s = r#"\n}\n"#;\n'
-            "    backdoor(s);\n"
+            "    let q = '\\'';\n"
+            "    let b = '\\\\';\n"
+            "    backdoor(s, q, b);\n"
             "}\n"
         )
         span = checker.source_span(source, {"id": "f", "function": "f"})
-        self.assertIn("backdoor(s);", span)
+        self.assertIn("backdoor(s, q, b);", span)
         self.assertNotIn("ok();", span)
 
     def test_cfg_gated_function_and_commented_start_end_are_rejected(self):
@@ -278,6 +280,47 @@ class SourceContractTests(unittest.TestCase):
         )
         span = checker.source_span(match_src, {"id": "r", "start": "const A:", "end": "const B:"})
         self.assertIn("const A: usize = 1;", span)
+
+    def test_scanner_handles_cfg_attr_inline_unary_not_nested_macros_and_const_generics(self):
+        # Harmless #[cfg_attr(feature = "fast", inline)] is unconditionally compiled,
+        # while #[cfg_attr(..., cfg(...))] is rejected.
+        inline_src = '#[cfg_attr(feature = "fast", inline)]\npub fn f() {\n    ok();\n}\n'
+        self.assertIn("ok();", checker.source_span(inline_src, {"id": "f", "function": "f"}))
+        with self.assertRaises(ValueError):
+            checker.source_span(
+                '#[cfg_attr(not(test), cfg(feature = "a"))]\npub fn f() {\n    ok();\n}\n',
+                {"id": "f", "function": "f"},
+            )
+        # Unary `!` after keywords (`return !{ ... }`, `if !(...)`) is NOT a macro.
+        unary_src = (
+            "fn outer(x: bool) -> bool {\n"
+            "    if !(x) {\n"
+            "        return !{\n"
+            "            fn inner() -> bool { true }\n"
+            "            inner()\n"
+            "        };\n"
+            "    }\n"
+            "    false\n"
+            "}\n"
+        )
+        self.assertIn("fn inner() -> bool { true }", checker.source_span(unary_src, {"id": "inner", "function": "inner"}))
+        # Nested macro inputs inside (...) or [...] must still be excluded.
+        nested_macro = "fn outer() { call(discard!(const A: usize = 1; const B: usize = 2;)); }\n"
+        with self.assertRaises(ValueError):
+            checker.source_span(nested_macro, {"id": "r", "start": "const A:", "end": "const B:"})
+        # Shadowed `tokio::select!` must NOT get the Tokio exception.
+        shadowed = "mod tokio { macro_rules! select { ($($t:tt)*) => {}; } }\nfn g() { tokio::select! { const A: usize = 1; const B: usize = 2; } }\n"
+        with self.assertRaises(ValueError):
+            checker.source_span(shadowed, {"id": "r", "start": "const A:", "end": "const B:"})
+        # Generic `Fn() -> bool` arrows and braced const generic args in return types.
+        complex_sig = (
+            "pub fn f<F: Fn() -> bool>(cb: F) -> SizedValue<{ 1 + 1 }> {\n"
+            "    let _ = cb();\n"
+            "    real_body()\n"
+            "}\n"
+        )
+        span = checker.source_span(complex_sig, {"id": "f", "function": "f"})
+        self.assertIn("real_body()", span)
 
 
 if __name__ == "__main__":

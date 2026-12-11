@@ -138,7 +138,11 @@ def validate_completion_payload(raw):
 
     if "elapsed_ms" in raw:
         elapsed = raw["elapsed_ms"]
-        if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or not (0 <= elapsed <= 1e9):
+        if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)):
+            raise ValueError("invalid elapsed_ms")
+        if isinstance(elapsed, float) and not math.isfinite(elapsed):
+            raise ValueError("invalid elapsed_ms")
+        if not (0 <= elapsed <= 1e9):
             raise ValueError("invalid elapsed_ms")
         sanitized["elapsed_ms"] = elapsed
 
@@ -200,12 +204,107 @@ class BoundedHTTPServer(http.server.ThreadingHTTPServer):
             raise
 
 
+class _DeadlineReader:
+    """Wraps a socket BufferedReader with a strict monotonic wall-clock deadline
+    across request-line, header, and body reads so 1-byte slowloris trickling
+    cannot reset the socket inactivity timeout and hold handler slots."""
+
+    def __init__(self, raw_rfile, sock, deadline):
+        self._raw = raw_rfile
+        self._sock = sock
+        self._deadline = deadline
+        self._buf = bytearray()
+
+    def _remaining(self):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP request deadline exceeded")
+        return remaining
+
+    def _fill_once(self, max_bytes):
+        self._sock.settimeout(self._remaining())
+        try:
+            chunk = self._raw.read1(max_bytes)
+        except (socket.timeout, TimeoutError) as exc:
+            raise TimeoutError("HTTP request deadline exceeded") from exc
+        if chunk:
+            self._buf.extend(chunk)
+        return len(chunk)
+
+    def readline(self, limit=-1):
+        max_len = None if (limit is None or limit < 0) else limit
+        while True:
+            search_end = len(self._buf) if max_len is None else min(len(self._buf), max_len)
+            nl = self._buf.find(b"\n", 0, search_end)
+            if nl != -1:
+                out = bytes(self._buf[: nl + 1])
+                del self._buf[: nl + 1]
+                return out
+            if max_len is not None and len(self._buf) >= max_len:
+                out = bytes(self._buf[:max_len])
+                del self._buf[:max_len]
+                return out
+            want = 4096 if max_len is None else min(4096, max_len - len(self._buf))
+            if self._fill_once(max(1, want)) == 0:
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+
+    def read1(self, size=-1):
+        if self._buf:
+            take = len(self._buf) if (size is None or size < 0) else min(len(self._buf), size)
+            out = bytes(self._buf[:take])
+            del self._buf[:take]
+            return out
+        want = 4096 if (size is None or size < 0) else max(1, size)
+        if self._fill_once(want) == 0:
+            return b""
+        take = len(self._buf) if (size is None or size < 0) else min(len(self._buf), size)
+        out = bytes(self._buf[:take])
+        del self._buf[:take]
+        return out
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            out = bytearray()
+            while True:
+                chunk = self.read1(4096)
+                if not chunk:
+                    break
+                out.extend(chunk)
+            return bytes(out)
+        out = bytearray()
+        while len(out) < size:
+            chunk = self.read1(min(4096, size - len(out)))
+            if not chunk:
+                break
+            out.extend(chunk)
+        return bytes(out)
+
+    @property
+    def closed(self):
+        return self._raw.closed
+
+    def close(self):
+        self._raw.close()
+
+    def flush(self):
+        self._raw.flush()
+
+
 class LabHandler(http.server.BaseHTTPRequestHandler):
     timeout = HTTP_REQUEST_TIMEOUT
 
     def setup(self):
         self.timeout = getattr(self.server, "request_timeout", HTTP_REQUEST_TIMEOUT)
         super().setup()
+        self._raw_rfile = self.rfile
+        self._request_deadline = time.monotonic() + self.timeout
+
+    def handle_one_request(self):
+        self._request_deadline = time.monotonic() + self.timeout
+        self.rfile = _DeadlineReader(self._raw_rfile, self.connection, self._request_deadline)
+        super().handle_one_request()
 
     def log_message(self, *_args):
         pass
@@ -218,10 +317,6 @@ class LabHandler(http.server.BaseHTTPRequestHandler):
                 raise TimeoutError("completion body read deadline exceeded")
             self.connection.settimeout(remaining)
             try:
-                # Use read1() so each iteration performs at most one underlying
-                # recv() and immediately re-checks the monotonic deadline; raw
-                # BufferedReader.read() loops across recv() calls and would let
-                # a 1-byte slowloris trickle reset the socket timeout indefinitely.
                 chunk = self.rfile.read1(min(4096, size - len(buf)))
             except (socket.timeout, TimeoutError) as exc:
                 raise TimeoutError("completion body read deadline exceeded") from exc
@@ -335,7 +430,11 @@ class LabHandler(http.server.BaseHTTPRequestHandler):
         if self.path != "/done":
             self.send_error(404)
             return
-        deadline = time.monotonic() + getattr(self.server, "request_timeout", HTTP_REQUEST_TIMEOUT)
+        deadline = getattr(
+            self,
+            "_request_deadline",
+            time.monotonic() + getattr(self.server, "request_timeout", HTTP_REQUEST_TIMEOUT),
+        )
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= MAX_DONE_BODY_BYTES:

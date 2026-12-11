@@ -247,6 +247,11 @@ impl ReplayCache {
         self.path.is_some()
     }
 
+    /// Whether `nonce` is currently retained in the cache's live dedup set.
+    pub(crate) fn contains_nonce(&self, nonce: &[u8; 8]) -> bool {
+        self.nonces.contains(nonce)
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_header_commit_before_write_for_test(&mut self) {
         self.fail_header_commit = Some(HeaderCommitFailure::BeforeWrite);

@@ -68,10 +68,14 @@ struct Request {
 
 async fn handle_conn(stream: TcpStream) -> Result<()> {
     let mut stream = BufReader::new(stream);
+    let mut first_request = true;
     loop {
-        let req = match read_request(&mut stream).await {
-            Ok(Some(req)) => req,
-            Ok(None) => return Ok(()), // clean close between requests
+        let req = match read_next_request(&mut stream, first_request).await {
+            Ok(Some(req)) => {
+                first_request = false;
+                req
+            }
+            Ok(None) => return Ok(()), // clean close or idle keep-alive close between requests
             Err(err) => {
                 send_bad_request(&mut stream).await?;
                 return Err(err);
@@ -180,9 +184,45 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// Idle timeout between consecutive requests on a keep-alive connection.
+/// Larger than trafficgen's 15-second `api-poll` cadence and slow lossy-link
+/// response drains (e.g. `download-ramp`) so legitimate keep-alive requests do
+/// not time out with 400 Bad Request while idle sockets still close cleanly.
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Read one request head (request line + headers). Returns `Ok(None)` on a
-/// clean EOF before any bytes of the next request; `Err` on malformed,
-/// oversized, or stalled input.
+/// clean EOF before any bytes of the next request (or idle timeout between
+/// keep-alive requests); `Err` on malformed, oversized, or stalled input.
+async fn read_next_request<R: AsyncBufRead + Unpin>(
+    stream: &mut R,
+    first_request: bool,
+) -> Result<Option<Request>> {
+    read_next_request_with_timeouts(
+        stream,
+        first_request,
+        KEEPALIVE_IDLE_TIMEOUT,
+        REQUEST_HEAD_TIMEOUT,
+    )
+    .await
+}
+
+async fn read_next_request_with_timeouts<R: AsyncBufRead + Unpin>(
+    stream: &mut R,
+    first_request: bool,
+    keepalive_idle_timeout: Duration,
+    head_timeout: Duration,
+) -> Result<Option<Request>> {
+    if !first_request {
+        match timeout(keepalive_idle_timeout, stream.fill_buf()).await {
+            Ok(Ok(&[])) | Err(_) => return Ok(None),
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => return Err(err).context("read keep-alive request start"),
+        }
+    }
+    read_request_with_timeout(stream, head_timeout).await
+}
+
+#[cfg(test)]
 async fn read_request<R: AsyncBufRead + Unpin>(stream: &mut R) -> Result<Option<Request>> {
     read_request_with_timeout(stream, REQUEST_HEAD_TIMEOUT).await
 }
@@ -425,5 +465,42 @@ mod tests {
             .err()
             .unwrap();
         assert!(format!("{err:#}").contains("request head timeout"));
+
+        // 5. Keep-alive idle gap longer than head_timeout succeeds cleanly once
+        //    the next request arrives within keepalive_idle_timeout, and idle
+        //    keep-alive expiry returns Ok(None) (not 400 Bad Request).
+        let (mut client, server) = tokio::io::duplex(256);
+        let mut reader = BufReader::new(server);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            client
+                .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            client
+        });
+        let req = read_next_request_with_timeouts(
+            &mut reader,
+            false,
+            Duration::from_millis(500),
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap()
+        .expect("keep-alive request after idle gap should succeed");
+        assert_eq!(req.path, "/ping");
+        let _keep_open = writer.await.unwrap();
+        assert!(
+            read_next_request_with_timeouts(
+                &mut reader,
+                false,
+                Duration::from_millis(40),
+                Duration::from_millis(40),
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "idle keep-alive timeout must close cleanly without 400"
+        );
     }
 }

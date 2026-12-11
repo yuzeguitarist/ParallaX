@@ -472,6 +472,7 @@ class PolicyTests(unittest.TestCase):
             for snippet, pattern in (
                 ('[source.crates-io]\nreplace-with = "mirror"\n', "source replacement is prohibited"),
                 ('[alias]\nvet = ["/tmp/fake-vet"]\n', "alias.vet override is prohibited"),
+                ('paths = ["/tmp/local-crate"]\n', "paths override is prohibited"),
             ):
                 with self.subTest(cfg=str(cfg_path), pattern=pattern):
                     cfg_path.write_text(snippet)
@@ -516,6 +517,38 @@ class PolicyTests(unittest.TestCase):
             alias_cfg.unlink()
             if alias_cfg.parent.exists() and not any(alias_cfg.parent.iterdir()):
                 alias_cfg.parent.rmdir()
+
+    def test_cargo_resolution_preserves_rustup_symlink_proxy_basename(self):
+        # Regression: rustup installs `cargo` as a symlink to `rustup`, which dispatches
+        # on argv[0]'s basename. resolve_trusted_binary must validate both the shim and
+        # its target stay outside the repo while returning the shim path (not `rustup`).
+        rustup_bin = self.cargo_home / "bin" / "rustup"
+        rustup_bin.write_text(
+            "#!/bin/sh\n"
+            "tool=\"$(basename \"$0\")\"\n"
+            "if [ \"$tool\" != \"cargo\" ]; then\n"
+            "  echo \"error: unexpected rustup invocation as $tool\" >&2\n"
+            "  exit 2\n"
+            "fi\n"
+            "echo \"cargo-proxy-ok:$*\"\n"
+        )
+        rustup_bin.chmod(0o755)
+        self.trusted_cargo.unlink()
+        self.trusted_cargo.symlink_to(rustup_bin)
+
+        resolved = DEP.resolve_trusted_binary("cargo", self.root)
+        self.assertEqual(resolved.name, "cargo")
+        self.assertEqual(resolved.resolve(), rustup_bin.resolve())
+        proc = subprocess.run([str(resolved), "fetch", "--locked"], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("cargo-proxy-ok:fetch --locked", proc.stdout)
+
+        # A symlink inside the repo pointing to an external binary must still be rejected.
+        repo_link = self.root / "cargo"
+        repo_link.symlink_to(rustup_bin)
+        with self.assertRaisesRegex(ValueError, "must reside outside the repository"):
+            DEP.resolve_trusted_binary("cargo", self.root, explicit=repo_link)
+        repo_link.unlink()
 
 
 if __name__ == "__main__":

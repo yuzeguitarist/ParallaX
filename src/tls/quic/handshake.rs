@@ -598,13 +598,11 @@ impl ClientHandshake {
             return Ok(false);
         }
         let idx = level as usize;
-        for lower in 0..idx {
-            if !self.inbound[lower].is_empty() {
-                return Err(QuicTlsError::alert(
-                    ALERT_UNEXPECTED_MESSAGE,
-                    "incomplete handshake message across encryption levels",
-                ));
-            }
+        if self.inbound[..idx].iter().any(|buf| !buf.is_empty()) {
+            return Err(QuicTlsError::alert(
+                ALERT_UNEXPECTED_MESSAGE,
+                "incomplete handshake message across encryption levels",
+            ));
         }
         if level != self.expected_crypto_level() {
             return Err(QuicTlsError::alert(
@@ -3315,17 +3313,48 @@ mod tests {
         assert_eq!(err.alert_description(), Some(ALERT_UNEXPECTED_MESSAGE));
         assert!(client.take_session_ticket(1_000).is_none());
 
-        // 3. Cross-level split (prefix in Initial, remainder in 1-RTT) is rejected.
-        let mut client = make_completed_client();
-        let err = client
-            .read_handshake_at(CryptoLevel::Initial, &forged_ticket[..2])
+        // 3. Cross-level split: buffer a valid partial Handshake-level message
+        //    at Handshake level (accepted into self.inbound[Handshake]), then
+        //    deliver OneRtt CRYPTO bytes — the lower-level residual guard must
+        //    reject with ALERT_UNEXPECTED_MESSAGE.
+        let mut partial_client = ClientHandshake::new(
+            Arc::new(ClientConfig::new(
+                Arc::new(super::super::AcceptAnyServerCert),
+                vec![b"h3".to_vec()],
+            )),
+            QUIC_VERSION_V1,
+            "example.com",
+            vec![0x0f, 0],
+            &[],
+        )
+        .unwrap();
+        let mut partial_server = authentication_test_server();
+        let mut partial_ch = Vec::new();
+        assert!(partial_client.write_handshake(&mut partial_ch).is_none());
+        partial_server
+            .read_handshake_at(CryptoLevel::Initial, &partial_ch)
+            .unwrap();
+        let mut partial_sh = Vec::new();
+        let _ = partial_server.write_handshake(&mut partial_sh);
+        let mut partial_hs = Vec::new();
+        while partial_server.write_handshake(&mut partial_hs).is_some() {}
+        partial_client
+            .read_handshake_at(CryptoLevel::Initial, &partial_sh)
+            .unwrap();
+        // Feed only a partial Handshake-level prefix (buffers cleanly without error).
+        partial_client
+            .read_handshake_at(CryptoLevel::Handshake, &partial_hs[..6])
+            .unwrap();
+        assert!(!partial_client.inbound[CryptoLevel::Handshake as usize].is_empty());
+        // Attempting to continue at OneRtt while Handshake has buffered partial bytes fails.
+        let err_split = partial_client
+            .read_handshake_at(CryptoLevel::OneRtt, &partial_hs[6..])
             .unwrap_err();
-        assert_eq!(err.alert_description(), Some(ALERT_UNEXPECTED_MESSAGE));
-        let err2 = client
-            .read_handshake_at(CryptoLevel::OneRtt, &forged_ticket[2..])
-            .unwrap_err();
-        assert_eq!(err2.alert_description(), Some(ALERT_UNEXPECTED_MESSAGE));
-        assert!(client.take_session_ticket(1_000).is_none());
+        assert_eq!(
+            err_split.alert_description(),
+            Some(ALERT_UNEXPECTED_MESSAGE)
+        );
+        assert!(err_split.to_string().contains("across encryption levels"));
 
         // 4. Genuine 1-RTT NewSessionTicket is accepted and stored.
         let mut client = make_completed_client();

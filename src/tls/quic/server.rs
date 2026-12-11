@@ -851,13 +851,11 @@ impl ServerHandshake {
             return Ok(self.peer_transport_params.is_some() || self.handshake_complete);
         }
         let idx = level as usize;
-        for lower in 0..idx {
-            if !self.inbound[lower].is_empty() {
-                return Err(QuicTlsError::alert(
-                    ALERT_UNEXPECTED_MESSAGE,
-                    "incomplete handshake message across encryption levels",
-                ));
-            }
+        if self.inbound[..idx].iter().any(|buf| !buf.is_empty()) {
+            return Err(QuicTlsError::alert(
+                ALERT_UNEXPECTED_MESSAGE,
+                "incomplete handshake message across encryption levels",
+            ));
         }
         if self.expected_crypto_level() != Some(level) {
             if data.len() >= 4 {
@@ -2737,6 +2735,10 @@ pub(super) mod tests {
             let _ = c2.write_handshake(&mut c2_fin);
             s2.read_handshake_at(CryptoLevel::Handshake, &c2_fin)
                 .unwrap();
+            assert!(
+                !s2.is_handshaking(),
+                "server handshake must be complete before testing post-handshake rejection"
+            );
             let err = s2
                 .read_handshake_at(level, &[0x04, 0, 0, 1, 0])
                 .unwrap_err();

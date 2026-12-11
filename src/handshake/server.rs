@@ -3603,7 +3603,11 @@ async fn run_authenticated_data_mode(
                         }
 
                         let (target_addr, target_source, initial_payload) =
-                            resolve_connect_target(first_payload, fixed_data_target)?;
+                            resolve_single_stream_connect_target(
+                                first_payload,
+                                fixed_data_target,
+                                retained_quic.is_none(),
+                            )?;
                         let mut target =
                             connect_outbound_target(&target_addr, target_source, nat64_prefixes).await?;
                         tune_tcp_stream(&target)?;
@@ -3893,6 +3897,59 @@ fn resolve_connect_target<'a>(
         Err(ConnectRequestError::BadMagic | ConnectRequestError::Truncated) => {
             // Raw payload with no decodable request: only an operator-fixed target
             // can name the destination (the client named none).
+            let target = fixed_data_target.ok_or(HandshakeServerError::MissingConnectTarget)?;
+            crate::process_hardening::exclude_from_core_dump(
+                "connect_request.fixed_target_payload",
+                first_payload,
+            );
+            Ok((
+                target.to_owned(),
+                TargetSource::OperatorFixed,
+                first_payload,
+            ))
+        }
+        Err(err) => Err(HandshakeServerError::ConnectRequest(err)),
+    }
+}
+
+/// Like [`resolve_connect_target`] for single-stream relays, additionally
+/// enforcing the `PX1C` authenticated-EOF capability trailer on plain TCP
+/// (`require_auth_eof == true`) so mixed-version peers fail closed before
+/// opening a target rather than silently corrupting half-closed streams.
+fn resolve_single_stream_connect_target<'a>(
+    first_payload: &'a mut [u8],
+    fixed_data_target: Option<&str>,
+    require_auth_eof: bool,
+) -> Result<(String, TargetSource, &'a mut [u8]), HandshakeServerError> {
+    crate::process_hardening::exclude_from_core_dump(
+        "connect_request.first_payload",
+        first_payload,
+    );
+    match ConnectRequest::decode_ref_with_auth_eof(first_payload) {
+        Ok((request, auth_eof)) => {
+            if require_auth_eof && !auth_eof {
+                return Err(HandshakeServerError::ConnectRequest(
+                    ConnectRequestError::InvalidPayloadLength,
+                ));
+            }
+            request.protect_plaintext_memory();
+            let payload_len = request.initial_payload.len();
+            let (target, source) = match fixed_data_target {
+                Some(fixed) => (fixed.to_owned(), TargetSource::OperatorFixed),
+                None => (request.target(), TargetSource::ClientChosen),
+            };
+            let end = first_payload.len().saturating_sub(usize::from(auth_eof));
+            let start = end.saturating_sub(payload_len);
+            let initial_payload = &mut first_payload[start..end];
+            crate::process_hardening::exclude_from_core_dump(
+                "connect_request.initial_payload",
+                initial_payload,
+            );
+            Ok((target, source, initial_payload))
+        }
+        Err(ConnectRequestError::BadMagic | ConnectRequestError::Truncated)
+            if !require_auth_eof =>
+        {
             let target = fixed_data_target.ok_or(HandshakeServerError::MissingConnectTarget)?;
             crate::process_hardening::exclude_from_core_dump(
                 "connect_request.fixed_target_payload",
@@ -5094,6 +5151,14 @@ impl ServerMuxScheduler {
     fn apply(&mut self, control: DownlinkControl) {
         match control {
             DownlinkControl::Register(stream_id, rx) => {
+                #[cfg(not(test))]
+                {
+                    let _ = (stream_id, rx);
+                    unreachable!(
+                        "DownlinkControl::Register must be routed through MuxDownlink::send_control"
+                    );
+                }
+                #[cfg(test)]
                 self.register_queue(
                     stream_id,
                     RegisteredMuxQueue {
@@ -5160,9 +5225,12 @@ impl ServerMuxScheduler {
             let (stream_id, mut queue) = self.queues.pop_front()?;
             match queue.try_recv() {
                 Ok(frame) => {
-                    // Release a closed queue (and its retained admission slot)
-                    // immediately once its final buffered frame has been popped.
-                    if !queue.is_closed() || !queue.is_empty() {
+                    // Release a queue (and its retained admission slot) as soon
+                    // as its terminal Fin/Reset frame has been popped or the
+                    // closed queue is drained, so a replacement stream reusing
+                    // its client permit is never rejected by an empty queue.
+                    let terminal = matches!(frame.kind, MuxFrameKind::Fin | MuxFrameKind::Reset);
+                    if !terminal && (!queue.is_closed() || !queue.is_empty()) {
                         self.queues.push_back((stream_id, queue));
                     }
                     return Some(frame);
@@ -8155,13 +8223,49 @@ where
     .map_err(|_| HandshakeServerError::Timeout)?
 }
 
+fn abort_tcp_write_half(target_write: Option<OwnedWriteHalf>) {
+    if let Some(write_half) = target_write {
+        let _ = socket2::SockRef::from(write_half.as_ref()).set_linger(Some(Duration::ZERO));
+        // Avoid OwnedWriteHalf::drop sending a clean TCP FIN before the peer
+        // half drops; SO_LINGER(0) emits a TCP RST when the socket closes.
+        write_half.forget();
+    }
+}
+
 /// Drains the client->server direction to the target. Returns the owned
 /// `client_open` codec on a clean finish so the QUIC fast-plane teardown can
 /// open the peer's DONE marker on the SAME receive-direction codec (sequence
 /// continues uninterrupted). TCP-path callers discard the returned codec.
 async fn server_upload_loop<R>(
+    client_records: R,
+    target_write: OwnedWriteHalf,
+    client_open: DataRecordCodec,
+    activity: RelayActivity,
+    cid: u64,
+    idle_timeout: Duration,
+) -> Result<DataRecordCodec, HandshakeServerError>
+where
+    R: LegReader,
+{
+    let mut target_write = Some(target_write);
+    let result = server_upload_loop_inner(
+        client_records,
+        &mut target_write,
+        client_open,
+        activity,
+        cid,
+        idle_timeout,
+    )
+    .await;
+    if result.is_err() {
+        abort_tcp_write_half(target_write.take());
+    }
+    result
+}
+
+async fn server_upload_loop_inner<R>(
     mut client_records: R,
-    mut target_write: OwnedWriteHalf,
+    target_write: &mut Option<OwnedWriteHalf>,
     mut client_open: DataRecordCodec,
     activity: RelayActivity,
     cid: u64,
@@ -8190,14 +8294,18 @@ where
     loop {
         match deferred_read_error.take() {
             Some(err) if !require_auth_eof && client_records.is_clean_close(&err) => {
-                let _ = target_write.shutdown().await;
+                if let Some(mut tw) = target_write.take() {
+                    let _ = tw.shutdown().await;
+                }
                 return Ok(client_open);
             }
             Some(err) => return Err(HandshakeServerError::Io(err)),
             None => match client_records.read_record_into(&mut client_record).await {
                 Ok(()) => {}
                 Err(err) if !require_auth_eof && client_records.is_clean_close(&err) => {
-                    let _ = target_write.shutdown().await;
+                    if let Some(mut tw) = target_write.take() {
+                        let _ = tw.shutdown().await;
+                    }
                     return Ok(client_open);
                 }
                 Err(err) => return Err(HandshakeServerError::Io(err)),
@@ -8257,7 +8365,14 @@ where
                 {
                     crate::protocol::data::OpenedRecord::Data(range) => &client_record[range],
                     crate::protocol::data::OpenedRecord::Eof => {
-                        let _ = target_write.shutdown().await;
+                        if let Some(err) = deferred_read_error.take() {
+                            if !client_records.is_clean_close(&err) {
+                                return Err(HandshakeServerError::Io(err));
+                            }
+                        }
+                        if let Some(mut tw) = target_write.take() {
+                            let _ = tw.shutdown().await;
+                        }
                         return Ok(client_open);
                     }
                 }
@@ -8323,15 +8438,23 @@ where
         // distinguishing "stuck write" from "idle" in the watchdog.
         if !payload.is_empty() {
             let write_slice = client_open.max_plaintext_len().max(1);
+            let tw = target_write.as_mut().expect("target write half present");
             for slice in payload.chunks(write_slice) {
-                timeout(idle_timeout, target_write.write_all(slice))
+                timeout(idle_timeout, tw.write_all(slice))
                     .await
                     .map_err(|_| HandshakeServerError::Timeout)??;
                 bump_relay_activity(&activity);
             }
         }
         if saw_eof {
-            let _ = target_write.shutdown().await;
+            if let Some(err) = deferred_read_error.take() {
+                if !client_records.is_clean_close(&err) {
+                    return Err(HandshakeServerError::Io(err));
+                }
+            }
+            if let Some(mut tw) = target_write.take() {
+                let _ = tw.shutdown().await;
+            }
             return Ok(client_open);
         }
     }
@@ -16259,7 +16382,9 @@ mod tests {
             port: target_addr.port(),
             initial_payload: b"ping".to_vec(),
         };
-        let connect_record = data_session.build_connect_record(connect, rng).unwrap();
+        let connect_record = data_session
+            .build_connect_record_with_auth_eof(connect, rng)
+            .unwrap();
         client.write_all(&connect_record).await.unwrap();
 
         let response_record = read_record(client).await.unwrap();
@@ -18067,24 +18192,31 @@ mod tests {
             derive_server_keys(PSK, &server_x.private, &client_x.public, &[9_u8; 32]).unwrap();
         let traffic = TrafficConfig::default();
 
-        // Saturate the server connection's aggregate send budget (`CONN_SEND_BUFFER`)
-        // first: the client never reads these uni streams, so peer MAX_DATA stalls
-        // and `send_buffered_total` stays full while the client remains alive.
-        let filler = vec![0xab_u8; 64 * 1024];
-        let mut _sat_streams = Vec::new();
-        for _ in 0..512 {
+        // Deterministically exhaust BOTH peer MAX_DATA (16 MiB across the 8
+        // peer-granted uni streams, 2 MiB per stream) AND the local
+        // CONN_SEND_BUFFER (16 MiB): each uni stream writes 4 MiB (2 MiB
+        // transmitted & ACKed to exhaust peer flow control, plus 2 MiB held
+        // in STREAM_SEND_BUFFER to exhaust CONN_SEND_BUFFER) so no ACK can
+        // ever free send capacity while the client holds its uni streams unread.
+        let filler = vec![0xab_u8; 256 * 1024];
+        let mut sat_tasks = Vec::new();
+        for _ in 0..8 {
             let mut uni = server_conn.open_uni();
-            match timeout(Duration::from_millis(50), uni.write_all(&filler)).await {
-                Ok(Ok(())) => {
-                    uni.finish();
-                    _sat_streams.push(uni);
+            let chunk = filler.clone();
+            sat_tasks.push(tokio::spawn(async move {
+                for _ in 0..16 {
+                    timeout(Duration::from_secs(15), uni.write_all(&chunk))
+                        .await
+                        .expect("uni saturation chunk must complete within 15s")
+                        .expect("uni saturation write must succeed");
                 }
-                Err(_) => {
-                    _sat_streams.push(uni);
-                    break;
-                }
-                Ok(Err(err)) => panic!("unexpected saturation write error: {err}"),
-            }
+                uni
+            }));
+        }
+        // Wait until all 8 filler streams fill both peer MAX_DATA and CONN_SEND_BUFFER.
+        let mut _sat_streams = Vec::new();
+        for task in sat_tasks {
+            _sat_streams.push(task.await.unwrap());
         }
 
         // Now the client opens the business bidi and sends HEADERS + ConnectRequest.
@@ -18133,21 +18265,25 @@ mod tests {
         .unwrap();
 
         let started = Instant::now();
-        let err = serve_mux_quic_substream_with_timeouts(
-            server_conn.clone(),
-            server_send,
-            server_recv,
-            client_open,
-            server_seal,
-            traffic,
-            Some(&target_addr),
-            &[],
-            27,
-            stream_id,
-            Duration::from_millis(100),
-            Duration::from_millis(100),
+        let err = timeout(
+            Duration::from_secs(3),
+            serve_mux_quic_substream_with_timeouts(
+                server_conn.clone(),
+                server_send,
+                server_recv,
+                client_open,
+                server_seal,
+                traffic,
+                Some(&target_addr),
+                &[],
+                27,
+                stream_id,
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+            ),
         )
         .await
+        .expect("handler must return promptly when HEADERS write times out")
         .expect_err("saturated QUIC send budget must time out response HEADERS write");
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -18157,6 +18293,10 @@ mod tests {
         match err {
             HandshakeServerError::Io(io_err) => {
                 assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
+                assert!(
+                    io_err.to_string().contains("response HEADERS"),
+                    "expected HEADERS-specific timeout error, got: {io_err}"
+                );
             }
             other => panic!("expected TimedOut io error, got {other:?}"),
         }
@@ -18188,5 +18328,133 @@ mod tests {
             0,
             "target socket must be closed after response HEADERS timeout"
         );
+    }
+
+    #[test]
+    fn single_stream_tcp_rejects_mixed_version_connect_before_target_dial() {
+        // Mixed-version F-024 regression:
+        // 1. Old client (plain PX1C without auth-EOF trailer) -> new server over TCP
+        //    is rejected before opening a target (including with fixed_data_target).
+        // 2. New client (PX1C + auth-EOF trailer) -> old server (`resolve_connect_target`)
+        //    is rejected with InvalidPayloadLength before opening a target (even with
+        //    fixed_data_target, never leaking raw PX1C bytes to the upstream).
+        // 3. New client -> new server over TCP accepts and strips the 1-byte trailer
+        //    without altering initial_payload.
+        // 4. Plain PX1C over QUIC (`require_auth_eof == false`) continues working.
+        let req = ConnectRequest {
+            host: "example.com".into(),
+            port: 443,
+            initial_payload: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+        };
+        let mut legacy_wire = req.encode().unwrap();
+        let mut auth_wire = req.encode_with_auth_eof().unwrap();
+
+        assert!(matches!(
+            resolve_single_stream_connect_target(&mut legacy_wire.clone(), None, true),
+            Err(HandshakeServerError::ConnectRequest(
+                ConnectRequestError::InvalidPayloadLength
+            ))
+        ));
+        assert!(matches!(
+            resolve_single_stream_connect_target(
+                &mut legacy_wire.clone(),
+                Some("127.0.0.1:8080"),
+                true
+            ),
+            Err(HandshakeServerError::ConnectRequest(
+                ConnectRequestError::InvalidPayloadLength
+            ))
+        ));
+        // Old server rejects new client's auth-EOF trailer even when fixed_data_target is set.
+        assert!(matches!(
+            resolve_connect_target(&mut auth_wire.clone(), Some("127.0.0.1:8080")),
+            Err(HandshakeServerError::ConnectRequest(
+                ConnectRequestError::InvalidPayloadLength
+            ))
+        ));
+        // New client -> new server TCP succeeds with exact initial_payload (trailer stripped).
+        let (target, _, payload) =
+            resolve_single_stream_connect_target(&mut auth_wire, None, true).unwrap();
+        assert_eq!(target, "example.com:443");
+        assert_eq!(payload, b"GET / HTTP/1.1\r\n\r\n");
+        // QUIC single-stream still accepts plain PX1C.
+        let (qtarget, _, qpayload) =
+            resolve_single_stream_connect_target(&mut legacy_wire, None, false).unwrap();
+        assert_eq!(qtarget, "example.com:443");
+        assert_eq!(qpayload, b"GET / HTTP/1.1\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn server_upload_aborts_target_socket_on_unauthenticated_tcp_fin_and_releases_terminal_mux_queue(
+    ) {
+        // 1. Unauthenticated TCP FIN on server_upload_loop must abort target_write
+        //    (SO_LINGER(0) RST) instead of delivering a clean FIN to the target.
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let (target_conn_res, target_accept_res) =
+            tokio::join!(TcpStream::connect(target_addr), target_listener.accept(),);
+        let (target_read_unused, target_write) = target_conn_res.unwrap().into_split();
+        let mut target_peer = target_accept_res.unwrap().0;
+
+        let make_codec = || {
+            DataRecordCodec::new(
+                crate::crypto::session::AeadCodec::new([0x51u8; 32], [0x62u8; 12]),
+                PaddingProfile::new(0, 0).unwrap(),
+                crate::protocol::data::CLIENT_TO_SERVER_AAD,
+            )
+        };
+        let mut seal = make_codec();
+        let mut rng = StdRng::seed_from_u64(0xF024);
+        let rec = seal.seal(b"partial-upload", &mut rng).unwrap();
+        let (mut client_tx, client_rx) = tokio::io::duplex(4096);
+        client_tx.write_all(&rec).await.unwrap();
+        drop(client_tx); // bare TCP FIN without authenticated EOF record
+
+        let res = server_upload_loop(
+            TcpLegReader::buffered(client_rx),
+            target_write,
+            make_codec(),
+            Arc::new(AtomicU64::new(0)),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "bare TCP FIN must error in server_upload_loop"
+        );
+        // Drop the paired read half so the socket closes with SO_LINGER(0) -> RST.
+        drop(target_read_unused);
+
+        let mut received = Vec::new();
+        let read_res = timeout(
+            Duration::from_secs(2),
+            target_peer.read_to_end(&mut received),
+        )
+        .await
+        .expect("target must observe connection reset promptly");
+        assert!(
+            read_res.is_err(),
+            "target must see RST error (not clean EOF) on unauthenticated upload truncation; got {read_res:?} with {received:?}"
+        );
+
+        // 2. Popping a terminal Fin frame from ServerMuxScheduler must immediately
+        //    drop the queue and release its retained_queues admission slot even if
+        //    the stream's sender is still alive on another task.
+        let (downlink, mut scheduler) = server_mux_downlink(4);
+        let stream_tx = downlink.register(1).await.unwrap();
+        assert_eq!(downlink.retained_queues(), 1);
+        stream_tx.send(MuxFrameKind::Fin, Vec::new()).await.unwrap();
+        scheduler.drain_control();
+        let mut batch = Vec::new();
+        scheduler.fill(&mut batch, 4, 4096);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].kind, MuxFrameKind::Fin);
+        assert_eq!(
+            downlink.retained_queues(),
+            0,
+            "popping terminal Fin must release retained_queues immediately even while stream_tx is alive"
+        );
+        drop(stream_tx);
     }
 }

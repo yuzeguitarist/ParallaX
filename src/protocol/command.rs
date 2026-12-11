@@ -6,6 +6,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::crypto::session::CipherSuite;
 
 const CONNECT_MAGIC: &[u8; 4] = b"PX1C";
+/// Trailing capability tag appended to single-stream TCP `PX1C` requests when
+/// both peers negotiate AEAD-authenticated EOF records (`F-024`). Legacy peers
+/// that expect plain `PX1C` reject the trailing byte with `InvalidPayloadLength`
+/// before opening a target, preventing silent mixed-version half-close breakage.
+const CONNECT_AUTH_EOF_TAG: u8 = 0x01;
 const PQ_REKEY_MAGIC: &[u8; 4] = b"PX1Q";
 const SERVER_KEY_EXCHANGE_MAGIC: &[u8; 4] = b"PX1K";
 const SERVER_IDENTITY_MAGIC: &[u8; 4] = b"PX1S";
@@ -555,6 +560,16 @@ impl ConnectRequest {
         Ok(out)
     }
 
+    /// Encode this `PX1C` request with the trailing authenticated-EOF capability
+    /// tag (`CONNECT_AUTH_EOF_TAG`), used for single-stream TCP relays so peers
+    /// explicitly agree on AEAD-authenticated EOF records before opening a target.
+    pub fn encode_with_auth_eof(&self) -> Result<Vec<u8>, ConnectRequestError> {
+        let mut out = self.encode()?;
+        out.push(CONNECT_AUTH_EOF_TAG);
+        crate::process_hardening::exclude_from_core_dump("connect_request.encoded", &out);
+        Ok(out)
+    }
+
     pub fn decode(input: &[u8]) -> Result<Self, ConnectRequestError> {
         let request = Self::decode_ref(input)?;
         Ok(Self {
@@ -565,6 +580,18 @@ impl ConnectRequest {
     }
 
     pub fn decode_ref(input: &[u8]) -> Result<ConnectRequestRef<'_>, ConnectRequestError> {
+        let (request, auth_eof) = Self::decode_ref_with_auth_eof(input)?;
+        if auth_eof {
+            return Err(ConnectRequestError::InvalidPayloadLength);
+        }
+        Ok(request)
+    }
+
+    /// Decode a `PX1C` request, returning `(request, auth_eof)` where `auth_eof`
+    /// is `true` iff the request carries the authenticated-EOF capability trailer.
+    pub fn decode_ref_with_auth_eof(
+        input: &[u8],
+    ) -> Result<(ConnectRequestRef<'_>, bool), ConnectRequestError> {
         if input.len() < 4 {
             return Err(ConnectRequestError::Truncated);
         }
@@ -589,9 +616,15 @@ impl ConnectRequest {
         }
 
         let payload_len = cursor.u32()? as usize;
-        if cursor.remaining() != payload_len {
+        let auth_eof = if cursor.remaining() == payload_len {
+            false
+        } else if cursor.remaining() == payload_len.saturating_add(1)
+            && input.last() == Some(&CONNECT_AUTH_EOF_TAG)
+        {
+            true
+        } else {
             return Err(ConnectRequestError::InvalidPayloadLength);
-        }
+        };
         let initial_payload = cursor.bytes(payload_len)?;
 
         let request = ConnectRequestRef {
@@ -600,7 +633,7 @@ impl ConnectRequest {
             initial_payload,
         };
         request.protect_plaintext_memory();
-        Ok(request)
+        Ok((request, auth_eof))
     }
 
     pub fn protect_plaintext_memory(&self) {
