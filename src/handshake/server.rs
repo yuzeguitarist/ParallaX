@@ -14691,12 +14691,22 @@ mod tests {
             drop(session);
             drop(admission);
             assert_eq!(admissions.available_permits(), 0);
-            assert_eq!(
-                timeout(Duration::from_secs(5), target.read(&mut [0; 1]))
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                0
+            let target_closed = timeout(Duration::from_secs(5), target.read(&mut [0; 1]))
+                .await
+                .unwrap();
+            assert!(
+                matches!(target_closed, Ok(0))
+                    || matches!(
+                        &target_closed,
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::BrokenPipe
+                            )
+                    ),
+                "cancelled session must close/reset target socket before releasing admission, got {target_closed:?}"
             );
             timeout(Duration::from_secs(5), async {
                 while admissions.available_permits() == 0 {

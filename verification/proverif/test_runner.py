@@ -340,6 +340,9 @@ class SourceContractTests(unittest.TestCase):
         macro_ret_sig = "pub fn g() -> ty!{ A } {\n    real_macro_body()\n}\n"
         span2 = checker.source_span(macro_ret_sig, {"id": "g", "function": "g"})
         self.assertIn("real_macro_body()", span2)
+        raw_macro_ret_sig = "pub fn h() -> r#match!{ A } {\n    real_raw_macro_body()\n}\n"
+        span3 = checker.source_span(raw_macro_ret_sig, {"id": "h", "function": "h"})
+        self.assertIn("real_raw_macro_body()", span3)
 
 
 if __name__ == "__main__":

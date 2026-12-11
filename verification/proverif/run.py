@@ -664,7 +664,7 @@ def _extract_fn_spans(text, name):
                             and tokens[idx - 1][0] == "PUNCT"
                             and tokens[idx - 1][1] == "!"
                             and tokens[idx - 2][0] == "IDENT"
-                            and _norm_ident(tokens[idx - 2][1]) not in _NON_MACRO_KEYWORDS
+                            and tokens[idx - 2][1] not in _NON_MACRO_KEYWORDS
                         ):
                             idx = _match_delim(tokens, idx, "{", "}") + 1
                             continue

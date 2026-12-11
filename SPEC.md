@@ -836,7 +836,7 @@ offset  size      field
 6+H     2         port       (u16 BE, non-zero)
 8+H     4         payload_len (u32 BE)
 12+H    payload_len  initial_payload  (0-RTT application bytes, may be empty)
-12+H+P  0 or 1    auth_eof_tag (0x01; REQUIRED on single-stream TCP, ABSENT on QUIC single-stream and mux Open)
+12+H+payload_len  0 or 1    auth_eof_tag (0x01; REQUIRED on single-stream TCP, ABSENT on QUIC single-stream and mux Open)
 ```
 
 Validation (each maps to a `ConnectRequestError`, §16): empty host → `EmptyHost`; host > 255
@@ -847,7 +847,8 @@ trailing bytes ≠ declared `payload_len` (or single trailing byte ≠ `0x01` wh
 **Single-stream TCP authenticated-EOF capability trailer & upgrade note.** On
 single-stream TCP relays, clients MUST append the 1-byte `auth_eof_tag` (`0x01`)
 trailer to `PX1C` and both peers MUST terminate clean uploads/downloads with an
-AEAD-authenticated EOF record (`DATA_RECORD_KIND_EOF`) so a bare TCP `FIN` cannot
+AEAD-authenticated EOF record (`PaddingProfile::EOF_SENTINEL_TRAILER`, sealed by
+`seal_eof_into` and opened as `OpenedRecord::Eof`) so a bare TCP `FIN` cannot
 be forged to truncate a stream. Servers reject untagged single-stream TCP `PX1C`
 requests before dialing any target, and older servers reject tagged requests with
 `InvalidPayloadLength` before dialing any target (including when `data_target` is

@@ -413,10 +413,7 @@ try:
                 if st is not None and stat.S_ISDIR(st.st_mode):
                     raise ValueError(f"destination entry {leaf!r} is a directory")
 
-            # Atomically reserve the target-budget charge BEFORE moving any
-            # staged file into dest_dir so a failed budget write can never
-            # undercount committed bytes for subsequent archives.
-            if budget_file and total_bytes > 0:
+            def write_budget_atomic(value):
                 budget_abs = os.path.abspath(budget_file)
                 budget_dir = os.path.dirname(budget_abs) or "."
                 budget_base = os.path.basename(budget_abs)
@@ -434,7 +431,7 @@ try:
                         dir_fd=budget_dir_fd,
                     )
                     try:
-                        payload = f"{budget_used + total_bytes}\n".encode("utf-8")
+                        payload = f"{value}\n".encode("utf-8")
                         view = memoryview(payload)
                         off = 0
                         while off < len(view):
@@ -451,17 +448,35 @@ try:
                 finally:
                     os.close(budget_dir_fd)
 
-            for leaf, size in staged_entries:
-                try:
-                    st = os.lstat(leaf, dir_fd=dest_fd)
-                except FileNotFoundError:
-                    st = None
-                if st is not None and not stat.S_ISREG(st.st_mode):
-                    if stat.S_ISDIR(st.st_mode):
-                        raise ValueError(f"destination entry {leaf!r} is a directory")
-                    os.unlink(leaf, dir_fd=dest_fd)
-                os.replace(leaf, leaf, src_dir_fd=staging_fd, dst_dir_fd=dest_fd)
-                committed_bytes += size
+            # Atomically reserve the target-budget charge BEFORE moving any
+            # staged file into dest_dir so a failed budget write can never
+            # undercount committed bytes for subsequent archives. If a later
+            # move fails mid-batch, reconcile the budget back to actual
+            # committed bytes so subsequent archives do not lose capacity.
+            budget_reserved = False
+            if budget_file and total_bytes > 0:
+                write_budget_atomic(budget_used + total_bytes)
+                budget_reserved = True
+
+            try:
+                for leaf, size in staged_entries:
+                    try:
+                        st = os.lstat(leaf, dir_fd=dest_fd)
+                    except FileNotFoundError:
+                        st = None
+                    if st is not None and not stat.S_ISREG(st.st_mode):
+                        if stat.S_ISDIR(st.st_mode):
+                            raise ValueError(f"destination entry {leaf!r} is a directory")
+                        os.unlink(leaf, dir_fd=dest_fd)
+                    os.replace(leaf, leaf, src_dir_fd=staging_fd, dst_dir_fd=dest_fd)
+                    committed_bytes += size
+            except BaseException:
+                if budget_reserved and committed_bytes < total_bytes:
+                    try:
+                        write_budget_atomic(budget_used + committed_bytes)
+                    except OSError:
+                        pass
+                raise
         finally:
             os.close(staging_fd)
             os.close(dest_fd)
