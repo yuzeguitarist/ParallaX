@@ -305,16 +305,17 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
             '  exit 0\n'
             'fi\n'
             'if [ "$1" = "release" ] && [ "$2" = "download" ]; then\n'
-            '  dir="" pat=""\n'
+            '  dir="" pat="" out=""\n'
             '  while [ "$#" -gt 0 ]; do\n'
             '    case "$1" in\n'
             '      --dir) dir="$2"; shift 2 ;;\n'
             '      --pattern) pat="$2"; shift 2 ;;\n'
+            '      --output) out="$2"; shift 2 ;;\n'
             '      *) shift ;;\n'
             '    esac\n'
             '  done\n'
             '  if [ "$pat" = "corpus-tls_client_hello.tar.zst" ]; then\n'
-            f'    cp "{malicious_canon}" "$dir/corpus-tls_client_hello.tar.zst"\n'
+            f'    if [ "$out" = "-" ]; then cat "{malicious_canon}"; else cp "{malicious_canon}" "$dir/corpus-tls_client_hello.tar.zst"; fi\n'
             '    exit 0\n'
             '  fi\n'
             '  exit 1\n'
@@ -403,16 +404,17 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
             '  exit 0\n'
             'fi\n'
             'if [ "$1" = "release" ] && [ "$2" = "download" ]; then\n'
-            '  dir="" pat=""\n'
+            '  dir="" pat="" out=""\n'
             '  while [ "$#" -gt 0 ]; do\n'
             '    case "$1" in\n'
             '      --dir) dir="$2"; shift 2 ;;\n'
             '      --pattern) pat="$2"; shift 2 ;;\n'
+            '      --output) out="$2"; shift 2 ;;\n'
             '      *) shift ;;\n'
             '    esac\n'
             '  done\n'
             '  if [ "$pat" = "corpus-tls_client_hello.tar.zst" ]; then\n'
-            f'    cp "{oversized_canon}" "$dir/corpus-tls_client_hello.tar.zst"\n'
+            f'    if [ "$out" = "-" ]; then cat "{oversized_canon}"; else cp "{oversized_canon}" "$dir/corpus-tls_client_hello.tar.zst"; fi\n'
             '    exit 0\n'
             '  fi\n'
             '  exit 1\n'
@@ -560,6 +562,75 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         self.assertFalse((dst / "badlink").exists())
         self.assertFalse((dst / "fifo-entry").exists())
         self.assertEqual([p.name for p in dst.iterdir() if p.name.startswith(".")], [])
+
+    def test_safe_download_asset_enforces_streaming_size_cap_and_rejects_missing_size(self):
+        # Regression: safe_download_asset must fail closed when asset metadata
+        # omits size, AND must enforce PLXFUZZ_MAX_COMPRESSED_BYTES while
+        # streaming from `gh release download --output -` if metadata is stale
+        # or forged (cleaning up any partial temp file).
+        mockbin = self.root / "dl-mockbin"
+        mockbin.mkdir()
+        dest = self.root / "dl-dest"
+        dest.mkdir()
+
+        # Case 1: release metadata omits `size` -> refused before download.
+        (mockbin / "gh").write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+            '  echo \'{"assets":[{"name":"corpus-t.tar.zst"}]}\'\n'
+            '  exit 0\n'
+            'fi\n'
+            'echo "should not have invoked download" >&2\n'
+            'exit 99\n'
+        )
+        (mockbin / "gh").chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{mockbin}:{env['PATH']}"
+        env["PLXFUZZ_MAX_COMPRESSED_BYTES"] = "2048"
+        res1 = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{PACKAGE / "lib/corpus-archive.sh"}"; safe_download_asset tag corpus-t.tar.zst "{dest}"',
+            ],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(res1.returncode, 1)
+        self.assertIn("missing/invalid size metadata", res1.stderr)
+        self.assertEqual(list(dest.iterdir()), [])
+
+        # Case 2: metadata lies (says 100 bytes), but download streams 128 KiB ->
+        # aborted mid-stream with zero leftover files.
+        (mockbin / "gh").write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+            '  echo \'{"assets":[{"name":"corpus-t.tar.zst","size":100}]}\'\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "release" ] && [ "$2" = "download" ]; then\n'
+            '  python3 -c "import sys; sys.stdout.buffer.write(b\'X\' * 131072)"\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 1\n'
+        )
+        (mockbin / "gh").chmod(0o755)
+        res2 = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{PACKAGE / "lib/corpus-archive.sh"}"; safe_download_asset tag corpus-t.tar.zst "{dest}"',
+            ],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("aborted streaming download", res2.stderr)
+        self.assertEqual(list(dest.iterdir()), [])
 
 
 if __name__ == "__main__":

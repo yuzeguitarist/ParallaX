@@ -286,7 +286,7 @@ _NON_MACRO_KEYWORDS = frozenset({
 
 
 def _shadows_tokio_select(tokens):
-    """Return True if the file defines a local `tokio` module/alias or local `select` macro."""
+    """Return True if the file defines/imports a local `tokio` namespace or `select` macro."""
     n = len(tokens)
     for idx, (kind, val, _s, _e) in enumerate(tokens):
         if kind != "IDENT":
@@ -304,6 +304,34 @@ def _shadows_tokio_select(tokens):
             and _norm_ident(tokens[idx + 2][1]) == "select"
         ):
             return True
+        # Conservatively treat any `use` statement that imports `tokio` from a
+        # non-root path (e.g. `use crate::fake::tokio;`, `use foo::{bar, tokio};`,
+        # `use self::tokio;`) as shadowing the external `tokio` crate, while
+        # continuing to allow top-level `use tokio::...;` and `use ::tokio::...;`.
+        if val == "use":
+            j = idx + 1
+            if (
+                j + 1 < n
+                and tokens[j][0] == "PUNCT"
+                and tokens[j][1] == ":"
+                and tokens[j + 1][0] == "PUNCT"
+                and tokens[j + 1][1] == ":"
+            ):
+                j += 2
+            if j < n and tokens[j][0] == "IDENT" and _norm_ident(tokens[j][1]) == "tokio":
+                j += 1
+            depth = 0
+            while j < n:
+                tk_kind, tk_val, _ts, _te = tokens[j]
+                if tk_kind == "PUNCT" and tk_val == "{":
+                    depth += 1
+                elif tk_kind == "PUNCT" and tk_val == "}":
+                    depth = max(0, depth - 1)
+                elif tk_kind == "PUNCT" and tk_val == ";" and depth == 0:
+                    break
+                elif tk_kind == "IDENT" and _norm_ident(tk_val) == "tokio":
+                    return True
+                j += 1
     return False
 
 

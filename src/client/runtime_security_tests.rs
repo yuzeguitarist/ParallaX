@@ -338,7 +338,9 @@ async fn mux_download_shutdown_is_bounded_and_interruptible_after_fin() {
     tx.send(DownloadEvent(b"body".to_vec())).await.unwrap();
     terminal.set(DownloadOutcome::Fin);
     drop(tx);
-    shutdown_started.notified().await;
+    timeout(Duration::from_secs(2), shutdown_started.notified())
+        .await
+        .expect("local shutdown must start");
     let outcome = timeout(Duration::from_secs(2), outcome_rx)
         .await
         .expect("stalled shutdown must hit idle deadline")
@@ -369,7 +371,9 @@ async fn mux_download_shutdown_is_bounded_and_interruptible_after_fin() {
     ));
     terminal.set(DownloadOutcome::Fin);
     drop(tx);
-    shutdown_started.notified().await;
+    timeout(Duration::from_secs(2), shutdown_started.notified())
+        .await
+        .expect("local shutdown must start");
     drop(cancel_tx);
     let outcome = timeout(Duration::from_secs(2), outcome_rx)
         .await

@@ -55,7 +55,9 @@ except Exception:
 for entry in assets:
     if isinstance(entry, dict) and entry.get("name") == asset:
         size = entry.get("size")
-        if isinstance(size, int) and size > cap:
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            print("invalid_size")
+        elif size > cap:
             print(f"oversize:{size}")
         else:
             print("ok")
@@ -67,6 +69,10 @@ PY
       absent)
         return 2
         ;;
+      invalid_size)
+        echo "corpus-archive: refusing to download asset $asset with missing/invalid size metadata" >&2
+        return 1
+        ;;
       oversize:*)
         echo "corpus-archive: refusing to download oversized asset $asset (${status#oversize:} > $PLXFUZZ_MAX_COMPRESSED_BYTES bytes)" >&2
         return 1
@@ -76,25 +82,99 @@ PY
     esac
   fi
 
-  local out_file="$dest_dir/$asset"
-  rm -f "$out_file" 2>/dev/null || true
-  local err_file="$dest_dir/.gh-dl-err.$$"
-  if gh release download "$tag" "${repo_args[@]}" --pattern "$asset" --dir "$dest_dir" --clobber >/dev/null 2>"$err_file"; then
-    rm -f "$err_file" 2>/dev/null || true
-    if [ -f "$out_file" ] && [ ! -L "$out_file" ]; then
-      return 0
-    fi
-    return 1
-  fi
-  local err_msg=""
-  err_msg="$(cat "$err_file" 2>/dev/null || true)"
-  rm -f "$err_file" "$out_file" 2>/dev/null || true
-  case "$err_msg" in
-    *"no assets match"*|*"release not found"*|*"Not Found"*)
-      return 2
-      ;;
-  esac
-  return 1
+  python3 - "$tag" "$asset" "$dest_dir" "$PLXFUZZ_MAX_COMPRESSED_BYTES" "$repo" <<'PY'
+import os
+import subprocess
+import sys
+import tempfile
+
+tag, asset, dest_dir, cap_raw, repo = sys.argv[1:6]
+cap = int(cap_raw)
+if (
+    not asset
+    or asset in (".", "..")
+    or asset.startswith(".")
+    or "/" in asset
+    or "\\" in asset
+    or "\x00" in asset
+):
+    sys.stderr.write(f"corpus-archive: invalid asset name {asset!r}\n")
+    sys.exit(1)
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+cmd = ["gh", "release", "download", tag]
+if repo:
+    cmd.extend(["--repo", repo])
+cmd.extend(["--pattern", asset, "--output", "-"])
+
+dest_dir_fd = os.open(dest_dir, dir_flags)
+tmp_name = f".plxfuzz-dl.{os.getpid()}"
+out_fd = None
+proc = None
+try:
+    try:
+        os.unlink(asset, dir_fd=dest_dir_fd)
+    except FileNotFoundError:
+        pass
+    try:
+        os.unlink(tmp_name, dir_fd=dest_dir_fd)
+    except FileNotFoundError:
+        pass
+    out_fd = os.open(tmp_name, tmp_flags, 0o600, dir_fd=dest_dir_fd)
+    with tempfile.TemporaryFile() as err_tmp:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_tmp)
+        written = 0
+        oversized = False
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            if written + len(chunk) > cap:
+                oversized = True
+                proc.kill()
+                break
+            view = memoryview(chunk)
+            offset = 0
+            while offset < len(view):
+                offset += os.write(out_fd, view[offset:])
+            written += len(chunk)
+        proc.stdout.close()
+        rc = proc.wait()
+        os.close(out_fd)
+        out_fd = None
+        if oversized:
+            os.unlink(tmp_name, dir_fd=dest_dir_fd)
+            sys.stderr.write(
+                f"corpus-archive: aborted streaming download of {asset} exceeding {cap} bytes\n"
+            )
+            sys.exit(1)
+        if rc != 0:
+            os.unlink(tmp_name, dir_fd=dest_dir_fd)
+            err_tmp.seek(0)
+            err_msg = err_tmp.read(4096).decode("utf-8", errors="replace")
+            if any(tok in err_msg for tok in ("no assets match", "release not found", "Not Found")):
+                sys.exit(2)
+            sys.exit(1)
+        os.replace(tmp_name, asset, src_dir_fd=dest_dir_fd, dst_dir_fd=dest_dir_fd)
+except BaseException:
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    if out_fd is not None:
+        try:
+            os.close(out_fd)
+        except OSError:
+            pass
+    try:
+        os.unlink(tmp_name, dir_fd=dest_dir_fd)
+    except OSError:
+        pass
+    raise
+finally:
+    os.close(dest_dir_fd)
+PY
 }
 
 # safe_extract_corpus <archive.tar.zst> <dest_dir> [max_file_bytes] [max_total_bytes] [max_files] [budget_file]
@@ -610,15 +690,42 @@ file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOC
 out_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 sha1_re = re.compile(r"^[0-9a-f]{40}$")
 
+def iter_nul_entries(path, max_entry_bytes=4096):
+    buf = bytearray()
+    with open(path, "rb") as lf:
+        while True:
+            chunk = lf.read(65536)
+            if not chunk:
+                if buf:
+                    if len(buf) <= max_entry_bytes:
+                        yield os.fsdecode(bytes(buf))
+                break
+            start = 0
+            while True:
+                nul = chunk.find(b"\x00", start)
+                if nul == -1:
+                    rem = chunk[start:]
+                    if len(buf) + len(rem) <= max_entry_bytes + 1:
+                        buf.extend(rem)
+                    else:
+                        buf = bytearray(b"!" * (max_entry_bytes + 1))
+                    break
+                piece = chunk[start:nul]
+                if len(buf) + len(piece) <= max_entry_bytes:
+                    buf.extend(piece)
+                    if buf:
+                        yield os.fsdecode(bytes(buf))
+                buf.clear()
+                start = nul + 1
+
 staged = 0
 total_bytes = 0
 src_dir_fd = os.open(src_dir, dir_flags)
 stage_dir_fd = os.open(stage_dir, dir_flags)
 try:
-    with open(list_file, "rb") as lf:
-        raw_list = lf.read()
-    entries = [os.fsdecode(part) for part in raw_list.split(b"\x00") if part]
-    for filename in entries:
+    for filename in iter_nul_entries(list_file):
+        if staged >= max_files or total_bytes >= max_total:
+            break
         if (
             not filename
             or filename in (".", "..")
@@ -628,8 +735,6 @@ try:
             or "\x00" in filename
         ):
             continue
-        if staged >= max_files or total_bytes >= max_total:
-            break
         try:
             in_fd = os.open(filename, file_flags, dir_fd=src_dir_fd)
         except OSError:

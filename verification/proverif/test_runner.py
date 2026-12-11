@@ -308,10 +308,23 @@ class SourceContractTests(unittest.TestCase):
         nested_macro = "fn outer() { call(discard!(const A: usize = 1; const B: usize = 2;)); }\n"
         with self.assertRaises(ValueError):
             checker.source_span(nested_macro, {"id": "r", "start": "const A:", "end": "const B:"})
-        # Shadowed `tokio::select!` must NOT get the Tokio exception.
-        shadowed = "mod tokio { macro_rules! select { ($($t:tt)*) => {}; } }\nfn g() { tokio::select! { const A: usize = 1; const B: usize = 2; } }\n"
-        with self.assertRaises(ValueError):
-            checker.source_span(shadowed, {"id": "r", "start": "const A:", "end": "const B:"})
+        # Shadowed `tokio::select!` must NOT get the Tokio exception (including
+        # bare `use ...::tokio` and grouped `use ...::{..., tokio}` re-exports).
+        for shadowed in (
+            "mod tokio { macro_rules! select { ($($t:tt)*) => {}; } }\nfn g() { tokio::select! { const A: usize = 1; const B: usize = 2; } }\n",
+            "use crate::fake::tokio;\nfn g() { tokio::select! { const A: usize = 1; const B: usize = 2; } }\n",
+            "use fake::{other, tokio};\nfn g() { tokio::select! { const A: usize = 1; const B: usize = 2; } }\n",
+            "use self::tokio::select;\nfn g() { tokio::select! { const A: usize = 1; const B: usize = 2; } }\n",
+        ):
+            with self.assertRaises(ValueError, msg=shadowed):
+                checker.source_span(shadowed, {"id": "r", "start": "const A:", "end": "const B:"})
+        # Legitimate top-level `use tokio::...` and `use ::tokio::...` remain allowed.
+        for legit in (
+            "use tokio::io;\nfn g() { tokio::select! { const A: usize = 1; const B: usize = 2; } }\n",
+            "use ::tokio::select;\nfn g() { ::tokio::select! { const A: usize = 1; const B: usize = 2; } }\n",
+        ):
+            span = checker.source_span(legit, {"id": "r", "start": "const A:", "end": "const B:"})
+            self.assertIn("const A: usize = 1;", span)
         # Generic `Fn() -> bool` arrows and braced const generic args in return types.
         complex_sig = (
             "pub fn f<F: Fn() -> bool>(cb: F) -> SizedValue<{ 1 + 1 }> {\n"

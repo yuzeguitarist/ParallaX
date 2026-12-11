@@ -6,10 +6,12 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::crypto::session::CipherSuite;
 
 const CONNECT_MAGIC: &[u8; 4] = b"PX1C";
-/// Trailing capability tag appended to single-stream TCP `PX1C` requests when
-/// both peers negotiate AEAD-authenticated EOF records (`F-024`). Legacy peers
-/// that expect plain `PX1C` reject the trailing byte with `InvalidPayloadLength`
-/// before opening a target, preventing silent mixed-version half-close breakage.
+/// Trailing capability tag appended by upgraded single-stream TCP clients to
+/// `PX1C` requests (`F-024`) and required by upgraded servers on single-stream
+/// TCP. Legacy servers expecting plain `PX1C` reject the trailing byte with
+/// `InvalidPayloadLength` before opening a target, and upgraded servers reject
+/// untagged legacy `PX1C` on TCP, preventing silent mixed-version half-close
+/// breakage.
 const CONNECT_AUTH_EOF_TAG: u8 = 0x01;
 const PQ_REKEY_MAGIC: &[u8; 4] = b"PX1Q";
 const SERVER_KEY_EXCHANGE_MAGIC: &[u8; 4] = b"PX1K";
@@ -530,7 +532,22 @@ impl ConnectRequest {
     where
         R: rand::Rng + ?Sized,
     {
-        band_shaping_pad(self.encoded_len(), max_extra_pad, rng)
+        Self::shaping_extra_pad_for_len(self.encoded_len(), max_extra_pad, rng)
+    }
+
+    /// Compute the CONNECT shaping pad for an already-serialized payload length
+    /// (such as [`Self::encode_with_auth_eof`], which appends the 1-byte
+    /// authenticated-EOF capability tag) so the emitted wire record stays within
+    /// the configured band + jitter bounds.
+    pub fn shaping_extra_pad_for_len<R>(
+        encoded_len: usize,
+        max_extra_pad: usize,
+        rng: &mut R,
+    ) -> usize
+    where
+        R: rand::Rng + ?Sized,
+    {
+        band_shaping_pad(encoded_len, max_extra_pad, rng)
     }
 
     pub fn target(&self) -> String {
@@ -561,8 +578,10 @@ impl ConnectRequest {
     }
 
     /// Encode this `PX1C` request with the trailing authenticated-EOF capability
-    /// tag (`CONNECT_AUTH_EOF_TAG`), used for single-stream TCP relays so peers
-    /// explicitly agree on AEAD-authenticated EOF records before opening a target.
+    /// tag (`CONNECT_AUTH_EOF_TAG`). Upgraded single-stream TCP clients always
+    /// emit this tag and upgraded servers always require it on single-stream
+    /// TCP, so legacy servers reject new TCP clients before opening a target
+    /// rather than failing mid-stream on half-close.
     pub fn encode_with_auth_eof(&self) -> Result<Vec<u8>, ConnectRequestError> {
         let mut out = self.encode()?;
         out.push(CONNECT_AUTH_EOF_TAG);
@@ -3264,6 +3283,41 @@ mod tests {
                     "wire {wire} (raw {raw_wire} + pad {pad}) not a shaped size"
                 );
             }
+
+            // Tagged TCP CONNECT (`encode_with_auth_eof`) adds 1 byte; sizing
+            // from the serialized payload length keeps even maximum-jitter
+            // records inside every band ceiling.
+            let tagged = request.encode_with_auth_eof().unwrap();
+            assert_eq!(tagged.len(), request.encoded_len() + 1);
+            let tagged_wire = tagged.len() + DATA_RECORD_WIRE_OVERHEAD;
+            let mut hit_max_jitter = false;
+            for seed in 0..4000u64 {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let pad = ConnectRequest::shaping_extra_pad_for_len(
+                    tagged.len(),
+                    max_extra_pad,
+                    &mut rng,
+                );
+                assert!(
+                    pad <= max_extra_pad,
+                    "tagged pad {pad} exceeds cap {max_extra_pad}"
+                );
+                let wire = tagged_wire + pad;
+                assert!(
+                    connect_record_size_is_shaped(wire),
+                    "tagged wire {wire} (raw {tagged_wire} + pad {pad}) out of shaped bounds"
+                );
+                if CONNECT_RECORD_SIZE_BANDS
+                    .iter()
+                    .any(|&center| wire == center + SHAPED_RECORD_SIZE_JITTER)
+                {
+                    hit_max_jitter = true;
+                }
+            }
+            assert!(
+                hit_max_jitter,
+                "4000 seeds must exercise the maximum-jitter boundary for payload_len={payload_len}"
+            );
         }
     }
 

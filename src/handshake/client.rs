@@ -345,7 +345,8 @@ impl ClientDataSession {
             .seal_to_server
             .max_plaintext_len()
             .saturating_sub(payload.len());
-        let shaping_pad = request.shaping_extra_pad(max_extra_pad, rng);
+        let shaping_pad =
+            ConnectRequest::shaping_extra_pad_for_len(payload.len(), max_extra_pad, rng);
         let mut out = Vec::new();
         self.seal_to_server.seal_into_exact_padded(
             payload.as_slice(),
@@ -913,21 +914,71 @@ mod tests {
             port: 443,
             initial_payload: b"hello".to_vec(),
         };
-        for seed in 0..32 {
-            let mut rng = StdRng::seed_from_u64(seed);
-            let mut session = ClientDataSession::new(keys.clone(), traffic).unwrap();
-            let record = session
-                .build_connect_record(request.clone(), &mut rng)
-                .unwrap();
-            let header = crate::tls::record::parse_header(&record).unwrap();
+        for auth_eof in [false, true] {
+            for seed in 0..64 {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let mut session = ClientDataSession::new(keys.clone(), traffic).unwrap();
+                let record = if auth_eof {
+                    session
+                        .build_connect_record_with_auth_eof(request.clone(), &mut rng)
+                        .unwrap()
+                } else {
+                    session
+                        .build_connect_record(request.clone(), &mut rng)
+                        .unwrap()
+                };
+                let header = crate::tls::record::parse_header(&record).unwrap();
+                assert!(
+                    crate::protocol::command::connect_record_size_is_shaped(header.payload_len),
+                    "CONNECT wire size {} drifted off-band under non-zero padding (auth_eof={auth_eof}, seed {seed})",
+                    header.payload_len
+                );
+                let (mut open_from_client, _) = data_codecs(&keys, traffic).unwrap();
+                let payload = open_from_client.open(&record).unwrap();
+                let (decoded, decoded_auth_eof) =
+                    ConnectRequest::decode_ref_with_auth_eof(&payload).unwrap();
+                assert_eq!(decoded_auth_eof, auth_eof);
+                assert_eq!(decoded.host, request.host);
+                assert_eq!(decoded.port, request.port);
+                assert_eq!(decoded.initial_payload, request.initial_payload.as_slice());
+            }
+
+            // Exercise the top band (1353) up to its exact max-jitter ceiling (1449):
+            // if the 1-byte auth_eof tag were omitted from shaping pad sizing,
+            // maximum-jitter tagged records would land at 1450 (out of band).
+            let top_band_request = ConnectRequest {
+                host: "example.com".to_owned(),
+                port: 443,
+                initial_payload: vec![0x42; 800],
+            };
+            let mut hit_band_ceiling = false;
+            for seed in 0..8000u64 {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let mut session = ClientDataSession::new(keys.clone(), traffic).unwrap();
+                let record = if auth_eof {
+                    session
+                        .build_connect_record_with_auth_eof(top_band_request.clone(), &mut rng)
+                        .unwrap()
+                } else {
+                    session
+                        .build_connect_record(top_band_request.clone(), &mut rng)
+                        .unwrap()
+                };
+                let header = crate::tls::record::parse_header(&record).unwrap();
+                assert!(
+                    crate::protocol::command::connect_record_size_is_shaped(header.payload_len),
+                    "top-band CONNECT wire size {} exceeded shaped ceiling (auth_eof={auth_eof}, seed {seed})",
+                    header.payload_len
+                );
+                if !crate::protocol::command::connect_record_size_is_shaped(header.payload_len + 1)
+                {
+                    hit_band_ceiling = true;
+                }
+            }
             assert!(
-                crate::protocol::command::connect_record_size_is_shaped(header.payload_len),
-                "CONNECT wire size {} drifted off-band under non-zero padding (seed {seed})",
-                header.payload_len
+                hit_band_ceiling,
+                "8000 seeds must hit the exact band ceiling where +1 byte would escape (auth_eof={auth_eof})"
             );
-            let (mut open_from_client, _) = data_codecs(&keys, traffic).unwrap();
-            let payload = open_from_client.open(&record).unwrap();
-            assert_eq!(ConnectRequest::decode(&payload).unwrap(), request);
         }
     }
 

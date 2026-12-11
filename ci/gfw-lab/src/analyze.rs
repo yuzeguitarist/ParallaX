@@ -370,6 +370,27 @@ mod tests {
     }
 
     #[test]
+    fn record_budget_exhausted_sets_truncated_flag_without_changing_proxy_verdict() {
+        let benign_tls = vec![
+            0x16, 0x03, 0x01, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x2b, 0x03, 0x03, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+            0x02, 0x13, 0x01, 0x01, 0x00,
+        ];
+        let baseline = analyze_flow(&obs_with(benign_tls.clone()));
+        let mut truncated = obs_with(benign_tls);
+        truncated.record_budget_exhausted = true;
+        let analyzed = analyze_flow(&truncated);
+        assert!(analyzed
+            .verdict
+            .flags
+            .contains(&"record_samples_truncated".to_string()));
+        assert_eq!(
+            analyzed.verdict.flagged_as_proxy,
+            baseline.verdict.flagged_as_proxy
+        );
+    }
+
+    #[test]
     fn constant_size_nonfull_shaper_is_flagged() {
         let mut obs = obs_with(vec![
             0x16, 0x03, 0x01, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x2b, 0x03, 0x03, 0, 0, 0, 0, 0, 0, 0,
