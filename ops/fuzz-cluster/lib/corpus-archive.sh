@@ -329,6 +329,7 @@ try:
     total_bytes = 0
     file_count = 0
     staged_entries = []
+    seen_names = set()
 
     with tarfile.open(fileobj=bounded, mode="r|") as tf:
         for member in tf:
@@ -337,6 +338,9 @@ try:
                 if not member.isdir():
                     raise ValueError(f"non-directory root entry: {member.name!r}")
                 continue
+            if leaf in seen_names:
+                raise ValueError(f"duplicate archive member rejected: {leaf!r}")
+            seen_names.add(leaf)
             if not member.isreg():
                 raise ValueError(f"non-regular archive member rejected: {member.name!r} (type={member.type!r})")
             if member.size < 0 or member.size > max_file_bytes:
@@ -409,6 +413,44 @@ try:
                 if st is not None and stat.S_ISDIR(st.st_mode):
                     raise ValueError(f"destination entry {leaf!r} is a directory")
 
+            # Atomically reserve the target-budget charge BEFORE moving any
+            # staged file into dest_dir so a failed budget write can never
+            # undercount committed bytes for subsequent archives.
+            if budget_file and total_bytes > 0:
+                budget_abs = os.path.abspath(budget_file)
+                budget_dir = os.path.dirname(budget_abs) or "."
+                budget_base = os.path.basename(budget_abs)
+                budget_dir_fd = open_dir_nofollow(budget_dir)
+                budget_tmp = f".plxfuzz-budget.{os.getpid()}"
+                try:
+                    try:
+                        os.unlink(budget_tmp, dir_fd=budget_dir_fd)
+                    except FileNotFoundError:
+                        pass
+                    bf_fd = os.open(
+                        budget_tmp,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                        dir_fd=budget_dir_fd,
+                    )
+                    try:
+                        payload = f"{budget_used + total_bytes}\n".encode("utf-8")
+                        view = memoryview(payload)
+                        off = 0
+                        while off < len(view):
+                            off += os.write(bf_fd, view[off:])
+                    finally:
+                        os.close(bf_fd)
+                    os.replace(budget_tmp, budget_base, src_dir_fd=budget_dir_fd, dst_dir_fd=budget_dir_fd)
+                except BaseException:
+                    try:
+                        os.unlink(budget_tmp, dir_fd=budget_dir_fd)
+                    except OSError:
+                        pass
+                    raise
+                finally:
+                    os.close(budget_dir_fd)
+
             for leaf, size in staged_entries:
                 try:
                     st = os.lstat(leaf, dir_fd=dest_fd)
@@ -430,12 +472,6 @@ except Exception as exc:
     sys.stderr.write(f"corpus-archive: rejected {archive_path}: {exc}\n")
     sys.exit(1)
 finally:
-    if budget_file and committed_bytes > 0:
-        try:
-            with open(budget_file, "w", encoding="utf-8") as bf:
-                bf.write(f"{budget_used + committed_bytes}\n")
-        except OSError:
-            pass
     if proc is not None and proc.stdout is not None:
         proc.stdout.close()
     if staging is not None:
@@ -544,6 +580,7 @@ try:
     bounded = BoundedStream(proc.stdout, max_stream_bytes)
     total_bytes = 0
     file_count = 0
+    seen_names = set()
     with tarfile.open(fileobj=bounded, mode="r|") as tf:
         for member in tf:
             leaf = normalize_leaf(member.name)
@@ -551,6 +588,9 @@ try:
                 if not member.isdir():
                     raise ValueError(f"non-directory root entry: {member.name!r}")
                 continue
+            if leaf in seen_names:
+                raise ValueError(f"duplicate archive member rejected: {leaf!r}")
+            seen_names.add(leaf)
             if not member.isreg():
                 raise ValueError(f"non-regular archive member rejected: {member.name!r}")
             if member.size < 0 or member.size > max_file_bytes:

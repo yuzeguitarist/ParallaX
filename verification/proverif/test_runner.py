@@ -283,14 +283,16 @@ class SourceContractTests(unittest.TestCase):
 
     def test_scanner_handles_cfg_attr_inline_unary_not_nested_macros_and_const_generics(self):
         # Harmless #[cfg_attr(feature = "fast", inline)] is unconditionally compiled,
-        # while #[cfg_attr(..., cfg(...))] is rejected.
+        # while #[cfg_attr(..., cfg(...))] and raw #[cfg_attr(..., r#cfg(...))] are rejected.
         inline_src = '#[cfg_attr(feature = "fast", inline)]\npub fn f() {\n    ok();\n}\n'
         self.assertIn("ok();", checker.source_span(inline_src, {"id": "f", "function": "f"}))
-        with self.assertRaises(ValueError):
-            checker.source_span(
-                '#[cfg_attr(not(test), cfg(feature = "a"))]\npub fn f() {\n    ok();\n}\n',
-                {"id": "f", "function": "f"},
-            )
+        for gated in (
+            '#[cfg_attr(not(test), cfg(feature = "a"))]\npub fn f() {\n    ok();\n}\n',
+            '#[cfg_attr(all(), r#cfg(any()))]\npub fn f() {\n    ok();\n}\n',
+            '#[r#cfg(feature = "a")]\npub fn f() {\n    ok();\n}\n',
+        ):
+            with self.assertRaises(ValueError, msg=gated):
+                checker.source_span(gated, {"id": "f", "function": "f"})
         # Unary `!` after keywords (`return !{ ... }`, `if !(...)`) is NOT a macro.
         unary_src = (
             "fn outer(x: bool) -> bool {\n"
@@ -325,7 +327,8 @@ class SourceContractTests(unittest.TestCase):
         ):
             span = checker.source_span(legit, {"id": "r", "start": "const A:", "end": "const B:"})
             self.assertIn("const A: usize = 1;", span)
-        # Generic `Fn() -> bool` arrows and braced const generic args in return types.
+        # Generic `Fn() -> bool` arrows, braced const generic args, and
+        # return-type macros (`-> ty!{}`) must not truncate the function span.
         complex_sig = (
             "pub fn f<F: Fn() -> bool>(cb: F) -> SizedValue<{ 1 + 1 }> {\n"
             "    let _ = cb();\n"
@@ -334,6 +337,9 @@ class SourceContractTests(unittest.TestCase):
         )
         span = checker.source_span(complex_sig, {"id": "f", "function": "f"})
         self.assertIn("real_body()", span)
+        macro_ret_sig = "pub fn g() -> ty!{ A } {\n    real_macro_body()\n}\n"
+        span2 = checker.source_span(macro_ret_sig, {"id": "g", "function": "g"})
+        self.assertIn("real_macro_body()", span2)
 
 
 if __name__ == "__main__":

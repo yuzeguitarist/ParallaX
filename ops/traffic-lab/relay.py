@@ -447,8 +447,18 @@ class LabHandler(http.server.BaseHTTPRequestHandler):
             if len(encoded) > MAX_SERIALIZED_COMPLETION_BYTES:
                 raise ValueError("serialized completion exceeds budget")
             path = self.server.args.output / (result["trial"] + ".json")
-            with path.open("xb") as output:
-                output.write(encoded)
+            created = False
+            try:
+                with path.open("xb") as output:
+                    created = True
+                    output.write(encoded)
+            except OSError:
+                if created:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                raise
             self.respond("{}", "application/json")
         except (TimeoutError, socket.timeout):
             self.close_connection = True

@@ -397,10 +397,11 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         uploads.mkdir()
         mockbin = self.root / "owner-mockbin"
         mockbin.mkdir()
+        canon_size = oversized_canon.stat().st_size
         (mockbin / "gh").write_text(
             "#!/usr/bin/env bash\n"
             'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
-            '  echo \'{"assets":[{"name":"corpus-tls_client_hello.tar.zst","size":512}]}\'\n'
+            f'  echo \'{{"assets":[{{"name":"corpus-tls_client_hello.tar.zst","size":{canon_size}}}]}}\'\n'
             '  exit 0\n'
             'fi\n'
             'if [ "$1" = "release" ] && [ "$2" = "download" ]; then\n'
@@ -457,7 +458,8 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertEqual(list(uploads.iterdir()), [], "sync_owned must NOT clobber canonical when seed extraction fails")
-        self.assertIn("REFUSING to merge/upload", res.stderr)
+        self.assertIn("existing canonical failed validation", res.stderr)
+        self.assertIn("archive member count exceeded 3", res.stderr)
 
     def test_cmin_untar_extracts_valid_and_rejects_bomb_and_symlink_without_running_main(self):
         # F-018 + F-005 regression exercising real cmin.sh untar() without
@@ -631,6 +633,78 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         self.assertEqual(res2.returncode, 1)
         self.assertIn("aborted streaming download", res2.stderr)
         self.assertEqual(list(dest.iterdir()), [])
+
+    def test_sync_pull_skips_contrib_upload_when_canonical_download_errors(self):
+        # Regression: safe_download_asset returns 1 on download/size error and
+        # 2 only when the asset is confirmed absent. sync_pull must skip the
+        # target on rc=1 instead of treating canonical as empty and uploading
+        # a full-corpus contrib overwrite.
+        src = self.root / "pull-err-src"
+        corpus_dir = src / "fuzz/corpus/tls_client_hello"
+        corpus_dir.mkdir(parents=True)
+        (corpus_dir / "local_seed").write_bytes(b"local-only")
+
+        etc = self.root / "pull-err-etc/plxfuzz"
+        etc.mkdir(parents=True)
+        owner_out = subprocess.run(
+            ["bash", "-c", f'. "{PACKAGE / "lib/shard-table.sh"}"; owner_box tls_client_hello'],
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        peer_node = "box-b" if owner_out == "box-a" else "box-a"
+        (etc / "node-id").write_text(peer_node + "\n")
+        (etc / "campaign-tag").write_text("fuzz-corpus-test\n")
+        (etc / "repo").write_text("yuzeguitarist/ParallaX\n")
+
+        uploads = self.root / "pull-err-uploads"
+        uploads.mkdir()
+        mockbin = self.root / "pull-err-mockbin"
+        mockbin.mkdir()
+        (mockbin / "gh").write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+            '  echo \'{"assets":[{"name":"corpus-tls_client_hello.tar.zst","size":999999999999}]}\'\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "release" ] && [ "$2" = "upload" ]; then\n'
+            f'  cp "$4" "{uploads}/$(basename "$4")"\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 1\n'
+        )
+        (mockbin / "gh").chmod(0o755)
+
+        sync_src = (
+            (PACKAGE / "bin/sync.sh")
+            .read_text()
+            .replace("ETC=/etc/plxfuzz", f"ETC={etc}")
+            .replace("for t in $ALL_TARGETS; do", "for t in tls_client_hello; do")
+        )
+        sync_copy = self.root / "pull-err-sync.sh"
+        sync_copy.write_text(sync_src)
+        lib_dir = self.root / "lib"
+        lib_dir.mkdir(exist_ok=True)
+        shutil.copyfile(PACKAGE / "lib/shard-table.sh", lib_dir / "shard-table.sh")
+        shutil.copyfile(PACKAGE / "lib/corpus-archive.sh", lib_dir / "corpus-archive.sh")
+
+        env = os.environ.copy()
+        env["PATH"] = f"{mockbin}:{env['PATH']}"
+        env["PLXFUZZ_SRC"] = str(src)
+        res = subprocess.run(
+            ["bash", str(sync_copy)],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(
+            list(uploads.iterdir()),
+            [],
+            "sync_pull must not upload contrib when canonical download returns rc=1",
+        )
+        self.assertIn("skipping target because canonical download failed", res.stderr)
 
 
 if __name__ == "__main__":

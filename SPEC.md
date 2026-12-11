@@ -836,12 +836,25 @@ offset  size      field
 6+H     2         port       (u16 BE, non-zero)
 8+H     4         payload_len (u32 BE)
 12+H    payload_len  initial_payload  (0-RTT application bytes, may be empty)
+12+H+P  0 or 1    auth_eof_tag (0x01; REQUIRED on single-stream TCP, ABSENT on QUIC single-stream and mux Open)
 ```
 
 Validation (each maps to a `ConnectRequestError`, §16): empty host → `EmptyHost`; host > 255
 → `HostTooLong`; non-UTF-8 host → `InvalidHost`; port == 0 → `ZeroPort`;
-trailing bytes ≠ declared `payload_len` → `InvalidPayloadLength`; < 4 bytes →
-`Truncated`; wrong magic → `BadMagic`.
+trailing bytes ≠ declared `payload_len` (or single trailing byte ≠ `0x01` where allowed) →
+`InvalidPayloadLength`; < 4 bytes → `Truncated`; wrong magic → `BadMagic`.
+
+**Single-stream TCP authenticated-EOF capability trailer & upgrade note.** On
+single-stream TCP relays, clients MUST append the 1-byte `auth_eof_tag` (`0x01`)
+trailer to `PX1C` and both peers MUST terminate clean uploads/downloads with an
+AEAD-authenticated EOF record (`DATA_RECORD_KIND_EOF`) so a bare TCP `FIN` cannot
+be forged to truncate a stream. Servers reject untagged single-stream TCP `PX1C`
+requests before dialing any target, and older servers reject tagged requests with
+`InvalidPayloadLength` before dialing any target (including when `data_target` is
+configured). Single-stream TCP deployments therefore require a coordinated
+client/server upgrade; QUIC single-stream relays (which use QUIC's authenticated
+stream `FIN`) and multiplexed relays (which use authenticated `MuxFrameKind::Fin`
+on `Open` payloads) keep the untagged `PX1C` wire format.
 
 `host` is a textual host (e.g. `"example.com"`, `"93.184.216.34"`,
 `"2606:2800:220:1:248:1893:25c8:1946"`), not a typed address — the server

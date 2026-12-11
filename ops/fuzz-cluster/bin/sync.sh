@@ -110,8 +110,9 @@ maxlen_for() {
 # tar a corpus dir excluding macOS cruft / dotfiles, atomically and validated
 # against reader policy before returning success so partial or oversized
 # archives are never uploaded over a canonical asset.
-tar_corpus() {  # <dir> <out.tar.zst>
+tar_corpus() {  # <dir> <out.tar.zst> [max_total_bytes]
   local dir="$1" out="$2"
+  local max_total="${3:-$PLXFUZZ_MAX_ARCHIVE_BYTES}"
   local tmp="${out}.tmp.$$"
   rm -f "$tmp" "$out" 2>/dev/null || true
   # NOTE: do NOT add --exclude='.*' here. With `-C "$dir" .` every member is
@@ -124,7 +125,7 @@ tar_corpus() {  # <dir> <out.tar.zst>
     return 1
   fi
   if ! safe_validate_corpus_archive "$tmp" \
-      "$PLXFUZZ_MAX_FILE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_FILES"; then
+      "$PLXFUZZ_MAX_FILE_BYTES" "$max_total" "$PLXFUZZ_MAX_ARCHIVE_FILES"; then
     rm -f "$tmp" 2>/dev/null || true
     return 1
   fi
@@ -213,8 +214,14 @@ sync_owned() {  # <target>
   # re-tar the (now merged) canonical corpus and publish it under a per-target
   # flock so the owner's cmin (now owner-only) and sync never clobber each other
   # mid-upload (L-5). The lock dir is shared with cmin.sh ($STATE/corpus-<t>.lock).
+  # Validate canonical publication against min(archive_cap, target_cap) so the
+  # published canonical can always be seeded on the next owner tick.
+  local owner_max_bytes="$PLXFUZZ_MAX_ARCHIVE_BYTES"
+  if [ "$PLXFUZZ_MAX_TARGET_BYTES" -lt "$owner_max_bytes" ]; then
+    owner_max_bytes="$PLXFUZZ_MAX_TARGET_BYTES"
+  fi
   local out="$WORK/corpus-$t.tar.zst"
-  if tar_corpus "$cdir" "$out"; then
+  if tar_corpus "$cdir" "$out" "$owner_max_bytes"; then
     local nf; nf="$(find "$cdir" -type f 2>/dev/null | wc -l | tr -d ' ')"
     local lockdir=/var/lib/plxfuzz/state; mkdir -p "$lockdir" 2>/dev/null || true
     if flock "$lockdir/corpus-$t.lock" gh release upload "$TAG" "$out" --repo "$REPO" --clobber >/dev/null 2>&1; then
@@ -222,6 +229,8 @@ sync_owned() {  # <target>
     else
       echo "sync: owned $t merged ($nf files) UPLOAD FAILED (will retry next tick)" >&2
     fi
+  else
+    echo "sync: owned $t skipped canonical publish because live corpus exceeded archive/target limits or failed packaging (run cmin.sh to prune)" >&2
   fi
   rm -rf "$seed" "$cdir_contrib" "$WORK/x/$t" "$budget" "$out" 2>/dev/null || true
 }
@@ -247,11 +256,16 @@ sync_pull() {  # <target>
   local dl="$WORK/dl/$t"; mkdir -p "$dl"
   local cextract="$WORK/canon-x/$t"; mkdir -p "$cextract"
   local canon_ok=0
-  if safe_download_asset "$TAG" "corpus-$t.tar.zst" "$dl" "$REPO" \
-     && [ -f "$dl/corpus-$t.tar.zst" ]; then
+  local dl_rc=0
+  safe_download_asset "$TAG" "corpus-$t.tar.zst" "$dl" "$REPO" || dl_rc=$?
+  if [ "$dl_rc" -eq 0 ] && [ -f "$dl/corpus-$t.tar.zst" ]; then
     if safe_extract_corpus "$dl/corpus-$t.tar.zst" "$cextract"; then
       canon_ok=1
     fi
+  elif [ "$dl_rc" -ne 2 ]; then
+    echo "sync: pull $t skipping target because canonical download failed (rc=$dl_rc)" >&2
+    rm -rf "$dl" "$cextract" "$before" 2>/dev/null || true
+    return 0
   fi
 
   # canonical set = verified regular files that came from the pulled asset.
@@ -271,11 +285,14 @@ sync_pull() {  # <target>
   # canonical archive so downloaded members can never replace a local file with
   # a symlink prior to publication.
   local newlist="$WORK/new-$t.lst"
-  safe_diff_corpus_lists "$before" "$canon" "$newlist"
   local stage="$WORK/stage-$t"; mkdir -p "$stage"
   local staged_count=0
-  if [ -s "$newlist" ]; then
-    staged_count="$(safe_stage_corpus_files "$cdir" "$newlist" "$stage" 2>/dev/null || echo 0)"
+  if safe_diff_corpus_lists "$before" "$canon" "$newlist"; then
+    if [ -s "$newlist" ]; then
+      staged_count="$(safe_stage_corpus_files "$cdir" "$newlist" "$stage" 2>/dev/null || echo 0)"
+    fi
+  else
+    echo "sync: pull $t skipping contrib upload because corpus diff failed" >&2
   fi
 
   # Overlay verified regular canonical files into $cdir so libFuzzer reloads.

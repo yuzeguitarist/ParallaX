@@ -467,6 +467,13 @@ class PolicyTests(unittest.TestCase):
                     DEP.policy(self.root)
         with patch.dict(os.environ, {"CARGO_REGISTRIES_CRATES_IO_PROTOCOL": "sparse"}):
             DEP.policy(self.root)
+        # Relative CARGO_HOME is resolved against cwd by Python but against root
+        # (and nested workspaces) by Cargo, so it must fail closed.
+        with patch.dict(os.environ, {"CARGO_HOME": "relative-cargo-home"}):
+            with self.assertRaisesRegex(ValueError, "Relative CARGO_HOME is prohibited"):
+                DEP.policy(self.root)
+            with self.assertRaisesRegex(ValueError, "Relative CARGO_HOME is prohibited"):
+                DEP.resolve_trusted_binary("cargo", self.root)
         for cfg_path in (self.cargo_home / "config.toml", self.sandbox / ".cargo/config.toml"):
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
             for snippet, pattern in (

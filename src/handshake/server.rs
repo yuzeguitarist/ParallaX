@@ -5225,11 +5225,11 @@ impl ServerMuxScheduler {
             let (stream_id, mut queue) = self.queues.pop_front()?;
             match queue.try_recv() {
                 Ok(frame) => {
-                    // Release a queue (and its retained admission slot) as soon
-                    // as its terminal Fin/Reset frame has been popped or the
-                    // closed queue is drained, so a replacement stream reusing
-                    // its client permit is never rejected by an empty queue.
-                    let terminal = matches!(frame.kind, MuxFrameKind::Fin | MuxFrameKind::Reset);
+                    // Keep the queue open after download Fin while the stream's
+                    // sender is still alive so an upload-side failure can still
+                    // deliver a trailing Reset; release immediately on Reset or
+                    // once the closed queue is drained.
+                    let terminal = matches!(frame.kind, MuxFrameKind::Reset);
                     if !terminal && (!queue.is_closed() || !queue.is_empty()) {
                         self.queues.push_back((stream_id, queue));
                     }
@@ -8232,6 +8232,20 @@ fn abort_tcp_write_half(target_write: Option<OwnedWriteHalf>) {
     }
 }
 
+/// Arms an abortive TCP reset on drop so that any exit from `server_upload_loop`
+/// BEFORE an authenticated EOF / clean QUIC FIN (including error returns AND
+/// future cancellation by the relay idle watchdog or download error) aborts the
+/// target socket with TCP RST instead of sending a misleading clean TCP FIN.
+struct TargetWriteAbortGuard {
+    target_write: Option<OwnedWriteHalf>,
+}
+
+impl Drop for TargetWriteAbortGuard {
+    fn drop(&mut self) {
+        abort_tcp_write_half(self.target_write.take());
+    }
+}
+
 /// Drains the client->server direction to the target. Returns the owned
 /// `client_open` codec on a clean finish so the QUIC fast-plane teardown can
 /// open the peer's DONE marker on the SAME receive-direction codec (sequence
@@ -8247,18 +8261,22 @@ async fn server_upload_loop<R>(
 where
     R: LegReader,
 {
-    let mut target_write = Some(target_write);
+    let mut guard = TargetWriteAbortGuard {
+        target_write: Some(target_write),
+    };
     let result = server_upload_loop_inner(
         client_records,
-        &mut target_write,
+        &mut guard.target_write,
         client_open,
         activity,
         cid,
         idle_timeout,
     )
     .await;
-    if result.is_err() {
-        abort_tcp_write_half(target_write.take());
+    if result.is_ok() {
+        // Clean authenticated EOF (or clean QUIC FIN): server_upload_loop_inner
+        // already half-closed `target_write`, so disarm the abort-on-drop guard.
+        let _ = guard.target_write.take();
     }
     result
 }
@@ -18438,9 +18456,56 @@ mod tests {
             "target must see RST error (not clean EOF) on unauthenticated upload truncation; got {read_res:?} with {received:?}"
         );
 
-        // 2. Popping a terminal Fin frame from ServerMuxScheduler must immediately
-        //    drop the queue and release its retained_queues admission slot even if
-        //    the stream's sender is still alive on another task.
+        // 2. Cancelling/dropping server_upload_loop mid-upload (e.g. relay idle
+        //    watchdog firing after a body prefix with no authenticated EOF) must
+        //    ALSO abort target_write with TCP RST rather than clean TCP FIN.
+        let cancel_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cancel_addr = cancel_listener.local_addr().unwrap();
+        let (cancel_client, cancel_peer) =
+            tokio::join!(TcpStream::connect(cancel_addr), cancel_listener.accept(),);
+        let (cancel_read_unused, cancel_write) = cancel_client.unwrap().into_split();
+        let mut cancel_peer = cancel_peer.unwrap().0;
+
+        let mut seal2 = make_codec();
+        let rec2 = seal2.seal(b"prefix-then-silent", &mut rng).unwrap();
+        let (mut silent_tx, silent_rx) = tokio::io::duplex(4096);
+        silent_tx.write_all(&rec2).await.unwrap();
+
+        {
+            let upload_fut = server_upload_loop(
+                TcpLegReader::buffered(silent_rx),
+                cancel_write,
+                make_codec(),
+                Arc::new(AtomicU64::new(0)),
+                2,
+                Duration::from_secs(30),
+            );
+            tokio::pin!(upload_fut);
+            let mut prefix = [0_u8; 18];
+            tokio::select! {
+                _ = &mut upload_fut => panic!("upload must remain open while client is silent"),
+                read = cancel_peer.read_exact(&mut prefix) => {
+                    read.unwrap();
+                    assert_eq!(&prefix, b"prefix-then-silent");
+                }
+            }
+            // Drop upload_fut here (simulating relay idle watchdog cancellation).
+        }
+        drop(cancel_read_unused);
+        drop(silent_tx);
+        let mut tail = Vec::new();
+        let cancel_read_res = timeout(Duration::from_secs(2), cancel_peer.read_to_end(&mut tail))
+            .await
+            .expect("target must observe connection reset on upload cancellation");
+        assert!(
+            cancel_read_res.is_err(),
+            "target must see RST error (not clean EOF) when upload is cancelled before EOF; got {cancel_read_res:?}"
+        );
+
+        // 3. Download Fin closes only the download direction (SPEC §6.6), so the
+        //    queue remains open while stream_tx is alive to deliver a trailing
+        //    Reset if upload fails; popping Reset (or closing stream_tx) releases
+        //    retained_queues immediately.
         let (downlink, mut scheduler) = server_mux_downlink(4);
         let stream_tx = downlink.register(1).await.unwrap();
         assert_eq!(downlink.retained_queues(), 1);
@@ -18452,8 +18517,18 @@ mod tests {
         assert_eq!(batch[0].kind, MuxFrameKind::Fin);
         assert_eq!(
             downlink.retained_queues(),
+            1,
+            "Fin must keep queue open while stream_tx is alive for trailing Reset"
+        );
+        stream_tx.reset().await.unwrap();
+        batch.clear();
+        scheduler.fill(&mut batch, 4, 4096);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].kind, MuxFrameKind::Reset);
+        assert_eq!(
+            downlink.retained_queues(),
             0,
-            "popping terminal Fin must release retained_queues immediately even while stream_tx is alive"
+            "popping terminal Reset must release retained_queues immediately even while stream_tx is alive"
         );
         drop(stream_tx);
     }

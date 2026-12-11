@@ -374,7 +374,7 @@ mod tests {
         let benign_tls = vec![
             0x16, 0x03, 0x01, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x2b, 0x03, 0x03, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
-            0x02, 0x13, 0x01, 0x01, 0x00,
+            0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x00,
         ];
         let baseline = analyze_flow(&obs_with(benign_tls.clone()));
         let mut truncated = obs_with(benign_tls);

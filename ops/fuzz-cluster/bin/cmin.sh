@@ -172,6 +172,7 @@ prune_one() {
   # 1. canonical + known-peer contribs -> union in merged/ under a single
   # aggregate per-target extracted byte cap (no unbounded wildcard download).
   local canon_rc=0
+  local had_canon=0
   dl "corpus-$t.tar.zst" "$d/dl" || canon_rc=$?
   if [ "$canon_rc" -eq 0 ]; then
     if ! untar "$d/dl/corpus-$t.tar.zst" "$d/merged" "$budget"; then
@@ -179,6 +180,7 @@ prune_one() {
       rm -rf "$d" 2>/dev/null || true
       return 0
     fi
+    had_canon=1
   elif [ "$canon_rc" -ne 2 ]; then
     echo "cmin[$t]: REFUSING to prune/publish because canonical download failed (rc=$canon_rc)" >&2
     rm -rf "$d" 2>/dev/null || true
@@ -212,12 +214,17 @@ prune_one() {
   # 3. pre-prune features
   local pre; pre="$(count_features "$t" "$d/merged")"
 
-  # snapshot the pre-prune union as the one-gen rollback BEFORE cmin mutates it
+  # snapshot the pre-prune union as the one-gen rollback BEFORE cmin mutates it;
+  # if the union exceeds the single-archive cap, fall back to the already-validated
+  # previous canonical archive so an existing canonical always retains a rollback.
   local has_prev=0
   if mktar "$d/prev.tar.zst" "$d/merged"; then
     has_prev=1
+  elif [ "$had_canon" -eq 1 ] && [ -f "$d/dl/corpus-$t.tar.zst" ]; then
+    echo "cmin[$t]: pre-prune union exceeded single-archive limit; using validated previous canonical as rollback snapshot" >&2
+    cp -f "$d/dl/corpus-$t.tar.zst" "$d/prev.tar.zst" && has_prev=1
   else
-    echo "cmin[$t]: pre-prune backup exceeded reader limits or failed; continuing without rollback snapshot" >&2
+    echo "cmin[$t]: pre-prune backup exceeded reader limits or failed; continuing without rollback snapshot (no existing canonical)" >&2
   fi
 
   # 4. minimize in place (cmin rewrites the first corpus dir)
@@ -252,7 +259,15 @@ prune_one() {
     rm -rf "$d" 2>/dev/null || true
     return 0
   fi
-  if [ "$has_prev" -eq 1 ] && [ -f "$d/prev.tar.zst" ]; then
+  if [ "$had_canon" -eq 1 ]; then
+    if [ "$has_prev" -ne 1 ] || [ ! -f "$d/prev.tar.zst" ] \
+        || ! cp -f "$d/prev.tar.zst" "$d/corpus-$t.prev.tar.zst" 2>/dev/null \
+        || ! gh release upload "$TAG" "$d/corpus-$t.prev.tar.zst" --clobber 2>/dev/null; then
+      echo "cmin[$t]: rollback upload failed; refusing to overwrite existing canonical" >&2
+      rm -rf "$d" 2>/dev/null || true
+      return 0
+    fi
+  elif [ "$has_prev" -eq 1 ] && [ -f "$d/prev.tar.zst" ]; then
     cp -f "$d/prev.tar.zst" "$d/corpus-$t.prev.tar.zst" 2>/dev/null || true
     gh release upload "$TAG" "$d/corpus-$t.prev.tar.zst" --clobber 2>/dev/null || true
   fi

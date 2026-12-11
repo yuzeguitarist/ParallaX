@@ -122,6 +122,15 @@ def validate_cargo_config_document(document, location):
                     f"Unreviewed crates-io registry override is prohibited: {location}")
 
 
+def _resolve_cargo_home(env):
+    raw = env.get("CARGO_HOME")
+    if not raw:
+        return Path.home() / ".cargo"
+    cargo_home = Path(raw)
+    require(cargo_home.is_absolute(), f"Relative CARGO_HOME is prohibited: {raw}")
+    return cargo_home
+
+
 def validate_cargo_config(root=ROOT, env=None):
     root_path = Path(root)
     root_resolved = root_path.resolve()
@@ -180,7 +189,7 @@ def validate_cargo_config(root=ROOT, env=None):
     for parent in root_resolved.parents:
         for config_name in ("config.toml", "config"):
             external_configs.append(parent / ".cargo" / config_name)
-    cargo_home = Path(env["CARGO_HOME"]) if env.get("CARGO_HOME") else Path.home() / ".cargo"
+    cargo_home = _resolve_cargo_home(env)
     for config_name in ("config.toml", "config"):
         external_configs.append(cargo_home / config_name)
     seen = set()
@@ -226,7 +235,7 @@ def resolve_trusted_binary(name, root, explicit=None, env=None):
         return _validated_external_binary(explicit_path, name, root_resolved)
 
     candidates = []
-    cargo_home = Path(env["CARGO_HOME"]) if env.get("CARGO_HOME") else Path.home() / ".cargo"
+    cargo_home = _resolve_cargo_home(env)
     candidates.append(cargo_home / "bin" / name)
     which_hit = shutil.which(name, path=env.get("PATH"))
     if which_hit:

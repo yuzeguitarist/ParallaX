@@ -231,7 +231,7 @@ def _is_cfg_attr_tokens(attr_tokens):
         idx = 2
     last_ident = None
     while idx < len(attr_tokens) and attr_tokens[idx][0] == "IDENT":
-        last_ident = attr_tokens[idx][1]
+        last_ident = _norm_ident(attr_tokens[idx][1])
         idx += 1
         if (
             idx + 1 < len(attr_tokens)
@@ -659,6 +659,15 @@ def _extract_fn_spans(text, name):
                     sig_bracket = max(0, sig_bracket - 1)
                 elif tk_val == "{":
                     if sig_paren == 0 and sig_bracket == 0 and sig_angle == 0 and sig_brace == 0:
+                        if (
+                            idx >= 2
+                            and tokens[idx - 1][0] == "PUNCT"
+                            and tokens[idx - 1][1] == "!"
+                            and tokens[idx - 2][0] == "IDENT"
+                            and _norm_ident(tokens[idx - 2][1]) not in _NON_MACRO_KEYWORDS
+                        ):
+                            idx = _match_delim(tokens, idx, "{", "}") + 1
+                            continue
                         body_open = idx
                         break
                     sig_brace += 1
