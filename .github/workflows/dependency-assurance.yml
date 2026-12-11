@@ -107,6 +107,7 @@ jobs:
 
   release-smoke:
     name: package smoke ${{ matrix.target }}
+    needs: policy-tests
     if: ${{ github.event_name != 'pull_request' || inputs.package_smoke }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45

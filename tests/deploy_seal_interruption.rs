@@ -469,5 +469,52 @@ fn failed_activation_preserves_previous_sealed_config() {
         "privileged sentinel"
     );
     assert_same_config(&Config::load(&active).unwrap(), &old);
+    // F-008 regression: plaintext sealing input must never be created with
+    // group/world permissions or parallax group ownership; it must be staged
+    // root-only (0600 root:root) and streamed directly over inherited stdin to
+    // parallax without reopening /dev/stdin (which fails EACCES on Linux pipefs).
+    let all_commands = fs::read_to_string(root.join("commands.jsonl")).unwrap();
+    let mut saw_root_only_input = false;
+    let mut saw_stdin_handoff = false;
+    for line in all_commands.lines() {
+        let cmd: Vec<String> = serde_json::from_str(line).unwrap();
+        if cmd.first().map(String::as_str) == Some("install") {
+            let dest = cmd.last().map(String::as_str).unwrap_or("");
+            if dest.ends_with("/input") {
+                let mode_idx = cmd.iter().position(|a| a == "-m").unwrap();
+                let mode = u32::from_str_radix(&cmd[mode_idx + 1], 8).unwrap();
+                assert_eq!(
+                    mode & 0o077,
+                    0,
+                    "plaintext sealing input must not grant group/other permissions: {cmd:?}"
+                );
+                let owner_idx = cmd.iter().position(|a| a == "-o").unwrap();
+                let group_idx = cmd.iter().position(|a| a == "-g").unwrap();
+                assert_eq!(cmd[owner_idx + 1], "root");
+                assert_eq!(cmd[group_idx + 1], "root");
+                saw_root_only_input = true;
+            }
+            assert!(
+                !(cmd.iter().any(|a| a == "/dev/stdin") && dest.contains("/work/")),
+                "parallax user must not reopen /dev/stdin via install: {cmd:?}"
+            );
+        }
+        if cmd.first().map(String::as_str) == Some("runuser")
+            && cmd
+                .iter()
+                .any(|a| a.contains("umask 077 && set -C && exec cat"))
+            && cmd.last().is_some_and(|dest| dest.contains("/work/"))
+        {
+            saw_stdin_handoff = true;
+        }
+    }
+    assert!(
+        saw_root_only_input,
+        "expected root-only 0600 sealing input staging"
+    );
+    assert!(
+        saw_stdin_handoff,
+        "expected inherited-stdin umask 077 handoff into parallax sealing staging dir"
+    );
     std::env::remove_var(parallax::secret_store::HOST_KEY_ENV);
 }

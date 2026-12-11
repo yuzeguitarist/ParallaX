@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -100,7 +101,142 @@ def validate_std_only(manifest, lock):
             "Std-only lock has third-party or path dependencies")
 
 
+def validate_cargo_config_document(document, location):
+    require(not document.get("source"), f"Unreviewed Cargo source replacement is prohibited: {location}")
+    require(not document.get("patch") and not document.get("replace"),
+            f"Unreviewed Cargo [patch]/[replace] override is prohibited: {location}")
+    aliases = document.get("alias")
+    if aliases is not None:
+        require(isinstance(aliases, dict) and "vet" not in aliases,
+                f"Cargo alias.vet override is prohibited: {location}")
+    registries = document.get("registries")
+    if registries is not None:
+        require(isinstance(registries, dict) and set(registries) <= {"crates-io"},
+                f"Unreviewed Cargo registry configuration is prohibited: {location}")
+        crates_io = registries.get("crates-io")
+        if crates_io is not None:
+            require(isinstance(crates_io, dict) and set(crates_io) <= {"protocol"}
+                    and crates_io.get("protocol") in (None, "sparse", "git"),
+                    f"Unreviewed crates-io registry override is prohibited: {location}")
+
+
+def validate_cargo_config(root=ROOT, env=None):
+    root_path = Path(root)
+    root_resolved = root_path.resolve()
+    env = os.environ if env is None else env
+
+    # Reject any repository-local Cargo configuration file (tracked, untracked,
+    # gitignored, symlinked, or case-variant for macOS/Windows filesystems) so
+    # contributor changes cannot inject source replacements, registry mirrors,
+    # or subcommand aliases.
+    for current, dirnames, filenames in os.walk(root_path, followlinks=False):
+        current_path = Path(current)
+        for filename in filenames:
+            if filename.lower() == ".cargo":
+                candidate = current_path / filename
+                rel = candidate.relative_to(root_path)
+                if candidate.is_symlink():
+                    raise ValueError(
+                        f"Unreviewed repository Cargo configuration symlink is prohibited: {rel}"
+                    )
+                raise ValueError(
+                    f"Unreviewed repository Cargo configuration path is prohibited: {rel}"
+                )
+        pruned = []
+        for dirname in dirnames:
+            if dirname in {".git", "target"}:
+                continue
+            child = current_path / dirname
+            if dirname.lower() == ".cargo":
+                if child.is_symlink():
+                    rel = child.relative_to(root_path)
+                    raise ValueError(f"Unreviewed repository Cargo configuration symlink is prohibited: {rel}")
+                try:
+                    entries = list(child.iterdir())
+                except OSError as exc:
+                    rel = child.relative_to(root_path)
+                    raise ValueError(f"Unreadable repository Cargo configuration directory: {rel}") from exc
+                for candidate in entries:
+                    if candidate.name.lower() in {"config", "config.toml"}:
+                        rel = candidate.relative_to(root_path)
+                        raise ValueError(f"Unreviewed repository Cargo configuration is prohibited: {rel}")
+                continue
+            pruned.append(dirname)
+        dirnames[:] = pruned
+
+    # Reject Cargo environment variables that can replace crates.io or alias vet.
+    for key, value in env.items():
+        if key.startswith(("CARGO_SOURCE_", "CARGO_ALIAS_", "CARGO_PATCH_")):
+            raise ValueError(f"Unreviewed Cargo environment override is prohibited: {key}")
+        if key.startswith("CARGO_REGISTRIES_"):
+            require(key == "CARGO_REGISTRIES_CRATES_IO_PROTOCOL" and value in {"sparse", "git"},
+                    f"Unreviewed Cargo registry environment override is prohibited: {key}")
+
+    # Inspect effective ancestor and CARGO_HOME configuration files for source
+    # replacement rules or alias.vet overrides.
+    external_configs = []
+    for parent in root_resolved.parents:
+        for config_name in ("config.toml", "config"):
+            external_configs.append(parent / ".cargo" / config_name)
+    cargo_home = Path(env["CARGO_HOME"]) if env.get("CARGO_HOME") else Path.home() / ".cargo"
+    for config_name in ("config.toml", "config"):
+        external_configs.append(cargo_home / config_name)
+    seen = set()
+    for candidate in external_configs:
+        if not (candidate.exists() or candidate.is_symlink()):
+            continue
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            resolved = candidate.resolve(strict=True)
+            require(resolved.is_file(), f"Invalid Cargo configuration file: {candidate}")
+            document = tomllib.loads(resolved.read_text())
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            raise ValueError(f"Unreadable Cargo configuration file {candidate}: {error}") from error
+        validate_cargo_config_document(document, str(candidate))
+
+
+def resolve_trusted_binary(name, root, explicit=None, env=None):
+    root_resolved = Path(root).resolve()
+    env = os.environ if env is None else env
+    if explicit is not None:
+        explicit_path = Path(explicit)
+        try:
+            resolved = explicit_path.resolve(strict=True)
+        except OSError as error:
+            raise ValueError(f"Trusted {name} executable not found: {explicit_path}") from error
+        require(resolved.is_file() and os.access(resolved, os.X_OK),
+                f"{name} executable is not an executable regular file: {resolved}")
+        require(not resolved.is_relative_to(root_resolved),
+                f"{name} executable must reside outside the repository: {resolved}")
+        return resolved
+
+    candidates = []
+    cargo_home = Path(env["CARGO_HOME"]) if env.get("CARGO_HOME") else Path.home() / ".cargo"
+    candidates.append(cargo_home / "bin" / name)
+    which_hit = shutil.which(name, path=env.get("PATH"))
+    if which_hit:
+        candidates.append(Path(which_hit))
+    for candidate in candidates:
+        if not (candidate.exists() or candidate.is_symlink()):
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as error:
+            raise ValueError(f"Unresolvable {name} executable: {candidate}") from error
+        require(not resolved.is_relative_to(root_resolved),
+                f"{name} executable must reside outside the repository: {resolved}")
+        if resolved.is_file() and os.access(resolved, os.X_OK):
+            return resolved
+    if name == "cargo-vet":
+        raise ValueError("Install cargo-vet 0.10.3 with --locked")
+    raise ValueError(f"Trusted {name} executable not found")
+
+
 def policy(root=ROOT, base=None):
+    validate_cargo_config(root)
     result = subprocess.run(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
          "Cargo.toml", "**/Cargo.toml"], cwd=root, text=True, capture_output=True, check=True,
@@ -113,6 +249,8 @@ def policy(root=ROOT, base=None):
         manifest_path = root / manifest
         data = read_toml(manifest_path)
         require(data["package"]["name"] == package, f"{workspace}: package identity changed")
+        require(not data.get("patch") and not data.get("replace"),
+                f"{workspace}: Cargo [patch]/[replace] overrides are prohibited")
         lock_path = manifest_path.with_name("Cargo.lock")
         lock = read_toml(lock_path)
         for dependency in lock["package"]:
@@ -144,7 +282,10 @@ def policy(root=ROOT, base=None):
             protected.append(path)
         protected.extend([manifest_path, lock_path, config_path])
     manifest_path = root / STD_ONLY
-    validate_std_only(read_toml(manifest_path), read_toml(manifest_path.with_name("Cargo.lock")))
+    std_manifest = read_toml(manifest_path)
+    require(not std_manifest.get("patch") and not std_manifest.get("replace"),
+            "std-only: Cargo [patch]/[replace] overrides are prohibited")
+    validate_std_only(std_manifest, read_toml(manifest_path.with_name("Cargo.lock")))
     protected.extend([manifest_path, manifest_path.with_name("Cargo.lock")])
     if base:
         require(re.fullmatch(r"[0-9a-f]{40}", base), "Base must be an exact commit SHA")
@@ -169,8 +310,11 @@ def policy(root=ROOT, base=None):
 
 
 def check(root, protected, executable, report_path, *, allow_missing_audits=False):
-    tool = [str(executable.resolve()), "vet"] if executable else ["cargo", "vet"]
-    environment = {**os.environ, "CARGO": "cargo"}
+    validate_cargo_config(root)
+    cargo_bin = resolve_trusted_binary("cargo", root)
+    vet_bin = resolve_trusted_binary("cargo-vet", root, executable)
+    tool = [str(vet_bin), "vet"]
+    environment = {**os.environ, "CARGO": str(cargo_bin)}
     version = subprocess.run(tool + ["--version"], cwd=root, env=environment,
                              text=True, capture_output=True, check=True).stdout.strip()
     require(version == "cargo-vet 0.10.3", "Install cargo-vet 0.10.3 with --locked")
@@ -191,7 +335,7 @@ def check(root, protected, executable, report_path, *, allow_missing_audits=Fals
         report["workspaces"][workspace] = entry
         # Fetch crates with Cargo's lock enforced, then forbid ALL network while
         # vet resolves the committed audit snapshot. Neither command builds code.
-        fetch = subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", manifest],
+        fetch = subprocess.run([str(cargo_bin), "fetch", "--locked", "--manifest-path", manifest],
                                cwd=root, env=environment, text=True, capture_output=True)
         if fetch.returncode:
             entry.update({"status": "fetch-error", "stderr": fetch.stderr})
@@ -293,12 +437,12 @@ def reject_violation_gaps(store, missing, workspace):
     require(not blocked, f"{workspace}: missing audit coverage with explicit violation records: {blocked}")
 
 
-def audit_debt(root, tool, environment, *, allow_missing_audits=False):
+def audit_debt(root, cargo_bin, tool, environment, *, allow_missing_audits=False):
     protected = policy(root)
     before = {path: sha(path) for path in protected}
     debt = {}
     for workspace, (manifest, store, _, _) in WORKSPACES.items():
-        fetch = subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", manifest],
+        fetch = subprocess.run([str(cargo_bin), "fetch", "--locked", "--manifest-path", manifest],
                                cwd=root, env=environment, text=True, capture_output=True)
         require(fetch.returncode == 0, f"{workspace}: cargo fetch failed: {fetch.stderr}")
         vet = subprocess.run(tool + [
@@ -321,8 +465,11 @@ def audit_debt(root, tool, environment, *, allow_missing_audits=False):
 def check_delta(root, executable, base, *, allow_missing_audits=False):
     require(base and re.fullmatch(r"[0-9a-f]{40}", base),
             "Delta check requires --base with an exact commit SHA")
-    tool = [str(executable.resolve()), "vet"] if executable else ["cargo", "vet"]
-    environment = {**os.environ, "CARGO": "cargo"}
+    validate_cargo_config(root)
+    cargo_bin = resolve_trusted_binary("cargo", root)
+    vet_bin = resolve_trusted_binary("cargo-vet", root, executable)
+    tool = [str(vet_bin), "vet"]
+    environment = {**os.environ, "CARGO": str(cargo_bin)}
     version = subprocess.run(tool + ["--version"], cwd=root, env=environment,
                              text=True, capture_output=True, check=True).stdout.strip()
     require(version == "cargo-vet 0.10.3", "Install cargo-vet 0.10.3 with --locked")
@@ -333,11 +480,11 @@ def check_delta(root, executable, base, *, allow_missing_audits=False):
         subprocess.run(["git", "worktree", "add", "--detach", str(checkout), base],
                        cwd=root, capture_output=True, text=True, check=True)
         try:
-            previous = audit_debt(checkout, tool, environment)
+            previous = audit_debt(checkout, cargo_bin, tool, environment)
         finally:
             subprocess.run(["git", "worktree", "remove", "--force", str(checkout)],
                            cwd=root, capture_output=True, text=True, check=True)
-    current = audit_debt(root, tool, environment, allow_missing_audits=allow_missing_audits)
+    current = audit_debt(root, cargo_bin, tool, environment, allow_missing_audits=allow_missing_audits)
     failures = []
     for workspace in WORKSPACES:
         added = sorted(current[workspace] - previous[workspace])

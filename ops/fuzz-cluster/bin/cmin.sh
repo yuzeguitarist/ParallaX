@@ -59,6 +59,17 @@ for cand in \
   # shellcheck source=/dev/null
   if [ -r "$cand" ]; then . "$cand"; break; fi
 done
+CORPUS_ARCHIVE_LIB=""
+for cand in \
+  "$SCRIPT_DIR/lib/corpus-archive.sh" \
+  "$SCRIPT_DIR/../lib/corpus-archive.sh" \
+  "/usr/local/lib/plxfuzz/lib/corpus-archive.sh" \
+  "$SRC/ops/fuzz-cluster/lib/corpus-archive.sh"; do
+  if [ -r "$cand" ]; then CORPUS_ARCHIVE_LIB="$cand"; break; fi
+done
+[ -n "$CORPUS_ARCHIVE_LIB" ] || { echo "cmin: corpus-archive.sh not found" >&2; exit 0; }
+# shellcheck source=/dev/null
+. "$CORPUS_ARCHIVE_LIB"
 if ! declare -p ALL_TARGETS >/dev/null 2>&1; then
   ALL_TARGETS="tls_client_hello tls_server_hello tls_compressed_cert mux_frame server_decide_inbound client_hello_auth command_codecs http2_frame_header data_record_open replay_journal socks_connect_request udp_envelope udp_reorder replay_dedup"
 fi
@@ -131,21 +142,30 @@ count_features() {
 }
 
 dl()  { gh release download "$TAG" --pattern "$1" --dir "$2" --clobber 2>/dev/null || true; }
-untar(){ tar --use-compress-program=unzstd -xf "$1" -C "$2" 2>/dev/null || true; }
-mktar(){ tar --use-compress-program='zstd -19 -T0' -cf "$1" -C "$2" . 2>/dev/null || true; }
+untar(){ safe_extract_corpus "$1" "$2" "$PLXFUZZ_MAX_FILE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_FILES" "${3:-}" || true; }
+mktar(){ COPYFILE_DISABLE=1 tar --use-compress-program='zstd -19 -T0' --exclude='.DS_Store' --exclude='._*' --exclude='.plxfuzz-tmp.*' -cf "$1" -C "$2" . 2>/dev/null || true; }
 
 prune_one() {
   local t="$1"
   local d="$WORK/$t"
   rm -rf "$d" 2>/dev/null || true
   mkdir -p "$d/merged" "$d/dl" 2>/dev/null || true
+  local budget="$d/budget"
+  printf '0\n' > "$budget"
 
-  # 1. canonical + contribs -> union in merged/ (SHA1 names dedup naturally)
+  # 1. canonical + known-peer contribs -> union in merged/ under a single
+  # aggregate per-target extracted byte cap (no unbounded wildcard download).
   dl "corpus-$t.tar.zst" "$d/dl"
-  [ -f "$d/dl/corpus-$t.tar.zst" ] && untar "$d/dl/corpus-$t.tar.zst" "$d/merged"
-  dl "contrib-$t-*.tar.zst" "$d/dl"
-  for c in "$d"/dl/contrib-"$t"-*.tar.zst; do
-    [ -f "$c" ] && untar "$c" "$d/merged"
+  [ -f "$d/dl/corpus-$t.tar.zst" ] && untar "$d/dl/corpus-$t.tar.zst" "$d/merged" "$budget"
+  local peer c contrib_count=0
+  for peer in $PLXFUZZ_PEER_NODES; do
+    [ "$peer" = "$NODE_ID" ] && continue
+    [ "$contrib_count" -ge "$PLXFUZZ_MAX_CONTRIB_ARCHIVES" ] && break
+    dl "contrib-$t-$peer.tar.zst" "$d/dl"
+    c="$d/dl/contrib-$t-$peer.tar.zst"
+    [ -f "$c" ] || continue
+    contrib_count=$((contrib_count + 1))
+    untar "$c" "$d/merged" "$budget"
   done
 
   # L-4: do NOT inject crash repros into the corpus. libFuzzer corpus inputs must

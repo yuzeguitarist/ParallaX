@@ -22,15 +22,29 @@ class PolicyTests(unittest.TestCase):
     def setUp(self):
         # Prevent inherited Git configuration from launching fsmonitor (or
         # redirecting the repository) while temporary policy fixtures exist.
-        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.sandbox = Path(self.temp.name)
+        self.root = self.sandbox / "repo"
+        self.root.mkdir()
+        self.cargo_home = self.sandbox / "cargo-home"
+        self.cargo_bin_dir = self.cargo_home / "bin"
+        self.cargo_bin_dir.mkdir(parents=True)
+        self.trusted_cargo = self.cargo_bin_dir / "cargo"
+        self.trusted_vet = self.cargo_bin_dir / "cargo-vet"
+        for binary in (self.trusted_cargo, self.trusted_vet):
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("GIT_", "CARGO_SOURCE_", "CARGO_ALIAS_", "CARGO_PATCH_", "CARGO_REGISTRIES_"))}
+        env.update({
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "CARGO_HOME": str(self.cargo_home),
+        })
         isolation = patch.dict(os.environ, env, clear=True)
         isolation.start()
         self.addCleanup(isolation.stop)
-        self.temp = tempfile.TemporaryDirectory()
-        # Clean up the repository before restoring inherited Git configuration.
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         for manifest, store, _, _ in DEP.WORKSPACES.values():
             for filename in (manifest, str(Path(manifest).with_name("Cargo.lock")),
@@ -163,12 +177,15 @@ class PolicyTests(unittest.TestCase):
 
         def run(args, **kwargs):
             if "--version" in args:
+                self.assertEqual(args, [str(self.trusted_vet.resolve()), "vet", "--version"])
+                self.assertEqual(kwargs["env"]["CARGO"], str(self.trusted_cargo.resolve()))
                 return subprocess.CompletedProcess(args, 0, "cargo-vet 0.10.3\n", "")
-            if args[:2] == ["cargo", "fetch"]:
+            if args[:2] == [str(self.trusted_cargo.resolve()), "fetch"]:
                 self.assertIn("--locked", args)
                 if fetch_error and args[-1] == "Cargo.toml":
                     return subprocess.CompletedProcess(args, 1, "", "test cargo fetch error")
                 return subprocess.CompletedProcess(args, 0, "", "")
+            self.assertEqual(args[:2], [str(self.trusted_vet.resolve()), "vet"])
             self.assertIn("--locked", args)
             self.assertIn("--frozen", args)
             self.assertIn("--no-minimize-exemptions", args)
@@ -250,10 +267,13 @@ class PolicyTests(unittest.TestCase):
             if args[0] == "git":
                 return real_run(args, **kwargs)
             if "--version" in args:
+                self.assertEqual(args, [str(self.trusted_vet.resolve()), "vet", "--version"])
+                self.assertEqual(kwargs["env"]["CARGO"], str(self.trusted_cargo.resolve()))
                 return subprocess.CompletedProcess(args, 0, "cargo-vet 0.10.3\n", "")
-            if args[:2] == ["cargo", "fetch"]:
+            if args[:2] == [str(self.trusted_cargo.resolve()), "fetch"]:
                 self.assertIn("--locked", args)
                 return subprocess.CompletedProcess(args, 0, "", "")
+            self.assertEqual(args[:2], [str(self.trusted_vet.resolve()), "vet"])
             self.assertIn("--locked", args)
             self.assertIn("--frozen", args)
             self.assertIn("--no-minimize-exemptions", args)
@@ -399,6 +419,103 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines(),
                                  ["scripts/security/dependencies.py", "check-delta", "--base", expected,
                                   "--allow-missing-audits"])
+
+    def test_repo_cargo_source_replacement_and_manifest_patches_are_rejected(self):
+        # F-001 regression: contributor-supplied .cargo/config(.toml) (root,
+        # nested, gitignored, or symlinked) and Cargo.toml [patch]/[replace]
+        # cannot redirect crates.io under unchanged logical lockfile labels.
+        mirror_cfg = '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "file:///tmp/m"\n'
+        for relative in (".cargo/config.toml", ".cargo/config", "fuzz/.cargo/config.toml"):
+            with self.subTest(relative=relative):
+                cfg_path = self.root / relative
+                cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                cfg_path.write_text(mirror_cfg)
+                (self.root / ".gitignore").write_text(".cargo/\n")
+                with self.assertRaisesRegex(ValueError, "repository Cargo configuration is prohibited"):
+                    DEP.policy(self.root)
+                cfg_path.unlink()
+        (self.root / ".gitignore").unlink()
+        # Symlinked .cargo directory pointing outside the repo is also rejected.
+        ext_cargo = self.sandbox / "ext-cargo"
+        ext_cargo.mkdir()
+        (ext_cargo / "config.toml").write_text(mirror_cfg)
+        (self.root / ".cargo").rmdir()
+        (self.root / ".cargo").symlink_to(ext_cargo)
+        with self.assertRaisesRegex(ValueError, "Cargo configuration symlink is prohibited"):
+            DEP.policy(self.root)
+        (self.root / ".cargo").unlink()
+        # Manifest [patch] / [replace] overrides are rejected.
+        manifest = self.root / "Cargo.toml"
+        original = manifest.read_text()
+        for override in ('\n[patch.crates-io]\nhex = { path = "fake" }\n',
+                         '\n[replace]\n"hex:0.4.3" = { path = "fake" }\n'):
+            with self.subTest(override=override.strip()):
+                manifest.write_text(original + override)
+                with self.assertRaisesRegex(ValueError, r"\[patch\]/\[replace\] overrides are prohibited"):
+                    DEP.policy(self.root)
+        manifest.write_text(original)
+
+    def test_external_cargo_config_and_env_source_replacements_are_rejected(self):
+        # F-001 / F-002 regression: source replacement and alias.vet rules in
+        # CARGO_HOME, ancestor .cargo, or CARGO_* env vars fail closed.
+        for env_key, env_val in (("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", "mirror"),
+                                 ("CARGO_REGISTRIES_MIRROR_INDEX", "file:///tmp/m"),
+                                 ("CARGO_ALIAS_VET", "/tmp/fake-vet"),
+                                 ("CARGO_PATCH_CRATES_IO_HEX_PATH", "/tmp/hex")):
+            with self.subTest(env_key=env_key), patch.dict(os.environ, {env_key: env_val}):
+                with self.assertRaisesRegex(ValueError, "environment override is prohibited"):
+                    DEP.policy(self.root)
+        with patch.dict(os.environ, {"CARGO_REGISTRIES_CRATES_IO_PROTOCOL": "sparse"}):
+            DEP.policy(self.root)
+        for cfg_path in (self.cargo_home / "config.toml", self.sandbox / ".cargo/config.toml"):
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            for snippet, pattern in (
+                ('[source.crates-io]\nreplace-with = "mirror"\n', "source replacement is prohibited"),
+                ('[alias]\nvet = ["/tmp/fake-vet"]\n', "alias.vet override is prohibited"),
+            ):
+                with self.subTest(cfg=str(cfg_path), pattern=pattern):
+                    cfg_path.write_text(snippet)
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        DEP.policy(self.root)
+            cfg_path.unlink()
+
+    def test_vet_binary_resolution_rejects_repo_paths_and_bypasses_cargo_alias(self):
+        # F-002 regression: cargo-vet is resolved directly outside the repository
+        # rather than via `cargo vet` alias dispatch; repo-local binaries are refused.
+        repo_bin_dir = self.root / "bin"
+        repo_bin_dir.mkdir()
+        fake_vet = repo_bin_dir / "cargo-vet"
+        fake_vet.write_text('#!/bin/sh\necho "cargo-vet 0.10.3"\n')
+        fake_vet.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "must reside outside the repository"):
+            DEP.resolve_trusted_binary("cargo-vet", self.root, explicit=fake_vet)
+        # Symlink outside the repo pointing back inside the repo must also be rejected.
+        outside_link = self.sandbox / "sneaky-vet"
+        outside_link.symlink_to(fake_vet)
+        with self.assertRaisesRegex(ValueError, "must reside outside the repository"):
+            DEP.resolve_trusted_binary("cargo-vet", self.root, explicit=outside_link)
+        # Repo-local cargo-vet on PATH is rejected even when CARGO_HOME lacks it.
+        self.trusted_vet.unlink()
+        with patch.dict(os.environ, {"PATH": f"{repo_bin_dir}:{os.environ.get('PATH', '')}"}):
+            with self.assertRaisesRegex(ValueError, "must reside outside the repository"):
+                DEP.resolve_trusted_binary("cargo-vet", self.root)
+        # Missing cargo-vet fails closed with install guidance instead of falling back to `cargo vet`.
+        with patch.dict(os.environ, {"PATH": ""}):
+            with self.assertRaisesRegex(ValueError, "Install cargo-vet 0.10.3"):
+                DEP.resolve_trusted_binary("cargo-vet", self.root)
+        # Re-create trusted vet and confirm check() rejects a repo-local alias even if policy() was bypassed.
+        self.trusted_vet.write_text("#!/bin/sh\nexit 0\n")
+        self.trusted_vet.chmod(0o755)
+        protected = DEP.policy(self.root)
+        for variant in (".cargo/config.toml", ".CARGO/config.toml", ".cargo/Config.toml"):
+            alias_cfg = self.root / variant
+            alias_cfg.parent.mkdir(parents=True, exist_ok=True)
+            alias_cfg.write_text(f'[alias]\nvet = ["{fake_vet}"]\n')
+            with self.assertRaisesRegex(ValueError, "repository Cargo configuration is prohibited"):
+                DEP.check(self.root, protected, None, self.root / "report.json")
+            alias_cfg.unlink()
+            if alias_cfg.parent.exists() and not any(alias_cfg.parent.iterdir()):
+                alias_cfg.parent.rmdir()
 
 
 if __name__ == "__main__":

@@ -20,18 +20,215 @@ import datetime
 import http.server
 import ipaddress
 import json
+import math
 import os
 import pathlib
+import queue
 import re
 import signal
 import socket
+import sys
 import threading
+import time
 import urllib.parse
 
 
+ALLOWED_PROFILES = (
+    "single", "browse", "interactive", "idle", "burst", "download", "upload", "page_download",
+    "bootstrap_download",
+)
+ALLOWED_COMPLETION_KEYS = frozenset((
+    "trial", "profile", "host", "completed", "verified_bodies", "body_bytes",
+    "opaque_bodies", "resource_protocols", "errors", "elapsed_ms",
+))
+MAX_HTTP_HANDLERS = 16
+HTTP_REQUEST_TIMEOUT = 5.0
+MAX_DONE_BODY_BYTES = 16384
+MAX_SERIALIZED_COMPLETION_BYTES = 24576
+MAX_COMPLETION_LIST_ITEMS = 64
+MAX_PROTOCOL_STR_LEN = 64
+MAX_ERROR_STR_LEN = 512
+DIAGNOSTIC_QUEUE_MAXSIZE = 256
+
+
+class BoundedDiagnosticLogger:
+    """Non-blocking diagnostic line emitter backed by a bounded queue and daemon thread."""
+
+    def __init__(self, maxsize=DIAGNOSTIC_QUEUE_MAXSIZE):
+        self._queue = queue.Queue(maxsize=maxsize)
+        self._lock = threading.Lock()
+        self._thread = None
+        self.dropped = 0
+
+    def _ensure_worker(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(target=self._drain, name="relay-diag", daemon=True)
+            self._thread.start()
+
+    def _drain(self):
+        while True:
+            stream, line = self._queue.get()
+            try:
+                stream.write(line)
+                stream.flush()
+            except OSError:
+                pass
+            finally:
+                self._queue.task_done()
+
+    def emit(self, payload):
+        line = json.dumps(payload, separators=(",", ":")) + "\n"
+        stream = sys.stdout
+        try:
+            stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            # In-memory capture streams (e.g. io.StringIO in unit tests) cannot block on OS pipes.
+            stream.write(line)
+            stream.flush()
+            return True
+        self._ensure_worker()
+        try:
+            self._queue.put_nowait((stream, line))
+            return True
+        except queue.Full:
+            self.dropped += 1
+            return False
+
+
+_DIAG_LOGGER = BoundedDiagnosticLogger()
+
+
+def emit_diagnostic(payload):
+    return _DIAG_LOGGER.emit(payload)
+
+
+def validate_completion_payload(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("completion payload must be a JSON object")
+    unknown = set(raw) - ALLOWED_COMPLETION_KEYS
+    if unknown:
+        raise ValueError("unexpected completion fields")
+    trial = raw.get("trial")
+    if not isinstance(trial, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", trial):
+        raise ValueError("trial id")
+    sanitized = {"trial": trial}
+
+    if "profile" in raw:
+        profile = raw["profile"]
+        if not isinstance(profile, str) or profile not in ALLOWED_PROFILES:
+            raise ValueError("invalid profile")
+        sanitized["profile"] = profile
+
+    if "host" in raw:
+        host = raw["host"]
+        if not isinstance(host, str) or not (1 <= len(host) <= 253) or not re.fullmatch(r"[a-zA-Z0-9.-]+", host):
+            raise ValueError("invalid host")
+        sanitized["host"] = host
+
+    for key in ("completed", "verified_bodies", "body_bytes", "opaque_bodies"):
+        if key in raw:
+            val = raw[key]
+            if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val <= 10**12):
+                raise ValueError(f"invalid {key}")
+            sanitized[key] = val
+
+    if "elapsed_ms" in raw:
+        elapsed = raw["elapsed_ms"]
+        if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or not (0 <= elapsed <= 1e9):
+            raise ValueError("invalid elapsed_ms")
+        sanitized["elapsed_ms"] = elapsed
+
+    for key, max_len in (("resource_protocols", MAX_PROTOCOL_STR_LEN), ("errors", MAX_ERROR_STR_LEN)):
+        if key in raw:
+            items = raw[key]
+            if not isinstance(items, list) or len(items) > MAX_COMPLETION_LIST_ITEMS:
+                raise ValueError(f"invalid {key}")
+            clean_items = []
+            for item in items:
+                if not isinstance(item, str) or len(item) > max_len:
+                    raise ValueError(f"invalid {key} entry")
+                clean_items.append(item)
+            sanitized[key] = clean_items
+
+    return sanitized
+
+
+class BoundedHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, RequestHandlerClass,
+                 max_handlers=MAX_HTTP_HANDLERS, request_timeout=HTTP_REQUEST_TIMEOUT):
+        self.max_handlers = max_handlers
+        self.request_timeout = request_timeout
+        self._handler_slots = threading.BoundedSemaphore(max_handlers)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def _process_request_bounded(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._handler_slots.release()
+
+    def process_request(self, request, client_address):
+        if not self._handler_slots.acquire(blocking=False):
+            try:
+                request.settimeout(0.2)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            thread = threading.Thread(
+                target=self._process_request_bounded,
+                args=(request, client_address),
+                daemon=self.daemon_threads,
+            )
+            thread.start()
+        except Exception:
+            self._handler_slots.release()
+            self.shutdown_request(request)
+            raise
+
+
 class LabHandler(http.server.BaseHTTPRequestHandler):
+    timeout = HTTP_REQUEST_TIMEOUT
+
+    def setup(self):
+        self.timeout = getattr(self.server, "request_timeout", HTTP_REQUEST_TIMEOUT)
+        super().setup()
+
     def log_message(self, *_args):
         pass
+
+    def _read_exact_with_deadline(self, size, deadline):
+        buf = bytearray()
+        while len(buf) < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("completion body read deadline exceeded")
+            self.connection.settimeout(remaining)
+            try:
+                # Use read1() so each iteration performs at most one underlying
+                # recv() and immediately re-checks the monotonic deadline; raw
+                # BufferedReader.read() loops across recv() calls and would let
+                # a 1-byte slowloris trickle reset the socket timeout indefinitely.
+                chunk = self.rfile.read1(min(4096, size - len(buf)))
+            except (socket.timeout, TimeoutError) as exc:
+                raise TimeoutError("completion body read deadline exceeded") from exc
+            if not chunk:
+                raise ValueError("incomplete completion body")
+            buf.extend(chunk)
+        return bytes(buf)
 
     def respond(self, body, content_type):
         data = body.encode()
@@ -68,10 +265,7 @@ class LabHandler(http.server.BaseHTTPRequestHandler):
             query = {"trial": [parts[1]], "profile": [parts[2]]}
         trial = query.get("trial", [""])[0]
         profile = query.get("profile", ["single"])[0]
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", trial) or profile not in (
-            "single", "browse", "interactive", "idle", "burst", "download", "upload", "page_download",
-            "bootstrap_download"
-        ):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", trial) or profile not in ALLOWED_PROFILES:
             self.send_error(400)
             return
         if profile in ("download", "upload", "page_download", "bootstrap_download") and self.server.args.host != "speed.cloudflare.com":
@@ -141,19 +335,29 @@ class LabHandler(http.server.BaseHTTPRequestHandler):
         if self.path != "/done":
             self.send_error(404)
             return
+        deadline = time.monotonic() + getattr(self.server, "request_timeout", HTTP_REQUEST_TIMEOUT)
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 16384:
+            if not 0 < size <= MAX_DONE_BODY_BYTES:
                 raise ValueError("completion size")
-            result = json.loads(self.rfile.read(size))
-            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", result["trial"]):
-                raise ValueError("trial id")
+            body = self._read_exact_with_deadline(size, deadline)
+            parsed = json.loads(body.decode("utf-8"))
+            result = validate_completion_payload(parsed)
             result["observed_at_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            encoded = (json.dumps(result, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+            if len(encoded) > MAX_SERIALIZED_COMPLETION_BYTES:
+                raise ValueError("serialized completion exceeds budget")
             path = self.server.args.output / (result["trial"] + ".json")
-            with path.open("x") as output:
-                json.dump(result, output, indent=2)
+            with path.open("xb") as output:
+                output.write(encoded)
             self.respond("{}", "application/json")
-        except (ValueError, KeyError, TypeError, FileExistsError):
+        except (TimeoutError, socket.timeout):
+            self.close_connection = True
+            try:
+                self.send_error(408)
+            except OSError:
+                pass
+        except (ValueError, KeyError, TypeError, UnicodeError, RecursionError, FileExistsError):
             self.send_error(400)
 
 
@@ -270,8 +474,8 @@ def gate_diagnostic(args, outcome, atyp=None, matched=False, protocol="socks"):
     if atyp is not None:
         key = "atyp_" + str(atyp)
         counters[key] = counters.get(key, 0) + 1
-    print(json.dumps({"event": "scoped_" + protocol, "outcome": outcome, "atyp": atyp,
-                      "whitelist_matched": matched, "counts": counters}), flush=True)
+    emit_diagnostic({"event": "scoped_" + protocol, "outcome": outcome, "atyp": atyp,
+                     "whitelist_matched": matched, "counts": counters})
 
 
 async def allowed_target(args, atyp, host, port):
@@ -281,8 +485,8 @@ async def allowed_target(args, atyp, host, port):
     addresses = await resolve_allowed_origin(args.host)
     matched = is_name or normalized_ip(host) in addresses
     if matched:
-        print(json.dumps({"event": "allowed_origin_resolution", "addresses": addresses,
-                          "observed_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}), flush=True)
+        emit_diagnostic({"event": "allowed_origin_resolution", "addresses": addresses,
+                         "observed_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()})
     return matched
 
 
@@ -390,8 +594,8 @@ async def serve(args):
     async def observe(reader, writer):
         try:
             upstream = await open_observed_origin(args)
-            print(json.dumps({"baseline_tls_connection": True, "host": args.host,
-                              "actual_origin_peer": upstream[1].get_extra_info("peername")}), flush=True)
+            emit_diagnostic({"baseline_tls_connection": True, "host": args.host,
+                             "actual_origin_peer": upstream[1].get_extra_info("peername")})
             await bridge(reader, writer, *upstream)
         except (OSError, ValueError, asyncio.TimeoutError):
             writer.close()
@@ -478,7 +682,7 @@ def main():
         parser.error("--host must be a DNS hostname")
     args.host = normalized_host(args.host)
     validate_ports(args, parser)
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", args.pac_port), LabHandler)
+    httpd = BoundedHTTPServer(("127.0.0.1", args.pac_port), LabHandler)
     # Bind a low HTTP port first, then serve and create artifacts as the caller.
     drop_bind_privilege(parser)
     args.output.mkdir(parents=True, exist_ok=True)

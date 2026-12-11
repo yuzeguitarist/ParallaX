@@ -23,27 +23,596 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _lex_rust(text):
+    """Tokenize Rust source while tracking comment, string, and char byte spans."""
+    tokens = []
+    comment_spans = []
+    literal_spans = []
+    n = len(text)
+    i = 0
+
+    def is_ident_start(ch):
+        return ch.isalpha() or ch == "_"
+
+    def is_ident_continue(ch):
+        return ch.isalnum() or ch == "_"
+
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+
+        # Line comment: // ...
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            start = i
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            comment_spans.append((start, i))
+            continue
+
+        # Nested block comment: /* ... */
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            start = i
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth != 0:
+                raise ValueError("Unterminated Rust block comment")
+            comment_spans.append((start, i))
+            continue
+
+        # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix = 0
+        if ch == "r":
+            raw_prefix = 1
+        elif ch in ("b", "c") and i + 1 < n and text[i + 1] == "r":
+            raw_prefix = 2
+        if raw_prefix:
+            j = i + raw_prefix
+            while j < n and text[j] == "#":
+                j += 1
+            hashes = j - (i + raw_prefix)
+            if j < n and text[j] == '"':
+                start = i
+                i = j + 1
+                closing = '"' + ("#" * hashes)
+                end_pos = text.find(closing, i)
+                if end_pos < 0:
+                    raise ValueError("Unterminated Rust raw string literal")
+                i = end_pos + len(closing)
+                literal_spans.append((start, i))
+                tokens.append(("STR", text[start:i], start, i))
+                continue
+            # Raw identifier: r#ident
+            if raw_prefix == 1 and hashes == 1 and j < n and is_ident_start(text[j]):
+                start = i
+                i = j + 1
+                while i < n and is_ident_continue(text[i]):
+                    i += 1
+                tokens.append(("IDENT", text[start:i], start, i))
+                continue
+
+        # Standard, byte, or C string literal: "...", b"...", c"..."
+        if ch == '"' or (ch in ("b", "c") and i + 1 < n and text[i + 1] == '"'):
+            start = i
+            i += 1 if ch == '"' else 2
+            while i < n and text[i] != '"':
+                if text[i] == "\\":
+                    i += 2
+                else:
+                    i += 1
+            if i >= n:
+                raise ValueError("Unterminated Rust string literal")
+            i += 1
+            literal_spans.append((start, i))
+            tokens.append(("STR", text[start:i], start, i))
+            continue
+
+        # Byte character literal: b'...'
+        if ch == "b" and i + 1 < n and text[i + 1] == "'":
+            start = i
+            i += 2
+            while i < n and text[i] != "'":
+                if text[i] == "\\":
+                    i += 2
+                else:
+                    i += 1
+            if i >= n:
+                raise ValueError("Unterminated Rust byte literal")
+            i += 1
+            literal_spans.append((start, i))
+            tokens.append(("CHAR", text[start:i], start, i))
+            continue
+
+        # Character literal or lifetime starting with '
+        if ch == "'":
+            start = i
+            if i + 1 < n and text[i + 1] == "\\":
+                i += 2
+                while i < n and text[i] != "'":
+                    if text[i] == "\\":
+                        i += 2
+                    else:
+                        i += 1
+                if i >= n:
+                    raise ValueError("Unterminated Rust character literal")
+                i += 1
+                literal_spans.append((start, i))
+                tokens.append(("CHAR", text[start:i], start, i))
+                continue
+            if i + 2 < n and text[i + 1] not in ("'", "\n") and text[i + 2] == "'":
+                i += 3
+                literal_spans.append((start, i))
+                tokens.append(("CHAR", text[start:i], start, i))
+                continue
+            if i + 1 < n and is_ident_start(text[i + 1]):
+                i += 2
+                if text[start:i] == "'r" and i + 1 < n and text[i] == "#" and is_ident_start(text[i + 1]):
+                    i += 2
+                while i < n and is_ident_continue(text[i]):
+                    i += 1
+                tokens.append(("LIFETIME", text[start:i], start, i))
+                continue
+            tokens.append(("PUNCT", ch, i, i + 1))
+            i += 1
+            continue
+
+        if is_ident_start(ch):
+            start = i
+            i += 1
+            while i < n and is_ident_continue(text[i]):
+                i += 1
+            tokens.append(("IDENT", text[start:i], start, i))
+            continue
+
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] == "_"):
+                i += 1
+            tokens.append(("NUM", text[start:i], start, i))
+            continue
+
+        tokens.append(("PUNCT", ch, i, i + 1))
+        i += 1
+
+    return tokens, comment_spans, literal_spans
+
+
+def _match_delim(tokens, open_idx, open_ch, close_ch):
+    depth = 0
+    for idx in range(open_idx, len(tokens)):
+        if tokens[idx][0] == "PUNCT":
+            if tokens[idx][1] == open_ch:
+                depth += 1
+            elif tokens[idx][1] == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return idx
+    raise ValueError(f"Unmatched delimiter {open_ch!r}")
+
+
+def _match_delim_back(tokens, close_idx, open_ch, close_ch):
+    depth = 0
+    for idx in range(close_idx, -1, -1):
+        if tokens[idx][0] == "PUNCT":
+            if tokens[idx][1] == close_ch:
+                depth += 1
+            elif tokens[idx][1] == open_ch:
+                depth -= 1
+                if depth == 0:
+                    return idx
+    return None
+
+
+def _is_cfg_attr_tokens(attr_tokens):
+    if not attr_tokens:
+        return False
+    # Match #[cfg(...)] / #[cfg_attr(...)] or #[core::cfg(...)] style paths.
+    idx = 0
+    if (
+        len(attr_tokens) >= 2
+        and attr_tokens[0][0] == "PUNCT"
+        and attr_tokens[0][1] == ":"
+        and attr_tokens[1][0] == "PUNCT"
+        and attr_tokens[1][1] == ":"
+    ):
+        idx = 2
+    last_ident = None
+    while idx < len(attr_tokens) and attr_tokens[idx][0] == "IDENT":
+        last_ident = attr_tokens[idx][1]
+        idx += 1
+        if (
+            idx + 1 < len(attr_tokens)
+            and attr_tokens[idx][0] == "PUNCT"
+            and attr_tokens[idx][1] == ":"
+            and attr_tokens[idx + 1][0] == "PUNCT"
+            and attr_tokens[idx + 1][1] == ":"
+        ):
+            idx += 2
+        else:
+            break
+    return last_ident in ("cfg", "cfg_attr")
+
+
+def _analyze_scopes(tokens):
+    """Map each token index to (paren_depth, bracket_depth, in_cfg_scope, in_macro_scope)
+    and collect byte spans of cfg-gated or macro_rules! blocks."""
+    n = len(tokens)
+    meta = [None] * n
+    excluded_spans = []
+
+    paren_depth = 0
+    bracket_depth = 0
+    # Stack entries: {"cfg": bool, "macro": bool, "start": int}
+    brace_stack = [{"cfg": False, "macro": False, "start": 0}]
+    pending_cfg = False
+    pending_cfg_start = None
+    pending_macro = False
+    pending_macro_start = None
+
+    i = 0
+    while i < n:
+        kind, val, start, _end = tokens[i]
+        cur = brace_stack[-1]
+        in_cfg = cur["cfg"]
+        in_macro = cur["macro"]
+
+        # Inner attribute #![...] applies to the current brace scope.
+        if (
+            paren_depth == 0
+            and bracket_depth == 0
+            and kind == "PUNCT"
+            and val == "#"
+            and i + 2 < n
+            and tokens[i + 1] == ("PUNCT", "!", tokens[i + 1][2], tokens[i + 1][3])
+            and tokens[i + 2][0] == "PUNCT"
+            and tokens[i + 2][1] == "["
+        ):
+            close_idx = _match_delim(tokens, i + 2, "[", "]")
+            if _is_cfg_attr_tokens(tokens[i + 3:close_idx]):
+                brace_stack[-1]["cfg"] = True
+                in_cfg = True
+            for k in range(i, close_idx + 1):
+                meta[k] = (paren_depth, bracket_depth, in_cfg, in_macro)
+            i = close_idx + 1
+            continue
+
+        # Outer attribute #[...] applies to the upcoming item/block.
+        if (
+            paren_depth == 0
+            and bracket_depth == 0
+            and kind == "PUNCT"
+            and val == "#"
+            and i + 1 < n
+            and tokens[i + 1][0] == "PUNCT"
+            and tokens[i + 1][1] == "["
+        ):
+            close_idx = _match_delim(tokens, i + 1, "[", "]")
+            if _is_cfg_attr_tokens(tokens[i + 2:close_idx]):
+                if not pending_cfg:
+                    pending_cfg_start = start
+                pending_cfg = True
+            for k in range(i, close_idx + 1):
+                meta[k] = (paren_depth, bracket_depth, in_cfg, in_macro)
+            i = close_idx + 1
+            continue
+
+        # macro_rules! name { ... } (or (...), [...])
+        if (
+            paren_depth == 0
+            and bracket_depth == 0
+            and kind == "IDENT"
+            and val == "macro_rules"
+            and i + 1 < n
+            and tokens[i + 1][0] == "PUNCT"
+            and tokens[i + 1][1] == "!"
+        ):
+            pending_macro = True
+            pending_macro_start = start
+
+        meta[i] = (paren_depth, bracket_depth, in_cfg, in_macro)
+
+        if kind == "PUNCT":
+            prev_is_macro_bang = (
+                i >= 2
+                and tokens[i - 1][0] == "PUNCT"
+                and tokens[i - 1][1] == "!"
+                and tokens[i - 2][0] == "IDENT"
+            )
+            is_tokio_select = (
+                prev_is_macro_bang
+                and i >= 5
+                and tokens[i - 2][1] == "select"
+                and tokens[i - 3][0] == "PUNCT"
+                and tokens[i - 3][1] == ":"
+                and tokens[i - 4][0] == "PUNCT"
+                and tokens[i - 4][1] == ":"
+                and tokens[i - 5][0] == "IDENT"
+                and tokens[i - 5][1] == "tokio"
+                and len(brace_stack) > 1
+            )
+            if val == "(":
+                if (pending_macro or prev_is_macro_bang) and paren_depth == 0 and bracket_depth == 0:
+                    close_idx = _match_delim(tokens, i, "(", ")")
+                    span_start = pending_macro_start if pending_macro else tokens[i - 2][2]
+                    excluded_spans.append((span_start, tokens[close_idx][3]))
+                    for k in range(i, close_idx + 1):
+                        meta[k] = (1, bracket_depth, in_cfg, True)
+                    pending_macro = False
+                    pending_macro_start = None
+                    pending_cfg = False
+                    pending_cfg_start = None
+                    i = close_idx + 1
+                    continue
+                paren_depth += 1
+            elif val == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif val == "[":
+                if (pending_macro or prev_is_macro_bang) and paren_depth == 0 and bracket_depth == 0:
+                    close_idx = _match_delim(tokens, i, "[", "]")
+                    span_start = pending_macro_start if pending_macro else tokens[i - 2][2]
+                    excluded_spans.append((span_start, tokens[close_idx][3]))
+                    for k in range(i, close_idx + 1):
+                        meta[k] = (paren_depth, 1, in_cfg, True)
+                    pending_macro = False
+                    pending_macro_start = None
+                    pending_cfg = False
+                    pending_cfg_start = None
+                    i = close_idx + 1
+                    continue
+                bracket_depth += 1
+            elif val == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+            elif val == "{":
+                new_cfg = in_cfg or pending_cfg
+                new_macro = in_macro or pending_macro or (prev_is_macro_bang and not is_tokio_select)
+                span_start = pending_macro_start if pending_macro else (
+                    pending_cfg_start if pending_cfg else (
+                        tokens[i - 2][2] if prev_is_macro_bang else start
+                    )
+                )
+                brace_stack.append({
+                    "cfg": new_cfg,
+                    "macro": new_macro,
+                    "start": span_start,
+                    "own_excluded": pending_cfg or pending_macro or (prev_is_macro_bang and not is_tokio_select),
+                })
+                pending_cfg = False
+                pending_cfg_start = None
+                pending_macro = False
+                pending_macro_start = None
+            elif val == "}":
+                if len(brace_stack) > 1:
+                    popped = brace_stack.pop()
+                    if popped.get("own_excluded") or (popped["cfg"] and not brace_stack[-1]["cfg"]):
+                        excluded_spans.append((popped["start"], tokens[i][3]))
+                pending_cfg = False
+                pending_cfg_start = None
+                pending_macro = False
+                pending_macro_start = None
+            elif val in (";", ",") and paren_depth == 0 and bracket_depth == 0:
+                if val == ";" and pending_cfg and pending_cfg_start is not None:
+                    excluded_spans.append((pending_cfg_start, tokens[i][3]))
+                pending_cfg = False
+                pending_cfg_start = None
+                if val == ";":
+                    pending_macro = False
+                    pending_macro_start = None
+        i += 1
+
+    if brace_stack[0]["cfg"]:
+        excluded_spans.append((0, tokens[-1][3] if tokens else 0))
+    return meta, excluded_spans
+
+
+def _skip_generics(tokens, lt_idx):
+    """Advance past a `<...>` generic parameter list, returning the index after `>`."""
+    angle = 0
+    paren = 0
+    bracket = 0
+    brace = 0
+    idx = lt_idx
+    while idx < len(tokens):
+        kind, val, _s, _e = tokens[idx]
+        if kind == "PUNCT":
+            if val == "(":
+                paren += 1
+            elif val == ")":
+                paren = max(0, paren - 1)
+            elif val == "[":
+                bracket += 1
+            elif val == "]":
+                bracket = max(0, bracket - 1)
+            elif val == "{":
+                brace += 1
+            elif val == "}":
+                brace = max(0, brace - 1)
+            elif paren == 0 and bracket == 0 and brace == 0:
+                if val == "<":
+                    angle += 1
+                elif val == ">":
+                    angle -= 1
+                    if angle == 0:
+                        return idx + 1
+        idx += 1
+    raise ValueError("Unterminated generic parameter list")
+
+
+def _norm_ident(value):
+    return value[2:] if value.startswith("r#") else value
+
+
+def _extract_fn_spans(text, name):
+    """Find all executable Rust function definitions with the exact given name."""
+    tokens, _comments, _literals = _lex_rust(text)
+    meta, _excluded = _analyze_scopes(tokens)
+    n = len(tokens)
+    matches = []
+
+    for k in range(n - 2):
+        if tokens[k][0] != "IDENT" or tokens[k][1] != "fn":
+            continue
+        if tokens[k + 1][0] != "IDENT" or _norm_ident(tokens[k + 1][1]) != name:
+            continue
+        if tokens[k + 2][0] != "PUNCT" or tokens[k + 2][1] not in ("(", "<"):
+            continue
+        paren_depth, bracket_depth, in_cfg_scope, in_macro_scope = meta[k]
+        # Keep scanning inside macro invocations (e.g. `emit!(pub fn name() {})`)
+        # so macro-emitted definitions still count and fail the uniqueness/macro
+        # checks instead of being invisibly bypassed behind a dead-code decoy.
+        if (paren_depth != 0 or bracket_depth != 0) and not in_macro_scope:
+            continue
+
+        # Walk backward over Rust function qualifiers:
+        # [outer attrs] [pub[(...)]] [default] [const] [async] [unsafe] [extern [ABI]] fn
+        j = k - 1
+        if j >= 0 and tokens[j][0] == "STR" and j - 1 >= 0 and tokens[j - 1][0] == "IDENT" and tokens[j - 1][1] == "extern":
+            j -= 2
+        elif j >= 0 and tokens[j][0] == "IDENT" and tokens[j][1] == "extern":
+            j -= 1
+        if j >= 0 and tokens[j][0] == "IDENT" and tokens[j][1] == "unsafe":
+            j -= 1
+        if j >= 0 and tokens[j][0] == "IDENT" and tokens[j][1] == "async":
+            j -= 1
+        if j >= 0 and tokens[j][0] == "IDENT" and tokens[j][1] == "const":
+            j -= 1
+        if j >= 0 and tokens[j][0] == "IDENT" and tokens[j][1] == "default":
+            j -= 1
+        if j >= 0 and tokens[j][0] == "PUNCT" and tokens[j][1] == ")":
+            open_p = _match_delim_back(tokens, j, "(", ")")
+            if open_p is not None and open_p - 1 >= 0 and tokens[open_p - 1][0] == "IDENT" and tokens[open_p - 1][1] == "pub":
+                j = open_p - 2
+        elif j >= 0 and tokens[j][0] == "IDENT" and tokens[j][1] == "pub":
+            j -= 1
+
+        # Include preceding outer attributes #[...] and detect #[cfg(...)] / #[cfg_attr(...)].
+        item_cfg = False
+        while j >= 0 and tokens[j][0] == "PUNCT" and tokens[j][1] == "]":
+            open_b = _match_delim_back(tokens, j, "[", "]")
+            if open_b is not None and open_b - 1 >= 0 and tokens[open_b - 1][0] == "PUNCT" and tokens[open_b - 1][1] == "#":
+                if _is_cfg_attr_tokens(tokens[open_b + 1:j]):
+                    item_cfg = True
+                j = open_b - 2
+            else:
+                break
+
+        first_tok = j + 1
+        if first_tok > 0:
+            prev_kind, prev_val, _ps, _pe = tokens[first_tok - 1]
+            allowed_prev = ("{", "}", ";", "]", "(", "[") if in_macro_scope else ("{", "}", ";", "]")
+            if prev_kind != "PUNCT" or prev_val not in allowed_prev:
+                continue
+
+        # Advance past optional generics and required parameter list.
+        idx = k + 2
+        if tokens[idx][1] == "<":
+            idx = _skip_generics(tokens, idx)
+        if idx >= n or tokens[idx][0] != "PUNCT" or tokens[idx][1] != "(":
+            continue
+        idx = _match_delim(tokens, idx, "(", ")") + 1
+
+        # Scan signature tail (return type / where clause) to `{` or `;`.
+        sig_paren = 0
+        sig_bracket = 0
+        body_open = None
+        while idx < n:
+            tk_kind, tk_val, _ts, _te = tokens[idx]
+            if tk_kind == "PUNCT":
+                if tk_val == "(":
+                    sig_paren += 1
+                elif tk_val == ")":
+                    sig_paren = max(0, sig_paren - 1)
+                elif tk_val == "[":
+                    sig_bracket += 1
+                elif tk_val == "]":
+                    sig_bracket = max(0, sig_bracket - 1)
+                elif sig_paren == 0 and sig_bracket == 0:
+                    if tk_val == ";":
+                        body_open = None
+                        break
+                    if tk_val == "{":
+                        body_open = idx
+                        break
+            idx += 1
+        if body_open is None:
+            continue
+
+        body_close = _match_delim(tokens, body_open, "{", "}")
+        span_start = tokens[first_tok][2]
+        while span_start > 0 and text[span_start - 1] in (" ", "\t"):
+            span_start -= 1
+        span_end = tokens[body_close][3]
+        matches.append((text[span_start:span_end], item_cfg or in_cfg_scope, in_macro_scope))
+
+    return matches
+
+
+def _overlaps_any(start, end, spans):
+    for s_start, s_end in spans:
+        if start < s_end and end > s_start:
+            return True
+    return False
+
+
 def source_span(text, contract):
-    """Fingerprint reviewed source regions; not a parser or refinement proof."""
+    """Fingerprint reviewed executable Rust regions using syntax-aware lexing."""
     if "function" in contract:
-        pattern = re.compile(
-            r"^([ \t]*)(?:pub(?:\([^\n)]*\))?\s+)?(?:async\s+)?fn\s+"
-            + re.escape(contract["function"])
-            + r"\s*(?:\(|<)", re.MULTILINE,
-        )
-        matches = list(pattern.finditer(text))
+        matches = _extract_fn_spans(text, contract["function"])
         if len(matches) != 1:
             raise ValueError(f"Expected one function for {contract['id']}")
-        start = matches[0]
-        closing = re.compile(r"^" + re.escape(start.group(1)) + r"\}[ \t]*$", re.MULTILINE)
-        end = closing.search(text, start.end())
-        if end is None:
-            raise ValueError(f"Missing function end for {contract['id']}")
-        return text[start.start():end.end()]
-    if text.count(contract["start"]) != 1:
+        span, cfg_gated, in_macro = matches[0]
+        if cfg_gated or in_macro:
+            raise ValueError(
+                f"Function {contract['id']} must not be conditionally compiled or macro-gated"
+            )
+        return span
+
+    tokens, comment_spans, literal_spans = _lex_rust(text)
+    _meta, excluded_spans = _analyze_scopes(tokens)
+    blocked = comment_spans + literal_spans + excluded_spans
+
+    start_needle = contract["start"]
+    end_needle = contract["end"]
+    starts = []
+    pos = 0
+    while True:
+        found = text.find(start_needle, pos)
+        if found < 0:
+            break
+        anchor_offset = found
+        while anchor_offset < found + len(start_needle) and text[anchor_offset].isspace():
+            anchor_offset += 1
+        if not _overlaps_any(anchor_offset, anchor_offset + 1, blocked):
+            starts.append(found)
+        pos = found + 1
+    if len(starts) != 1:
         raise ValueError(f"Ambiguous source start for {contract['id']}")
-    start = text.index(contract["start"])
-    end = text.find(contract["end"], start + len(contract["start"]))
+
+    start = starts[0]
+    search_pos = start + len(start_needle)
+    end = -1
+    while True:
+        found = text.find(end_needle, search_pos)
+        if found < 0:
+            break
+        anchor_offset = found
+        while anchor_offset < found + len(end_needle) and text[anchor_offset].isspace():
+            anchor_offset += 1
+        if not _overlaps_any(anchor_offset, anchor_offset + 1, blocked):
+            end = found
+            break
+        search_pos = found + 1
     if end < 0:
         raise ValueError(f"Missing source end for {contract['id']}")
     return text[start:end]

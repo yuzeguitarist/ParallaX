@@ -112,6 +112,58 @@ class LeanSourceContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, rf"{identifier} \[.*\]: expected .* observed"):
                     check_source_contracts(root)
 
+    def test_commented_copy_with_qualified_replacement_is_rejected(self):
+        # F-017 regression: preserving the reviewed function in a block comment
+        # while changing the compiled implementation via extern/unsafe/const
+        # qualifiers must never pass the source gate.
+        qualifiers = (
+            'pub extern "C" ',
+            'pub(crate) extern "Rust" ',
+            "pub unsafe ",
+            "pub const ",
+            "extern ",
+        )
+        for qualifier in qualifiers:
+            with self.subTest(qualifier=qualifier), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                copy_sources(root)
+                region = REGIONS["nonce_xor"]
+                path = root / region["path"]
+                source = path.read_text()
+                span = source_span(source, region)
+                fn_idx = span.index("fn record_nonce_from")
+                line_start = span.rfind("\n", 0, fn_idx) + 1
+                indent = span[line_start:fn_idx]
+                leading_ws = indent[: len(indent) - len(indent.lstrip(" \t"))]
+                mutated_live = (
+                    span[:line_start]
+                    + f"{leading_ws}{qualifier}"
+                    + span[fn_idx:]
+                )
+                mutated_live = mutated_live.replace("*dst ^= src;", "*dst ^= 0;", 1)
+                attack = f"/*\n{span}\n*/\n{mutated_live}"
+                path.write_text(source.replace(span, attack, 1))
+                with self.assertRaisesRegex(ValueError, r"nonce_xor \[.*\]: expected .* observed"):
+                    check_source_contracts(root)
+
+    def test_cfg_and_macro_decoy_bypasses_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            copy_sources(root)
+            region = REGIONS["nonce_xor"]
+            path = root / region["path"]
+            source = path.read_text()
+            span = source_span(source, region)
+            # Attaching #[cfg(any())] to the reviewed function and adding a modified live copy.
+            mutated_live = span.replace("*dst ^= src;", "*dst ^= 0;", 1)
+            path.write_text(source.replace(span, f"#[cfg(any())]\n{span}\n{mutated_live}", 1))
+            with self.assertRaisesRegex(ValueError, r"nonce_xor \[.*\]"):
+                check_source_contracts(root)
+            # Wrapping the reviewed function in a macro_rules! discard macro.
+            path.write_text(source.replace(span, f"discard! {{\n{span}\n}}\n", 1))
+            with self.assertRaisesRegex(ValueError, r"nonce_xor \[.*\]"):
+                check_source_contracts(root)
+
 
 if __name__ == "__main__":
     unittest.main()

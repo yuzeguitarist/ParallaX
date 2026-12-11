@@ -204,13 +204,27 @@ pub trait ZeroRttGuard: Send + Sync {
     fn accept_ticket(&self, ticket_identity: &[u8], now_unix: u64) -> bool;
 }
 
+/// QUIC encryption level carrying a CRYPTO frame (RFC 9001 §4.1.3).
+///
+/// CRYPTO streams at different encryption levels must use independent
+/// reassembly buffers and every handshake message must arrive at its
+/// RFC-mandated level so publicly forgeable Initial bytes cannot inject or
+/// combine with Handshake / 1-RTT messages (e.g. `NewSessionTicket`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CryptoLevel {
+    Initial = 0,
+    Handshake = 1,
+    OneRtt = 2,
+}
+
 /// The TLS-session surface the hand-rolled QUIC connection drives. Both
 /// [`ClientHandshake`] and [`ServerHandshake`] implement it, so the connection
 /// state machine is role-generic over a `Box<dyn TlsSession>`. `Send` is required
 /// so a connection can live in the async endpoint's driver task.
 pub(crate) trait TlsSession: Send {
-    /// Feed reassembled CRYPTO-stream bytes (a handshake-message stream).
-    fn read_handshake(&mut self, data: &[u8]) -> Result<bool, QuicTlsError>;
+    /// Feed reassembled CRYPTO-stream bytes tagged with the QUIC encryption
+    /// level of the packet that carried them (RFC 9001 §4.1.3).
+    fn read_handshake_at(&mut self, level: CryptoLevel, data: &[u8]) -> Result<bool, QuicTlsError>;
     /// Emit outgoing CRYPTO bytes; return a [`KeyChange`] on a space transition.
     fn write_handshake(&mut self, out: &mut Vec<u8>) -> Option<KeyChange>;
     /// Derive the next 1-RTT packet-key generation (RFC 9001 §6).
@@ -269,8 +283,8 @@ pub(crate) trait TlsSession: Send {
 }
 
 impl TlsSession for ClientHandshake {
-    fn read_handshake(&mut self, data: &[u8]) -> Result<bool, QuicTlsError> {
-        ClientHandshake::read_handshake(self, data)
+    fn read_handshake_at(&mut self, level: CryptoLevel, data: &[u8]) -> Result<bool, QuicTlsError> {
+        ClientHandshake::read_handshake_at(self, level, data)
     }
     fn write_handshake(&mut self, out: &mut Vec<u8>) -> Option<KeyChange> {
         ClientHandshake::write_handshake(self, out)
@@ -298,8 +312,8 @@ impl TlsSession for ClientHandshake {
 }
 
 impl TlsSession for ServerHandshake {
-    fn read_handshake(&mut self, data: &[u8]) -> Result<bool, QuicTlsError> {
-        ServerHandshake::read_handshake(self, data)
+    fn read_handshake_at(&mut self, level: CryptoLevel, data: &[u8]) -> Result<bool, QuicTlsError> {
+        ServerHandshake::read_handshake_at(self, level, data)
     }
     fn write_handshake(&mut self, out: &mut Vec<u8>) -> Option<KeyChange> {
         ServerHandshake::write_handshake(self, out)

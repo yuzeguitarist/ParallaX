@@ -41,6 +41,7 @@ MAX_RECORDS = 250_000
 MAX_PACKETS = 250_000
 MAX_FLOWS = 4096
 MAX_PENDING_RANGES = 4096
+MAX_REASSEMBLY_WORK = 2_000_000
 AXES = ("capture_group", "site", "workload", "day", "network")
 MATCH_FIELDS = ("workload", "site", "day", "network", "vantage")
 MODELS = ("centroid", "gbdt", "mlp_dl", "logistic", "random_forest")
@@ -83,12 +84,23 @@ class TcpDirection:
         self.base = None
         self.wire = bytearray()
         self.ranges = []
+        self._starts = []
         self.cursor = 0
         self.records = []
         self.fin_end = None
+        self.reassembly_work = 0
+
+    def _charge_work(self, cost, work_budget):
+        self.reassembly_work += cost
+        require(self.reassembly_work <= MAX_REASSEMBLY_WORK,
+                "TCP reassembly work exceeds bound")
+        if work_budget is not None:
+            work_budget[0] += cost
+            require(work_budget[0] <= MAX_REASSEMBLY_WORK,
+                    "TCP reassembly work exceeds bound")
 
     def feed(self, sequence, payload, syn, timestamp, direction,
-             allocation_budget=MAX_STREAM_BYTES, *, fin=False):
+             allocation_budget=MAX_STREAM_BYTES, *, fin=False, work_budget=None):
         if syn:
             base = (sequence + 1) % (1 << 32)
             require(self.base in (None, base), "conflicting SYN sequence")
@@ -109,21 +121,57 @@ class TcpDirection:
             return
         require(max(0, end-len(self.wire)) <= allocation_budget,
                 "capture exceeds total reassembly allocation bound")
-        for lo, hi in self.ranges:
+
+        pos = bisect.bisect_right(self._starts, start)
+        if pos > 0 and self.ranges[pos - 1][1] >= start:
+            lo, hi = self.ranges[pos - 1]
+            # O(log R) fast path for identical retransmissions already covered
+            # by a single retained interval: still verify exact byte equality
+            # without scanning, sorting, or rebuilding self.ranges.
+            if lo <= start and end <= hi:
+                self._charge_work(1, work_budget)
+                require(self.wire[start:end] == payload, "conflicting TCP overlap")
+                return
+            first = pos - 1
+        else:
+            first = pos
+
+        last = first
+        n_ranges = len(self.ranges)
+        while last < n_ranges and self.ranges[last][0] <= end:
+            lo, hi = self.ranges[last]
             a, b = max(start, lo), min(end, hi)
             if a < b:
                 require(self.wire[a:b] == payload[a-start:b-start],
                         "conflicting TCP overlap")
+            last += 1
+
+        # Charge O(1) for in-place/append updates and explicit tail-shift cost
+        # when inserting or coalescing earlier in a large interval table.
+        scanned = max(1, last - first)
+        shift_cost = 0 if (last - first == 1 or last == n_ranges) else (n_ranges - last)
+        self._charge_work(scanned + shift_cost, work_budget)
+
         if end > len(self.wire):
             self.wire.extend(b"\0" * (end - len(self.wire)))
         self.wire[start:end] = payload
-        ranges = sorted(self.ranges + [(start, end)])
-        self.ranges = []
-        for lo, hi in ranges:
-            if self.ranges and lo <= self.ranges[-1][1]:
-                self.ranges[-1] = (self.ranges[-1][0], max(hi, self.ranges[-1][1]))
-            else:
-                self.ranges.append((lo, hi))
+
+        if first < last:
+            merged_lo = min(start, self.ranges[first][0])
+            merged_hi = max(end, self.ranges[last - 1][1])
+        else:
+            merged_lo, merged_hi = start, end
+
+        if last - first == 1:
+            self.ranges[first] = (merged_lo, merged_hi)
+            self._starts[first] = merged_lo
+        elif first == n_ranges:
+            self.ranges.append((merged_lo, merged_hi))
+            self._starts.append(merged_lo)
+        else:
+            self.ranges[first:last] = [(merged_lo, merged_hi)]
+            self._starts[first:last] = [merged_lo]
+
         require(len(self.ranges) <= MAX_PENDING_RANGES, "excessive TCP reordering")
         available = self.ranges[0][1] if self.ranges[0][0] == 0 else 0
         while available - self.cursor >= 5:
@@ -246,6 +294,7 @@ def load_pcap(path, server_port, flow_summaries, include_sequences=False):
     flow_records = {}
     flow_packets = {}
     total_bytes = total_allocated = total_records = 0
+    total_work = [0]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                text=True)
     try:
@@ -279,7 +328,8 @@ def load_pcap(path, server_port, flow_summaries, include_sequences=False):
             before_bytes, before_records = len(tracker.wire), len(tracker.records)
             tracker.feed(int(sequence), data, syn in ("1", "True"),
                          time_us, direction,
-                         MAX_STREAM_BYTES-total_allocated, fin=fin in ("1", "True"))
+                         MAX_STREAM_BYTES-total_allocated, fin=fin in ("1", "True"),
+                         work_budget=total_work)
             completed = tracker.records[before_records:]
             observed_records.extend(completed)
             flow_records[stream].extend(completed)

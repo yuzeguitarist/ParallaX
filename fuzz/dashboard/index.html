@@ -250,7 +250,6 @@
     return t;
   }
   function clearToken() { try { window.localStorage.removeItem(TOKKEY); } catch (e) {} window.location.reload(); }
-  window.__plxResetToken = clearToken;
 
   // ---- snapshot cache (stale-while-revalidate) ----
   function loadSnap() { try { return JSON.parse(window.localStorage.getItem(SNAPKEY) || "null"); } catch (e) { return null; } }
@@ -310,11 +309,48 @@
   }
 
   function targetsOf(data) {
-    if (!data) return [];
-    if (Array.isArray(data.targets)) return data.targets.map(function (r) { return { target: r.target, eps: r.execs_per_sec }; });
+    if (!data || typeof data !== "object") return [];
+    if (Array.isArray(data.targets)) {
+      return data.targets.filter(function (r) { return r && typeof r === "object"; })
+        .map(function (r) { return { target: r.target, eps: r.execs_per_sec }; });
+    }
     var m = data.execs_per_sec;
     if (m && typeof m === "object") return Object.keys(m).map(function (k) { return { target: k, eps: m[k] }; });
     return [];
+  }
+
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  function clearChildren(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = String(text);
+    return node;
+  }
+  function svgEl(tag, attrs) {
+    var node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) { node.setAttribute(k, String(attrs[k])); });
+    }
+    return node;
+  }
+  function safeAgeClass(cls) {
+    return cls === "down" || cls === "stale" ? cls : "";
+  }
+  function renderFooter(foot, parts) {
+    clearChildren(foot);
+    parts.forEach(function (part) {
+      if (typeof part === "string") foot.appendChild(document.createTextNode(part));
+      else if (part) foot.appendChild(part);
+    });
+  }
+  function resetTokenLink(label) {
+    var a = el("a", "", label);
+    a.href = "#";
+    a.addEventListener("click", function (ev) { ev.preventDefault(); clearToken(); });
+    return a;
   }
 
   var AUTH_ERR = false;
@@ -341,37 +377,57 @@
   function drawChart(vals) {
     var W = 800, H = 132, pad = 12;
     var svg = document.getElementById("chart");
-    if (!vals.length) { svg.innerHTML = ""; return; }
-    var data = vals.length === 1 ? [vals[0], vals[0]] : vals;
+    clearChildren(svg);
+    var clean = (Array.isArray(vals) ? vals : []).map(function (v) {
+      var num = Number(v);
+      return Number.isFinite(num) && num >= 0 ? num : 0;
+    });
+    if (!clean.length) return;
+    var data = clean.length === 1 ? [clean[0], clean[0]] : clean;
     var n = data.length, max = Math.max.apply(null, data.concat([1])) * 1.15;
     var xs = function (i) { return (i / (n - 1)) * W; };
     var ys = function (v) { return H - pad - (v / max) * (H - pad * 2); };
     var line = "";
     for (var i = 0; i < n; i++) line += (i ? "L" : "M") + xs(i).toFixed(1) + " " + ys(data[i]).toFixed(1) + " ";
     var area = line + "L" + W + " " + H + " L0 " + H + " Z";
-    svg.innerHTML =
-      '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">' +
-        '<stop offset="0%" stop-color="rgba(0,114,245,0.30)"/>' +
-        '<stop offset="100%" stop-color="rgba(0,114,245,0)"/>' +
-      '</linearGradient></defs>' +
-      '<path d="' + area + '" fill="url(#g)"/>' +
-      '<path d="' + line + '" fill="none" stroke="#3291ff" stroke-width="2" vector-effect="non-scaling-stroke"/>';
+    var defs = svgEl("defs");
+    var grad = svgEl("linearGradient", { id: "g", x1: "0", y1: "0", x2: "0", y2: "1" });
+    grad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "rgba(0,114,245,0.30)" }));
+    grad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "rgba(0,114,245,0)" }));
+    defs.appendChild(grad);
+    svg.appendChild(defs);
+    svg.appendChild(svgEl("path", { d: area, fill: "url(#g)" }));
+    svg.appendChild(svgEl("path", {
+      d: line, fill: "none", stroke: "#3291ff", "stroke-width": "2",
+      "vector-effect": "non-scaling-stroke"
+    }));
   }
 
-  function stat(label, val) { return '<div class="stat"><span class="l">' + label + '</span><span class="v">' + val + '</span></div>'; }
+  function statEl(label, val, mono) {
+    var box = el("div", "stat");
+    box.appendChild(el("span", "l", label));
+    var v = el("span", "v");
+    if (mono) v.appendChild(el("span", "mono", val));
+    else v.textContent = String(val);
+    box.appendChild(v);
+    return box;
+  }
 
   // opts.cache = render from a stored snapshot (do not push history / save / show trend)
   function render(results, opts) {
     opts = opts || {};
     var nodesEl = document.getElementById("nodes");
     var rowsEl = document.getElementById("rows");
-    nodesEl.innerHTML = ""; rowsEl.innerHTML = "";
+    clearChildren(nodesEl); clearChildren(rowsEl);
 
+    var list = Array.isArray(results) ? results : [];
     var aggExec = 0, aggCorpus = 0, aggBytes = 0, aggCrash = 0, live = 0, pinShown = false;
     var allRows = [];
 
-    results.forEach(function (res) {
-      var data = res.ok ? (res.data || {}) : null;
+    list.forEach(function (res) {
+      if (!res || typeof res !== "object") return;
+      var nodeName = String(res.node || "");
+      var data = res.ok && res.data && typeof res.data === "object" ? res.data : null;
       var age = ageOf(data && data.ts);
       var isLive = res.ok && age.sec <= DOWN_SEC;
       if (isLive) live++;
@@ -385,34 +441,39 @@
 
       var state = !res.ok || age.sec > DOWN_SEC ? "down" : (age.sec > STALE_SEC ? "warn" : "live");
       var dotCls = state === "live" ? "ok" : (state === "warn" ? "warn" : "bad");
-      var card = document.createElement("div");
-      card.className = "node" + (state === "down" ? " down" : "");
+      var card = el("div", "node" + (state === "down" ? " down" : ""));
+      var head = el("div", "node-head");
+      head.appendChild(el("span", "dot " + dotCls));
+      head.appendChild(el("span", "node-name", nodeName));
       if (!res.ok || tlist.length === 0) {
-        card.innerHTML =
-          '<div class="node-head"><span class="dot ' + dotCls + '"></span><span class="node-name">' + res.node +
-            '</span><span class="badge ' + (state === "down" ? "down" : "warn") + '">' + (state === "down" ? "down" : "no data") +
-            '</span><span class="node-age">' + age.text + '</span></div>' +
-          '<div class="node-empty">' + (res.ok ? "reporting, no per-target data yet" : "no status file — node not started?") + '</div>';
+        head.appendChild(el("span", "badge " + (state === "down" ? "down" : "warn"), state === "down" ? "down" : "no data"));
+        head.appendChild(el("span", "node-age", age.text));
+        card.appendChild(head);
+        card.appendChild(el("div", "node-empty", res.ok ? "reporting, no per-target data yet" : "no status file — node not started?"));
       } else {
-        card.innerHTML =
-          '<div class="node-head"><span class="dot ' + dotCls + '"></span><span class="node-name">' + res.node +
-            '</span><span class="badge ' + (state === "live" ? "live" : "warn") + '">' + (state === "live" ? "live" : "stale") +
-            '</span><span class="node-age">' + age.text + '</span></div>' +
-          '<div class="node-exec">' + fmtInt(nExec) + '<small>exec/s</small></div>' +
-          '<div class="node-stats">' +
-            stat("targets", tlist.length) +
-            stat("corpus", fmtInt(data.corpus_files) + " · " + fmtBytes(data.corpus_bytes)) +
-            stat("crashes", Number(data.crash_count || 0)) +
-            stat("oom/timeout", Number(data.oom_timeout_count || 0)) +
-            stat("max rss", fmtInt(data.max_rss_mb) + " MB") +
-            stat("disk free", fmtInt(data.disk_free_pct) + "%") +
-            stat("uptime", fmtDur(data.uptime_s)) +
-            stat("commit", '<span class="mono">' + String(data.commit || "-").slice(0, 7) + "</span>") +
-          '</div>';
+        head.appendChild(el("span", "badge " + (state === "live" ? "live" : "warn"), state === "live" ? "live" : "stale"));
+        head.appendChild(el("span", "node-age", age.text));
+        card.appendChild(head);
+
+        var execEl = el("div", "node-exec");
+        execEl.appendChild(document.createTextNode(fmtInt(nExec)));
+        execEl.appendChild(el("small", "", "exec/s"));
+        card.appendChild(execEl);
+
+        var stats = el("div", "node-stats");
+        stats.appendChild(statEl("targets", tlist.length));
+        stats.appendChild(statEl("corpus", fmtInt(data.corpus_files) + " · " + fmtBytes(data.corpus_bytes)));
+        stats.appendChild(statEl("crashes", Number(data.crash_count || 0)));
+        stats.appendChild(statEl("oom/timeout", Number(data.oom_timeout_count || 0)));
+        stats.appendChild(statEl("max rss", fmtInt(data.max_rss_mb) + " MB"));
+        stats.appendChild(statEl("disk free", fmtInt(data.disk_free_pct) + "%"));
+        stats.appendChild(statEl("uptime", fmtDur(data.uptime_s)));
+        stats.appendChild(statEl("commit", String(data.commit || "-").slice(0, 7), true));
+        card.appendChild(stats);
       }
       nodesEl.appendChild(card);
 
-      tlist.forEach(function (r) { allRows.push({ node: res.node, target: r.target, eps: Number(r.eps) || 0, age: age }); });
+      tlist.forEach(function (r) { allRows.push({ node: nodeName, target: r.target, eps: Number(r.eps) || 0, age: age }); });
     });
 
     // KPIs
@@ -431,7 +492,7 @@
       trendPill(document.getElementById("kCorpusTrend"), aggCorpus, prevAgg && prevAgg.corpus, "abs");
       prevAgg = { exec: aggExec, corpus: aggCorpus };
       HIST.push(aggExec); if (HIST.length > MAXHIST) HIST.shift();
-      saveSnap(results);
+      saveSnap(list);
     }
     drawChart(HIST);
     document.getElementById("chartCur").textContent = fmtInt(HIST.length ? HIST[HIST.length - 1] : aggExec);
@@ -443,29 +504,59 @@
     // targets table
     allRows.sort(function (a, b) { return b.eps - a.eps; });
     if (!allRows.length) {
-      rowsEl.innerHTML = '<tr class="muted-row"><td colspan="4" style="height:60px">no per-target data yet — boxes warming up</td></tr>';
+      var emptyRow = el("tr", "muted-row");
+      var emptyCell = el("td", "", "no per-target data yet — boxes warming up");
+      emptyCell.colSpan = 4;
+      emptyCell.style.height = "60px";
+      emptyRow.appendChild(emptyCell);
+      rowsEl.appendChild(emptyRow);
     } else {
       allRows.forEach(function (r) {
         var tr = document.createElement("tr");
-        tr.innerHTML =
-          '<td><span class="cell-node"><span class="dot ok" style="width:6px;height:6px;box-shadow:none"></span>' + r.node + '</span></td>' +
-          '<td class="cell-target mono">' + (r.target || "-") + '</td>' +
-          '<td class="exec-num">' + fmtInt(r.eps) + '</td>' +
-          '<td><span class="age ' + r.age.cls + '">' + r.age.text + '</span></td>';
+
+        var tdNode = document.createElement("td");
+        var cellNode = el("span", "cell-node");
+        var dot = el("span", "dot ok");
+        dot.style.width = "6px";
+        dot.style.height = "6px";
+        dot.style.boxShadow = "none";
+        cellNode.appendChild(dot);
+        cellNode.appendChild(document.createTextNode(String(r.node || "")));
+        tdNode.appendChild(cellNode);
+        tr.appendChild(tdNode);
+
+        var targetText = r.target == null || r.target === "" ? "-" : String(r.target);
+        tr.appendChild(el("td", "cell-target mono", targetText));
+        tr.appendChild(el("td", "exec-num", fmtInt(r.eps)));
+
+        var tdAge = document.createElement("td");
+        var ageCls = safeAgeClass(r.age && r.age.cls);
+        tdAge.appendChild(el("span", ageCls ? "age " + ageCls : "age", (r.age && r.age.text) || "-"));
+        tr.appendChild(tdAge);
+
         rowsEl.appendChild(tr);
       });
     }
 
     var stamp = opts.cache ? "cached" : new Date().toLocaleTimeString();
-    var auth = AUTH_ERR ? '<span class="err">token rejected</span> · <a onclick="__plxResetToken()">re-enter token</a>'
-                        : '<a onclick="__plxResetToken()">reset token</a>';
-    document.getElementById("foot").innerHTML = "Updated " + stamp + " · auto-refresh 30s · " + auth;
+    var footParts = ["Updated " + stamp + " · auto-refresh 30s · "];
+    if (AUTH_ERR) {
+      footParts.push(el("span", "err", "token rejected"), " · ", resetTokenLink("re-enter token"));
+    } else {
+      footParts.push(resetTokenLink("reset token"));
+    }
+    renderFooter(document.getElementById("foot"), footParts);
     document.getElementById("updated").textContent = "updated " + stamp;
   }
 
   function tick() {
     var token = getToken();
-    if (!token) { document.getElementById("foot").innerHTML = '<span class="err">no token</span> · <a onclick="__plxResetToken()">enter token</a>'; return; }
+    if (!token) {
+      renderFooter(document.getElementById("foot"), [
+        el("span", "err", "no token"), " · ", resetTokenLink("enter token")
+      ]);
+      return;
+    }
     document.body.classList.add("refreshing");
     Promise.all(NODES.map(function (n) { return fetchNode(n, token); }))
       .then(function (results) { render(results); })

@@ -26,9 +26,12 @@ name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["TEST_ARGV_LOG"], "a") as log:
     log.write(json.dumps([name, *args]) + "\n")
-if any(os.environ["TEST_TOKEN"] in arg for arg in args):
+token = os.environ["TEST_TOKEN"]
+if any(token in arg and not (name == "env" and arg == f"TEST_TOKEN={token}") for arg in args):
     sys.exit("credential leaked into argv")
-if name == "sudo":
+if name == "env":
+    os.execv(os.environ["TEST_ENV"], ["env", *args])
+elif name == "sudo":
     preserve = "--preserve-env=GH_TOKEN" in args
     while args and args[0].startswith("-"):
         option = args.pop(0)
@@ -95,13 +98,14 @@ class CredentialTests(unittest.TestCase):
             GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
             TEST_ARGV_LOG=str(self.root / "argv.jsonl"), TEST_HOME=str(self.home),
             TEST_TOKEN=TOKEN, TEST_GIT=GIT, TEST_GH=GH,
+            TEST_ENV=shutil.which("env"),
             TEST_INSTALL=shutil.which("install"),
             TEST_TAR=shutil.which("tar"),
         )
         mock = self.mockbin / "mock"
         mock.write_text(MOCK)
         mock.chmod(0o755)
-        for name in ("sudo", "install", "git", "gh", "id", "useradd", "usermod",
+        for name in ("env", "sudo", "install", "git", "gh", "id", "useradd", "usermod",
                      "chown", "apt-get", "systemctl", "journalctl", "rustup", "cargo", "tar", "stat", "runuser"):
             (self.mockbin / name).symlink_to(mock.name)
         self.seed = self.root / "seed"
@@ -184,7 +188,57 @@ class CredentialTests(unittest.TestCase):
     def assert_no_secret_argv(self):
         commands = [json.loads(line) for line in (self.root / "argv.jsonl").read_text().splitlines()]
         self.assertTrue(any(c[0] == "git" for c in commands))
-        self.assertFalse(any(TOKEN in arg for command in commands for arg in command))
+        self.assertFalse(any(
+            TOKEN in arg and not (command[0] == "env" and arg == f"TEST_TOKEN={TOKEN}")
+            for command in commands
+            for arg in command
+        ))
+
+    def test_bootstrap_root_git_never_passes_token_in_env_argv(self):
+        # F-019 regression: root_git must pass GH_TOKEN through a private 0600
+        # file and credential helper, never as an env(1) command-line argument.
+        self.bootstrap()
+        commands = [json.loads(line) for line in (self.root / "argv.jsonl").read_text().splitlines()]
+        env_cmds = [c for c in commands if c[0] == "env"]
+        root_git_env_cmds = [c for c in env_cmds if "-i" in c and "git" in c]
+        self.assertTrue(root_git_env_cmds, "expected root_git to invoke env -i ... git")
+        for cmd in env_cmds:
+            self.assertFalse(any(arg.startswith("GH_TOKEN=") for arg in cmd), cmd)
+        for cmd in root_git_env_cmds:
+            self.assertTrue(any(arg.startswith("PLXFUZZ_TOKEN_FILE=") for arg in cmd), cmd)
+        self.assert_no_secret_argv()
+        # Exercise the exact credential helper pattern with real gh.
+        helper_dir = self.root / "cred-check"
+        helper_dir.mkdir(mode=0o700)
+        token_file = helper_dir / "token"
+        token_file.write_text(TOKEN + "\n")
+        token_file.chmod(0o600)
+        helper = helper_dir / "gh-credential"
+        helper.write_text(
+            "#!/bin/sh\n"
+            'IFS= read -r GH_TOKEN < "$PLXFUZZ_TOKEN_FILE" || exit 1\n'
+            "export GH_TOKEN\n"
+            f'exec {shlex.quote(GH)} auth git-credential "$@"\n'
+        )
+        helper.chmod(0o700)
+        clean_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(helper_dir),
+            "PLXFUZZ_TOKEN_FILE": str(token_file),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        filled = subprocess.run(
+            [GIT, "-c", "credential.helper=", "-c", f"credential.helper=!{helper}", "credential", "fill"],
+            env=clean_env,
+            input="protocol=https\nhost=github.com\n\n",
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(filled.returncode, 0, filled.stderr + filled.stdout)
+        self.assertIn(f"password={TOKEN}\n", filled.stdout)
 
     def test_bootstrap_and_service_git_with_env_helper(self):
         result = self.bootstrap()

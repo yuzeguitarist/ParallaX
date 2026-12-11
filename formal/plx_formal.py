@@ -4280,7 +4280,7 @@ MACHINE_ANCHORS: dict[str, dict[str, tuple[str, ...]]] = {
         "src/transport/udp/quic/endpoint.rs": (
             "if oversize || !looks_like_initial(data)",
             "if cfg.marker_key.is_none()",
-            "matches!(marker, Some(m) if self.marker_fresh(m, now))",
+            "self.marker_fresh(m, now)",
             "self.remove_splice(peer);",
             "self.splice_pending(peer, origin, p.datagrams, now);",
         ),
@@ -5332,15 +5332,49 @@ def correspond(root: Path = ROOT) -> None:
         decide_pending,
         (
             "if !failed && !processed",
-            "let terminate =",
-            "matches!(marker, Some(m) if self.marker_fresh(m, now))",
-            "if terminate {",
+            "self.marker_fresh(m, now)",
+            "MarkerSighting::Admitted =>",
+            "self.promote_pending(peer, p);",
+            "MarkerSighting::Pending(rx) =>",
+            "self.persisting.insert(peer, (persist_id, p));",
+            "MarkerSighting::Rejected =>",
+            "self.splice_rejected_pending(peer, p, now);",
+        ),
+        "held UDP first flights wait for durable marker persistence before local promotion, otherwise splice verbatim",
+        problems,
+    )
+    finish_persisting = _extract_fn(udp_endpoint, "finish_persisting")
+    _order(
+        finish_persisting,
+        (
+            "is_some_and(|(id, _)| *id == persist_id)",
+            "self.persisting.remove(&peer)",
+            "if durable && !failed {",
+            "self.promote_pending(peer, p);",
+            "self.splice_rejected_pending(peer, p, now);",
+        ),
+        "durable marker persistence promotes only matching confirmed non-failed flights and splices failures",
+        problems,
+    )
+    promote_pending = _extract_fn(udp_endpoint, "promote_pending")
+    _order(
+        promote_pending,
+        (
+            "authorize_client_hello()",
             "self.remove_splice(peer);",
             "self.conns.insert(peer, p.shared);",
+        ),
+        "promoting a confirmed marker flight authorizes ClientHello and removes any preplanted splice",
+        problems,
+    )
+    splice_rejected = _extract_fn(udp_endpoint, "splice_rejected_pending")
+    _order(
+        splice_rejected,
+        (
             "drop(p.shared);",
             "self.splice_pending(peer, origin, p.datagrams, now);",
         ),
-        "held UDP first flights terminate only after processed-marker freshness, remove any preplanted splice, otherwise relay verbatim",
+        "rejected marker flights drop the held core and replay verbatim to the origin",
         problems,
     )
     open_splice = _extract_fn(udp_endpoint, "open_splice")
@@ -5371,10 +5405,10 @@ def correspond(root: Path = ROOT) -> None:
         marker_fresh,
         (
             "let Ok(now_unix) = crate::crypto::replay::current_unix_timestamp() else",
-            "return false;",
-            "return guard.first_sighting(&m, now_unix);",
+            "return MarkerSighting::Rejected;",
+            "return guard.begin_first_sighting(&m, now_unix);",
         ),
-        "persistent marker replay checks fail closed on clock failure and accept only a first sighting",
+        "persistent marker replay checks fail closed on clock failure and require durable first-sighting confirmation",
         problems,
     )
     bind = _extract_fn(stable, "bind")
@@ -5396,6 +5430,10 @@ def correspond(root: Path = ROOT) -> None:
 
 
 def run_tlc(jar: Path) -> None:
+    try:
+        jar = jar.resolve(strict=True)
+    except OSError as exc:
+        raise FormalError(f"TLA+ tools jar not found: {jar}") from exc
     if not jar.is_file():
         raise FormalError(f"TLA+ tools jar not found: {jar}")
     specs = []
@@ -5492,6 +5530,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.command in ("tlc", "all") and args.jar is None:
         parser.error("tlc and all require --jar with an explicitly selected trusted jar")
+    jar = args.jar.resolve(strict=False) if args.jar is not None else None
     try:
         if args.command == "emit":
             for path in emit_files():
@@ -5502,7 +5541,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("correspondence: rust control flow matches the model")
             return 0
         if args.command == "tlc":
-            run_tlc(args.jar)
+            run_tlc(jar)
             print("TLC: no error found")
             return 0
         if args.command == "check":
@@ -5515,7 +5554,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("TLA+ files match the model tables")
         correspond()
         print("correspondence: rust control flow matches the model")
-        run_tlc(args.jar)
+        run_tlc(jar)
         print("TLC: no error found")
         return 0
     except FormalError as exc:

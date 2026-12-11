@@ -20,7 +20,7 @@
 //! window so a marker is retained for replay detection for as long as it is valid.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use sha2::{Digest, Sha256};
 
@@ -30,9 +30,30 @@ use crate::crypto::replay::{
     MAX_PENDING_PERSISTS,
 };
 
+struct PendingMarker {
+    entry: ReplayEntry,
+    now_unix: u64,
+    waiter: Option<tokio::sync::oneshot::Sender<bool>>,
+}
+
+/// Outcome of checking a marker's first sighting against [`MarkerReplayGuard`].
+pub(crate) enum MarkerSighting {
+    /// Admitted synchronously (only when no disk journal backs this guard, or
+    /// inline persistence outside an async runtime already committed on disk).
+    Admitted,
+    /// Rejected (duplicate, stale, lock contention, full queue, or failed
+    /// inline persistence): the caller must fail closed to an origin splice.
+    Rejected,
+    /// Admitted in memory and queued for durable journal persistence. The caller
+    /// must wait for `Ok(true)` before authorizing local handshake termination;
+    /// `Ok(false)` or channel closure means persistence failed and the caller
+    /// must splice to the origin instead.
+    Pending(tokio::sync::oneshot::Receiver<bool>),
+}
+
 struct MarkerGateState {
     mirror: ReplayCache,
-    pending: VecDeque<(ReplayEntry, u64)>,
+    pending: VecDeque<PendingMarker>,
     max_observed_now: Option<u64>,
     worker_running: bool,
 }
@@ -62,12 +83,18 @@ pub struct MarkerReplayGuard {
     /// so concurrent distinct markers keep terminating locally while a background
     /// journal `fsync` is in flight.
     gate: Arc<Mutex<MarkerGateState>>,
+    /// Wakes `retry_failed_persist` immediately when a new marker is enqueued so
+    /// fresh clients never stall behind a multi-second retry backoff.
+    gate_wake: Arc<Condvar>,
     /// Disk-backed journal state owned exclusively by the background persister.
     persister: Arc<Mutex<ReplayCache>>,
+    /// Whether `persister` writes to a durable backing file on disk.
+    persistent: bool,
 }
 
 impl MarkerReplayGuard {
     pub(crate) fn new(cache: ReplayCache) -> Self {
+        let persistent = cache.is_persistent();
         let mirror = cache.in_memory_mirror();
         Self {
             gate: Arc::new(Mutex::new(MarkerGateState {
@@ -76,24 +103,24 @@ impl MarkerReplayGuard {
                 max_observed_now: None,
                 worker_running: false,
             })),
+            gate_wake: Arc::new(Condvar::new()),
             persister: Arc::new(Mutex::new(cache)),
+            persistent,
         }
     }
 
-    /// Record the marker and report whether this is its FIRST sighting. `true` means
-    /// the connection may terminate locally (a real, non-replayed ParallaX client);
-    /// On replay, lock contention, stale markers or exhausted cache/queue
-    /// capacity this returns `false` and the flow is spliced to the origin.
-    /// `now_unix` is the current Unix time in seconds.
+    /// Record the marker in memory and initiate durable journal persistence when
+    /// backed by disk.
     ///
-    /// The dedup decision is made synchronously in memory under the fast `gate`
-    /// lock (so a replayed marker is gated the instant its first sighting returns,
-    /// and distinct concurrent markers are accepted even while an earlier marker's
-    /// journal `fsync` is running), while the durable journal write is offloaded to
-    /// a single-flight blocking worker (issue #24). The gate lock is taken
-    /// NON-BLOCKING (`try_lock`): if it cannot be consulted immediately the marker
-    /// FAILS CLOSED to a splice rather than stall the QUIC endpoint driver.
-    pub(crate) fn first_sighting(&self, m: &Marker, now_unix: u64) -> bool {
+    /// - Replays, stale markers, lock contention, and queue saturation return
+    ///   [`MarkerSighting::Rejected`] immediately without blocking.
+    /// - Pure in-memory caches return [`MarkerSighting::Admitted`] synchronously.
+    /// - Disk-backed caches return [`MarkerSighting::Pending`] (or resolve
+    ///   synchronously when invoked outside a tokio runtime) so callers wait for
+    ///   durable `fsync` confirmation before authorizing local handshake
+    ///   termination, preventing lost replay writes from reopening handshakes
+    ///   across a crash or persistence failure.
+    pub(crate) fn begin_first_sighting(&self, m: &Marker, now_unix: u64) -> MarkerSighting {
         let mut hasher = Sha256::new();
         hasher.update(m.nonce);
         hasher.update(m.timestamp.to_be_bytes());
@@ -116,6 +143,7 @@ impl MarkerReplayGuard {
             transcript_fingerprint,
         };
         let mut spawn_worker = false;
+        let mut pending_rx = None;
         let inserted = match self.gate.try_lock() {
             Ok(gate) if gate.pending.len() >= MAX_PENDING_PERSISTS => false,
             Ok(mut gate) => {
@@ -126,7 +154,18 @@ impl MarkerReplayGuard {
                 let inserted = gate.mirror.insert_in_memory(entry.clone(), now_unix)
                     == ReplayInsertOutcome::Inserted;
                 if inserted {
-                    gate.pending.push_back((entry, now_unix));
+                    let waiter = if self.persistent {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        pending_rx = Some(rx);
+                        Some(tx)
+                    } else {
+                        None
+                    };
+                    gate.pending.push_back(PendingMarker {
+                        entry,
+                        now_unix,
+                        waiter,
+                    });
                     if !gate.worker_running {
                         gate.worker_running = true;
                         spawn_worker = true;
@@ -139,10 +178,33 @@ impl MarkerReplayGuard {
             // local termination path.
             Err(_) => false,
         };
+        if !inserted {
+            return MarkerSighting::Rejected;
+        }
+        self.gate_wake.notify_one();
         if spawn_worker {
             self.persist_in_background();
         }
-        inserted
+        match pending_rx {
+            None => MarkerSighting::Admitted,
+            Some(mut rx) => match rx.try_recv() {
+                Ok(true) => MarkerSighting::Admitted,
+                Ok(false) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    MarkerSighting::Rejected
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    MarkerSighting::Pending(rx)
+                }
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_sighting(&self, m: &Marker, now_unix: u64) -> bool {
+        matches!(
+            self.begin_first_sighting(m, now_unix),
+            MarkerSighting::Admitted
+        )
     }
 
     /// Runs the single-flight durable persist worker off the async executor via
@@ -150,8 +212,9 @@ impl MarkerReplayGuard {
     /// A persist failure is logged and retried with bounded backoff; the resident `gate` mirror keeps gating replays either way.
     fn persist_in_background(&self) {
         let gate = Arc::clone(&self.gate);
+        let gate_wake = Arc::clone(&self.gate_wake);
         let persister = Arc::clone(&self.persister);
-        let persist = move || Self::run_persist_worker(&gate, &persister);
+        let persist = move || Self::run_persist_worker(&gate, &gate_wake, &persister);
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn_blocking(persist);
@@ -160,10 +223,14 @@ impl MarkerReplayGuard {
         }
     }
 
-    fn run_persist_worker(gate: &Mutex<MarkerGateState>, persister: &Mutex<ReplayCache>) {
+    fn run_persist_worker(
+        gate: &Mutex<MarkerGateState>,
+        gate_wake: &Condvar,
+        persister: &Mutex<ReplayCache>,
+    ) {
         let mut reset = WorkerResetGuard { gate, armed: true };
         loop {
-            let (batch, max_now): (Vec<(ReplayEntry, u64)>, Option<u64>) = {
+            let (batch, max_now): (Vec<PendingMarker>, Option<u64>) = {
                 let mut state = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if state.pending.is_empty() {
                     state.worker_running = false;
@@ -175,6 +242,8 @@ impl MarkerReplayGuard {
                 (batch, max_now)
             };
 
+            let mut waiters: Vec<(tokio::sync::oneshot::Sender<bool>, bool)> =
+                Vec::with_capacity(batch.len());
             let result = {
                 let mut cache = persister
                     .lock()
@@ -186,21 +255,35 @@ impl MarkerReplayGuard {
                 // clock rollback an entry admitted at a lower `now` would be pruned
                 // before it is journaled, and a restart would then admit its replay
                 // even though the live gate rejected it.
-                for (entry, now) in batch {
-                    let _ = cache.insert_new_outcome_deferred(entry, now);
+                for item in batch {
+                    let inserted = cache.insert_new_outcome_deferred(item.entry, item.now_unix)
+                        == ReplayInsertOutcome::Inserted;
+                    if let Some(waiter) = item.waiter {
+                        waiters.push((waiter, inserted));
+                    }
                 }
                 cache.persist_pending()
             };
 
-            if let Err(err) = result {
-                tracing::warn!(
-                    error = %err,
-                    "marker replay cache persist failed; first sighting recorded \
-                     in memory only (retrying)"
-                );
-                if Self::retry_failed_persist(gate, persister) {
-                    reset.armed = false;
-                    return;
+            match result {
+                Ok(()) => {
+                    for (waiter, inserted) in waiters {
+                        let _ = waiter.send(inserted);
+                    }
+                }
+                Err(err) => {
+                    for (waiter, _) in waiters {
+                        let _ = waiter.send(false);
+                    }
+                    tracing::warn!(
+                        error = %err,
+                        "marker replay cache persist failed; refusing local handshake \
+                         authorization while retrying persistence"
+                    );
+                    if Self::retry_failed_persist(gate, gate_wake, persister) {
+                        reset.armed = false;
+                        return;
+                    }
                 }
             }
         }
@@ -209,20 +292,26 @@ impl MarkerReplayGuard {
     /// Retries a failed persist with bounded backoff while nothing new is queued.
     /// Replays never enqueue work, so without this an entry whose persist failed
     /// would reach disk only on the next admission, and a restart before then
-    /// would admit its replay. Returns `true` once the worker has stopped (queue
-    /// empty and the worker marked idle); `false` hands control back to the main
-    /// loop, which journals the next batch together with any still-pending entry.
-    fn retry_failed_persist(gate: &Mutex<MarkerGateState>, persister: &Mutex<ReplayCache>) -> bool {
+    /// would admit its replay. Uses a condvar wait so any newly arriving marker
+    /// interrupts the backoff immediately instead of stalling behind a multi-second
+    /// sleep. Returns `true` once the worker has stopped (queue empty and the
+    /// worker marked idle); `false` hands control back to the main loop, which
+    /// journals the next batch together with any still-pending entry.
+    fn retry_failed_persist(
+        gate: &Mutex<MarkerGateState>,
+        gate_wake: &Condvar,
+        persister: &Mutex<ReplayCache>,
+    ) -> bool {
         for delay in BACKGROUND_PERSIST_RETRY_BACKOFF {
-            if !gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .pending
-                .is_empty()
             {
-                return false;
+                let state = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (state, _) = gate_wake
+                    .wait_timeout_while(state, delay, |s| s.pending.is_empty())
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !state.pending.is_empty() {
+                    return false;
+                }
             }
-            std::thread::sleep(delay);
             let result = persister
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -331,16 +420,16 @@ mod tests {
         {
             let mut gate = g.gate.lock().unwrap();
             gate.worker_running = true;
-            gate.pending.resize_with(MAX_PENDING_PERSISTS, || {
-                (
-                    ReplayEntry {
+            gate.pending
+                .resize_with(MAX_PENDING_PERSISTS, || PendingMarker {
+                    entry: ReplayEntry {
                         timestamp: now,
                         nonce: [0; 8],
                         transcript_fingerprint: [0; 32],
                     },
-                    now,
-                )
-            });
+                    now_unix: now,
+                    waiter: None,
+                });
         }
         let m = marker(0x02, now);
         assert!(!g.first_sighting(&m, now));
@@ -410,8 +499,13 @@ mod tests {
         .unwrap();
         cache.fail_next_persists_for_test(1);
         let g = MarkerReplayGuard::new(cache);
-        // Outside a runtime the worker runs inline, retry included.
-        assert!(g.first_sighting(&m, now), "first sighting terminates");
+        // Outside a runtime the worker runs inline: the initial persist failure
+        // must fail closed (never authorize local termination on an unpersisted
+        // write), while the background retry still commits the sighting to disk.
+        assert!(
+            !g.first_sighting(&m, now),
+            "initial persist failure must fail closed rather than admit"
+        );
         assert!(!g.first_sighting(&m, now), "replay stays gated in memory");
         drop(g);
 
@@ -495,28 +589,28 @@ mod tests {
         )
         .unwrap();
         let g = MarkerReplayGuard::new(cache);
-        assert!(g.first_sighting(&m, now), "first sighting terminates");
+        let rx = match g.begin_first_sighting(&m, now) {
+            MarkerSighting::Pending(rx) => rx,
+            MarkerSighting::Admitted => {
+                panic!("disk-backed async sighting must wait for durable persistence")
+            }
+            MarkerSighting::Rejected => panic!("first sighting must not be rejected"),
+        };
         assert!(
-            !g.first_sighting(&m, now),
+            matches!(g.begin_first_sighting(&m, now), MarkerSighting::Rejected),
             "immediate replay is gated by the in-memory record, without waiting \
              for the background persist"
         );
+        assert!(
+            rx.await.unwrap(),
+            "first sighting resolves admitted only after durable persistence commits"
+        );
 
-        // Wait for the background persist to land (header + one entry line).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let lines = std::fs::read_to_string(&path)
-                .map(|raw| raw.lines().count())
-                .unwrap_or(0);
-            if lines >= 2 {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "background persist never landed on disk"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        // Once the waiter resolves true, the entry is already durable on disk.
+        let lines = std::fs::read_to_string(&path)
+            .map(|raw| raw.lines().count())
+            .unwrap_or(0);
+        assert!(lines >= 2, "durable journal must already contain the entry");
 
         // Reload (simulating a restart): the marker is still single-use.
         let reloaded = ReplayCache::load_or_create_authenticated_with_window(
@@ -528,13 +622,13 @@ mod tests {
         .unwrap();
         let g2 = MarkerReplayGuard::new(reloaded);
         assert!(
-            !g2.first_sighting(&m, now),
+            matches!(g2.begin_first_sighting(&m, now), MarkerSighting::Rejected),
             "replay spliced across a restart (background persist was durable)"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_distinct_marker_terminates_while_persist_is_in_flight_and_both_survive_restart(
+    async fn concurrent_distinct_marker_waits_non_blocking_for_durable_persist_and_both_survive_restart(
     ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("marker-replay-concurrent.cache");
@@ -555,7 +649,10 @@ mod tests {
         cache.set_pause_persist_once(entered_tx, resume_rx);
 
         let g = MarkerReplayGuard::new(cache);
-        assert!(g.first_sighting(&m1, now), "first marker terminates");
+        let mut rx1 = match g.begin_first_sighting(&m1, now) {
+            MarkerSighting::Pending(rx) => rx,
+            _ => panic!("m1 must stay pending until durable persist commits"),
+        };
 
         // Deterministically park inside the background persist for m1.
         tokio::task::spawn_blocking(move || {
@@ -566,53 +663,150 @@ mod tests {
         .await
         .unwrap();
 
-        // While m1's fsync is in flight, a distinct valid marker m2 MUST still
-        // terminate locally without blocking, and replays of either m1 or m2
-        // MUST be rejected synchronously.
+        // While m1's fsync is in flight, m1 must NOT have been admitted yet,
+        // a distinct valid marker m2 MUST enqueue without blocking, and replays
+        // of either m1 or m2 MUST be rejected synchronously.
+        assert!(
+            matches!(
+                rx1.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "m1 must not be admitted before fsync completes"
+        );
         let start = std::time::Instant::now();
-        let m2_sighted = g.first_sighting(&m2, now);
+        let mut rx2 = match g.begin_first_sighting(&m2, now) {
+            MarkerSighting::Pending(rx) => rx,
+            _ => panic!("m2 must enqueue pending without blocking"),
+        };
         let elapsed = start.elapsed();
-        let m1_replay = g.first_sighting(&m1, now);
-        let m2_replay = g.first_sighting(&m2, now);
+        let m1_replay = g.begin_first_sighting(&m1, now);
+        let m2_replay = g.begin_first_sighting(&m2, now);
+        assert!(
+            matches!(
+                rx2.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "m2 must not be admitted before its persist completes"
+        );
         let _ = resume_tx.send(());
 
         assert!(
-            m2_sighted,
-            "distinct valid marker arriving during an in-flight persist must terminate locally, not get spliced"
-        );
-        assert!(
             elapsed < std::time::Duration::from_millis(100),
-            "first_sighting must stay non-blocking during disk I/O (took {elapsed:?})"
+            "begin_first_sighting must stay non-blocking during disk I/O (took {elapsed:?})"
         );
         assert!(
-            !m1_replay,
+            matches!(m1_replay, MarkerSighting::Rejected),
             "replay of m1 during persist must stay gated in memory"
         );
         assert!(
-            !m2_replay,
+            matches!(m2_replay, MarkerSighting::Rejected),
             "replay of m2 during persist must stay gated in memory"
         );
 
-        // Wait until both entries have landed durably (2 header slots + 2 entry lines = 4 lines).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let reloaded = ReplayCache::load_or_create_authenticated_with_window(
-                &path,
-                64,
-                key,
-                MARKER_WINDOW_SECS,
-            );
-            if let Ok(reloaded) = reloaded {
-                let g2 = MarkerReplayGuard::new(reloaded);
-                if !g2.first_sighting(&m1, now) && !g2.first_sighting(&m2, now) {
-                    break;
-                }
+        assert!(rx1.await.unwrap(), "m1 admitted once durable");
+        assert!(rx2.await.unwrap(), "m2 admitted once durable");
+
+        // Immediately after both waiters resolve true, reload must reject both.
+        let reloaded = ReplayCache::load_or_create_authenticated_with_window(
+            &path,
+            64,
+            key,
+            MARKER_WINDOW_SECS,
+        )
+        .unwrap();
+        let g2 = MarkerReplayGuard::new(reloaded);
+        assert!(matches!(
+            g2.begin_first_sighting(&m1, now),
+            MarkerSighting::Rejected
+        ));
+        assert!(matches!(
+            g2.begin_first_sighting(&m2, now),
+            MarkerSighting::Rejected
+        ));
+    }
+
+    #[tokio::test]
+    async fn async_failed_persist_rejects_waiter_instead_of_admitting() {
+        // Regression test for F-025: a persistence failure must never report
+        // admission to the caller while the entry lives only in memory.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marker-replay-async-fail.cache");
+        let key = b"server-static-key-derived-mac-material";
+        let now = crate::crypto::replay::current_unix_timestamp().unwrap();
+        let m = marker(0x99, now);
+
+        let mut cache = ReplayCache::load_or_create_authenticated_with_window(
+            &path,
+            64,
+            key,
+            MARKER_WINDOW_SECS,
+        )
+        .unwrap();
+        cache.fail_next_persists_for_test(1);
+        let g = MarkerReplayGuard::new(cache);
+        let rx = match g.begin_first_sighting(&m, now) {
+            MarkerSighting::Pending(rx) => rx,
+            MarkerSighting::Rejected => return,
+            MarkerSighting::Admitted => {
+                panic!("failed persistence must never admit synchronously")
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "both m1 and m2 must become durable on disk after background persist completes"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        };
+        assert!(
+            !rx.await.unwrap(),
+            "failed persistence must resolve false so handshake fails closed to splice"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn new_marker_wakes_worker_immediately_during_retry_backoff() {
+        // Regression test: a fresh client arriving while the persist worker is
+        // sleeping inside a multi-second retry backoff (e.g. 2s / 5s) must wake
+        // the worker immediately via Condvar rather than timing out.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marker-replay-wake.cache");
+        let key = b"server-static-key-derived-mac-material";
+        let now = crate::crypto::replay::current_unix_timestamp().unwrap();
+        let m1 = marker(0xaa, now);
+        let m2 = marker(0xbb, now);
+
+        let mut cache = ReplayCache::load_or_create_authenticated_with_window(
+            &path,
+            64,
+            key,
+            MARKER_WINDOW_SECS,
+        )
+        .unwrap();
+        // Fail initial attempt + first two short retries (100ms, 500ms) so the
+        // worker enters the 2-second backoff sleep, then succeed when woken.
+        cache.fail_next_persists_for_test(3);
+        let g = MarkerReplayGuard::new(cache);
+
+        let rx1 = match g.begin_first_sighting(&m1, now) {
+            MarkerSighting::Pending(rx) => rx,
+            _ => panic!("m1 must return Pending"),
+        };
+        assert!(
+            !rx1.await.unwrap(),
+            "m1 fails closed on initial persist error"
+        );
+
+        // Wait until the 100ms + 500ms retries have failed and the worker is in
+        // the 2s sleep.
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+
+        let started = std::time::Instant::now();
+        let rx2 = match g.begin_first_sighting(&m2, now) {
+            MarkerSighting::Pending(rx) => rx,
+            _ => panic!("m2 must return Pending"),
+        };
+        assert!(
+            rx2.await.unwrap(),
+            "m2 must commit once the woken worker retries"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(800),
+            "new marker must interrupt the 2s retry sleep promptly (took {:?})",
+            started.elapsed()
+        );
     }
 }

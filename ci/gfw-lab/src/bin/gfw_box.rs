@@ -8,7 +8,7 @@
 //! This is a CI/test tool, not a production component.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -140,9 +140,130 @@ struct FlowAcc {
 /// Cap on recorded records per flow (keeps the capture JSON bounded while still
 /// giving the burst-statistics detector a rich length/timing series).
 const MAX_CAPTURE_RECORDS: usize = 8_000;
+/// Cap on per-flow segment size samples retained for statistics.
+const MAX_SEG_SIZE_SAMPLES: usize = 8_000;
+/// Cap on per-flow C2S inter-arrival gap samples retained for statistics.
+const MAX_GAP_SAMPLES: usize = 8_000;
+/// Cap on total flow accumulators retained in the shared registry.
+const MAX_RETAINED_FLOWS: usize = 512;
+/// Process-wide cap on total retained samples across all flows.
+const MAX_TOTAL_SAMPLES: usize = 200_000;
+/// Cap on concurrent UDP peer mappings in the symmetric-NAT relay.
+const MAX_UDP_PEERS: usize = 256;
+/// Idle timeout before a UDP peer mapping and its return pump are reaped.
+const UDP_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Interval between background idle-peer sweeps in the UDP relay.
+const UDP_REAP_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Shared atomic budget bounding retained observation samples process-wide
+/// along with per-flow caps.
+#[derive(Clone)]
+struct SampleBudget {
+    used: Arc<AtomicUsize>,
+    limit: usize,
+    max_seg_samples: usize,
+    max_gap_samples: usize,
+}
+
+impl SampleBudget {
+    fn new(limit: usize) -> Self {
+        Self::with_per_flow(limit, MAX_SEG_SIZE_SAMPLES, MAX_GAP_SAMPLES)
+    }
+
+    fn with_per_flow(limit: usize, max_seg_samples: usize, max_gap_samples: usize) -> Self {
+        Self {
+            used: Arc::new(AtomicUsize::new(0)),
+            limit,
+            max_seg_samples,
+            max_gap_samples,
+        }
+    }
+
+    fn try_take(&self) -> bool {
+        self.used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur < self.limit).then_some(cur + 1)
+            })
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+}
 
 /// Shared registry of all flow accumulators seen this window.
 type FlowRegistry = Arc<Mutex<Vec<Arc<Mutex<FlowAcc>>>>>;
+
+fn register_flow(flows: &FlowRegistry, acc: Arc<Mutex<FlowAcc>>, max_flows: usize) -> bool {
+    let mut guard = flows.lock().unwrap();
+    if guard.len() >= max_flows {
+        return false;
+    }
+    guard.push(acc);
+    true
+}
+
+impl FlowAcc {
+    fn record_chunk(
+        &mut self,
+        dir: Direction,
+        chunk: &[u8],
+        now: Instant,
+        record_asm: &mut Vec<u8>,
+        budget: &SampleBudget,
+    ) {
+        let n = chunk.len();
+        if self.seg_sizes.len() < budget.max_seg_samples && budget.try_take() {
+            self.seg_sizes.push(n as f64);
+        }
+        let t_ms = self
+            .start
+            .map(|s| now.saturating_duration_since(s).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        // Frame out complete TLS records for the capture series.
+        record_asm.extend_from_slice(chunk);
+        let is_c2s = dir == Direction::C2S;
+        for rec_len in drain_tls_record_lens(record_asm) {
+            if self.records.len() < MAX_CAPTURE_RECORDS && budget.try_take() {
+                self.records.push((rec_len, is_c2s, t_ms));
+            }
+        }
+        // Bound the reassembly buffer if the stream is not TLS-framed
+        // (control flows) so it can't grow without bound.
+        if record_asm.len() > 128 * 1024 {
+            record_asm.clear();
+        }
+        match dir {
+            Direction::C2S => {
+                self.bytes_c2s += n as u64;
+                self.segments_c2s += 1;
+                self.first_c2s_at.get_or_insert(now);
+                if let Some(prev) = self.last_c2s {
+                    if self.c2s_gaps_ms.len() < budget.max_gap_samples && budget.try_take() {
+                        self.c2s_gaps_ms
+                            .push(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+                    }
+                }
+                self.last_c2s = Some(now);
+                if self.first_flight.len() < FIRST_FLIGHT_CAP {
+                    let take = (FIRST_FLIGHT_CAP - self.first_flight.len()).min(n);
+                    self.first_flight.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Direction::S2C => {
+                self.bytes_s2c += n as u64;
+                self.segments_s2c += 1;
+                self.first_s2c_at.get_or_insert(now);
+                if self.first_flight_s2c.len() < FIRST_FLIGHT_CAP {
+                    let take = (FIRST_FLIGHT_CAP - self.first_flight_s2c.len()).min(n);
+                    self.first_flight_s2c.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+}
 
 // A real Safari-26 TCP ClientHello with the X25519MLKEM768 key share is large;
 // 4096 leaves headroom so the captured first flight is never truncated (a
@@ -291,6 +412,7 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
         .with_context(|| format!("unknown link profile: {}", args.profile))?;
 
     let flows: FlowRegistry = Arc::new(Mutex::new(Vec::new()));
+    let sample_budget = SampleBudget::new(MAX_TOTAL_SAMPLES);
     let udp = Arc::new(UdpCounters::default());
     let udp_trace: UdpTraceLog = Arc::new(Mutex::new(Vec::new()));
     let relay_started = Instant::now();
@@ -329,6 +451,7 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
     let flow_id = Arc::new(AtomicU64::new(0));
     let accept_loop = {
         let flows = Arc::clone(&flows);
+        let sample_budget = sample_budget.clone();
         let profile = profile.clone();
         let flow_id = Arc::clone(&flow_id);
         async move {
@@ -342,10 +465,13 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
                 };
                 let id = flow_id.fetch_add(1, Ordering::Relaxed);
                 let flows = Arc::clone(&flows);
+                let sample_budget = sample_budget.clone();
                 let profile = profile.clone();
                 let upstream = args.upstream;
                 tokio::spawn(async move {
-                    if let Err(e) = handle_conn(id, client, peer, upstream, profile, flows).await {
+                    if let Err(e) =
+                        handle_conn(id, client, peer, upstream, profile, flows, sample_budget).await
+                    {
                         eprintln!("gfw-box flow {id} ended: {e}");
                     }
                 });
@@ -462,6 +588,7 @@ async fn handle_conn(
     upstream: SocketAddr,
     profile: LinkProfile,
     flows: FlowRegistry,
+    sample_budget: SampleBudget,
 ) -> Result<()> {
     let server = TcpStream::connect(upstream)
         .await
@@ -478,14 +605,34 @@ async fn handle_conn(
         start: Some(Instant::now()),
         ..Default::default()
     }));
-    // Register the accumulator immediately so an open, long-lived flow is still
-    // analysed when the report is written at shutdown.
-    flows.lock().unwrap().push(Arc::clone(&acc));
+    // Register the accumulator immediately (subject to MAX_RETAINED_FLOWS) so an
+    // open, long-lived flow is still analysed when the report is written.
+    // Unretained overflow flows use a zero-sample budget so they cannot drain
+    // the shared process-wide sample budget away from retained flows.
+    let flow_budget = if register_flow(&flows, Arc::clone(&acc), MAX_RETAINED_FLOWS) {
+        sample_budget
+    } else {
+        SampleBudget::with_per_flow(0, 0, 0)
+    };
 
     // client -> server (this is the direction the censor fingerprints first)
-    let c2s = spawn_direction(cr, sw, profile.clone(), Arc::clone(&acc), Direction::C2S);
+    let c2s = spawn_direction(
+        cr,
+        sw,
+        profile.clone(),
+        Arc::clone(&acc),
+        flow_budget.clone(),
+        Direction::C2S,
+    );
     // server -> client
-    let s2c = spawn_direction(sr, cw, profile.clone(), Arc::clone(&acc), Direction::S2C);
+    let s2c = spawn_direction(
+        sr,
+        cw,
+        profile.clone(),
+        Arc::clone(&acc),
+        flow_budget,
+        Direction::S2C,
+    );
 
     let _ = c2s.await;
     let _ = s2c.await;
@@ -534,6 +681,7 @@ fn spawn_direction<R, W>(
     mut writer: W,
     profile: LinkProfile,
     acc: Arc<Mutex<FlowAcc>>,
+    sample_budget: SampleBudget,
     dir: Direction,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -588,54 +736,12 @@ where
                 Err(_) => break,
             };
             let chunk = &buf[..n];
+            let now = Instant::now();
             {
                 let mut a = acc.lock().unwrap();
-                a.seg_sizes.push(n as f64);
-                let t_ms = a
-                    .start
-                    .map(|s| s.elapsed().as_secs_f64() * 1000.0)
-                    .unwrap_or(0.0);
-                // Frame out complete TLS records for the capture series.
-                record_asm.extend_from_slice(chunk);
-                let is_c2s = dir == Direction::C2S;
-                for rec_len in drain_tls_record_lens(&mut record_asm) {
-                    if a.records.len() < MAX_CAPTURE_RECORDS {
-                        a.records.push((rec_len, is_c2s, t_ms));
-                    }
-                }
-                // Bound the reassembly buffer if the stream is not TLS-framed
-                // (control flows) so it can't grow without bound.
-                if record_asm.len() > 128 * 1024 {
-                    record_asm.clear();
-                }
-                match dir {
-                    Direction::C2S => {
-                        a.bytes_c2s += n as u64;
-                        a.segments_c2s += 1;
-                        let now = Instant::now();
-                        a.first_c2s_at.get_or_insert(now);
-                        if let Some(prev) = a.last_c2s {
-                            a.c2s_gaps_ms
-                                .push(now.duration_since(prev).as_secs_f64() * 1000.0);
-                        }
-                        a.last_c2s = Some(now);
-                        if a.first_flight.len() < FIRST_FLIGHT_CAP {
-                            let take = (FIRST_FLIGHT_CAP - a.first_flight.len()).min(n);
-                            a.first_flight.extend_from_slice(&chunk[..take]);
-                        }
-                    }
-                    Direction::S2C => {
-                        a.bytes_s2c += n as u64;
-                        a.segments_s2c += 1;
-                        a.first_s2c_at.get_or_insert_with(Instant::now);
-                        if a.first_flight_s2c.len() < FIRST_FLIGHT_CAP {
-                            let take = (FIRST_FLIGHT_CAP - a.first_flight_s2c.len()).min(n);
-                            a.first_flight_s2c.extend_from_slice(&chunk[..take]);
-                        }
-                    }
-                }
+                a.record_chunk(dir, chunk, now, &mut record_asm, &sample_budget);
             }
-            if tx.send((chunk.to_vec(), Instant::now())).await.is_err() {
+            if tx.send((chunk.to_vec(), now)).await.is_err() {
                 break;
             }
         }
@@ -645,11 +751,75 @@ where
     })
 }
 
+struct UdpPeerEntry {
+    socket: Arc<UdpSocket>,
+    last_active_ms: Arc<AtomicU64>,
+    return_pump: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for UdpPeerEntry {
+    fn drop(&mut self) {
+        self.return_pump.abort();
+    }
+}
+
+struct UdpPeerTable {
+    entries: std::collections::HashMap<SocketAddr, UdpPeerEntry>,
+    max_peers: usize,
+    idle_timeout_ms: u64,
+}
+
+impl UdpPeerTable {
+    fn new(max_peers: usize, idle_timeout: Duration) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            max_peers,
+            idle_timeout_ms: idle_timeout.as_millis() as u64,
+        }
+    }
+
+    fn get_touch(&self, client: &SocketAddr, now_ms: u64) -> Option<Arc<UdpSocket>> {
+        let entry = self.entries.get(client)?;
+        entry.last_active_ms.store(now_ms, Ordering::Relaxed);
+        Some(Arc::clone(&entry.socket))
+    }
+
+    fn reap_idle(&mut self, now_ms: u64) -> usize {
+        let timeout_ms = self.idle_timeout_ms;
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| {
+            let last = entry.last_active_ms.load(Ordering::Relaxed);
+            now_ms.saturating_sub(last) < timeout_ms
+        });
+        before - self.entries.len()
+    }
+
+    fn can_admit(&mut self, now_ms: u64) -> bool {
+        if self.entries.len() >= self.max_peers {
+            self.reap_idle(now_ms);
+        }
+        self.entries.len() < self.max_peers
+    }
+
+    fn insert(&mut self, client: SocketAddr, entry: UdpPeerEntry) -> bool {
+        if self.entries.len() >= self.max_peers && !self.entries.contains_key(&client) {
+            return false;
+        }
+        self.entries.insert(client, entry);
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Symmetric-NAT UDP relay: one ingress socket, one dedicated upstream socket
-/// per client 4-tuple. This is what makes the QUIC fast plane's *concurrent*
-/// connections work — each client source port gets its own upstream socket, so
-/// server replies are demultiplexed back to the right client (a single-client
-/// relay would cross-deliver once more than one QUIC flow exists).
+/// per client 4-tuple (subject to MAX_UDP_PEERS and idle expiration). This is
+/// what makes the QUIC fast plane's *concurrent* connections work — each client
+/// source port gets its own upstream socket, so server replies are demultiplexed
+/// back to the right client.
 async fn run_udp_relay(
     ingress: UdpSocket,
     upstream: SocketAddr,
@@ -659,57 +829,76 @@ async fn run_udp_relay(
     started: Instant,
 ) -> Result<()> {
     let ingress = Arc::new(ingress);
-    // client_addr -> upstream socket dedicated to that client.
-    let table: Arc<Mutex<std::collections::HashMap<SocketAddr, Arc<UdpSocket>>>> =
-        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let mut table = UdpPeerTable::new(MAX_UDP_PEERS, UDP_PEER_IDLE_TIMEOUT);
+    let mut reap_tick = tokio::time::interval(UDP_REAP_INTERVAL);
+    reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut buf = vec![0u8; 65535];
     loop {
-        let (n, client) = match ingress.recv_from(&mut buf).await {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("udp ingress recv error: {e}");
+        let (n, client) = tokio::select! {
+            _ = reap_tick.tick() => {
+                let now_ms = started.elapsed().as_millis() as u64;
+                table.reap_idle(now_ms);
                 continue;
             }
+            res = ingress.recv_from(&mut buf) => match res {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("udp ingress recv error: {e}");
+                    continue;
+                }
+            }
         };
+        let now_ms = started.elapsed().as_millis() as u64;
         let datagram = buf[..n].to_vec();
         {
             let mut log = udp_trace.lock().unwrap();
             if log.len() < MAX_CAPTURE_RECORDS {
-                log.push((n, true, started.elapsed().as_secs_f64() * 1000.0));
+                log.push((n, true, now_ms as f64));
             }
         }
 
-        // Get-or-create the dedicated upstream socket for this client.
-        let up = {
-            let existing = table.lock().unwrap().get(&client).cloned();
-            match existing {
-                Some(s) => s,
-                None => {
-                    let s = match UdpSocket::bind(("127.0.0.1", 0)).await {
-                        Ok(s) => Arc::new(s),
-                        Err(e) => {
-                            eprintln!("udp upstream bind error: {e}");
-                            continue;
-                        }
-                    };
-                    if let Err(e) = s.connect(upstream).await {
-                        eprintln!("udp upstream connect error: {e}");
+        // Get-or-create the dedicated upstream socket for this client, enforcing
+        // peer admission limits before binding sockets or spawning pumps.
+        let up = match table.get_touch(&client, now_ms) {
+            Some(s) => s,
+            None => {
+                if !table.can_admit(now_ms) {
+                    counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let s = match UdpSocket::bind(("127.0.0.1", 0)).await {
+                    Ok(s) => Arc::new(s),
+                    Err(e) => {
+                        eprintln!("udp upstream bind error: {e}");
                         continue;
                     }
-                    table.lock().unwrap().insert(client, Arc::clone(&s));
-                    // Spawn the return-path pump: upstream -> (impair) -> client.
-                    spawn_udp_return_pump(
-                        Arc::clone(&ingress),
-                        Arc::clone(&s),
-                        client,
-                        profile.clone(),
-                        Arc::clone(&counters),
-                        Arc::clone(&udp_trace),
-                        started,
-                    );
-                    s
+                };
+                if let Err(e) = s.connect(upstream).await {
+                    eprintln!("udp upstream connect error: {e}");
+                    continue;
                 }
+                let last_active = Arc::new(AtomicU64::new(now_ms));
+                let return_pump = spawn_udp_return_pump(UdpReturnPumpArgs {
+                    ingress: Arc::clone(&ingress),
+                    upstream_sock: Arc::clone(&s),
+                    client,
+                    profile: profile.clone(),
+                    counters: Arc::clone(&counters),
+                    udp_trace: Arc::clone(&udp_trace),
+                    last_active_ms: Arc::clone(&last_active),
+                    started,
+                });
+                let entry = UdpPeerEntry {
+                    socket: Arc::clone(&s),
+                    last_active_ms: last_active,
+                    return_pump,
+                };
+                if !table.insert(client, entry) {
+                    counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                s
             }
         };
 
@@ -790,24 +979,39 @@ impl UdpDest {
     }
 }
 
-fn spawn_udp_return_pump(
+struct UdpReturnPumpArgs {
     ingress: Arc<UdpSocket>,
     upstream_sock: Arc<UdpSocket>,
     client: SocketAddr,
     profile: LinkProfile,
     counters: Arc<UdpCounters>,
     udp_trace: UdpTraceLog,
+    last_active_ms: Arc<AtomicU64>,
     started: Instant,
-) {
+}
+
+fn spawn_udp_return_pump(args: UdpReturnPumpArgs) -> tokio::task::JoinHandle<()> {
+    let UdpReturnPumpArgs {
+        ingress,
+        upstream_sock,
+        client,
+        profile,
+        counters,
+        udp_trace,
+        last_active_ms,
+        started,
+    } = args;
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         // Note: UDP has no EOF — `Ok(0)` is a legitimate zero-length datagram,
         // so it is forwarded like any other; only a socket error ends the pump.
         while let Ok(n) = upstream_sock.recv(&mut buf).await {
+            let now_ms = started.elapsed().as_millis() as u64;
+            last_active_ms.store(now_ms, Ordering::Relaxed);
             {
                 let mut log = udp_trace.lock().unwrap();
                 if log.len() < MAX_CAPTURE_RECORDS {
-                    log.push((n, false, started.elapsed().as_secs_f64() * 1000.0));
+                    log.push((n, false, now_ms as f64));
                 }
             }
             forward_datagram_impaired(
@@ -817,7 +1021,7 @@ fn spawn_udp_return_pump(
                 Arc::clone(&counters),
             );
         }
-    });
+    })
 }
 
 fn write_report(
@@ -1147,4 +1351,119 @@ fn minimal_client_hello(sni: &str) -> Vec<u8> {
     record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
     record.extend_from_slice(&hs);
     record
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_observations_and_registry_stay_within_per_flow_and_global_budgets() {
+        // F-014 regression: repeated reads and repeated connections must never
+        // grow seg_sizes, c2s_gaps_ms, or FlowRegistry beyond their configured caps
+        // while keeping scalar byte/segment counters exact.
+        let flows: FlowRegistry = Arc::new(Mutex::new(Vec::new()));
+        let budget = SampleBudget::with_per_flow(25, 10, 8);
+        let start = Instant::now();
+        let mut record_asm = Vec::new();
+
+        let acc = Arc::new(Mutex::new(FlowAcc {
+            flow_id: 1,
+            start: Some(start),
+            ..Default::default()
+        }));
+        assert!(register_flow(&flows, Arc::clone(&acc), 2));
+        for i in 0..50u64 {
+            acc.lock().unwrap().record_chunk(
+                Direction::C2S,
+                b"abcd",
+                start + Duration::from_millis(i),
+                &mut record_asm,
+                &budget,
+            );
+        }
+        {
+            let g = acc.lock().unwrap();
+            assert_eq!(g.bytes_c2s, 200);
+            assert_eq!(g.segments_c2s, 50);
+            assert_eq!(g.seg_sizes.len(), 10);
+            assert_eq!(g.c2s_gaps_ms.len(), 8);
+        }
+        assert_eq!(budget.used(), 18);
+
+        // Second flow shares the remaining global budget (7 samples left).
+        let acc2 = Arc::new(Mutex::new(FlowAcc {
+            flow_id: 2,
+            start: Some(start),
+            ..Default::default()
+        }));
+        assert!(register_flow(&flows, Arc::clone(&acc2), 2));
+        let mut record_asm2 = Vec::new();
+        for i in 0..20u64 {
+            acc2.lock().unwrap().record_chunk(
+                Direction::S2C,
+                b"xy",
+                start + Duration::from_millis(i),
+                &mut record_asm2,
+                &budget,
+            );
+        }
+        assert_eq!(acc2.lock().unwrap().seg_sizes.len(), 7);
+        assert_eq!(acc2.lock().unwrap().segments_s2c, 20);
+        assert_eq!(budget.used(), 25);
+
+        // Third flow exceeds max_flows=2 and is not retained in FlowRegistry.
+        let acc3 = Arc::new(Mutex::new(FlowAcc::default()));
+        assert!(!register_flow(&flows, acc3, 2));
+        assert_eq!(flows.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn udp_peer_table_caps_admission_and_reaps_idle_return_pumps() {
+        // F-015 regression: UDP peer mappings are bounded and idle peers are
+        // reaped with their return-pump tasks aborted.
+        let mut table = UdpPeerTable::new(2, Duration::from_millis(50));
+        let addr1: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+        let addr3: SocketAddr = "127.0.0.1:40003".parse().unwrap();
+
+        let make_entry = |now_ms: u64| async move {
+            let sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+            let pump_sock = Arc::clone(&sock);
+            let pump = tokio::spawn(async move {
+                let mut buf = [0u8; 16];
+                let _ = pump_sock.recv(&mut buf).await;
+            });
+            UdpPeerEntry {
+                socket: sock,
+                last_active_ms: Arc::new(AtomicU64::new(now_ms)),
+                return_pump: pump,
+            }
+        };
+
+        assert!(table.can_admit(10));
+        assert!(table.insert(addr1, make_entry(10).await));
+        assert!(table.can_admit(20));
+        assert!(table.insert(addr2, make_entry(20).await));
+        assert_eq!(table.len(), 2);
+
+        // At t=30ms both peers are active -> 3rd peer is rejected before bind.
+        assert!(!table.can_admit(30));
+        assert!(!table.insert(addr3, make_entry(30).await));
+        assert_eq!(table.len(), 2);
+
+        // Touch addr2 at t=45ms so only addr1 expires at t=65ms.
+        assert!(table.get_touch(&addr2, 45).is_some());
+        assert!(table.can_admit(65));
+        assert_eq!(table.len(), 1);
+        assert!(table.get_touch(&addr1, 65).is_none());
+        assert!(table.get_touch(&addr2, 65).is_some());
+
+        // Admitting addr3 succeeds in the reclaimed slot; reaping at t=200ms
+        // clears all idle peers.
+        assert!(table.insert(addr3, make_entry(65).await));
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.reap_idle(200), 2);
+        assert_eq!(table.len(), 0);
+    }
 }

@@ -1691,8 +1691,13 @@ if command -v runuser >/dev/null 2>&1; then
   $sudo_prefix install -d -m 0710 -o root -g parallax \"\$seal_root\"
   seal_staging=\"\$seal_root/work\"
   $sudo_prefix install -d -m 0700 -o parallax -g parallax \"\$seal_staging\"
-  $sudo_prefix install -m 0640 -o root -g parallax $q_tmp/parallax.server.toml \"\$seal_root/input\"
-  $sudo_prefix runuser -u parallax -- install -m 0600 \"\$seal_root/input\" \"\$seal_staging/\$seal_config_name\"
+  $sudo_prefix install -m 0600 -o root -g root $q_tmp/parallax.server.toml \"\$seal_root/input\"
+  if ! $sudo_prefix cat \"\$seal_root/input\" | $sudo_prefix runuser -u parallax -- sh -c 'umask 077 && set -C && exec cat > \"\$1\"' _ \"\$seal_staging/\$seal_config_name\"; then
+    $sudo_prefix rm -f -- \"\$seal_root/input\"
+    echo 'could not transfer sealing input to parallax; the candidate deployment was not activated.' >&2
+    exit 1
+  fi
+  $sudo_prefix rm -f -- \"\$seal_root/input\"
   # Seed the staging dir with the CURRENT live bundle (if any) so 'plx seal'
   # retains its entries. The config-specific name and stable identity keep
   # separate deployments from replacing one another's keys. Legacy shared
@@ -1716,7 +1721,6 @@ if command -v runuser >/dev/null 2>&1; then
     exit 1
   fi
   config_source=\"\$seal_root/config\"
-  $sudo_prefix rm -f -- \"\$seal_root/input\"
   rm -f -- $q_tmp/parallax.server.toml
 else
   echo 'sealing requires runuser (util-linux) on the VPS; the candidate deployment was not activated.' >&2

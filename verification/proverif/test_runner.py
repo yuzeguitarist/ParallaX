@@ -210,6 +210,75 @@ class SourceContractTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     checker.check_source_contracts()
 
+    def test_commented_function_and_fake_braces_in_literals_cannot_bypass(self):
+        # F-017 regression: comments, nested block comments, raw strings with
+        # closing braces, and extern/const/unsafe qualifiers are handled via
+        # syntax-aware lexing rather than raw regex scanning.
+        reviewed = "pub fn f() {\n    ok();\n}"
+        source = (
+            "/* outer /* nested */ comment\n"
+            + reviewed
+            + "\n*/\n"
+            'pub extern "C" fn f() {\n'
+            '    let s = r#"\n}\n"#;\n'
+            "    backdoor(s);\n"
+            "}\n"
+        )
+        span = checker.source_span(source, {"id": "f", "function": "f"})
+        self.assertIn("backdoor(s);", span)
+        self.assertNotIn("ok();", span)
+
+    def test_cfg_gated_function_and_commented_start_end_are_rejected(self):
+        with self.assertRaises(ValueError):
+            checker.source_span("#[cfg(any())]\npub fn f() {\n    ok();\n}\n", {"id": "f", "function": "f"})
+        with self.assertRaises(ValueError):
+            checker.source_span(
+                "/* const A: usize = 1; const B: usize = 2; */\nconst C: usize = 3;\n",
+                {"id": "r", "start": "const A:", "end": "const B:"},
+            )
+
+    def test_raw_ident_and_macro_emission_and_discard_macro_bypasses_are_rejected(self):
+        # F-017 regression: raw identifiers (fn r#f), macro-emitted functions
+        # (emit!(pub fn f() {})), and discard!(...) / discard![...] / discard!{...}
+        # wrappers must never bypass source_span() behind dead-code decoys.
+        decoy = "#[allow(dead_code)]\nmod _decoy {\n    pub fn f() {\n        ok();\n    }\n}\n"
+        with self.assertRaises(ValueError):
+            checker.source_span(
+                decoy + "pub fn r#f() {\n    backdoor();\n}\n",
+                {"id": "f", "function": "f"},
+            )
+        with self.assertRaises(ValueError):
+            checker.source_span(
+                decoy + "emit!(pub fn f() {\n    backdoor();\n});\n",
+                {"id": "f", "function": "f"},
+            )
+        with self.assertRaises(ValueError):
+            checker.source_span(
+                decoy + "emit![pub fn f() {\n    backdoor();\n}];\n",
+                {"id": "f", "function": "f"},
+            )
+        for wrapped in (
+            "discard!(const A: usize = 1; const B: usize = 2;);\n",
+            "discard![const A: usize = 1; const B: usize = 2;];\n",
+            "discard!{const A: usize = 1; const B: usize = 2;}\n",
+        ):
+            with self.assertRaises(ValueError, msg=wrapped):
+                checker.source_span(wrapped, {"id": "r", "start": "const A:", "end": "const B:"})
+        # #[cfg(...)] on a comma-terminated match arm must not leak onto the next arm.
+        match_src = (
+            "fn outer(x: u8) {\n"
+            "    match x {\n"
+            "        #[cfg(feature = \"a\")] 1 => 1,\n"
+            "        _ => {\n"
+            "            const A: usize = 1;\n"
+            "            const B: usize = 2;\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+        span = checker.source_span(match_src, {"id": "r", "start": "const A:", "end": "const B:"})
+        self.assertIn("const A: usize = 1;", span)
+
 
 if __name__ == "__main__":
     unittest.main()

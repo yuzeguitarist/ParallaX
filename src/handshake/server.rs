@@ -3,16 +3,14 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    ops::{Deref, DerefMut},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
-
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 
 use rand::{
     rngs::{OsRng, StdRng},
@@ -3610,8 +3608,12 @@ async fn run_authenticated_data_mode(
                             connect_outbound_target(&target_addr, target_source, nat64_prefixes).await?;
                         tune_tcp_stream(&target)?;
                         if !initial_payload.is_empty() {
-                            target.write_all(initial_payload).await?;
-                            initial_payload.zeroize();
+                            write_initial_target_payload(
+                                &mut target,
+                                initial_payload,
+                                MUX_TARGET_WRITE_TIMEOUT,
+                            )
+                            .await?;
                         }
                         let (target_read, target_write) = target.into_split();
                         server_seal.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
@@ -4808,6 +4810,49 @@ enum DownlinkControl {
     Frame(MuxFrame),
 }
 
+/// Keeps one registered substream's download queue counted against the
+/// connection's `max_streams` admission ceiling for its entire retention
+/// lifetime — across pending `DownlinkControl` messages, `ServerMuxScheduler`
+/// ownership, and unread completed-stream queues — until the scheduler drains
+/// and reaps the closed queue, purges it, or drops.
+struct RetainedQueueGuard {
+    retained: Arc<AtomicUsize>,
+}
+
+impl Drop for RetainedQueueGuard {
+    fn drop(&mut self) {
+        self.retained.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Internal channel envelope carrying `DownlinkControl` alongside the
+/// `RetainedQueueGuard` attached to registered download queues.
+enum QueuedDownlinkControl {
+    TrackedRegister(u32, mpsc::Receiver<MuxFrame>, RetainedQueueGuard),
+    Control(DownlinkControl),
+}
+
+/// Substream download queue held by [`ServerMuxScheduler`], retaining its
+/// admission guard until the queue is drained/closed, purged, or dropped.
+struct RegisteredMuxQueue {
+    rx: mpsc::Receiver<MuxFrame>,
+    _retained: Option<RetainedQueueGuard>,
+}
+
+impl Deref for RegisteredMuxQueue {
+    type Target = mpsc::Receiver<MuxFrame>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rx
+    }
+}
+
+impl DerefMut for RegisteredMuxQueue {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rx
+    }
+}
+
 /// Reader-side handle of a mux connection's download path.
 ///
 /// The download direction used to be ONE shared FIFO (1024 frames, ~16 MiB): a
@@ -4820,9 +4865,10 @@ enum DownlinkControl {
 /// ([`ServerMuxScheduler`]), so a substream waits behind at most one frame of
 /// each busy substream, and a Reset purges the reset substream's backlog.
 struct ServerMuxDownlink {
-    control: mpsc::Sender<DownlinkControl>,
+    control: mpsc::Sender<QueuedDownlinkControl>,
     wake: Arc<Notify>,
     stream_queue_depth: usize,
+    retained_queues: Arc<AtomicUsize>,
 }
 
 impl ServerMuxDownlink {
@@ -4844,6 +4890,20 @@ impl ServerMuxDownlink {
         })
     }
 
+    /// Number of registered download queues currently retained in pending
+    /// registrations or the writer scheduler (including completed streams whose
+    /// replies have not yet been drained or purged).
+    fn retained_queues(&self) -> usize {
+        self.retained_queues.load(Ordering::Acquire)
+    }
+
+    fn track_retained_queue(&self) -> RetainedQueueGuard {
+        self.retained_queues.fetch_add(1, Ordering::AcqRel);
+        RetainedQueueGuard {
+            retained: Arc::clone(&self.retained_queues),
+        }
+    }
+
     /// Drops every download frame still queued for `stream_id`.
     async fn purge(&self, stream_id: u32) -> Result<(), HandshakeServerError> {
         self.send_control(DownlinkControl::Purge(stream_id)).await
@@ -4861,7 +4921,14 @@ impl ServerMuxDownlink {
     }
 
     async fn send_control(&self, control: DownlinkControl) -> Result<(), HandshakeServerError> {
-        self.control.send(control).await.map_err(|_| {
+        let queued = match control {
+            DownlinkControl::Register(stream_id, queue) => {
+                let guard = self.track_retained_queue();
+                QueuedDownlinkControl::TrackedRegister(stream_id, queue, guard)
+            }
+            other => QueuedDownlinkControl::Control(other),
+        };
+        self.control.send(queued).await.map_err(|_| {
             io::Error::new(io::ErrorKind::BrokenPipe, "mux downlink writer is gone").into()
         })
     }
@@ -4998,28 +5065,53 @@ async fn with_mux_open_receipt(downlink: &ServerMuxStreamTx, upstream: impl Futu
 
 /// Writer-side half of the download path: serves substream queues round-robin.
 struct ServerMuxScheduler {
-    control: mpsc::Receiver<DownlinkControl>,
+    control: mpsc::Receiver<QueuedDownlinkControl>,
     control_open: bool,
     wake: Arc<Notify>,
     /// Substream queues in service order; the front is served next.
-    queues: VecDeque<(u32, mpsc::Receiver<MuxFrame>)>,
+    queues: VecDeque<(u32, RegisteredMuxQueue)>,
     /// Frames for queue-less substreams, interleaved with substream data.
     unqueued: VecDeque<MuxFrame>,
     prefer_unqueued: bool,
 }
 
 impl ServerMuxScheduler {
+    fn apply_queued(&mut self, control: QueuedDownlinkControl) {
+        match control {
+            QueuedDownlinkControl::TrackedRegister(stream_id, rx, guard) => {
+                self.register_queue(
+                    stream_id,
+                    RegisteredMuxQueue {
+                        rx,
+                        _retained: Some(guard),
+                    },
+                );
+            }
+            QueuedDownlinkControl::Control(control) => self.apply(control),
+        }
+    }
+
     fn apply(&mut self, control: DownlinkControl) {
         match control {
-            DownlinkControl::Register(stream_id, queue) => {
-                // A client reusing a stream id must never see the old
-                // incarnation's tail (e.g. its Fin) interleave with the new one.
-                self.purge(stream_id);
-                self.queues.push_back((stream_id, queue));
+            DownlinkControl::Register(stream_id, rx) => {
+                self.register_queue(
+                    stream_id,
+                    RegisteredMuxQueue {
+                        rx,
+                        _retained: None,
+                    },
+                );
             }
             DownlinkControl::Purge(stream_id) => self.purge(stream_id),
             DownlinkControl::Frame(frame) => self.unqueued.push_back(frame),
         }
+    }
+
+    fn register_queue(&mut self, stream_id: u32, queue: RegisteredMuxQueue) {
+        // A client reusing a stream id must never see the old
+        // incarnation's tail (e.g. its Fin) interleave with the new one.
+        self.purge(stream_id);
+        self.queues.push_back((stream_id, queue));
     }
 
     fn purge(&mut self, stream_id: u32) {
@@ -5035,7 +5127,7 @@ impl ServerMuxScheduler {
         {
             remaining -= 1;
             match self.control.try_recv() {
-                Ok(control) => self.apply(control),
+                Ok(control) => self.apply_queued(control),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => self.control_open = false,
             }
@@ -5068,7 +5160,11 @@ impl ServerMuxScheduler {
             let (stream_id, mut queue) = self.queues.pop_front()?;
             match queue.try_recv() {
                 Ok(frame) => {
-                    self.queues.push_back((stream_id, queue));
+                    // Release a closed queue (and its retained admission slot)
+                    // immediately once its final buffered frame has been popped.
+                    if !queue.is_closed() || !queue.is_empty() {
+                        self.queues.push_back((stream_id, queue));
+                    }
                     return Some(frame);
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {}
@@ -5099,6 +5195,7 @@ fn server_mux_downlink(max_streams: usize) -> (ServerMuxDownlink, ServerMuxSched
             control: control_tx,
             wake: Arc::clone(&wake),
             stream_queue_depth,
+            retained_queues: Arc::new(AtomicUsize::new(0)),
         },
         ServerMuxScheduler {
             control: control_rx,
@@ -5669,7 +5766,8 @@ async fn run_authenticated_mux_data_mode(
 ) -> Result<(), HandshakeServerError> {
     tracing::info!(cid = context.cid, "ParallaX mux data mode started");
     let (downlink, scheduler) = server_mux_downlink(context.max_streams);
-    let payload_pool = MuxPayloadPool::with_capacity(MuxFrame::max_payload_len(context.chunk_size));
+    let payload_pool = MuxPayloadPool::with_capacity(MuxFrame::max_payload_len(context.chunk_size))
+        .allocating_eagerly(false);
     let activity: RelayActivity = Arc::new(AtomicU64::new(relay_now_millis()));
     let reader = server_mux_client_reader_loop(
         TcpLegReader(client_records),
@@ -5877,6 +5975,46 @@ async fn run_authenticated_mux_quic_data_mode(
     }
 }
 
+/// Bounds the initial target payload write so a target holding a zero receive
+/// window cannot pin admission before the relay watchdog starts, and always
+/// scrubs the plaintext payload slice before returning.
+async fn write_initial_target_payload(
+    target: &mut TcpStream,
+    initial_payload: &mut [u8],
+    write_timeout: Duration,
+) -> Result<(), HandshakeServerError> {
+    let result = match timeout(write_timeout, target.write_all(initial_payload)).await {
+        Ok(res) => res.map_err(HandshakeServerError::Io),
+        Err(_) => Err(HandshakeServerError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "initial target payload write timed out",
+        ))),
+    };
+    initial_payload.zeroize();
+    result
+}
+
+/// Bounds the HTTP/3 response HEADERS write on a newly-connected QUIC business
+/// substream so exhausted aggregate QUIC send capacity cannot pin the handler
+/// and defer session idle expiry before the substream watchdog starts.
+async fn write_business_response_headers_bounded(
+    send: &mut crate::transport::udp::quic::endpoint::SendStream,
+    write_timeout: Duration,
+) -> Result<(), HandshakeServerError> {
+    match timeout(
+        write_timeout,
+        crate::transport::udp::h3::write_business_response_headers(send),
+    )
+    .await
+    {
+        Ok(res) => res.map_err(HandshakeServerError::Io),
+        Err(_) => Err(HandshakeServerError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "mux-over-QUIC substream response HEADERS write timed out",
+        ))),
+    }
+}
+
 /// Relay one mux-over-QUIC substream: read the `ConnectRequest` first record off
 /// the bidi (under the per-substream codec), connect the target, then run the
 /// upload/download loops over the H3 DATA-frame legs. Teardown is per-stream: a
@@ -5894,6 +6032,38 @@ async fn serve_mux_quic_substream(
     cid: u64,
     stream_id: u64,
 ) -> Result<(), HandshakeServerError> {
+    serve_mux_quic_substream_with_timeouts(
+        conn,
+        send,
+        recv,
+        client_open,
+        server_seal,
+        traffic,
+        fixed_data_target,
+        nat64_prefixes,
+        cid,
+        stream_id,
+        MUX_TARGET_WRITE_TIMEOUT,
+        PX1_CONTROL_READ_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_mux_quic_substream_with_timeouts(
+    conn: crate::transport::udp::quic::endpoint::Connection,
+    send: crate::transport::udp::quic::endpoint::SendStream,
+    recv: crate::transport::udp::quic::endpoint::RecvStream,
+    client_open: DataRecordCodec,
+    server_seal: DataRecordCodec,
+    traffic: TrafficConfig,
+    fixed_data_target: Option<&str>,
+    nat64_prefixes: &[Nat64Prefix],
+    cid: u64,
+    stream_id: u64,
+    target_write_timeout: Duration,
+    response_headers_timeout: Duration,
+) -> Result<(), HandshakeServerError> {
     // Any failure (a withheld/garbled ConnectRequest, a target-connect error, a
     // mid-relay fault, or an idle teardown) must RESET_STREAM so the peer sees a
     // prompt reset instead of waiting on the connection idle-timeout. The send half
@@ -5910,6 +6080,8 @@ async fn serve_mux_quic_substream(
         nat64_prefixes,
         cid,
         stream_id,
+        target_write_timeout,
+        response_headers_timeout,
     )
     .await;
     // Reset unless the relay finished cleanly (`Ok(true)`): an error or an idle
@@ -5935,10 +6107,10 @@ async fn serve_mux_quic_substream_inner(
     nat64_prefixes: &[Nat64Prefix],
     cid: u64,
     stream_id: u64,
+    target_write_timeout: Duration,
+    response_headers_timeout: Duration,
 ) -> Result<bool, HandshakeServerError> {
-    use crate::transport::udp::h3::{
-        read_business_request_headers, write_business_response_headers,
-    };
+    use crate::transport::udp::h3::read_business_request_headers;
 
     let chunk_size = max_plaintext_len(traffic.max_padding);
 
@@ -5997,8 +6169,7 @@ async fn serve_mux_quic_substream_inner(
     let mut target = connect_outbound_target(&target_addr, target_source, nat64_prefixes).await?;
     tune_tcp_stream(&target)?;
     if !initial_payload.is_empty() {
-        target.write_all(initial_payload).await?;
-        initial_payload.zeroize();
+        write_initial_target_payload(&mut target, initial_payload, target_write_timeout).await?;
     }
     let (target_read, target_write) = target.into_split();
 
@@ -6007,9 +6178,7 @@ async fn serve_mux_quic_substream_inner(
     // client opened the bidi with request HEADERS). Sent only after the target
     // connect succeeds, mirroring a real origin emitting response headers once it
     // has something to serve.
-    write_business_response_headers(&mut send)
-        .await
-        .map_err(HandshakeServerError::Io)?;
+    write_business_response_headers_bounded(&mut send, response_headers_timeout).await?;
 
     let activity: RelayActivity = Arc::new(AtomicU64::new(relay_now_millis()));
     let idle_timeout = fallback_idle_timeout();
@@ -6226,12 +6395,17 @@ async fn process_server_mux_frame(
                 downlink.reset_unregistered(frame.stream_id).await?;
                 return Ok(());
             }
-            if streams.live_count() >= context.max_streams {
+            if streams.live_count() >= context.max_streams
+                || downlink.retained_queues() >= context.max_streams
+            {
                 // Per-connection substream ceiling reached: refuse the new stream
                 // and do not spawn a supervisor (no outbound connection). The client
-                // maps Reset to a ConnectionReset on that stream. Gating on live
-                // tasks (each runs while EITHER direction is open) prevents a
-                // Fin-then-Open loop from opening more than `max_streams` targets.
+                // maps Reset to a ConnectionReset on that stream. Gating on both
+                // live tasks (each runs while EITHER direction is open) and
+                // retained download queues (pending registrations + scheduler
+                // queues whose replies have not yet been drained or purged)
+                // prevents a Fin-then-Open loop from bypassing either the target
+                // fd cap or the session-wide downlink frame budget.
                 tracing::debug!(
                     cid = context.cid,
                     stream_id = frame.stream_id,
@@ -6915,7 +7089,7 @@ where
             tokio::select! {
                 _ = &mut cover_sleep, if cover.is_enabled() => {}
                 control = downlink.control.recv(), if downlink.control_open => match control {
-                    Some(control) => downlink.apply(control),
+                    Some(control) => downlink.apply_queued(control),
                     None => downlink.control_open = false,
                 },
                 _ = downlink.wake.notified() => {}
@@ -8011,17 +8185,18 @@ where
     let mut batch_records = Zeroizing::new(Vec::new());
     let mut batch_plaintext = Zeroizing::new(Vec::new());
     let mut deferred_read_error: Option<io::Error> = None;
+    let require_auth_eof = client_records.requires_authenticated_eof();
 
     loop {
         match deferred_read_error.take() {
-            Some(err) if client_records.is_clean_close(&err) => {
+            Some(err) if !require_auth_eof && client_records.is_clean_close(&err) => {
                 let _ = target_write.shutdown().await;
                 return Ok(client_open);
             }
             Some(err) => return Err(HandshakeServerError::Io(err)),
             None => match client_records.read_record_into(&mut client_record).await {
                 Ok(()) => {}
-                Err(err) if client_records.is_clean_close(&err) => {
+                Err(err) if !require_auth_eof && client_records.is_clean_close(&err) => {
                     let _ = target_write.shutdown().await;
                     return Ok(client_open);
                 }
@@ -8073,16 +8248,44 @@ where
         // the crypto pool, but the *write* below is deliberately re-split into
         // <= max_plaintext_len slices so each bounded write stays the same size as
         // the pre-batch per-record write (see the write loop's NOTE).
+        let mut saw_eof = false;
         let payload: &[u8] = if record_count == 1 {
-            let range = client_open
-                .open_in_place_payload_range(&mut client_record)
-                .map_err(HandshakeServerError::DataRecord)?;
-            &client_record[range]
+            if require_auth_eof {
+                match client_open
+                    .open_in_place_payload_range_or_eof(&mut client_record)
+                    .map_err(HandshakeServerError::DataRecord)?
+                {
+                    crate::protocol::data::OpenedRecord::Data(range) => &client_record[range],
+                    crate::protocol::data::OpenedRecord::Eof => {
+                        let _ = target_write.shutdown().await;
+                        return Ok(client_open);
+                    }
+                }
+            } else {
+                let range = client_open
+                    .open_in_place_payload_range(&mut client_record)
+                    .map_err(HandshakeServerError::DataRecord)?;
+                &client_record[range]
+            }
         } else {
             batch_plaintext.clear();
             let payload_bytes =
                 batch_records.len() - record_count * crate::tls::record::TLS_HEADER_LEN;
-            if should_parallelize_aead(record_count, payload_bytes) {
+            if require_auth_eof {
+                saw_eof = if should_parallelize_aead(record_count, payload_bytes) {
+                    client_open
+                        .open_concat_records_parallel_or_eof(
+                            parallel::global(),
+                            &batch_records,
+                            &mut batch_plaintext,
+                        )
+                        .map_err(HandshakeServerError::DataRecord)?
+                } else {
+                    client_open
+                        .open_concat_records_or_eof(&mut batch_records, &mut batch_plaintext)
+                        .map_err(HandshakeServerError::DataRecord)?
+                };
+            } else if should_parallelize_aead(record_count, payload_bytes) {
                 client_open
                     .open_concat_records_parallel(
                         parallel::global(),
@@ -8127,7 +8330,27 @@ where
                 bump_relay_activity(&activity);
             }
         }
+        if saw_eof {
+            let _ = target_write.shutdown().await;
+            return Ok(client_open);
+        }
     }
+}
+
+async fn finish_server_download_leg<W: LegWriter>(
+    client_write: &mut W,
+    server_seal: &mut DataRecordCodec,
+    rng: &mut StdRng,
+) -> Result<(), HandshakeServerError> {
+    if client_write.requires_authenticated_eof() {
+        let mut eof_record = Vec::new();
+        server_seal
+            .seal_eof_into(rng, &mut eof_record)
+            .map_err(HandshakeServerError::DataRecord)?;
+        client_write.write_records(&eof_record).await?;
+    }
+    let _ = client_write.shutdown().await;
+    Ok(())
 }
 
 /// Drains the server->client direction (target response) into the client leg.
@@ -8229,7 +8452,7 @@ where
         // Prime: read the first burst.
         let mut n = target_read.read(&mut target_buf).await?;
         if n == 0 {
-            let _ = client_write.shutdown().await;
+            finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
             return Ok(server_seal);
         }
         bump_relay_activity(&activity);
@@ -8265,7 +8488,7 @@ where
                 )
                 .await?;
                 if next_n == 0 {
-                    let _ = client_write.shutdown().await;
+                    finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
                     return Ok(server_seal);
                 }
                 bump_relay_activity(&activity);
@@ -8287,7 +8510,7 @@ where
                     .await?;
                 let next_n = target_read.read(&mut target_buf).await?;
                 if next_n == 0 {
-                    let _ = client_write.shutdown().await;
+                    finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
                     return Ok(server_seal);
                 }
                 bump_relay_activity(&activity);
@@ -8300,7 +8523,7 @@ where
         loop {
             let n = target_read.read(&mut target_buf).await?;
             if n == 0 {
-                let _ = client_write.shutdown().await;
+                finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
                 return Ok(server_seal);
             }
             bump_relay_activity(&activity);
@@ -8344,7 +8567,7 @@ where
             read = target_read.read(&mut target_buf) => {
                 let n = read?;
                 if n == 0 {
-                    let _ = client_write.shutdown().await;
+                    finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
                     return Ok(server_seal);
                 }
                 bump_relay_activity(&activity);
@@ -12455,7 +12678,7 @@ mod tests {
         let stream = downlink.register(1).await.unwrap();
         scheduler.drain_control();
         let (_, frames) = scheduler.queues.pop_front().unwrap();
-        (stream, frames)
+        (stream, frames.rx)
     }
 
     /// A loopback UDP echo the PX1A egress policy is told to allow.
@@ -12820,7 +13043,7 @@ mod tests {
         let expected = Instant::now() + MUX_CARRIER_SUSPECT_AFTER / 2;
         while downlink
             .control
-            .try_send(DownlinkControl::Purge(99))
+            .try_send(QueuedDownlinkControl::Control(DownlinkControl::Purge(99)))
             .is_ok()
         {}
         let mut register = Box::pin(downlink.register(1));
@@ -15732,7 +15955,7 @@ mod tests {
 
         send_ping_connect(&mut client, &mut data_session, &mut rng, target_addr).await;
 
-        drop(client);
+        close_authenticated_data_session(client, data_session, &mut rng).await;
         server_task.await.unwrap();
         target_task.await.unwrap();
         fallback_task.await.unwrap();
@@ -15783,7 +16006,7 @@ mod tests {
             "a live data-mode session must not hold its source slot"
         );
 
-        drop(client);
+        close_authenticated_data_session(client, data_session, &mut rng).await;
         server_task.await.unwrap();
         target_task.await.unwrap();
         fallback_task.await.unwrap();
@@ -16042,6 +16265,25 @@ mod tests {
         let response_record = read_record(client).await.unwrap();
         let response = data_session.open_server_record(&response_record).unwrap();
         assert_eq!(response, b"pong");
+    }
+
+    async fn close_authenticated_data_session(
+        mut client: TcpStream,
+        data_session: ClientDataSession,
+        rng: &mut StdRng,
+    ) {
+        let (mut client_seal, mut server_open) = data_session.into_data_codecs();
+        let mut eof_record = Vec::new();
+        client_seal.seal_eof_into(rng, &mut eof_record).unwrap();
+        client.write_all(&eof_record).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut server_eof = read_record(&mut client).await.unwrap();
+        assert_eq!(
+            server_open
+                .open_in_place_payload_range_or_eof(&mut server_eof)
+                .unwrap(),
+            crate::protocol::data::OpenedRecord::Eof
+        );
     }
 
     #[test]
@@ -16664,16 +16906,29 @@ mod tests {
             let mut open = codec();
             let mut record = Vec::new();
             let mut plaintext = Vec::new();
+            let mut saw_eof = false;
             loop {
                 match reader.read_record_into(&mut record).await {
-                    Ok(()) => {
-                        let range = open.open_in_place_payload_range(&mut record).unwrap();
-                        plaintext.extend_from_slice(&record[range]);
-                    }
+                    Ok(()) => match open
+                        .open_in_place_payload_range_or_eof(&mut record)
+                        .unwrap()
+                    {
+                        crate::protocol::data::OpenedRecord::Data(range) => {
+                            plaintext.extend_from_slice(&record[range]);
+                        }
+                        crate::protocol::data::OpenedRecord::Eof => {
+                            saw_eof = true;
+                            break;
+                        }
+                    },
                     Err(err) if reader.is_clean_close(&err) => break,
                     Err(err) => panic!("unexpected reader error: {err}"),
                 }
             }
+            assert!(
+                saw_eof,
+                "TCP download leg must end with an authenticated EOF record"
+            );
             plaintext
         });
         let client_for_loop = tokio::net::TcpStream::connect(client_addr).await.unwrap();
@@ -16772,16 +17027,29 @@ mod tests {
             let mut open = codec();
             let mut record = Vec::new();
             let mut plaintext = Vec::new();
+            let mut saw_eof = false;
             loop {
                 match reader.read_record_into(&mut record).await {
-                    Ok(()) => {
-                        let range = open.open_in_place_payload_range(&mut record).unwrap();
-                        plaintext.extend_from_slice(&record[range]);
-                    }
+                    Ok(()) => match open
+                        .open_in_place_payload_range_or_eof(&mut record)
+                        .unwrap()
+                    {
+                        crate::protocol::data::OpenedRecord::Data(range) => {
+                            plaintext.extend_from_slice(&record[range]);
+                        }
+                        crate::protocol::data::OpenedRecord::Eof => {
+                            saw_eof = true;
+                            break;
+                        }
+                    },
                     Err(err) if reader.is_clean_close(&err) => break,
                     Err(err) => panic!("unexpected reader error: {err}"),
                 }
             }
+            assert!(
+                saw_eof,
+                "TCP download leg must end with an authenticated EOF record"
+            );
             plaintext
         });
         let client_for_loop = tokio::net::TcpStream::connect(client_addr).await.unwrap();
@@ -16847,16 +17115,29 @@ mod tests {
             let mut open = codec();
             let mut record = Vec::new();
             let mut plaintext = Vec::new();
+            let mut saw_eof = false;
             loop {
                 match reader.read_record_into(&mut record).await {
-                    Ok(()) => {
-                        let range = open.open_in_place_payload_range(&mut record).unwrap();
-                        plaintext.extend_from_slice(&record[range]);
-                    }
+                    Ok(()) => match open
+                        .open_in_place_payload_range_or_eof(&mut record)
+                        .unwrap()
+                    {
+                        crate::protocol::data::OpenedRecord::Data(range) => {
+                            plaintext.extend_from_slice(&record[range]);
+                        }
+                        crate::protocol::data::OpenedRecord::Eof => {
+                            saw_eof = true;
+                            break;
+                        }
+                    },
                     Err(err) if reader.is_clean_close(&err) => break,
                     Err(err) => panic!("unexpected reader error: {err}"),
                 }
             }
+            assert!(
+                saw_eof,
+                "TCP download leg must end with an authenticated EOF record"
+            );
             plaintext
         });
         let client_for_loop = tokio::net::TcpStream::connect(client_addr).await.unwrap();
@@ -17545,5 +17826,367 @@ mod tests {
             ));
             fallback_task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn mux_completed_retained_queues_enforce_max_streams_and_avoid_tiny_reply_amplification()
+    {
+        // Regression test for F-011: finished stream supervisors must keep
+        // counting against `max_streams` while their response queues remain
+        // retained in pending registrations or the scheduler, and lazy server
+        // payload pools must not allocate full-capacity buffers for tiny replies.
+        let traffic = TrafficConfig::default();
+        let context = ServerMuxContext {
+            fixed_data_target: None,
+            nat64_prefixes: &[],
+            timing: TimingProfile::from_config(traffic),
+            cover: CoverTrafficProfile::from_config(traffic),
+            chunk_size: max_plaintext_len(traffic.max_padding),
+            max_streams: 2,
+            admission: None,
+            cid: 11,
+            target_write_timeout: MUX_TARGET_WRITE_TIMEOUT,
+            idle_timeout: fallback_idle_timeout(),
+        };
+        let (downlink, mut scheduler) = server_mux_downlink(context.max_streams);
+        let payload_pool =
+            MuxPayloadPool::with_capacity(MuxFrame::max_payload_len(context.chunk_size))
+                .allocating_eagerly(false);
+        let mut streams = ServerMuxStreams::new();
+
+        // Malformed empty Open payloads cause the spawned supervisor tasks to
+        // emit a Reset onto their registered download queues and exit immediately.
+        for stream_id in 1..=2 {
+            process_server_mux_frame(
+                MuxFrameRef {
+                    stream_id,
+                    kind: MuxFrameKind::Open,
+                    payload: &[],
+                },
+                &mut streams,
+                &downlink,
+                context,
+                &payload_pool,
+            )
+            .await
+            .unwrap();
+        }
+        // Wait for both supervisors to complete so `live_count()` drops to 0.
+        for stream_id in 1..=2 {
+            if let Some(handle) = streams.tasks.get_mut(&stream_id) {
+                let _ = timeout(Duration::from_secs(5), handle)
+                    .await
+                    .expect("supervisor must finish promptly");
+            }
+        }
+        assert_eq!(
+            streams.live_count(),
+            0,
+            "finished supervisors are pruned from live tasks"
+        );
+        assert_eq!(
+            downlink.retained_queues(),
+            2,
+            "completed streams remain accounted while queues sit in pending registrations"
+        );
+
+        // Moving registrations into the scheduler without draining their queued
+        // frames must STILL keep them accounted.
+        scheduler.drain_control();
+        assert_eq!(scheduler.queues.len(), 2);
+        assert_eq!(downlink.retained_queues(), 2);
+
+        // A third Open must be refused even though `live_count() == 0`.
+        process_server_mux_frame(
+            MuxFrameRef {
+                stream_id: 3,
+                kind: MuxFrameKind::Open,
+                payload: &[],
+            },
+            &mut streams,
+            &downlink,
+            context,
+            &payload_pool,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !streams.tasks.contains_key(&3),
+            "retained completed queues must block new stream admission above max_streams"
+        );
+        assert_eq!(downlink.retained_queues(), 2);
+
+        // Draining the scheduler frees the completed queues and restores capacity.
+        let drained = drain_downlink(&mut scheduler);
+        assert!(
+            drained
+                .iter()
+                .any(|f| f.stream_id == 3 && f.kind == MuxFrameKind::Reset),
+            "refused Open must receive an unqueued Reset"
+        );
+        assert_eq!(
+            downlink.retained_queues(),
+            0,
+            "draining closed queues releases their retained slots"
+        );
+
+        // Now stream 4 is admitted cleanly.
+        process_server_mux_frame(
+            MuxFrameRef {
+                stream_id: 4,
+                kind: MuxFrameKind::Open,
+                payload: &[],
+            },
+            &mut streams,
+            &downlink,
+            context,
+            &payload_pool,
+        )
+        .await
+        .unwrap();
+        assert_eq!(downlink.retained_queues(), 1);
+        streams.teardown().await;
+        let _ = drain_downlink(&mut scheduler);
+        assert_eq!(downlink.retained_queues(), 0);
+
+        // Tiny replies must not amplify heap capacity to full 16 KiB slots even
+        // when the freelist holds recycled full-sized buffers.
+        let full_cap = MuxFrame::max_payload_len(context.chunk_size);
+        payload_pool.put(Vec::with_capacity(full_cap));
+        let mut total_tiny_capacity = 0usize;
+        for _ in 0..128 {
+            let tiny = payload_pool.take_filled(b"x");
+            total_tiny_capacity += tiny.capacity();
+        }
+        assert!(
+            total_tiny_capacity < full_cap,
+            "128 one-byte replies must not amplify to full payload buffers (got {total_tiny_capacity} bytes)"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback TCP sockets"]
+    async fn initial_target_payload_write_times_out_and_scrubs_plaintext_on_stalled_target() {
+        // Regression test for F-026: sustained target backpressure during the
+        // initial target payload write must fail with TimedOut instead of
+        // pinning admission indefinitely, and must still zeroize the payload.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_res, server_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = client_res.unwrap();
+        let (_unread_target, _) = server_res.unwrap();
+
+        // Fill the loopback send+receive buffers until an async write actually
+        // stalls (macOS dynamically grows loopback buffers after early EAGAIN).
+        let filler = vec![0x5a_u8; 64 * 1024];
+        loop {
+            match timeout(Duration::from_millis(30), client.write_all(&filler)).await {
+                Ok(Ok(())) => continue,
+                Err(_) => break,
+                Ok(Err(err)) => panic!("unexpected filler write error: {err}"),
+            }
+        }
+
+        let mut initial_payload = vec![0x42_u8; 64 * 1024];
+        let started = Instant::now();
+        let err = write_initial_target_payload(
+            &mut client,
+            &mut initial_payload,
+            Duration::from_millis(80),
+        )
+        .await
+        .expect_err("stalled initial target write must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must trigger promptly"
+        );
+        match err {
+            HandshakeServerError::Io(io_err) => {
+                assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected TimedOut io error, got {other:?}"),
+        }
+        assert!(
+            initial_payload.iter().all(|&b| b == 0),
+            "initial payload plaintext must be zeroized even when the write times out"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback UDP + TCP sockets"]
+    async fn mux_quic_response_headers_write_times_out_and_resets_when_send_budget_exhausted() {
+        // Regression test for F-027: when aggregate QUIC send capacity is
+        // exhausted by unacknowledged prior streams, `serve_mux_quic_substream`
+        // must time out `write_business_response_headers`, reset the stream,
+        // and release the target socket rather than pinning the admission slot.
+        use crate::crypto::session::derive_server_keys;
+        use crate::tls::quic::{AcceptAnyServerCert, ClientConfig as QuicClientConfig};
+        use crate::transport::udp::quic::endpoint::{Endpoint, ServerConfig as QuicServerConfig};
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+        let signing_key =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+                .unwrap()
+                .as_ref()
+                .to_vec();
+        let quic_server = Endpoint::server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(QuicServerConfig {
+                cert_chain: Arc::new(vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]]),
+                signing_key_pkcs8: signing_key,
+                alpn_protocols: vec![b"h3".to_vec()],
+                zero_rtt: None,
+                origin_udp_addr: None,
+                marker_key: None,
+                marker_replay_guard: None,
+                authorized_sni: vec!["example.com".to_owned()],
+                max_udp_payload: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let quic_addr = quic_server.local_addr().unwrap();
+        let quic_client = Endpoint::client("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        quic_client.set_default_client_config(Arc::new(QuicClientConfig::new(
+            Arc::new(AcceptAnyServerCert),
+            vec![b"h3".to_vec()],
+        )));
+        let (client_conn, server_conn) = tokio::join!(
+            quic_client.connect(quic_addr, "example.com"),
+            quic_server.accept(),
+        );
+        let client_conn = client_conn.unwrap();
+        let server_conn = server_conn.unwrap();
+
+        let client_x = X25519KeyPair::generate();
+        let server_x = X25519KeyPair::generate();
+        let session_keys =
+            derive_server_keys(PSK, &server_x.private, &client_x.public, &[9_u8; 32]).unwrap();
+        let traffic = TrafficConfig::default();
+
+        // Saturate the server connection's aggregate send budget (`CONN_SEND_BUFFER`)
+        // first: the client never reads these uni streams, so peer MAX_DATA stalls
+        // and `send_buffered_total` stays full while the client remains alive.
+        let filler = vec![0xab_u8; 64 * 1024];
+        let mut _sat_streams = Vec::new();
+        for _ in 0..512 {
+            let mut uni = server_conn.open_uni();
+            match timeout(Duration::from_millis(50), uni.write_all(&filler)).await {
+                Ok(Ok(())) => {
+                    uni.finish();
+                    _sat_streams.push(uni);
+                }
+                Err(_) => {
+                    _sat_streams.push(uni);
+                    break;
+                }
+                Ok(Err(err)) => panic!("unexpected saturation write error: {err}"),
+            }
+        }
+
+        // Now the client opens the business bidi and sends HEADERS + ConnectRequest.
+        let (mut client_send, mut client_recv) = client_conn.open_bi();
+        let stream_id = client_send.id();
+        let (mut client_seal, _) = crate::transport::udp::quic::mux::client_substream_codecs(
+            &session_keys,
+            traffic,
+            stream_id,
+        )
+        .unwrap();
+        crate::transport::udp::h3::write_business_request_headers(
+            &mut client_send,
+            "example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        let request = ConnectRequest {
+            host: "example.com".into(),
+            port: 443,
+            initial_payload: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        let record = client_seal
+            .seal(&request, &mut StdRng::seed_from_u64(27))
+            .unwrap();
+        let mut client_writer = H3DataFrameLegWriter(client_send);
+        client_writer.write_records(&record).await.unwrap();
+
+        let (server_send, server_recv) = timeout(Duration::from_secs(5), server_conn.accept_bi())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap().to_string();
+        let accept_target = tokio::spawn(async move { target_listener.accept().await.unwrap().0 });
+
+        let (client_open, server_seal) = crate::transport::udp::quic::mux::server_substream_codecs(
+            &session_keys,
+            traffic,
+            stream_id,
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let err = serve_mux_quic_substream_with_timeouts(
+            server_conn.clone(),
+            server_send,
+            server_recv,
+            client_open,
+            server_seal,
+            traffic,
+            Some(&target_addr),
+            &[],
+            27,
+            stream_id,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .await
+        .expect_err("saturated QUIC send budget must time out response HEADERS write");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "response HEADERS timeout must trigger promptly (took {:?})",
+            started.elapsed()
+        );
+        match err {
+            HandshakeServerError::Io(io_err) => {
+                assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected TimedOut io error, got {other:?}"),
+        }
+
+        // Verify the client sees the stream reset and the connected target
+        // socket was closed promptly when the handler exited.
+        let mut peer_buf = [0_u8; 16];
+        let peer_read = timeout(Duration::from_secs(2), client_recv.read(&mut peer_buf))
+            .await
+            .expect("client must observe stream reset promptly");
+        assert!(
+            matches!(peer_read, Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset),
+            "expected ConnectionReset on client recv half, got {peer_read:?}"
+        );
+        drop(client_writer);
+        drop(client_conn);
+        drop(quic_client);
+
+        let mut target_sock = timeout(Duration::from_secs(2), accept_target)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0_u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), target_sock.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0,
+            "target socket must be closed after response HEADERS timeout"
+        );
     }
 }

@@ -245,17 +245,31 @@ log "[8/11] install scripts to $BIN"
   OPS_REV="${PLXFUZZ_OPS_COMMIT:-main}"
   PKG_TMP="$(mktemp -d /var/tmp/plxfuzz-ops.XXXXXX)" || die "could not create operator package directory"
   trap 'rm -rf "$PKG_TMP"' EXIT
+  chmod 0700 "$PKG_TMP" || die "could not restrict operator package directory"
   OPS_GIT="$PKG_TMP/repository"
+  # Pass GH_TOKEN via a root-only 0600 file read by a private credential helper
+  # rather than placing the token in external env(1) argv.
+  (umask 077 && printf '%s\n' "$GH_TOKEN" > "$PKG_TMP/token") \
+    || die "could not stage operator credential file"
+  (umask 077 && cat <<'EOF' > "$PKG_TMP/gh-credential"
+#!/bin/sh
+IFS= read -r GH_TOKEN < "$PLXFUZZ_TOKEN_FILE" || exit 1
+export GH_TOKEN
+exec /usr/bin/gh auth git-credential "$@"
+EOF
+  ) || die "could not create operator credential helper"
+  chmod 0700 "$PKG_TMP/gh-credential" || die "could not restrict operator credential helper"
   # No inherited Git configuration, helper, template, URL rewrite or HOME from
   # the fuzz user is allowed to influence privileged operator installation.
   root_git() {
-    env -i PATH=/usr/bin:/bin HOME="$PKG_TMP" GH_TOKEN="$GH_TOKEN" \
+    env -i PATH=/usr/bin:/bin HOME="$PKG_TMP" PLXFUZZ_TOKEN_FILE="$PKG_TMP/token" \
       GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
-      git -c credential.helper= -c 'credential.helper=!/usr/bin/gh auth git-credential' "$@"
+      git -c credential.helper= -c "credential.helper=!$PKG_TMP/gh-credential" "$@"
   }
   root_git init -q --template= "$OPS_GIT" || die "could not initialize operator repository"
   retry 3 10 root_git -C "$OPS_GIT" fetch --depth 1 "$REPO_URL" "$OPS_REV" \
     || die "could not fetch operator revision $OPS_REV"
+  rm -f "$PKG_TMP/token"
   OPS_COMMIT="$(root_git -C "$OPS_GIT" rev-parse 'FETCH_HEAD^{commit}')" \
     || die "could not resolve operator revision"
   log "installing operator scripts at $OPS_COMMIT (fuzz pin=$PINNED_COMMIT)"

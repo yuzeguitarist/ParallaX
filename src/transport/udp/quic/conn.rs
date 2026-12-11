@@ -2813,8 +2813,11 @@ impl Connection {
             }
         }
         // Keep-alive: once confirmed, schedule a PING after this cycle's (jittered)
-        // idle interval. handle_timeout fires on the SAME field, so arm and fire agree.
-        if self.handshake_confirmed {
+        // idle interval unless one is already pending. When cwnd blocks sending a
+        // queued PING, keeping the expired keep-alive deadline armed would spin the
+        // shared endpoint driver; loss/PTO recovery will unblock transmission and
+        // clear `ping_pending` alongside advancing `last_send_time`.
+        if self.handshake_confirmed && !self.ping_pending {
             if let Some(last) = self.last_send_time {
                 earliest(last + self.keepalive_interval);
             }
@@ -2925,6 +2928,7 @@ impl Connection {
         // period (no fixed cadence to autocorrelate). Sending the PING refreshes
         // last_send_time, so the new interval governs the next cycle.
         if self.handshake_confirmed
+            && !self.ping_pending
             && self
                 .last_send_time
                 .is_some_and(|last| now >= last + self.keepalive_interval)
@@ -4710,7 +4714,13 @@ impl Connection {
             }
         }
         if !to_feed.is_empty() {
-            self.tls.read_handshake(&to_feed)?;
+            let level = match space {
+                SPACE_INITIAL => crate::tls::quic::CryptoLevel::Initial,
+                SPACE_HANDSHAKE => crate::tls::quic::CryptoLevel::Handshake,
+                SPACE_DATA => crate::tls::quic::CryptoLevel::OneRtt,
+                _ => unreachable!("invalid packet number space {space}"),
+            };
+            self.tls.read_handshake_at(level, &to_feed)?;
         }
         Ok(())
     }
@@ -12368,6 +12378,186 @@ mod tests {
                 .unwrap(),
             s2c,
             "client opens a packet the server sealed with the updated keys"
+        );
+    }
+
+    #[test]
+    fn blocked_keepalive_does_not_return_expired_deadline_when_cwnd_full() {
+        // Regression test for F-028: when cwnd blocks transmission of a queued
+        // keepalive PING and the peer keeps receive activity fresh, `next_timeout`
+        // must not return the expired keepalive deadline and spin the shared driver.
+        let dcid = ConnectionId::new(&[0x28; 8]);
+        let mut client =
+            Connection::new_client(client_config(), "example.com", dcid, ConnectionId::new(&[]))
+                .unwrap();
+        let mut server = Connection::new_server(
+            Arc::new(vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]]),
+            &server_key(),
+            vec![b"h3".to_vec()],
+            server_tp(),
+            ConnectionId::new(&[0x82, 0x82, 0x82, 0x82]),
+        )
+        .unwrap();
+        drive(&mut client, &mut server);
+        assert!(client.handshake_confirmed && server.handshake_confirmed);
+
+        // Drain any post-handshake delayed ACK before saturating cwnd.
+        let mut now = Instant::now() + MAX_ACK_DELAY;
+        while let Some(dg) = server.poll_transmit(now) {
+            client.handle_datagram(&dg, now).unwrap();
+        }
+        while let Some(dg) = client.poll_transmit(now) {
+            server.handle_datagram(&dg, now).unwrap();
+        }
+        now += MAX_ACK_DELAY;
+        while server.poll_transmit(now).is_some() {}
+
+        // Fill the server's congestion window without delivering client ACKs.
+        let stream_id = server.open_uni();
+        server.send_stream(stream_id, &vec![0x55; 256 * 1024]);
+        let mut emitted = 0usize;
+        while server.poll_transmit(now).is_some() {
+            emitted += 1;
+            now += Duration::from_millis(1);
+            if emitted > 256 {
+                break;
+            }
+        }
+        assert!(emitted > 0, "server transmitted packets to fill cwnd");
+        assert!(
+            server.bytes_in_flight() + server.pmtud.current_mtu() as u64 > server.cc.window(),
+            "server cwnd must be saturated"
+        );
+        assert!(
+            server.poll_transmit(now).is_none(),
+            "saturated cwnd blocks further transmissions"
+        );
+
+        // Make keepalive expire while receive activity stays fresh and PTO is
+        // still in the future.
+        server.keepalive_interval = Duration::from_millis(10);
+        let send_time = server.last_send_time.expect("server sent packets");
+        let after_keepalive = send_time + Duration::from_millis(15);
+        server.last_recv_time = Some(after_keepalive);
+
+        server.handle_timeout(after_keepalive);
+        assert!(server.ping_pending, "keepalive PING must be queued");
+        // Congestion window blocks emitting the PING.
+        assert!(
+            server.poll_transmit(after_keepalive).is_none(),
+            "full cwnd must prevent transmitting the queued keepalive PING"
+        );
+        assert!(
+            server.ping_pending,
+            "PING remains pending while cwnd is full"
+        );
+
+        let next = server
+            .next_timeout()
+            .expect("connection still has future PTO/idle timers");
+        assert!(
+            next > after_keepalive,
+            "next_timeout must not re-arm an expired keepalive deadline ({next:?} <= {after_keepalive:?})"
+        );
+    }
+
+    #[test]
+    fn forged_initial_packet_cannot_inject_new_session_ticket() {
+        // Regression test for F-029 at the QUIC packet layer: while client
+        // Initial keys are still retained after handshake completion, a forged
+        // Initial packet carrying a CRYPTO NewSessionTicket must be rejected
+        // and must never populate or poison `take_session_ticket`.
+        let dcid = ConnectionId::new(&[0x29; 8]);
+        let mut client =
+            Connection::new_client(client_config(), "example.com", dcid, ConnectionId::new(&[]))
+                .unwrap();
+        let mut server = Connection::new_server(
+            Arc::new(vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]]),
+            &server_key(),
+            vec![b"h3".to_vec()],
+            server_tp(),
+            ConnectionId::new(&[0x92, 0x92, 0x92, 0x92]),
+        )
+        .unwrap();
+
+        let mut now = Instant::now();
+        // Drive client -> server Initial, then server -> client Initial + Handshake
+        // so the client completes TLS while its Initial keys are STILL retained.
+        let mut client_to_server = Vec::new();
+        while let Some(dg) = client.poll_transmit(now) {
+            client_to_server.push(dg);
+        }
+        for dg in client_to_server {
+            server.handle_datagram(&dg, now).unwrap();
+        }
+        let mut server_flight = Vec::new();
+        while let Some(dg) = server.poll_transmit(now) {
+            server_flight.push(dg);
+        }
+        for dg in server_flight {
+            client.handle_datagram(&dg, now).unwrap();
+        }
+        assert!(
+            !client.is_handshaking(),
+            "client completed TLS handshake after server flight"
+        );
+        assert!(
+            client.spaces[SPACE_INITIAL].keys.is_some(),
+            "client still retains Initial keys before sending its Handshake packet"
+        );
+
+        // Forge an RFC 8446 §4.6.1 NewSessionTicket carrying early_data=0xffffffff
+        // inside a QUIC Initial packet encrypted ONLY with public RFC 9001 §5.2
+        // Initial keys at the client's next Initial CRYPTO offset.
+        let mut nst_body = Vec::new();
+        nst_body.extend_from_slice(&600u32.to_be_bytes()); // ticket_lifetime
+        nst_body.extend_from_slice(&0x01020304u32.to_be_bytes()); // ticket_age_add
+        nst_body.push(8);
+        nst_body.extend_from_slice(&[0xde; 8]); // ticket_nonce
+        nst_body.extend_from_slice(&32u16.to_be_bytes());
+        nst_body.extend_from_slice(&[0xad; 32]); // ticket
+                                                 // extensions: early_data (0x002a), len 4, max_early_data_size = 0xffffffff
+        nst_body.extend_from_slice(&8u16.to_be_bytes());
+        nst_body.extend_from_slice(&0x002au16.to_be_bytes());
+        nst_body.extend_from_slice(&4u16.to_be_bytes());
+        nst_body.extend_from_slice(&0xffff_ffffu32.to_be_bytes());
+        let mut forged_nst = vec![
+            0x04,
+            ((nst_body.len() >> 16) & 0xff) as u8,
+            ((nst_body.len() >> 8) & 0xff) as u8,
+            (nst_body.len() & 0xff) as u8,
+        ];
+        forged_nst.extend_from_slice(&nst_body);
+
+        let crypto_offset = client.spaces[SPACE_INITIAL].crypto_recv_off;
+        let init_keys = crate::tls::quic::initial_keys(dcid.as_slice(), Side::Server);
+        let forged_pn = client.spaces[SPACE_INITIAL].recv.largest().unwrap_or(0) + 10;
+        let forged_initial = seal_packet(
+            &init_keys.local,
+            Header::Long {
+                ty: LongType::Initial,
+                version: QUIC_VERSION_V1,
+                dcid: client.scid,
+                scid: client.dcid,
+                token: Vec::new(),
+                length: 0,
+                packet_number: forged_pn,
+                pn_len: 2,
+            },
+            &[Frame::Crypto {
+                offset: crypto_offset,
+                data: &forged_nst,
+            }],
+        );
+
+        now += Duration::from_millis(1);
+        let err = client
+            .handle_datagram(&forged_initial, now)
+            .expect_err("forged Initial NewSessionTicket must be rejected");
+        assert_eq!(err.alert_description(), Some(0x0a));
+        assert!(
+            client.take_session_ticket(1_000).is_none(),
+            "forged Initial NewSessionTicket must never be cached"
         );
     }
 }

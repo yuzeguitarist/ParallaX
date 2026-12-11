@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The formal checker finds a planted illegal transition, and the real model is clean."""
 
+import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from dataclasses import replace
 from pathlib import Path
 
@@ -18,6 +19,50 @@ class FormalModelTests(unittest.TestCase):
                     plx_formal.main([command])
                 self.assertEqual(error.exception.code, 2)
             java.assert_not_called()
+
+    def test_tlc_resolves_relative_jar_against_invoking_cwd_not_repo_root(self):
+        # F-003 regression: a relative --jar validated in the caller's CWD must
+        # be resolved to its absolute path before Java runs with cwd=ROOT so an
+        # archive at ROOT/<relative> cannot substitute for the caller's jar.
+        with tempfile.TemporaryDirectory() as caller_dir, tempfile.TemporaryDirectory() as fake_root:
+            caller = Path(caller_dir)
+            root = Path(fake_root)
+            trusted_jar = caller / "tla2tools.jar"
+            trusted_jar.write_bytes(b"trusted")
+            decoy_jar = root / "tla2tools.jar"
+            decoy_jar.write_bytes(b"decoy")
+            formal_dir = root / "formal"
+            formal_dir.mkdir()
+            for machine in plx_formal.machines():
+                (formal_dir / f"{machine.name}.tla").write_text("---- MODULE X ----\n====\n")
+                (formal_dir / f"{machine.name}.cfg").write_text("")
+
+            seen_cmds = []
+
+            def fake_popen(cmd, **kwargs):
+                seen_cmds.append((cmd, kwargs.get("cwd")))
+                proc = MagicMock()
+                proc.communicate.return_value = ("Model checking completed. No error has been found.\n", "")
+                proc.returncode = 0
+                return proc
+
+            original_cwd = Path.cwd()
+            try:
+                os.chdir(caller)
+                with patch.object(plx_formal, "ROOT", root), \
+                     patch.object(plx_formal, "FORMAL", formal_dir), \
+                     patch.object(plx_formal.subprocess, "Popen", side_effect=fake_popen):
+                    self.assertEqual(plx_formal.main(["tlc", "--jar", "tla2tools.jar"]), 0)
+            finally:
+                os.chdir(original_cwd)
+
+            self.assertTrue(seen_cmds)
+            for cmd, cwd in seen_cmds:
+                jar_arg = cmd[cmd.index("-jar") + 1]
+                self.assertTrue(Path(jar_arg).is_absolute(), jar_arg)
+                self.assertEqual(Path(jar_arg), trusted_jar.resolve())
+                self.assertNotEqual(Path(jar_arg), decoy_jar.resolve())
+                self.assertEqual(cwd, root)
 
     def test_real_model_holds_and_matches_tla(self):
         reports = plx_formal.check_all()

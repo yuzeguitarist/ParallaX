@@ -42,6 +42,14 @@ pub(crate) trait LegReader: Send {
     /// only at a record boundary. A TCP RST or QUIC RESET_STREAM is an error.
     fn is_clean_close(&self, err: &io::Error) -> bool;
 
+    /// Whether single-stream relays over this leg require an AEAD-authenticated
+    /// EOF record before treating stream close as a clean application EOF.
+    /// True for plain TCP legs (where TCP FIN is unauthenticated); false for
+    /// QUIC legs (where QUIC stream FIN is already 1-RTT AEAD-authenticated).
+    fn requires_authenticated_eof(&self) -> bool {
+        false
+    }
+
     /// The buffer this leg receives into, for a leg that lends records out in
     /// place. The default, `None`, means callers bring their own record buffers.
     fn window(&mut self) -> Option<&mut RecordWindow> {
@@ -61,6 +69,12 @@ pub(crate) trait LegReader: Send {
 pub(crate) trait LegWriter: Send {
     fn write_records(&mut self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
     fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Whether single-stream relays over this leg must emit an AEAD-authenticated
+    /// EOF record before shutting down the underlying transport stream.
+    fn requires_authenticated_eof(&self) -> bool {
+        false
+    }
 }
 
 /// Flush a sealed record batch while reading the next source burst concurrently
@@ -142,6 +156,10 @@ where
                 err.kind(),
                 io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
             )
+    }
+
+    fn requires_authenticated_eof(&self) -> bool {
+        true
     }
 }
 
@@ -229,6 +247,10 @@ impl LegWriter for TcpLegWriter {
 
     async fn shutdown(&mut self) -> io::Result<()> {
         self.0.shutdown().await
+    }
+
+    fn requires_authenticated_eof(&self) -> bool {
+        true
     }
 }
 

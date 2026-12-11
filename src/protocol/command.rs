@@ -1881,7 +1881,13 @@ impl MuxPayloadPool {
     }
 
     /// Returns a buffer pre-filled with `chunk`, reusing a recycled allocation.
+    ///
+    /// When eager full-slot allocation is disabled, small chunks stay
+    /// right-sized instead of pinning a full-payload pooled buffer.
     pub fn take_filled(&self, chunk: &[u8]) -> Vec<u8> {
+        if !self.eager && chunk.len() < self.buffer_capacity / 2 {
+            return chunk.to_vec();
+        }
         let mut buf = self.take();
         buf.extend_from_slice(chunk);
         buf
@@ -4078,9 +4084,15 @@ mod tests {
         let pool = MuxPayloadPool::new(16 * 1024, 4).allocating_eagerly(false);
         assert_eq!(pool.take().capacity(), 0);
 
-        // A full-sized buffer is still recycled, a short one still is not.
+        // A full-sized buffer is still recycled, a short one still is not, and
+        // tiny payloads stay right-sized rather than pinning a recycled full slot.
         pool.put(Vec::with_capacity(16 * 1024));
-        pool.put(pool.take_filled(b"short"));
+        let short = pool.take_filled(b"short");
+        assert!(
+            short.capacity() < 16 * 1024,
+            "lazy pool must not pin a full-capacity buffer for a tiny payload"
+        );
+        pool.put(short);
         assert!(pool.take().capacity() >= 16 * 1024);
         assert_eq!(pool.take().capacity(), 0);
     }

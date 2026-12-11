@@ -29,7 +29,7 @@
       {"id": "sequence_serial_seal", "path": "src/crypto/session.rs", "function": "seal_in_place_detached", "sha256": "9c34ac7c13df06857f84d54a32bb5c042e414d04d6c354bfa9119ab9b4104a91"},
       {"id": "sequence_serial_open", "path": "src/crypto/session.rs", "function": "open_in_place_split", "sha256": "a6dce6ef998bedd9acb4fa66f0c8f83bcd76d582f7280771ebb2974e8f879b06"},
       {"id": "sequence_batch_reservation", "path": "src/protocol/data.rs", "function": "seal_records_into_parallel", "sha256": "254fe71b390d88a97898391e91064d2dded70a90b8daf852306522813424dd9f"},
-      {"id": "sequence_batch_assignment", "path": "src/protocol/data.rs", "function": "seal_records_segment", "sha256": "5b7c16ca9f8ada91560466ae5a3bf78ce6a7ecaa0a74650f0283a25cc64fdee6"},
+      {"id": "sequence_batch_assignment", "path": "src/protocol/data.rs", "function": "seal_records_segment", "sha256": "74bd1038e116e6cdfba9e8eac507f5d735b751db218fde39fe1011790a13b0c5"},
       {"id": "sequence_batch_seal_application", "path": "src/protocol/data.rs", "function": "seal_worker_payload", "sha256": "15ed8ed18a8afba99387158bfd40aa6d1a3210eb5064c49101f1defcebd567aa"}
     ]
   },
@@ -94,7 +94,7 @@
       {"id": "client_exchange_checks", "path": "src/handshake/client.rs", "function": "apply_server_key_exchange_record", "sha256": "5a74e279e3b6adda47b767f54fe29871a50e90df0cda5260c5c29155bb1b35e3"},
       {"id": "client_runtime_exchange_checks", "path": "src/client/runtime.rs", "function": "apply_server_key_exchange_record_blocking", "sha256": "a54bd59b7855d30d5c7111aaf50246467232f7c0a93731406ab979d858dba9c3"},
       {"id": "client_runtime_identity_check", "path": "src/client/runtime.rs", "function": "verify_server_identity_payload_blocking", "sha256": "df74301ca47a837b43e9548b38b498524dfeb757960ca2be2189263b74d3da74"},
-      {"id": "client_runtime_authentication_gate", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "4107df8fbb20f211d56c621e7799f8c361b4bb5a0ab46b212af22b212cf0d21b"}
+      {"id": "client_runtime_authentication_gate", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "2029f3ebf50fd115389e74259d61917c0bb43005a943a79c846411f63678eddf"}
     ]
   },
   "absolute_identity": {
