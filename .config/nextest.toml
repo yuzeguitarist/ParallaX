@@ -5,5 +5,9 @@
 # The nightly's 12-GiB address-space limit is per process. Keep one test process
 # active so several allocation mutants cannot exceed the runner's memory together.
 test-threads = 1
+# Skip the microbenchmark self-tests (~43s on 1 thread) that run alphabetically
+# before tls::safari26::tests on every mutant; crypto/fingerprint oracles cover
+# the same paths in milliseconds.
+default-filter = "not test(/^bench::tests::/) and not test(=cli::tests::run_benchmark_quick_text_and_json)"
 fail-fast = { max-fail = 1, terminate = "immediate" }
 slow-timeout = { period = "10s", terminate-after = 3, grace-period = "1s", on-timeout = "fail" }

@@ -177,9 +177,10 @@ session across scenarios, so QUIC evidence uses the server log for the whole
 client lifetime within each profile. The paired QUIC lab configs use a five-second
 probe budget to allow handshake retransmissions in the lossy profile. The
 normal link profiles and live reachability require QUIC relay evidence with
-zero TCP fallback sessions for every workload. The `lossy` profile first
-requires one workload to pass on QUIC alone. Its remaining workloads test
-continued availability and report any observed TCP fallback sessions. The
+zero TCP fallback sessions for every workload. The `lossy` profile allows
+temporary TCP fallback when initial UDP probes suffer packet loss, while still
+requiring all workloads to complete and at least one QUIC relay session to
+carry application traffic before `plx speed` runs. The
 standalone `protocol_e2e` suite covers successful application transfer when
 UDP is blackholed and TCP takes over.
 

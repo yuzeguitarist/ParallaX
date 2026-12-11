@@ -84,10 +84,10 @@ jobs:
   mutants:
     name: cargo-mutants (indistinguishability/crypto surface)
     runs-on: ubuntu-latest
-    # A shard now contains up to 76 mutants. Serialized test processes preserve
-    # the memory bound, but a full TLS shard can exceed the former 75-minute cap.
-    # Leave room for every selected mutation to finish and report its outcome.
-    timeout-minutes: 120
+    # A shard now contains up to ~86 mutants. Serialized test processes preserve
+    # the memory bound, and viable TLS shards can exceed 2 hours on hosted
+    # runners. Leave ample room for every selected mutation to finish cleanly.
+    timeout-minutes: 240
     # NON-GATING: this report must never fail a PR or the nightly schedule.
     continue-on-error: true
     steps:

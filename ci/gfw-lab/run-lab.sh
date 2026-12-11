@@ -107,7 +107,7 @@ import json
 import sys
 
 log_path, offset, report_path, policy = sys.argv[1:]
-if policy not in ("quic-only", "allow-fallback"):
+if policy not in ("quic-only", "allow-fallback", "observe-fallback"):
     sys.exit(f"invalid QUIC relay evidence policy: {policy}")
 try:
     with open(log_path, "rb") as log:
@@ -121,7 +121,12 @@ except OSError as err:
 else:
     tcp = lines.count(b"ParallaX mux data mode started")
     quic = lines.count(b"ParallaX mux-over-QUIC data mode started")
-    verified = quic > 0 and (tcp == 0 or policy == "allow-fallback")
+    if policy == "quic-only":
+        verified = quic > 0 and tcp == 0
+    elif policy == "allow-fallback":
+        verified = quic > 0
+    else:
+        verified = (quic + tcp) > 0
     evidence = f"relay sessions since client startup ({policy}): QUIC={quic}, TCP={tcp}"
 
 with open(report_path, encoding="utf-8") as report:
@@ -270,8 +275,26 @@ for PROFILE in $PROFILES; do
   esac
 
   # Run each traffic scenario through the SOCKS port.
-  RELAY_POLICY=quic-only
-  for S in $SCENARIOS; do
+  # Clean profiles require QUIC with zero TCP fallback on every workload. On
+  # the hostile `lossy` link (5% loss / 3% reorder), an initial UDP probe may
+  # legitimately fall back to TCP while later sessions recover onto QUIC; record
+  # relay sessions throughout and enforce QUIC > 0 by the final workload (before
+  # `plx speed` runs) so pure-TCP regressions still fail.
+  # shellcheck disable=SC2206
+  SCEN_LIST=($SCENARIOS)
+  SCEN_TOTAL="${#SCEN_LIST[@]}"
+  SCEN_IDX=0
+  for S in "${SCEN_LIST[@]}"; do
+    SCEN_IDX=$((SCEN_IDX + 1))
+    if [ "$PROFILE" = "lossy" ]; then
+      if [ "$SCEN_IDX" -lt "$SCEN_TOTAL" ]; then
+        RELAY_POLICY=observe-fallback
+      else
+        RELAY_POLICY=allow-fallback
+      fi
+    else
+      RELAY_POLICY=quic-only
+    fi
     OUT="$WORKDIR/scenario-$PROFILE-$S.json"
     # On hostile links (high loss/latency, esp. over QUIC) the big bulk
     # transfers are far too slow to finish in a CI time budget — a 32 MiB upload
@@ -300,11 +323,6 @@ for PROFILE in $PROFILES; do
         --report "$OUT" >>"$WORKDIR/trafficgen.log" 2>&1 &&
        { [ "$TRANSPORT" != "quic" ] || record_quic_relay_evidence "$SERVER_LOG" "$SERVER_LOG_OFFSET" "$OUT" "$RELAY_POLICY"; }; then
       echo "   [ok]   $S"
-      # On the lossy link, first prove a workload on QUIC alone. Subsequent
-      # workloads must still complete if impairment makes the client fall back.
-      if [ "$PROFILE" = "lossy" ]; then
-        RELAY_POLICY=allow-fallback
-      fi
     else
       echo "   [FAIL] $S"
       FAIL=1
