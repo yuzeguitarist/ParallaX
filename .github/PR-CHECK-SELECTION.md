@@ -64,7 +64,8 @@ matching success recorded by the base policy.
 
 The workflow cancels superseded PR runs. On a new revision targeting `main`
 or `master`, the selector first computes the full requirements above. It then
-looks for completed work in the six most recent branch runs within 24 hours.
+looks for completed work in up to six earlier runs of the same PR on the
+same head branch within 24 hours.
 The [Git project](https://github.com/git/git/blob/master/.github/workflows/main.yml)
 compares successful commits and trees. Here the comparison is per check, so a
 cancelled run can still supply an already successful check.
@@ -72,8 +73,9 @@ cancelled run can still supply an already successful check.
 The selector reads GitHub Actions job and step conclusions, verifies the PR
 merge ref and both parents, and compares each earlier tested merge tree to
 the current merge on the same base. It walks newest first. A skipped check
-cannot renew a result, and a failed execution blocks older successes for
-those inputs. The job summary links each reused check to its original run.
+cannot renew a result. An interrupted attempt with no failed check allows
+lookup to continue. A failed execution blocks older successes for those
+inputs. The job summary links each reused check to its original run.
 History errors, changed CI policy, or unclassified differences leave the
 original requirements in place. Opening a PR, rerunning the whole workflow,
 and manual dispatch bypass lookup.

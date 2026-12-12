@@ -52,11 +52,21 @@ def api(path):
     ).stdout)
 
 
+def branch_runs(cutoff):
+    # GitHub caps filtered workflow searches at 1,000 results.
+    for page in range(1, 11):
+        query = urlencode({"event": "pull_request", "branch": os.environ["GITHUB_HEAD_REF"],
+                           "created": cutoff.strftime(">=%Y-%m-%dT%H:%M:%SZ"), "per_page": 100, "page": page})
+        runs = api(f"actions/workflows/ci-pr.yml/runs?{query}")["workflow_runs"]
+        yield from sorted(runs, key=lambda item: item["run_number"], reverse=True)
+        if len(runs) < 100:
+            return
+
+
 def recent_runs():
-    query = urlencode({"event": "pull_request", "branch": os.environ["GITHUB_HEAD_REF"], "per_page": 6})
-    runs = api(f"actions/workflows/ci-pr.yml/runs?{query}")["workflow_runs"]
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-    for run in sorted(runs, key=lambda item: item["run_number"], reverse=True):
+    seen = set()
+    for run in branch_runs(cutoff):
         if (run["run_number"] >= int(os.environ["GITHUB_RUN_NUMBER"])
                 or run["event"] != "pull_request" or run["path"] != ".github/workflows/ci-pr.yml"
                 or datetime.fromisoformat(run["created_at"]) < cutoff):
@@ -67,8 +77,11 @@ def recent_runs():
         if len(refs) != 1:
             continue
         ref, merge = refs.pop()
-        if ref == os.environ["GITHUB_REF"] and COMMIT_ID.fullmatch(merge):
+        if ref == os.environ["GITHUB_REF"] and COMMIT_ID.fullmatch(merge) and run["id"] not in seen:
+            seen.add(run["id"])
             yield merge, run
+            if len(seen) == 6:
+                return
 
 
 def outcomes(run, selection):
@@ -90,6 +103,10 @@ def outcomes(run, selection):
         if key in {"wiki", "clippy"} and all(results.get(step) == "skipped" for step in steps):
             return
         passed = all(results.get(step) == "success" for step in steps)
+        if (job["conclusion"] in {None, "cancelled"} and not passed
+                and all(results.get(step) in {None, "cancelled", "skipped", "success"} for step in steps)):
+            # An interrupted attempt supplies no evidence in either direction.
+            return
         # Wiki finishes before any compilation; a subsequent cancellation
         # of the lint job does not undo that independently completed step.
         yield key, passed and (key == "wiki" or (

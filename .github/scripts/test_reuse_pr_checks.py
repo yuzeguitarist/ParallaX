@@ -22,6 +22,16 @@ REF = "refs/pull/42/merge"
 
 
 class EquivalenceTests(unittest.TestCase):
+    def test_limit_counts_previous_runs_of_this_pr_only(self):
+        event = {"HEAD_SHA": "a" * 40, "MERGE_SHA": "b" * 40}
+        other = {**run_record(10, event), "referenced_workflows": [{"ref": "refs/pull/9/merge", "sha": "c" * 40}]}
+        pages = [{"workflow_runs": [run_record(11, event), *([other] * 99)]},
+                 {"workflow_runs": [run_record(i, event) for i in range(9, 0, -1)]}]
+        env = {"GITHUB_HEAD_REF": "feature", "GITHUB_REF": REF, "GITHUB_RUN_NUMBER": "11"}
+        with patch.dict(os.environ, env), patch.object(reuse, "api", side_effect=pages) as api:
+            self.assertEqual([run["id"] for _, run in reuse.recent_runs()], [9, 8, 7, 6, 5, 4])
+            self.assertIn("page=2", api.call_args.args[0])
+
     def test_every_combination_requires_all_inputs_to_match(self):
         unaffected = {
             "README.md": ALL - {"wiki"},
@@ -108,9 +118,12 @@ class HistoryTests(GitSelectorFixture):
         jobs = {1: [job(first, f"kani / kani ({name})", reuse.PROOF) for name in reuse.KANI_SHARDS],
                 2: [job(second, "kani / kani (core)", result="skipped"),
                     job(second, "kani / kani (quic-conn)", reuse.PROOF, result="failure"),
-                    job(second, "kani / kani (quic-params)", reuse.PROOF, result="cancelled"),
+                    job(second, "kani / kani (quic-params)", result="cancelled"),
                     job(second, "kani / kani (crypto-buffers)"),
                     job(second, "gfw-sim", "cargo test --test gfw_simulator")]}
+        self.assertEqual(self.replay(current, [first, second], jobs),
+                         {"kani/core": 1, "kani/quic-params": 1, "gfw_sim": 2})
+        jobs[2][2]["steps"] = [{"name": reuse.PROOF, "conclusion": "failure"}]
         self.assertEqual(self.replay(current, [first, second], jobs), {"kani/core": 1, "gfw_sim": 2})
 
     def test_tree_identity_not_push_order_and_new_fixture_reads(self):
