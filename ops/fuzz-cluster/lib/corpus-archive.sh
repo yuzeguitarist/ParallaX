@@ -251,9 +251,10 @@ class BoundedStream:
 
 
 def normalize_leaf(name):
-    cleaned = name
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
+    start = 0
+    while name.startswith("./", start):
+        start += 2
+    cleaned = name[start:]
     if cleaned in ("", "."):
         return None
     if (
@@ -548,9 +549,10 @@ class BoundedStream:
 
 
 def normalize_leaf(name):
-    cleaned = name
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
+    start = 0
+    while name.startswith("./", start):
+        start += 2
+    cleaned = name[start:]
     if cleaned in ("", "."):
         return None
     if (

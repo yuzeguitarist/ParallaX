@@ -80,6 +80,20 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
             timeout=30,
         )
 
+    def test_archive_readers_strip_repeated_current_directory_prefixes(self):
+        dest = self.root / "dest"
+        dest.mkdir()
+        for leaf in ("seed", ".hidden"):
+            archive = self.root / f"{leaf}.tar.zst"
+            build_tar_zst(archive, [{"kind": "reg", "name": f"././{leaf}", "data": b"ok"}])
+            for command in (f'safe_validate_corpus_archive "{archive}"',
+                            f'safe_extract_corpus "{archive}" "{dest}"'):
+                with self.subTest(command=command):
+                    result = self.run_lib(command)
+                    self.assertEqual(result.returncode, 0 if leaf == "seed" else 1, result.stderr)
+        self.assertEqual(list(dest.iterdir()), [dest / "seed"])
+        self.assertEqual((dest / "seed").read_bytes(), b"ok")
+
     def test_safe_extract_rejects_symlinks_hardlinks_and_traversal(self):
         # F-005 regression: canonical or contrib archives must only contain flat
         # regular files; symlinks, hardlinks, subdirectories, dotfiles, and ..

@@ -370,7 +370,6 @@ def _analyze_scopes(tokens):
 
     paren_depth = 0
     bracket_depth = 0
-    # Stack entries: {"cfg": bool, "macro": bool, "start": int}
     brace_stack = [{"cfg": False, "macro": False, "start": 0}]
     pending_cfg = False
     pending_cfg_start = None
@@ -494,8 +493,11 @@ def _analyze_scopes(tokens):
                     "cfg": new_cfg,
                     "macro": new_macro,
                     "start": span_start,
+                    "outer_depths": (paren_depth, bracket_depth),
                     "own_excluded": pending_cfg or pending_macro or (prev_is_macro_bang and not is_tokio_select),
                 })
+                # A block may declare items even inside an argument or array.
+                paren_depth = bracket_depth = 0
                 pending_cfg = False
                 pending_cfg_start = None
                 pending_macro = False
@@ -503,6 +505,7 @@ def _analyze_scopes(tokens):
             elif val == "}":
                 if len(brace_stack) > 1:
                     popped = brace_stack.pop()
+                    paren_depth, bracket_depth = popped["outer_depths"]
                     if popped.get("own_excluded") or (popped["cfg"] and not brace_stack[-1]["cfg"]):
                         excluded_spans.append((popped["start"], tokens[i][3]))
                 pending_cfg = False
@@ -732,22 +735,14 @@ def source_span(text, contract):
 
     start_needle = contract["start"]
     end_needle = contract["end"]
-    starts = []
-    pos = 0
-    while True:
-        found = text.find(start_needle, pos)
-        if found < 0:
-            break
-        anchor_offset = found
-        while anchor_offset < found + len(start_needle) and text[anchor_offset].isspace():
-            anchor_offset += 1
-        if not _offset_in_spans(anchor_offset, merged, starts_idx):
-            starts.append(found)
-        pos = found + 1
-    if len(starts) != 1:
+    # Require one textual occurrence and verify that it starts in executable code.
+    start = text.find(start_needle)
+    if start < 0 or text.find(start_needle, start + 1) >= 0:
         raise ValueError(f"Ambiguous source start for {contract['id']}")
+    anchor_offset = start + len(start_needle) - len(start_needle.lstrip())
+    if _offset_in_spans(anchor_offset, merged, starts_idx):
+        raise ValueError(f"Excluded source start for {contract['id']}")
 
-    start = starts[0]
     search_pos = start + len(start_needle)
     end = -1
     while True:

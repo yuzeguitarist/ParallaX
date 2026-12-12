@@ -188,6 +188,27 @@ class SourceContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker.source_span("fn f() {\n}\nfn f() {\n}\n", {"id": "f", "function": "f"})
 
+    def test_function_items_in_argument_and_array_blocks_count_for_uniqueness(self):
+        contract = {"id": "f", "function": "f"}
+        for expr in ("Some({ fn f() {} f() })", "[{ fn f() {} f() }]"):
+            source = f"fn outer(callback: fn()) {{ let _ = {expr}; callback(); }}"
+            with self.subTest(expr=expr), self.assertRaisesRegex(ValueError, "Expected one function"):
+                checker.source_span("fn f() {}\n" + source, contract)
+            with self.subTest(expr=expr):
+                self.assertEqual(checker.source_span(source, contract).strip(), "fn f() {}")
+
+    def test_start_anchor_must_be_unique_even_in_excluded_regions(self):
+        contract = {"id": "r", "start": "const A:", "end": "const B:"}
+        source = "const A: usize = 1; const B: usize = 2;\n"
+        for extra in (
+            "// const A:",
+            'const LABEL: &str = "const A:";',
+            "emit!(const A: usize = 3;);",
+            "#[cfg(any())] const A: usize = 4;",
+        ):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "Ambiguous source start"):
+                checker.source_span(source + extra, contract)
+
     def test_nested_block_does_not_end_function(self):
         source = "fn f() {\n    if true {\n        nested();\n    }\n    last();\n}\nfn g() {\n}\n"
         span = checker.source_span(source, {"id": "f", "function": "f"})

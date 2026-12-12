@@ -3608,18 +3608,15 @@ async fn run_authenticated_data_mode(
                                 fixed_data_target,
                                 retained_quic.is_none(),
                             )?;
-                        let mut target =
+                        let target =
                             connect_outbound_target(&target_addr, target_source, nat64_prefixes).await?;
                         tune_tcp_stream(&target)?;
-                        if !initial_payload.is_empty() {
-                            write_initial_target_payload(
-                                &mut target,
-                                initial_payload,
-                                MUX_TARGET_WRITE_TIMEOUT,
-                            )
-                            .await?;
-                        }
-                        let (target_read, target_write) = target.into_split();
+                        let (target_read, target_write) = write_initial_target_payload(
+                            target,
+                            initial_payload,
+                            MUX_TARGET_WRITE_TIMEOUT,
+                        )
+                        .await?;
                         server_seal.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
                         return DataRelay {
                             client_records,
@@ -4450,7 +4447,7 @@ struct DataRelay {
     client_records: BufferedTlsRecordReader<OwnedReadHalf>,
     client_write: OwnedWriteHalf,
     target_read: OwnedReadHalf,
-    target_write: OwnedWriteHalf,
+    target_write: TargetWriteAbortGuard,
     client_open: DataRecordCodec,
     server_seal: DataRecordCodec,
     timing: TimingProfile,
@@ -6043,15 +6040,23 @@ async fn run_authenticated_mux_quic_data_mode(
     }
 }
 
-/// Bounds the initial target payload write so a target holding a zero receive
-/// window cannot pin admission before the relay watchdog starts, and always
-/// scrubs the plaintext payload slice before returning.
+/// Arm the reset before forwarding any bytes. The guard stays armed across
+/// the initial write, the QUIC response HEADERS and the upload loop.
 async fn write_initial_target_payload(
-    target: &mut TcpStream,
+    target: TcpStream,
     initial_payload: &mut [u8],
     write_timeout: Duration,
-) -> Result<(), HandshakeServerError> {
-    let result = match timeout(write_timeout, target.write_all(initial_payload)).await {
+) -> Result<(OwnedReadHalf, TargetWriteAbortGuard), HandshakeServerError> {
+    let (read, write) = target.into_split();
+    let mut guard = TargetWriteAbortGuard::new(write);
+    if initial_payload.is_empty() {
+        return Ok((read, guard));
+    }
+    let writer = guard
+        .target_write
+        .as_mut()
+        .expect("target write half present");
+    let result = match timeout(write_timeout, writer.write_all(initial_payload)).await {
         Ok(res) => res.map_err(HandshakeServerError::Io),
         Err(_) => Err(HandshakeServerError::Io(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -6059,7 +6064,8 @@ async fn write_initial_target_payload(
         ))),
     };
     initial_payload.zeroize();
-    result
+    result?;
+    Ok((read, guard))
 }
 
 /// Bounds the HTTP/3 response HEADERS write on a newly-connected QUIC business
@@ -6234,12 +6240,10 @@ async fn serve_mux_quic_substream_inner(
     }
     let (target_addr, target_source, initial_payload) =
         resolve_connect_target(&mut first_record[first_range], fixed_data_target)?;
-    let mut target = connect_outbound_target(&target_addr, target_source, nat64_prefixes).await?;
+    let target = connect_outbound_target(&target_addr, target_source, nat64_prefixes).await?;
     tune_tcp_stream(&target)?;
-    if !initial_payload.is_empty() {
-        write_initial_target_payload(&mut target, initial_payload, target_write_timeout).await?;
-    }
-    let (target_read, target_write) = target.into_split();
+    let (target_read, target_write) =
+        write_initial_target_payload(target, initial_payload, target_write_timeout).await?;
 
     // Answer with the `:status 200` response HEADERS frame before the download DATA
     // frames, completing the browser-plausible request/response lifecycle (the
@@ -8232,12 +8236,19 @@ fn abort_tcp_write_half(target_write: Option<OwnedWriteHalf>) {
     }
 }
 
-/// Arms an abortive TCP reset on drop so that any exit from `server_upload_loop`
-/// BEFORE an authenticated EOF / clean QUIC FIN (including error returns AND
-/// future cancellation by the relay idle watchdog or download error) aborts the
-/// target socket with TCP RST instead of sending a misleading clean TCP FIN.
+/// Abort an incomplete upload on error or cancellation. Only authenticated
+/// EOF or a clean QUIC FIN transfers ownership to graceful shutdown.
+#[derive(Debug)]
 struct TargetWriteAbortGuard {
     target_write: Option<OwnedWriteHalf>,
+}
+
+impl TargetWriteAbortGuard {
+    fn new(write: OwnedWriteHalf) -> Self {
+        Self {
+            target_write: Some(write),
+        }
+    }
 }
 
 impl Drop for TargetWriteAbortGuard {
@@ -8251,39 +8262,8 @@ impl Drop for TargetWriteAbortGuard {
 /// open the peer's DONE marker on the SAME receive-direction codec (sequence
 /// continues uninterrupted). TCP-path callers discard the returned codec.
 async fn server_upload_loop<R>(
-    client_records: R,
-    target_write: OwnedWriteHalf,
-    client_open: DataRecordCodec,
-    activity: RelayActivity,
-    cid: u64,
-    idle_timeout: Duration,
-) -> Result<DataRecordCodec, HandshakeServerError>
-where
-    R: LegReader,
-{
-    let mut guard = TargetWriteAbortGuard {
-        target_write: Some(target_write),
-    };
-    let result = server_upload_loop_inner(
-        client_records,
-        &mut guard.target_write,
-        client_open,
-        activity,
-        cid,
-        idle_timeout,
-    )
-    .await;
-    if result.is_ok() {
-        // Clean authenticated EOF (or clean QUIC FIN): server_upload_loop_inner
-        // already half-closed `target_write`, so disarm the abort-on-drop guard.
-        let _ = guard.target_write.take();
-    }
-    result
-}
-
-async fn server_upload_loop_inner<R>(
     mut client_records: R,
-    target_write: &mut Option<OwnedWriteHalf>,
+    mut guard: TargetWriteAbortGuard,
     mut client_open: DataRecordCodec,
     activity: RelayActivity,
     cid: u64,
@@ -8292,6 +8272,7 @@ async fn server_upload_loop_inner<R>(
 where
     R: LegReader,
 {
+    let target_write = &mut guard.target_write;
     // #1 (shrink the residency window): this is the production client->target TCP
     // upload relay, so its plaintext buffers are `Zeroizing` to scrub on drop at
     // every exit, matching the mux relay loop and the reader's internal buffer.
@@ -8448,12 +8429,8 @@ where
         // keeps bumping `activity`); in the pure "client keeps sending, target
         // accepts-then-stalls, no download traffic" case the shared idle-watchdog
         // (anchored to the last activity bump, hence an equal-or-earlier deadline)
-        // wins the race and tears the relay down at the idle backstop. Either way
-        // the connection is reclaimed within ~idle_timeout (the resource-pinning
-        // DoS is closed); the residual is that in that narrow case the partial body
-        // is FIN'd to the target rather than surfaced as a Timeout error — a
-        // pre-existing behavior a fully deterministic fix would need to address by
-        // distinguishing "stuck write" from "idle" in the watchdog.
+        // wins the race and tears the relay down at the idle backstop.
+        // Both paths drop the armed guard and reset the unfinished upload.
         if !payload.is_empty() {
             let write_slice = client_open.max_plaintext_len().max(1);
             let tw = target_write.as_mut().expect("target write half present");
@@ -18142,13 +18119,10 @@ mod tests {
 
         let mut initial_payload = vec![0x42_u8; 64 * 1024];
         let started = Instant::now();
-        let err = write_initial_target_payload(
-            &mut client,
-            &mut initial_payload,
-            Duration::from_millis(80),
-        )
-        .await
-        .expect_err("stalled initial target write must time out");
+        let err =
+            write_initial_target_payload(client, &mut initial_payload, Duration::from_millis(80))
+                .await
+                .expect_err("stalled initial target write must time out");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "timeout must trigger promptly"
@@ -18266,7 +18240,7 @@ mod tests {
         let request = ConnectRequest {
             host: "example.com".into(),
             port: 443,
-            initial_payload: Vec::new(),
+            initial_payload: b"prefix".to_vec(),
         }
         .encode()
         .unwrap();
@@ -18283,7 +18257,13 @@ mod tests {
 
         let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_addr = target_listener.local_addr().unwrap().to_string();
-        let accept_target = tokio::spawn(async move { target_listener.accept().await.unwrap().0 });
+        let accept_target = tokio::spawn(async move {
+            let mut socket = target_listener.accept().await.unwrap().0;
+            let mut prefix = [0; 6];
+            socket.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, b"prefix");
+            socket
+        });
 
         let (client_open, server_seal) = crate::transport::udp::quic::mux::server_substream_codecs(
             &session_keys,
@@ -18347,15 +18327,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let mut buf = [0_u8; 1];
-        assert_eq!(
-            timeout(Duration::from_secs(2), target_sock.read(&mut buf))
-                .await
-                .unwrap()
-                .unwrap(),
-            0,
-            "target socket must be closed after response HEADERS timeout"
-        );
+        let closed = timeout(Duration::from_secs(2), target_sock.read(&mut [0; 1]))
+            .await
+            .expect("target must close after response HEADERS timeout");
+        assert_eq!(closed.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
     }
 
     #[test]
@@ -18447,7 +18422,7 @@ mod tests {
 
         let res = server_upload_loop(
             TcpLegReader::buffered(client_rx),
-            target_write,
+            TargetWriteAbortGuard::new(target_write),
             make_codec(),
             Arc::new(AtomicU64::new(0)),
             1,
@@ -18491,7 +18466,7 @@ mod tests {
         {
             let upload_fut = server_upload_loop(
                 TcpLegReader::buffered(silent_rx),
-                cancel_write,
+                TargetWriteAbortGuard::new(cancel_write),
                 make_codec(),
                 Arc::new(AtomicU64::new(0)),
                 2,
