@@ -5404,18 +5404,17 @@ struct ClientDownloadStream {
     direct: Option<Box<dyn DirectWriter>>,
 }
 
-/// Resolves once the reader loop reports the download direction is done: a
-/// server `Fin` (or the reader exiting) ends cleanly; a `Reset` surfaces as a
-/// connection-reset error, matching the previous per-stream download task.
+/// Only an explicit Fin completes a download. The reader can stop before
+/// handing a queued registration to its download task.
 async fn client_mux_await_download(
     outcome_rx: oneshot::Receiver<DownloadOutcome>,
     cid: u64,
 ) -> Result<(), ClientRuntimeError> {
     match outcome_rx.await {
-        Ok(DownloadOutcome::Fin) | Err(_) => Ok(()),
-        Ok(DownloadOutcome::Reset) => Err(io::Error::new(
+        Ok(DownloadOutcome::Fin) => Ok(()),
+        Ok(DownloadOutcome::Reset) | Err(_) => Err(io::Error::new(
             io::ErrorKind::ConnectionReset,
-            format!("server reset mux stream for cid {cid}"),
+            format!("mux download ended without a clean FIN for cid {cid}"),
         )
         .into()),
     }
@@ -5710,9 +5709,7 @@ where
         // Open + dispatch the batch. Any AEAD-open, decode, or dispatch error
         // here (e.g. an on-path byte-flip surfacing as DataRecordError::Aead, or a
         // codec desync) must signal each in-flight stream a Reset, exactly like the
-        // hard read-error arm above — otherwise dropping `local_writes` drops every
-        // outcome_tx, which client_mux_await_download maps to Ok(()) and delivers a
-        // truncated download to the local app as a clean, complete response.
+        // hard read-error arm above.
         let processed: Result<(), ClientRuntimeError> = async {
             loop {
                 let frames_payload: &[u8] = if let Some(window) = server_records.window() {

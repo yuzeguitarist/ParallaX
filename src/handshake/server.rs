@@ -3927,7 +3927,7 @@ fn resolve_single_stream_connect_target<'a>(
     );
     match ConnectRequest::decode_ref_with_auth_eof(first_payload) {
         Ok((request, auth_eof)) => {
-            if require_auth_eof && !auth_eof {
+            if auth_eof != require_auth_eof {
                 return Err(HandshakeServerError::ConnectRequest(
                     ConnectRequestError::InvalidPayloadLength,
                 ));
@@ -18410,6 +18410,13 @@ mod tests {
             resolve_single_stream_connect_target(&mut legacy_wire, None, false).unwrap();
         assert_eq!(qtarget, "example.com:443");
         assert_eq!(qpayload, b"GET / HTTP/1.1\r\n\r\n");
+        // QUIC uses its own stream FIN and must reject the TCP-only tag.
+        assert!(matches!(
+            resolve_single_stream_connect_target(&mut auth_wire, None, false),
+            Err(HandshakeServerError::ConnectRequest(
+                ConnectRequestError::InvalidPayloadLength
+            ))
+        ));
     }
 
     #[tokio::test]

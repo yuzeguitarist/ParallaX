@@ -427,7 +427,10 @@ plaintext  = inner_message || padding[pad_len] || pad_len(u16 BE)
 - `pad_len` is a 2-byte big-endian, **self-describing** trailer placed at the
   END of the plaintext: the last two bytes of the decrypted plaintext give the
   number of padding bytes that immediately precede them.
-- The receiver decrypts, reads the trailing `pad_len`, strips `pad_len + 2`
+- Single-stream TCP reserves the trailer `0xffff` for authenticated EOF.
+  Its plaintext consists only of optional random padding followed by `0xffff`.
+  This record ends one direction and delivers no application bytes.
+- For ordinary records the receiver decrypts, reads the trailing `pad_len`, strips `pad_len + 2`
   bytes, and is left with `inner_message`.
 - `AAD` is the fixed per-direction label (§5.4): `b"ParallaX v1 client appdata"`
   for client→server records, `b"ParallaX v1 server appdata"` for
@@ -1583,6 +1586,7 @@ handled by the QUIC/H3 layer (§12.5–12.6), not by the §11.2 bands.
 
 ```
 padded_plaintext = inner_message || padding[pad_len] || u16_be(pad_len)
+                 | padding || 0xffff    (single-stream TCP EOF only, §4.3)
 sealed_record    = TLS_header(0x17,0x0303,len) || AEAD_Seal(key,nonce,padded_plaintext,AAD)
 ```
 
@@ -2413,7 +2417,7 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
   does not let an attacker forge carrier auth or recover the masks, and a leaked
   PSK alone does not either. Do not swap the HKDF salt/IKM roles (PSK is always
   the salt for these derivations).
-- **PSK is mandatory.** The regular PSK MUST decode to at least 32 bytes.
+- **PSK is mandatory.** The regular PSK MUST decode to 32–4096 bytes.
   Absolute requires exactly 32 bytes for each input (§5.2.1). The reference
   also rejects obviously low-entropy PSKs by three independent structural checks,
   chosen so that CSPRNG output essentially never trips them (a false positive would

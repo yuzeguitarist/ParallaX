@@ -53,7 +53,10 @@ except Exception:
     print("unknown")
     sys.exit(0)
 for entry in assets:
-    if isinstance(entry, dict) and entry.get("name") == asset:
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
+        print("unknown")
+        sys.exit(0)
+    if entry["name"] == asset:
         size = entry.get("size")
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
             print("invalid_size")
@@ -77,16 +80,20 @@ PY
         echo "corpus-archive: refusing to download oversized asset $asset (${status#oversize:} > $PLXFUZZ_MAX_COMPRESSED_BYTES bytes)" >&2
         return 1
         ;;
-      ok|unknown)
+      ok)
+        ;;
+      *)
+        return 1
         ;;
     esac
+  else
+    return 1
   fi
 
   python3 - "$tag" "$asset" "$dest_dir" "$PLXFUZZ_MAX_COMPRESSED_BYTES" "$repo" <<'PY'
 import os
 import subprocess
 import sys
-import tempfile
 
 tag, asset, dest_dir, cap_raw, repo = sys.argv[1:6]
 cap = int(cap_raw)
@@ -122,11 +129,11 @@ try:
     except FileNotFoundError:
         pass
     out_fd = os.open(tmp_name, tmp_flags, 0o600, dir_fd=dest_dir_fd)
-    with tempfile.TemporaryFile() as err_tmp:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_tmp)
-        written = 0
-        oversized = False
-        assert proc.stdout is not None
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    written = 0
+    oversized = False
+    assert proc.stdout is not None
+    with proc.stdout:
         while True:
             chunk = proc.stdout.read(65536)
             if not chunk:
@@ -140,24 +147,18 @@ try:
             while offset < len(view):
                 offset += os.write(out_fd, view[offset:])
             written += len(chunk)
-        proc.stdout.close()
-        rc = proc.wait()
-        os.close(out_fd)
-        out_fd = None
-        if oversized:
-            os.unlink(tmp_name, dir_fd=dest_dir_fd)
-            sys.stderr.write(
-                f"corpus-archive: aborted streaming download of {asset} exceeding {cap} bytes\n"
-            )
-            sys.exit(1)
-        if rc != 0:
-            os.unlink(tmp_name, dir_fd=dest_dir_fd)
-            err_tmp.seek(0)
-            err_msg = err_tmp.read(4096).decode("utf-8", errors="replace")
-            if any(tok in err_msg for tok in ("no assets match", "release not found", "Not Found")):
-                sys.exit(2)
-            sys.exit(1)
-        os.replace(tmp_name, asset, src_dir_fd=dest_dir_fd, dst_dir_fd=dest_dir_fd)
+    rc = proc.wait()
+    os.close(out_fd)
+    out_fd = None
+    if oversized:
+        sys.stderr.write(
+            f"corpus-archive: aborted streaming download of {asset} exceeding {cap} bytes\n"
+        )
+        sys.exit(1)
+    if rc != 0:
+        # Only a successful release listing can establish absence.
+        sys.exit(1)
+    os.replace(tmp_name, asset, src_dir_fd=dest_dir_fd, dst_dir_fd=dest_dir_fd)
 except BaseException:
     if proc is not None and proc.poll() is None:
         proc.kill()

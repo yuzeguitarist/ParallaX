@@ -634,6 +634,38 @@ class CorpusArchiveSecurityTests(unittest.TestCase):
         self.assertIn("aborted streaming download", res2.stderr)
         self.assertEqual(list(dest.iterdir()), [])
 
+    def test_safe_download_asset_only_reports_absence_from_valid_listing(self):
+        # A download 404 after a successful listing can be a replacement race.
+        # Returning 2 would let sync publish a local-only corpus over the old one.
+        gh = self.root / "gh"
+        gh.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$2" = "view" ]; then echo "$LISTING"; exit "$VIEW_RC"; fi\n'
+            'echo partial\n'
+            'echo "HTTP 404: Not Found" >&2\n'
+            'exit 1\n'
+        )
+        gh.chmod(0o755)
+        dest = self.root / "dest"
+        dest.mkdir()
+        for listing, view_rc, expected in [
+            ('{"assets":[{"name":"corpus-t.tar.zst","size":100}]}', 0, 1),
+            ('{"assets":[{}]}', 0, 1),
+            ('{"assets":[]}', 1, 1),
+            ('{"assets":[]}', 0, 2),
+        ]:
+            with self.subTest(listing=listing, view_rc=view_rc):
+                result = self.run_lib(
+                    f'safe_download_asset tag corpus-t.tar.zst "{dest}"',
+                    {
+                        "PATH": f"{self.root}:{os.environ['PATH']}",
+                        "LISTING": listing,
+                        "VIEW_RC": str(view_rc),
+                    },
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(list(dest.iterdir()), [])
+
     def test_sync_pull_skips_contrib_upload_when_canonical_download_errors(self):
         # Regression: safe_download_asset returns 1 on download/size error and
         # 2 only when the asset is confirmed absent. sync_pull must skip the

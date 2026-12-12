@@ -385,6 +385,16 @@ async fn mux_download_shutdown_is_bounded_and_interruptible_after_fin() {
 }
 
 #[tokio::test]
+async fn mux_download_requires_an_explicit_fin_when_the_sender_disappears() {
+    let (tx, rx) = oneshot::channel();
+    drop(tx);
+    assert!(matches!(
+        client_mux_await_download(rx, 1).await,
+        Err(ClientRuntimeError::Io(err)) if err.kind() == io::ErrorKind::ConnectionReset
+    ));
+}
+
+#[tokio::test]
 async fn mux_reader_resets_unfinished_streams_on_record_aligned_carrier_eof() {
     // F-024 regression: record-aligned carrier TCP EOF must mark streams
     // that did not receive an authenticated MuxFrameKind::Fin as Reset,

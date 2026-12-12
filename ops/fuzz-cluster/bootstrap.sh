@@ -74,7 +74,7 @@ export DEBIAN_FRONTEND=noninteractive
 # 1. APT deps + GitHub CLI.
 # ---------------------------------------------------------------------------
 log "[1/11] apt deps + gh CLI"
-APT_PKGS="build-essential pkg-config libssl-dev clang lld git curl jq zstd ca-certificates gnupg"
+APT_PKGS="build-essential pkg-config libssl-dev clang lld git curl jq zstd python3 ca-certificates gnupg"
 retry 3 10 apt-get update -y || warn "apt-get update failed; continuing with cached lists"
 # shellcheck disable=SC2086
 retry 3 10 apt-get install -y $APT_PKGS || die "apt install of build deps failed"
