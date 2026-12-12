@@ -1181,6 +1181,28 @@ impl ClientMuxHandle {
     }
 }
 
+/// Keep the writer guarded from registration through graceful shutdown. The
+/// reader can exit with registrations still queued, or the task can be cancelled.
+struct MuxDownloadWriter(Option<Box<dyn LocalWriter>>);
+
+impl MuxDownloadWriter {
+    fn new(writer: impl LocalWriter) -> Self {
+        Self(Some(Box::new(writer)))
+    }
+
+    fn writer(&mut self) -> &mut dyn LocalWriter {
+        self.0.as_deref_mut().expect("download writer is present")
+    }
+}
+
+impl Drop for MuxDownloadWriter {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take() {
+            writer.abort();
+        }
+    }
+}
+
 /// Hands a freshly opened stream's local write half + completion one-shot to the
 /// single mux reader loop, which spawns the stream's own download task (owning the
 /// write half) and keeps only a bounded event channel to it. `outcome_tx` lets
@@ -1188,7 +1210,7 @@ impl ClientMuxHandle {
 /// per-connection task that holds the slot permit.
 struct ClientStreamRegistration {
     stream_id: u32,
-    local_write: Box<dyn LocalWriter>,
+    local_write: MuxDownloadWriter,
     outcome_tx: oneshot::Sender<DownloadOutcome>,
     epoch: Option<(watch::Receiver<u64>, u64)>,
     cancel_rx: Option<oneshot::Receiver<()>>,
@@ -2415,7 +2437,7 @@ where
     if register_tx
         .send(ClientStreamControl::Register(ClientStreamRegistration {
             stream_id,
-            local_write: Box::new(local_write),
+            local_write: MuxDownloadWriter::new(local_write),
             outcome_tx,
             epoch: Some((mux_pool.signals.epoch.subscribe(), mux.epoch)),
             cancel_rx: Some(cancel_rx),
@@ -5431,7 +5453,7 @@ async fn client_mux_await_download(
 /// the outcome defaults to `Reset` so a truncated download surfaces as a
 /// connection error rather than a clean, complete-looking EOF.
 async fn client_mux_download_loop(
-    mut local_write: Box<dyn LocalWriter>,
+    mut guard: MuxDownloadWriter,
     mut events: mpsc::Receiver<DownloadEvent>,
     terminal: StreamTerminal,
     outcome_tx: oneshot::Sender<DownloadOutcome>,
@@ -5448,6 +5470,7 @@ async fn client_mux_download_loop(
     // signal interrupts stalled I/O even after server FIN removed this stream
     // from the reader's routing table.
     let drain = async {
+        let local_write = guard.writer();
         while let Some(DownloadEvent(payload)) = events.recv().await {
             if !payload.is_empty()
                 && !matches!(
@@ -5489,10 +5512,10 @@ async fn client_mux_download_loop(
         () = cancelled => DownloadOutcome::Reset,
         outcome = drain => outcome,
     };
-    if matches!(outcome, DownloadOutcome::Reset) {
-        // For a socket: SO_LINGER(0) + no FIN, i.e. an abortive close (RST).
-        local_write.abort();
+    if matches!(outcome, DownloadOutcome::Fin) {
+        guard.0.take();
     }
+    drop(guard);
     let _ = outcome_tx.send(outcome);
 }
 
@@ -5525,10 +5548,10 @@ fn apply_client_stream_control(
     stream_channel: usize,
 ) {
     match control {
-        ClientStreamControl::Register(reg) => {
+        ClientStreamControl::Register(mut reg) => {
             let (events_tx, events_rx) = mpsc::channel(stream_channel.max(1));
             let terminal = StreamTerminal::new();
-            let direct = reg.local_write.direct();
+            let direct = reg.local_write.writer().direct();
             tokio::spawn(client_mux_download_loop(
                 reg.local_write,
                 events_rx,
@@ -8879,7 +8902,7 @@ mod tests {
             register_tx
                 .send(ClientStreamControl::Register(ClientStreamRegistration {
                     stream_id,
-                    local_write: Box::new(PickyApp(Arc::clone(&inbox))),
+                    local_write: MuxDownloadWriter::new(PickyApp(Arc::clone(&inbox))),
                     outcome_tx,
                     epoch: None,
                     cancel_rx: None,
@@ -8962,7 +8985,7 @@ mod tests {
             &mut streams,
             ClientStreamControl::Register(ClientStreamRegistration {
                 stream_id: 1,
-                local_write: Box::new(PickyApp(Arc::clone(&inbox))),
+                local_write: MuxDownloadWriter::new(PickyApp(Arc::clone(&inbox))),
                 outcome_tx,
                 epoch: None,
                 cancel_rx: None,
@@ -9099,7 +9122,7 @@ mod tests {
         register_tx
             .send(ClientStreamControl::Register(ClientStreamRegistration {
                 stream_id: 1,
-                local_write: Box::new(local_write),
+                local_write: MuxDownloadWriter::new(local_write),
                 outcome_tx,
                 epoch: None,
                 cancel_rx: None,
@@ -9151,6 +9174,19 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn dropping_queued_mux_registration_resets_the_local_socket() {
+        let (controls, outcome, _, (mut app, local_read), _) = registered_mux_stream().await;
+        // The reader exits before it can spawn this stream's download task.
+        drop(controls);
+        assert!(client_mux_await_download(outcome, 1).await.is_err());
+        drop(local_read);
+        let closed = timeout(Duration::from_secs(5), app.read(&mut [0; 1]))
+            .await
+            .expect("queued writer must close promptly");
+        assert_eq!(closed.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    }
+
     /// One registered substream on a reader-side mux session, over a real local
     /// socket: the reader's control receiver, the stream's outcome, the
     /// server->client codec, and the socket ends that must outlive the test.
@@ -9171,7 +9207,7 @@ mod tests {
         register_tx
             .send(ClientStreamControl::Register(ClientStreamRegistration {
                 stream_id: 1,
-                local_write: Box::new(local_write),
+                local_write: MuxDownloadWriter::new(local_write),
                 outcome_tx,
                 epoch: None,
                 cancel_rx: None,
@@ -9279,7 +9315,7 @@ mod tests {
             register_tx
                 .send(ClientStreamControl::Register(ClientStreamRegistration {
                     stream_id,
-                    local_write: Box::new(local_write),
+                    local_write: MuxDownloadWriter::new(local_write),
                     outcome_tx,
                     epoch: None,
                     cancel_rx: None,
@@ -9664,7 +9700,7 @@ mod tests {
         // A short injected idle so the write bound fires in real time.
         let idle = Duration::from_millis(200);
         let task = tokio::spawn(client_mux_download_loop(
-            Box::new(parallax_write),
+            MuxDownloadWriter::new(parallax_write),
             events_rx,
             terminal,
             outcome_tx,
@@ -9712,7 +9748,7 @@ mod tests {
             let terminal = StreamTerminal::new();
             let (outcome_tx, outcome_rx) = oneshot::channel();
             let task = tokio::spawn(client_mux_download_loop(
-                Box::new(proxy_write),
+                MuxDownloadWriter::new(proxy_write),
                 events_rx,
                 terminal.clone(),
                 outcome_tx,

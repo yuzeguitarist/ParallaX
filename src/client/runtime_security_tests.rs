@@ -324,7 +324,7 @@ async fn mux_download_shutdown_is_bounded_and_interruptible_after_fin() {
     let terminal = StreamTerminal::new();
     let (outcome_tx, outcome_rx) = oneshot::channel();
     let task = tokio::spawn(client_mux_download_loop(
-        Box::new(StallingShutdownWriter {
+        MuxDownloadWriter::new(StallingShutdownWriter {
             aborted: Arc::clone(&aborted),
             shutdown_started: Arc::clone(&shutdown_started),
         }),
@@ -358,7 +358,7 @@ async fn mux_download_shutdown_is_bounded_and_interruptible_after_fin() {
     let (outcome_tx, outcome_rx) = oneshot::channel();
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let task = tokio::spawn(client_mux_download_loop(
-        Box::new(StallingShutdownWriter {
+        MuxDownloadWriter::new(StallingShutdownWriter {
             aborted: Arc::clone(&aborted),
             shutdown_started: Arc::clone(&shutdown_started),
         }),
@@ -407,7 +407,7 @@ async fn mux_reader_resets_unfinished_streams_on_record_aligned_carrier_eof() {
     register_tx
         .send(ClientStreamControl::Register(ClientStreamRegistration {
             stream_id: 1,
-            local_write: Box::new(w1),
+            local_write: MuxDownloadWriter::new(w1),
             outcome_tx: fin_tx,
             epoch: None,
             cancel_rx: None,
@@ -417,7 +417,7 @@ async fn mux_reader_resets_unfinished_streams_on_record_aligned_carrier_eof() {
     register_tx
         .send(ClientStreamControl::Register(ClientStreamRegistration {
             stream_id: 3,
-            local_write: Box::new(w2),
+            local_write: MuxDownloadWriter::new(w2),
             outcome_tx: inflight_tx,
             epoch: None,
             cancel_rx: None,
