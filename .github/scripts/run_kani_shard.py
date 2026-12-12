@@ -79,9 +79,10 @@ def partition(document):
 
 def check_workflow_matrix():
     workflow = Path(__file__).resolve().parents[1] / "workflows/kani.yml"
-    rows = re.findall(r"^        shard: (\[[^\n]*\])$", workflow.read_text(), re.MULTILINE)
+    rows = re.findall(r"^        shard: \$\{\{ fromJSON\(inputs\.shards \|\| '(\[[^\n]*\])'\) \}\}$",
+                      workflow.read_text(), re.MULTILINE)
     if len(rows) != 1:
-        raise ValueError("expected one literal JSON shard matrix")
+        raise ValueError("expected one literal JSON default shard matrix")
     matrix = json.loads(rows[0])
     if len(matrix) != len(SHARDS) or set(matrix) != set(SHARDS):
         raise ValueError("workflow matrix omits or duplicates a proof shard")

@@ -3,7 +3,11 @@
 import ast
 import itertools
 import json
+import os
 from pathlib import Path
+import subprocess
+import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import patch
 
@@ -63,6 +67,31 @@ class SemgrepGuardSelectionTests(unittest.TestCase):
         for event in (None, "push", "schedule", "workflow_dispatch", "pull_request_target"):
             with self.subTest(event=event):
                 self.assertEqual(runner.select_guards('["src/cli.rs"]', event), GUARDS)
+
+    def test_only_empty_shards_report_success_without_installing_semgrep(self):
+        workflow = (SCRIPTS.parent / "workflows/semgrep.yml").read_text(encoding="utf-8")
+        step = workflow.split("        id: guards\n", 1)[1].split("\n  semgrep:", 1)[0]
+        script = dedent(step.split("        run: |\n", 1)[1])
+        self.assertIn("python3 -m venv /tmp/sg", script)
+        # Stop exactly at the install boundary; a failure must never publish success.
+        script = script.replace("python3 -m venv /tmp/sg", "exit 42")
+        for shard, paths, event, empty in (
+            ("key-phase", '["src/cli.rs"]', "pull_request", True),
+            ("ack-mux", '["src/cli.rs"]', "pull_request", True),
+            ("packets-buffers", '["src/cli.rs"]', "pull_request", False),
+            ("key-phase", '["src/tls/quic/suite.rs"]', "pull_request", False),
+            ("ack-mux", "malformed", "pull_request", False),
+            ("key-phase", '["src/cli.rs"]', "push", False),
+        ):
+            with self.subTest(shard=shard, paths=paths, event=event), tempfile.TemporaryDirectory() as temp:
+                output = Path(temp) / "output"
+                output.touch()
+                env = {**os.environ, "GITHUB_EVENT_NAME": event, "GUARD_SHARD": shard,
+                       "SEMGREP_SOURCE_PATHS": paths, "GITHUB_OUTPUT": str(output)}
+                run = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=SCRIPTS.parents[1],
+                                     env=env, text=True, capture_output=True, timeout=10)
+                self.assertEqual(run.returncode, 0 if empty else 42, run.stderr)
+                self.assertEqual(output.read_text(), f"{shard}=success\n" if empty else "")
 
 
 if __name__ == "__main__":

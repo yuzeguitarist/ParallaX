@@ -33,7 +33,7 @@ on:
       - '.github/workflows/ci-netem-bdp-bench.yml'
 
 concurrency:
-  group: ci-netem-bdp-bench-${{ github.ref }}
+  group: ci-netem-bdp-bench-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:

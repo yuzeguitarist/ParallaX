@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: scorecard-${{ github.ref }}
+  group: scorecard-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:

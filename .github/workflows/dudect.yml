@@ -38,7 +38,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dudect-${{ github.ref }}
+  group: dudect-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:

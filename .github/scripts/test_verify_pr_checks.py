@@ -1,9 +1,12 @@
 """Exercise the CI summary's selected and skipped job checks."""
 
 import copy
+import itertools
+import json
 import unittest
 
-from verify_pr_checks import FULL, SUITES, verify
+import run_kani_shard
+from verify_pr_checks import FULL, KANI_SHARDS, SUITES, required_jobs, verify
 
 
 def results(passing, **selection):
@@ -14,6 +17,42 @@ def results(passing, **selection):
 
 
 class VerifyChecksTests(unittest.TestCase):
+    def test_every_combination_of_reused_jobs_and_proof_shards(self):
+        run_kani_shard.check_workflow_matrix()
+        self.assertCountEqual(KANI_SHARDS, run_kani_shard.SHARDS)
+        keys = ["test", "gfw_sim", *(f"kani/{name}" for name in KANI_SHARDS)]
+        for mask in itertools.product((False, True), repeat=len(keys)):
+            reused = {key: 123 for key, hit in zip(keys, mask) if hit}
+            pending = [name for name in KANI_SHARDS if f"kani/{name}" not in reused]
+            matrix = "" if pending == list(KANI_SHARDS) else json.dumps(pending, separators=(",", ":"))
+            passing = required_jobs("pull_request", "main", "", FULL)
+            for key, job in (("test", "test"), ("gfw_sim", "gfw-sim")):
+                if key in reused:
+                    passing.remove(job)
+            if not pending:
+                passing.remove("kani")
+            with self.subTest(reused=reused):
+                checks = results(passing, reused=json.dumps(reused), kani_shards=matrix)
+                self.assertEqual(verify(checks, "pull_request", "main", ""), passing)
+                checks["kani"]["result"] = "skipped" if pending else "success"
+                with self.assertRaisesRegex(ValueError, "kani expected"):
+                    verify(checks, "pull_request", "main", "")
+
+    def test_reuse_cannot_exempt_unrelated_checks_or_unverified_shards(self):
+        passing = required_jobs("pull_request", "main", "", FULL)
+        for reuse, shards in (({"kani/core": 123}, "[]"), ({}, '["core"]'), ({"test": True}, ""),
+                              ({"wiki": -1}, ""), ({"codeql": 123}, ""), ({"kani/typo": 123}, "")):
+            with self.subTest(reuse=reuse), self.assertRaisesRegex(ValueError, "Invalid CI reuse"):
+                verify(results(passing, reused=json.dumps(reuse), kani_shards=shards), "pull_request", "main", "")
+        for event, base, suite in (("push", "", ""), ("workflow_dispatch", "", "all"),
+                                   ("pull_request", "feature", "")):
+            with self.assertRaisesRegex(ValueError, "Invalid CI reuse"):
+                verify(results(passing, reused='{"wiki":123}'), event, base, suite)
+        for job in ("lint", "dependency-assurance"):
+            with self.assertRaisesRegex(ValueError, "expected success"):
+                verify(results(passing - {job}, reused='{"wiki":123,"clippy":123,"audit":456}'),
+                       "pull_request", "main", "")
+
     def test_requires_full_pull_request_checks_for_main_and_master(self):
         main = {"lint", "test", "gfw-sim", "gfw-lab", "codeql", "dependency-assurance", "kani", "dudect",
                 "semgrep", "security-assurance", "security-sanitizers"}

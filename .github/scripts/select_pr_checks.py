@@ -143,6 +143,12 @@ def git(*args: str) -> bytes:
     return subprocess.run(["git", *args], check=True, capture_output=True).stdout
 
 
+def diff(before: str, after: str) -> list[Change]:
+    return parse_raw_diff(git("diff", "--raw", "-z", "--no-abbrev", "--no-relative",
+                              "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+                              before, after, "--"))
+
+
 def select_from_checkout() -> tuple[dict[str, str], str]:
     if os.environ.get("EVENT_NAME") != "pull_request":
         return full_plan(), "Full verification runs outside pull request events."
@@ -154,9 +160,7 @@ def select_from_checkout() -> tuple[dict[str, str], str]:
         commit = git("rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()
         if commit != [merge, base, head]:
             return full_plan(), "Full verification runs because the checkout does not match the PR merge."
-        raw = git("diff", "--raw", "-z", "--no-abbrev", "--no-relative", "--no-renames", "--no-ext-diff",
-                  "--ignore-submodules=none", base, merge, "--")
-        selection = plan(parse_raw_diff(raw))
+        selection = plan(diff(base, merge))
     except (OSError, ValueError, subprocess.CalledProcessError):
         return full_plan(), "Full verification runs because the PR diff could not be validated."
     if selection["semgrep_source_paths"] != "[]":
