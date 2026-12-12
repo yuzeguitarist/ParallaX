@@ -20,6 +20,11 @@ type AbsoluteSecret = Zeroizing<[u8; 32]>;
 const ABSOLUTE_ENTROPY_SOURCE: &str = "physical-trng";
 const ABSOLUTE_KEY_FIELD: &str = "crypto.absolute_key";
 const MAX_ABSOLUTE_KEY_FILE_BYTES: u64 = 4096;
+/// Maximum decoded byte length accepted for an ordinary Standard/Fortress PSK.
+/// Keeps base64 decoding and entropy validation strictly bounded while leaving
+/// ample headroom above standard 32-byte keys.
+pub const MAX_PSK_LEN: usize = 4096;
+const MAX_PSK_BASE64_LEN: usize = MAX_PSK_LEN.div_ceil(3) * 4;
 pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) const DEFAULT_REPLAY_CACHE_PATH: &str = "/var/lib/parallax/parallax-replay.cache";
@@ -70,6 +75,8 @@ pub enum ConfigError {
     },
     #[error("crypto.psk must decode to at least 32 bytes")]
     WeakPsk,
+    #[error("crypto.psk must decode to at most {max} bytes")]
+    PskTooLong { max: usize },
     #[error("crypto.absolute_key is required in Absolute mode")]
     MissingAbsoluteKey,
     #[error("crypto.absolute_key is only accepted in Absolute mode")]
@@ -1959,13 +1966,21 @@ fn invalid_base64_secret(field: &'static str, source: &base64::DecodeError) -> C
 }
 
 pub fn decode_psk(value: &str) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
-    let decoded = STANDARD
-        .decode(value)
-        .map_err(|source| invalid_base64_secret("crypto.psk", &source))?;
+    if value.len() > MAX_PSK_BASE64_LEN {
+        return Err(ConfigError::PskTooLong { max: MAX_PSK_LEN });
+    }
+    let decoded = Zeroizing::new(
+        STANDARD
+            .decode(value)
+            .map_err(|source| invalid_base64_secret("crypto.psk", &source))?,
+    );
     if decoded.len() < 32 {
         return Err(ConfigError::WeakPsk);
     }
-    Ok(Zeroizing::new(decoded))
+    if decoded.len() > MAX_PSK_LEN {
+        return Err(ConfigError::PskTooLong { max: MAX_PSK_LEN });
+    }
+    Ok(decoded)
 }
 
 fn decode_absolute_secret(field: &'static str, value: &str) -> Result<AbsoluteSecret, ConfigError> {
@@ -2061,8 +2076,28 @@ fn psk_looks_low_entropy(decoded: &[u8]) -> bool {
 
 /// True if `bytes` repeats with any period `p <= len / 2`, i.e. it is a short
 /// block tiled to length. Also covers the all-same-byte case (`p == 1`).
+///
+/// Uses the KMP prefix function in O(n) time: a slice of length `n` has a
+/// period `p` iff it has a border of length `n - p`, so the shortest period is
+/// `n - pi[n - 1]` and a period `<= n / 2` exists iff `n - pi[n - 1] <= n / 2`.
 fn has_repeating_period(bytes: &[u8]) -> bool {
-    (1..=bytes.len() / 2).any(|p| bytes[p..].iter().zip(bytes).all(|(a, b)| a == b))
+    let n = bytes.len();
+    if n < 2 {
+        return false;
+    }
+    let mut pi = vec![0usize; n];
+    let mut k = 0usize;
+    for i in 1..n {
+        while k > 0 && bytes[k] != bytes[i] {
+            k = pi[k - 1];
+        }
+        if bytes[k] == bytes[i] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+    let shortest_period = n - pi[n - 1];
+    shortest_period <= n / 2
 }
 
 /// True if every adjacent byte pair differs by the same (wrapping) stride, i.e.
@@ -4828,5 +4863,102 @@ server_identity_public_key = "{identity}"
             dev_deps.contains_key("rustls"),
             "rustls must remain in [dev-dependencies] for loopback/HRR server oracles"
         );
+    }
+
+    #[test]
+    fn repeating_period_linear_kmp_matches_quadratic_oracle_and_bounds_psk_length() {
+        // F-010 regression: KMP periodicity check must match the brute-force
+        // definition across edge cases, run linearly on pathological inputs,
+        // and decode_psk/config loading must reject oversized PSKs before decode.
+        fn oracle(bytes: &[u8]) -> bool {
+            (1..=bytes.len() / 2).any(|p| bytes[p..].iter().zip(bytes).all(|(a, b)| a == b))
+        }
+
+        let cases: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"aa",
+            b"ab",
+            b"aba",
+            b"abab",
+            b"ababa",
+            b"abcab",
+            b"abcabc",
+            b"0123456789abcdef0123456789abcdef",
+            b"0123456789abcdef0123456789abcdee",
+            b"aaaaaaaabbbbbbbb",
+            b"aaaaaaaaaaaaaaa0123456789abcdef",
+        ];
+        for &sample in cases {
+            assert_eq!(has_repeating_period(sample), oracle(sample), "{sample:?}");
+        }
+
+        // Pathological inputs that triggered quadratic O(n^2) scans before KMP.
+        let mut const_prefix = vec![0x41u8; 65_536];
+        for (i, b) in const_prefix[65_500..].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let started = std::time::Instant::now();
+        assert!(!has_repeating_period(&const_prefix));
+        let mut flipped_tail = (0u8..16).cycle().take(65_536).collect::<Vec<u8>>();
+        *flipped_tail.last_mut().unwrap() ^= 0xff;
+        assert!(!has_repeating_period(&flipped_tail));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "periodicity check took {:?}",
+            started.elapsed()
+        );
+
+        // decode_psk accepts MAX_PSK_LEN and rejects MAX_PSK_LEN + 1 cleanly.
+        let max_bytes: Vec<u8> = (0..MAX_PSK_LEN)
+            .map(|i| ((i * 131 + 17) ^ (i >> 3)) as u8)
+            .collect();
+        let max_b64 = STANDARD.encode(&max_bytes);
+        assert_eq!(decode_psk(&max_b64).unwrap().len(), MAX_PSK_LEN);
+
+        let over_bytes = vec![0x5Au8; MAX_PSK_LEN + 1];
+        let over_b64 = STANDARD.encode(&over_bytes);
+        assert!(matches!(
+            decode_psk(&over_b64),
+            Err(ConfigError::PskTooLong { max }) if max == MAX_PSK_LEN
+        ));
+
+        // Embedded ClientProfile::from_toml_str and file Config::load both reject oversized PSKs.
+        let identity = STANDARD.encode(vec![0_u8; mldsa::public_key_bytes()]);
+        let toml_text = format!(
+            r#"
+mode = "client"
+
+[crypto]
+psk = "{over_b64}"
+
+[client]
+listen = "127.0.0.1:1080"
+server_addr = "example.com:443"
+sni = "example.com"
+server_public_key = "{KEY}"
+server_identity_public_key = "{identity}"
+"#
+        );
+        assert!(matches!(
+            Config::from_embedded_client_toml(&toml_text, None),
+            Err(ConfigError::PskTooLong { max }) if max == MAX_PSK_LEN
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("client.toml");
+        fs::write(&cfg_path, &toml_text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(matches!(
+            Config::load(&cfg_path),
+            Err(ConfigError::PskTooLong { max }) if max == MAX_PSK_LEN
+        ));
+        assert!(matches!(
+            Config::load_for_check(&cfg_path),
+            Err(ConfigError::PskTooLong { max }) if max == MAX_PSK_LEN
+        ));
     }
 }

@@ -99,6 +99,14 @@ pub struct SealedRecord {
     pub plaintext_len: usize,
 }
 
+/// Outcome of opening a single-stream record that may carry an AEAD-authenticated
+/// end-of-stream marker (`PaddingProfile::EOF_SENTINEL_TRAILER`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenedRecord {
+    Data(Range<usize>),
+    Eof,
+}
+
 /// Token returned by [`DataRecordCodec::begin_record`]; consumed by
 /// [`DataRecordCodec::finish_record`].
 #[derive(Debug)]
@@ -525,12 +533,12 @@ impl DataRecordCodec {
     /// length field. The ONLY thing that varies between the public seal-with-pad
     /// variants is how the suffix is chosen, so that is the sole injected step —
     /// keeping the security-sensitive framing/overflow/AEAD path in exactly one
-    /// place. `reserve_pad` is an upper bound on the suffix's pad bytes used only
-    /// to pre-size `out`.
+    /// place. `reserve_wire_len` is an already-bounded upper bound on the wire
+    /// record length used only to pre-size `out`.
     fn seal_record_with_suffix<R, F>(
         &mut self,
         payload: &[u8],
-        reserve_pad: usize,
+        reserve_wire_len: usize,
         rng: &mut R,
         out: &mut Vec<u8>,
         write_suffix: F,
@@ -540,9 +548,9 @@ impl DataRecordCodec {
         F: FnOnce(&PaddingProfile, usize, &mut R, &mut Vec<u8>),
     {
         self.ensure_seal_budget(1)?;
-        out.reserve(
-            record::TLS_HEADER_LEN + payload.len() + reserve_pad + PADDING_LEN_FIELD + AEAD_TAG_LEN,
-        );
+        let capped_reserve = reserve_wire_len.min(record::TLS_HEADER_LEN + OUTER_TLS_RECORD_LIMIT);
+        out.try_reserve(capped_reserve)
+            .map_err(|_| record::TlsRecordError::PayloadTooLarge(capped_reserve))?;
         let record_start = out.len();
         out.extend_from_slice(&[
             TLS_CONTENT_APPLICATION_DATA,
@@ -606,14 +614,22 @@ impl DataRecordCodec {
     where
         R: rand::Rng + rand::RngCore + ?Sized,
     {
-        // Suffix = this codec's normal sampled padding PLUS the per-session
-        // `extra_pad`. With the default 0/0 profile this is exactly `extra_pad`;
-        // with a configured profile the record honors the profile and adds the
-        // aggregate pad on top. Reserve includes the profile's max for sizing.
-        let reserve_pad = extra_pad + self.padding.max_len() as usize;
+        // Reject impossible extra_pad + minimum profile padding BEFORE any
+        // output reservation so caller-supplied counts cannot trigger OOM abort.
+        let min_pad = extra_pad
+            .checked_add(self.padding.min_len() as usize)
+            .ok_or(record::TlsRecordError::PayloadTooLarge(usize::MAX))?;
+        checked_padded_record_wire_len(payload.len(), min_pad)?;
+        let reserve_wire_len = payload
+            .len()
+            .saturating_add(extra_pad)
+            .saturating_add(self.padding.max_len() as usize)
+            .saturating_add(PADDING_LEN_FIELD + AEAD_TAG_LEN)
+            .min(OUTER_TLS_RECORD_LIMIT)
+            + record::TLS_HEADER_LEN;
         self.seal_record_with_suffix(
             payload,
-            reserve_pad,
+            reserve_wire_len,
             rng,
             out,
             |padding, payload_len, rng, out| {
@@ -642,9 +658,10 @@ impl DataRecordCodec {
     where
         R: rand::Rng + rand::RngCore + ?Sized,
     {
+        let reserve_wire_len = checked_padded_record_wire_len(payload.len(), total_pad)?;
         self.seal_record_with_suffix(
             payload,
-            total_pad,
+            reserve_wire_len,
             rng,
             out,
             |padding, _payload_len, rng, out| {
@@ -990,12 +1007,21 @@ impl DataRecordCodec {
         F: FnMut(usize, &mut Vec<u8>),
     {
         self.ensure_seal_budget(record_lens.len())?;
-        let total: usize = record_lens.iter().sum();
-        out.reserve(chunked_records_capacity(
-            total,
-            record_lens.len().max(1),
-            self.padding.max_len(),
-        ));
+        let max_plaintext = self.max_plaintext_len();
+        let mut total = 0usize;
+        for &len in record_lens {
+            if len > max_plaintext {
+                return Err(record::TlsRecordError::PayloadTooLarge(len).into());
+            }
+            total = total
+                .checked_add(len)
+                .ok_or(record::TlsRecordError::PayloadTooLarge(usize::MAX))?;
+        }
+        let reserve_len =
+            checked_chunked_records_capacity(total, record_lens.len(), self.padding.max_len())
+                .ok_or(record::TlsRecordError::PayloadTooLarge(usize::MAX))?;
+        out.try_reserve(reserve_len)
+            .map_err(|_| record::TlsRecordError::PayloadTooLarge(reserve_len))?;
         for (i, &len) in record_lens.iter().enumerate() {
             let builder = self.begin_record(out);
             let before = out.len();
@@ -1323,6 +1349,219 @@ impl DataRecordCodec {
         self.aead.advance_sequence(record_count as u64);
         Ok(())
     }
+
+    /// Seal an AEAD-authenticated end-of-stream marker record on this direction's
+    /// sequence stream. Uses the same TLS ApplicationData outer header and AEAD
+    /// key/AAD as data records, distinguished inside the encrypted payload by the
+    /// reserved `u16::MAX` pad-length trailer (unreachable by any valid data or
+    /// cover record because `OUTER_TLS_RECORD_LIMIT - AEAD_TAG_LEN < u16::MAX`).
+    pub fn seal_eof_into<R>(
+        &mut self,
+        rng: &mut R,
+        out: &mut Vec<u8>,
+    ) -> Result<std::ops::Range<usize>, DataRecordError>
+    where
+        R: rand::Rng + rand::RngCore + ?Sized,
+    {
+        let max_pad = OUTER_TLS_RECORD_LIMIT.saturating_sub(AEAD_TAG_LEN + PADDING_LEN_FIELD);
+        let pad_len = self.padding.sample_eof_pad_len(rng).min(max_pad);
+        let reserve_wire_len = checked_padded_record_wire_len(0, pad_len)?;
+        self.seal_record_with_suffix(&[], reserve_wire_len, rng, out, |_padding, _, rng, out| {
+            if pad_len != 0 {
+                let start = out.len();
+                out.resize(start + pad_len, 0);
+                rng.fill_bytes(&mut out[start..]);
+            }
+            out.extend_from_slice(&PaddingProfile::EOF_SENTINEL_TRAILER.to_be_bytes());
+        })
+    }
+
+    /// Open a single sealed record in place, recognizing an AEAD-authenticated
+    /// EOF marker record sealed by [`Self::seal_eof_into`].
+    pub fn open_in_place_payload_range_or_eof(
+        &mut self,
+        record: &mut [u8],
+    ) -> Result<OpenedRecord, DataRecordError> {
+        let header = validate_record_header(record, 0, self.aead.suite())?;
+        self.ensure_open_budget(1)?;
+        let ciphertext_start = record::TLS_HEADER_LEN;
+        let ciphertext = &mut record[ciphertext_start..header.total_len];
+        crate::process_hardening::exclude_transient_from_core_dump(
+            "data_record.open_plaintext",
+            ciphertext,
+        );
+        let padded_len = match self.aead.open_in_place_split(ciphertext, self.aad) {
+            Ok(len) => len,
+            Err(err) => {
+                ciphertext.zeroize();
+                return Err(err.into());
+            }
+        };
+        if PaddingProfile::is_eof_trailer(&ciphertext[..padded_len]) {
+            ciphertext.zeroize();
+            return Ok(OpenedRecord::Eof);
+        }
+        let unpadded_len = match PaddingProfile::unpadded_len(&ciphertext[..padded_len]) {
+            Ok(len) => len,
+            Err(err) => {
+                ciphertext.zeroize();
+                return Err(err.into());
+            }
+        };
+        Ok(OpenedRecord::Data(
+            ciphertext_start..ciphertext_start + unpadded_len,
+        ))
+    }
+
+    /// Open a concatenated batch of single-stream records in place, returning
+    /// `Ok(true)` if the final record in the batch was an AEAD-authenticated EOF
+    /// marker. Rejects any trailing record after an EOF marker.
+    pub fn open_concat_records_or_eof(
+        &mut self,
+        records: &mut [u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, DataRecordError> {
+        let output_start = out.len();
+        let result = self.open_concat_records_or_eof_inner(records, out);
+        if result.is_err() {
+            out[output_start..].zeroize();
+            out.truncate(output_start);
+            records.zeroize();
+            self.aead.poison();
+        }
+        result
+    }
+
+    fn open_concat_records_or_eof_inner(
+        &mut self,
+        records: &mut [u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, DataRecordError> {
+        self.aead.ensure_usable()?;
+        out.reserve(records.len());
+        let mut offset = 0;
+        while offset < records.len() {
+            let header = validate_record_header(records, offset, self.aead.suite())?;
+            self.ensure_open_budget(1)?;
+            let ciphertext =
+                &mut records[offset + record::TLS_HEADER_LEN..offset + header.total_len];
+            crate::process_hardening::exclude_transient_from_core_dump(
+                "data_record.open_concat_plaintext",
+                ciphertext,
+            );
+            let padded_len = match self.aead.open_in_place_split(ciphertext, self.aad) {
+                Ok(len) => len,
+                Err(err) => {
+                    ciphertext.zeroize();
+                    return Err(err.into());
+                }
+            };
+            offset += header.total_len;
+            if PaddingProfile::is_eof_trailer(&ciphertext[..padded_len]) {
+                ciphertext.zeroize();
+                if offset != records.len() {
+                    return Err(TrafficError::PaddingLengthOutOfRange.into());
+                }
+                return Ok(true);
+            }
+            let unpadded_len = match PaddingProfile::unpadded_len(&ciphertext[..padded_len]) {
+                Ok(len) => len,
+                Err(err) => {
+                    ciphertext.zeroize();
+                    return Err(err.into());
+                }
+            };
+            out.extend_from_slice(&ciphertext[..unpadded_len]);
+        }
+        Ok(false)
+    }
+
+    /// Parallel counterpart of [`Self::open_concat_records_or_eof`].
+    pub fn open_concat_records_parallel_or_eof(
+        &mut self,
+        pool: &CryptoPool,
+        records: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, DataRecordError> {
+        self.aead.ensure_usable()?;
+        let result = self.open_concat_records_parallel_or_eof_inner(pool, records, out);
+        if result.is_err() {
+            self.aead.poison();
+        }
+        result
+    }
+
+    fn open_concat_records_parallel_or_eof_inner(
+        &mut self,
+        pool: &CryptoPool,
+        records: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, DataRecordError> {
+        let mut bounds: Vec<(usize, usize)> = Vec::new();
+        let mut offset = 0;
+        while offset < records.len() {
+            let header = validate_record_header(records, offset, self.aead.suite())?;
+            bounds.push((offset, header.total_len));
+            offset += header.total_len;
+        }
+        let record_count = bounds.len();
+        if record_count == 0 {
+            return Ok(false);
+        }
+        self.ensure_open_budget(record_count)?;
+        let group_count = pool.width().max(1).min(record_count);
+        let cipher = self.aead.cipher();
+        let nonce_base = self.aead.nonce_base();
+        let base_sequence = self.aead.sequence();
+        let aad = self.aad;
+
+        let mut jobs = Vec::with_capacity(group_count);
+        let mut next_record = 0;
+        for group in 0..group_count {
+            let records_here = (record_count - next_record).div_ceil(group_count - group);
+            let record_end = next_record + records_here;
+            let byte_start = bounds[next_record].0;
+            let (last_start, last_len) = bounds[record_end - 1];
+            let byte_end = last_start + last_len;
+            let group_bytes = records[byte_start..byte_end].to_vec();
+            let group_bounds: Vec<(usize, usize)> = bounds[next_record..record_end]
+                .iter()
+                .map(|(record_offset, total_len)| (record_offset - byte_start, *total_len))
+                .collect();
+            let group_base_sequence = base_sequence + next_record as u64;
+            let cipher = SharedCipher::clone(&cipher);
+            jobs.push(move || {
+                open_record_group_or_eof(
+                    &cipher,
+                    &nonce_base,
+                    aad,
+                    group_base_sequence,
+                    group_bytes,
+                    &group_bounds,
+                )
+            });
+            next_record = record_end;
+        }
+
+        let segments = parallel::dispatch_blocking(|| pool.run_ordered(jobs));
+        let mut plaintexts = Vec::with_capacity(segments.len());
+        let mut saw_eof = false;
+        for segment in segments {
+            let (plaintext, group_eof) = segment?;
+            if saw_eof {
+                // No records may follow an authenticated EOF record.
+                return Err(TrafficError::PaddingLengthOutOfRange.into());
+            }
+            saw_eof = group_eof;
+            plaintexts.push(plaintext);
+        }
+        out.reserve(plaintexts.iter().map(|bytes| bytes.len()).sum());
+        for plaintext in &plaintexts {
+            out.extend_from_slice(plaintext);
+        }
+        self.aead.advance_sequence(record_count as u64);
+        Ok(saw_eof)
+    }
 }
 
 /// One record's plaintext source, either borrowed or already staged in `out`.
@@ -1515,6 +1754,52 @@ fn seal_records_segment(
 /// the concatenated, unpadded plaintext. Owned inputs and results remain
 /// zeroizing through aggregation, including results discarded after a sibling
 /// worker fails or panics.
+fn open_record_group_or_eof(
+    cipher: &LessSafeKey,
+    nonce_base: &[u8; NONCE_LEN],
+    aad: &'static [u8],
+    base_sequence: u64,
+    bytes: Vec<u8>,
+    bounds: &[(usize, usize)],
+) -> Result<(Zeroizing<Vec<u8>>, bool), DataRecordError> {
+    let mut bytes = Zeroizing::new(bytes);
+    crate::process_hardening::exclude_transient_from_core_dump(
+        "data_record.open_concat_plaintext",
+        bytes.as_slice(),
+    );
+    let mut output_len = 0;
+    for (index, &(record_offset, total_len)) in bounds.iter().enumerate() {
+        let sequence = base_sequence + index as u64;
+        let ciphertext_start = record_offset + record::TLS_HEADER_LEN;
+        let ciphertext_end = record_offset + total_len;
+        let padded_len = session::open_in_place_split_with(
+            cipher,
+            nonce_base,
+            sequence,
+            &mut bytes[ciphertext_start..ciphertext_end],
+            aad,
+        )?;
+        let padded = &bytes[ciphertext_start..ciphertext_start + padded_len];
+        if PaddingProfile::is_eof_trailer(padded) {
+            if index + 1 != bounds.len() {
+                return Err(TrafficError::PaddingLengthOutOfRange.into());
+            }
+            bytes.truncate(output_len);
+            return Ok((bytes, true));
+        }
+        let plaintext_len = PaddingProfile::unpadded_len(padded)?;
+        if ciphertext_start != output_len {
+            bytes.copy_within(
+                ciphertext_start..ciphertext_start + plaintext_len,
+                output_len,
+            );
+        }
+        output_len += plaintext_len;
+    }
+    bytes.truncate(output_len);
+    Ok((bytes, false))
+}
+
 fn open_record_group(
     cipher: &LessSafeKey,
     nonce_base: &[u8; NONCE_LEN],
@@ -1668,6 +1953,33 @@ fn chunk_count(payload_len: usize, max_chunk_len: usize) -> usize {
     } else {
         payload_len.div_ceil(max_chunk_len)
     }
+}
+
+fn checked_padded_record_wire_len(
+    payload_len: usize,
+    pad_len: usize,
+) -> Result<usize, DataRecordError> {
+    let tls_payload_len = payload_len
+        .checked_add(pad_len)
+        .and_then(|n| n.checked_add(PADDING_LEN_FIELD + AEAD_TAG_LEN));
+    match tls_payload_len {
+        Some(len) if len <= OUTER_TLS_RECORD_LIMIT => Ok(record::TLS_HEADER_LEN + len),
+        Some(len) => Err(record::TlsRecordError::PayloadTooLarge(len).into()),
+        None => Err(record::TlsRecordError::PayloadTooLarge(usize::MAX).into()),
+    }
+}
+
+fn checked_chunked_records_capacity(
+    payload_len: usize,
+    record_count: usize,
+    max_padding: u16,
+) -> Option<usize> {
+    let per_record = record::TLS_HEADER_LEN
+        .checked_add(max_padding as usize)?
+        .checked_add(PADDING_LEN_FIELD)?
+        .checked_add(AEAD_TAG_LEN)?;
+    let overhead = record_count.checked_mul(per_record)?;
+    payload_len.checked_add(overhead)
 }
 
 fn chunked_records_capacity(payload_len: usize, record_count: usize, max_padding: u16) -> usize {
@@ -4071,5 +4383,85 @@ mod tests {
             .open_concat_records(&mut s_out, &mut s_recovered)
             .unwrap();
         assert_eq!(s_recovered, s_plain);
+    }
+
+    #[test]
+    fn padded_seal_rejects_impossible_pad_before_reserving_memory() {
+        // F-012 regression: extreme total_pad / extra_pad inputs must return
+        // PayloadTooLarge cleanly without overflowing or aborting in Vec::reserve.
+        let key = [0x42u8; KEY_LEN];
+        let nonce = [0x24u8; NONCE_LEN];
+        let padding = PaddingProfile::new(0, 64).unwrap();
+        let mut codec = DataRecordCodec::new(AeadCodec::new(key, nonce), padding, b"aad");
+        let mut rng = StdRng::seed_from_u64(0xF012);
+
+        for bad_pad in [
+            OUTER_TLS_RECORD_LIMIT + 1,
+            usize::MAX / 2,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            let mut out = Vec::new();
+            let err_exact = codec
+                .seal_into_exact_padded(b"hi", bad_pad, &mut rng, &mut out)
+                .unwrap_err();
+            assert!(matches!(
+                err_exact,
+                DataRecordError::TlsRecord(record::TlsRecordError::PayloadTooLarge(_))
+            ));
+            assert!(out.is_empty());
+            assert_eq!(out.capacity(), 0);
+
+            let err_extra = codec
+                .seal_into_extra_padded(b"hi", bad_pad, &mut rng, &mut out)
+                .unwrap_err();
+            assert!(matches!(
+                err_extra,
+                DataRecordError::TlsRecord(record::TlsRecordError::PayloadTooLarge(_))
+            ));
+            assert!(out.is_empty());
+            assert_eq!(out.capacity(), 0);
+        }
+
+        // Codec sequence remains usable for normal sealing after rejected inputs.
+        let mut ok_out = Vec::new();
+        codec
+            .seal_into_exact_padded(b"ok", 16, &mut rng, &mut ok_out)
+            .unwrap();
+        assert!(!ok_out.is_empty());
+    }
+
+    #[test]
+    fn seal_records_into_inplace_rejects_oversized_or_overflowing_record_lens_before_reserve() {
+        // F-013 regression: invalid or overflowing declared record_lens must
+        // fail before reserving output capacity or invoking the fill callback.
+        let key = [0x55u8; KEY_LEN];
+        let nonce = [0x66u8; NONCE_LEN];
+        let padding = PaddingProfile::new(0, 64).unwrap();
+        let mut codec = DataRecordCodec::new(AeadCodec::new(key, nonce), padding, b"aad");
+        let max_plain = codec.max_plaintext_len();
+        let mut rng = StdRng::seed_from_u64(0xF013);
+
+        let bad_batches: [&[usize]; 4] = [
+            &[max_plain + 1],
+            &[16, max_plain + 1],
+            &[usize::MAX],
+            &[usize::MAX / 2, usize::MAX / 2],
+        ];
+        for batch in bad_batches {
+            let mut out = Vec::new();
+            let mut fill_called = false;
+            let err = codec
+                .seal_records_into_inplace(batch, &mut rng, &mut out, |_, _| {
+                    fill_called = true;
+                })
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                DataRecordError::TlsRecord(record::TlsRecordError::PayloadTooLarge(_))
+            ));
+            assert!(!fill_called, "fill must not run for invalid record_lens");
+            assert_eq!(out.capacity(), 0);
+        }
     }
 }

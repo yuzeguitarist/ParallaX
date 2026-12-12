@@ -54,6 +54,19 @@ done
 # shellcheck source=/dev/null
 . "$SHARD_TABLE"
 
+CORPUS_ARCHIVE_LIB=""
+for cand in \
+  "$SCRIPT_DIR/../lib/corpus-archive.sh" \
+  "$SCRIPT_DIR/lib/corpus-archive.sh" \
+  "/var/lib/plxfuzz/bin/lib/corpus-archive.sh" \
+  "/usr/local/lib/plxfuzz/lib/corpus-archive.sh" \
+  "$SRC/ops/fuzz-cluster/lib/corpus-archive.sh"; do
+  if [ -f "$cand" ]; then CORPUS_ARCHIVE_LIB="$cand"; break; fi
+done
+[ -n "$CORPUS_ARCHIVE_LIB" ] || { echo "sync: corpus-archive.sh not found" >&2; exit 0; }
+# shellcheck source=/dev/null
+. "$CORPUS_ARCHIVE_LIB"
+
 [ -n "$NODE_ID" ] || { echo "sync: node-id missing" >&2; exit 0; }
 [ -n "$TAG" ]     || { echo "sync: campaign-tag missing" >&2; exit 0; }
 
@@ -94,15 +107,29 @@ maxlen_for() {
   [ -n "$v" ] && printf '%s' "$v" || printf '65536'
 }
 
-# tar a corpus dir excluding macOS cruft / dotfiles.
-tar_corpus() {  # <dir> <out.tar.zst>
+# tar a corpus dir excluding macOS cruft / dotfiles, atomically and validated
+# against reader policy before returning success so partial or oversized
+# archives are never uploaded over a canonical asset.
+tar_corpus() {  # <dir> <out.tar.zst> [max_total_bytes]
   local dir="$1" out="$2"
+  local max_total="${3:-$PLXFUZZ_MAX_ARCHIVE_BYTES}"
+  local tmp="${out}.tmp.$$"
+  rm -f "$tmp" "$out" 2>/dev/null || true
   # NOTE: do NOT add --exclude='.*' here. With `-C "$dir" .` every member is
   # "./<sha1>", and the glob '.*' matches that leading "./" -> it excludes the
   # ENTIRE corpus, producing a 21-byte empty archive. Only drop known cruft.
-  tar --use-compress-program='zstd -19' \
-      --exclude='.DS_Store' --exclude='._*' \
-      -cf "$out" -C "$dir" . 2>/dev/null
+  if ! COPYFILE_DISABLE=1 tar --use-compress-program='zstd -19' \
+      --exclude='.DS_Store' --exclude='._*' --exclude='.plxfuzz-tmp.*' \
+      -cf "$tmp" -C "$dir" . 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  if ! safe_validate_corpus_archive "$tmp" \
+      "$PLXFUZZ_MAX_FILE_BYTES" "$max_total" "$PLXFUZZ_MAX_ARCHIVE_FILES"; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  mv -f "$tmp" "$out"
 }
 
 # --- race-safe release creation ------------------------------------------------
@@ -137,26 +164,39 @@ sync_owned() {  # <target>
   # empty local dir over the multi-day canonical and destroys it. Single attempt:
   # a missing asset is not transient, so don't burn the retry budget (L-1).
   local seed="$WORK/seed/$t"; mkdir -p "$seed"
-  if gh release download "$TAG" --repo "$REPO" --pattern "corpus-$t.tar.zst" \
-        --dir "$seed" --clobber >/dev/null 2>&1 && [ -f "$seed/corpus-$t.tar.zst" ]; then
-    tar --use-compress-program=unzstd -xf "$seed/corpus-$t.tar.zst" -C "$cdir" 2>/dev/null || true
+  local budget="$WORK/budget-$t"; printf '0\n' > "$budget"
+  local dl_rc=0
+  safe_download_asset "$TAG" "corpus-$t.tar.zst" "$seed" "$REPO" || dl_rc=$?
+  if [ "$dl_rc" -eq 0 ]; then
+    if ! safe_extract_corpus "$seed/corpus-$t.tar.zst" "$cdir" \
+        "$PLXFUZZ_MAX_FILE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_FILES" "$budget"; then
+      echo "sync: owned $t REFUSING to merge/upload because existing canonical failed validation" >&2
+      rm -rf "$seed" "$budget" 2>/dev/null || true
+      return 0
+    fi
+  elif [ "$dl_rc" -ne 2 ]; then
+    echo "sync: owned $t REFUSING to merge/upload because canonical download failed (rc=$dl_rc)" >&2
+    rm -rf "$seed" "$budget" 2>/dev/null || true
+    return 0
   fi
 
   local cdir_contrib="$WORK/contrib/$t"
   mkdir -p "$cdir_contrib"
-  # pull every peer contribution for this target (best-effort, single attempt — L-1).
-  gh release download "$TAG" --repo "$REPO" \
-      --pattern "contrib-$t-*.tar.zst" --dir "$cdir_contrib" --clobber \
-      >/dev/null 2>&1 || true
-
-  # unpack each contrib into its own dir so -merge can fold them in.
+  # Pull ONLY known peer nodes' contributions (never unbounded wildcard globs)
+  # and share one aggregate extracted-byte budget per target.
   local extracted=()
-  local f d
-  for f in "$cdir_contrib"/contrib-"$t"-*.tar.zst; do
-    [ -e "$f" ] || continue
-    d="$WORK/x/$t/$(basename "$f" .tar.zst)"
+  local peer f d contrib_count=0
+  for peer in $PLXFUZZ_PEER_NODES; do
+    [ "$peer" = "$NODE_ID" ] && continue
+    [ "$contrib_count" -ge "$PLXFUZZ_MAX_CONTRIB_ARCHIVES" ] && break
+    safe_download_asset "$TAG" "contrib-$t-$peer.tar.zst" "$cdir_contrib" "$REPO" || continue
+    f="$cdir_contrib/contrib-$t-$peer.tar.zst"
+    [ -f "$f" ] || continue
+    contrib_count=$((contrib_count + 1))
+    d="$WORK/x/$t/contrib-$t-$peer"
     mkdir -p "$d"
-    tar --use-compress-program=unzstd -xf "$f" -C "$d" 2>/dev/null || continue
+    safe_extract_corpus "$f" "$d" \
+      "$PLXFUZZ_MAX_FILE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_FILES" "$budget" || continue
     extracted+=("$d")
   done
 
@@ -174,15 +214,25 @@ sync_owned() {  # <target>
   # re-tar the (now merged) canonical corpus and publish it under a per-target
   # flock so the owner's cmin (now owner-only) and sync never clobber each other
   # mid-upload (L-5). The lock dir is shared with cmin.sh ($STATE/corpus-<t>.lock).
-  local out="$WORK/corpus-$t.tar.zst"
-  tar_corpus "$cdir" "$out" || return 0
-  local nf; nf="$(find "$cdir" -type f 2>/dev/null | wc -l | tr -d ' ')"
-  local lockdir=/var/lib/plxfuzz/state; mkdir -p "$lockdir" 2>/dev/null || true
-  if flock "$lockdir/corpus-$t.lock" gh release upload "$TAG" "$out" --repo "$REPO" --clobber >/dev/null 2>&1; then
-    echo "sync: owned $t merged ($nf files) uploaded"
-  else
-    echo "sync: owned $t merged ($nf files) UPLOAD FAILED (will retry next tick)" >&2
+  # Validate canonical publication against min(archive_cap, target_cap) so the
+  # published canonical can always be seeded on the next owner tick.
+  local owner_max_bytes="$PLXFUZZ_MAX_ARCHIVE_BYTES"
+  if [ "$PLXFUZZ_MAX_TARGET_BYTES" -lt "$owner_max_bytes" ]; then
+    owner_max_bytes="$PLXFUZZ_MAX_TARGET_BYTES"
   fi
+  local out="$WORK/corpus-$t.tar.zst"
+  if tar_corpus "$cdir" "$out" "$owner_max_bytes"; then
+    local nf; nf="$(find "$cdir" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    local lockdir=/var/lib/plxfuzz/state; mkdir -p "$lockdir" 2>/dev/null || true
+    if flock "$lockdir/corpus-$t.lock" gh release upload "$TAG" "$out" --repo "$REPO" --clobber >/dev/null 2>&1; then
+      echo "sync: owned $t merged ($nf files) uploaded"
+    else
+      echo "sync: owned $t merged ($nf files) UPLOAD FAILED (will retry next tick)" >&2
+    fi
+  else
+    echo "sync: owned $t skipped canonical publish because live corpus exceeded archive/target limits or failed packaging (run cmin.sh to prune)" >&2
+  fi
+  rm -rf "$seed" "$cdir_contrib" "$WORK/x/$t" "$budget" "$out" 2>/dev/null || true
 }
 
 # --- non-owner path: pull canonical, ship net-new as a contrib ----------------
@@ -191,56 +241,77 @@ sync_pull() {  # <target>
   local cdir="$SRC/fuzz/corpus/$t"
   mkdir -p "$cdir"
 
-  # snapshot of what we have locally BEFORE pulling.
+  # snapshot of regular local files BEFORE touching $cdir (NUL-delimited).
   local before="$WORK/before-$t.lst"
-  ( cd "$cdir" && find . -maxdepth 1 -type f ! -name '.*' -printf '%f\n' 2>/dev/null ) \
-      | sort > "$before" || : > "$before"
+  if ! safe_list_corpus_files "$cdir" > "$before"; then
+    echo "sync: pull $t skipping target because local corpus listing failed" >&2
+    rm -f "$before" 2>/dev/null || true
+    return 0
+  fi
 
-  # pull the canonical asset and overlay it into our corpus so libFuzzer reloads.
+  # pull the canonical asset into an isolated scratch directory with strict
+  # regular-file and decompressed-byte limits BEFORE overlaying $cdir.
   # Single attempt: a missing asset (e.g. box-c-owned target, box-c absent) is not
   # transient, so don't burn the 15s retry budget every tick (L-1).
   local dl="$WORK/dl/$t"; mkdir -p "$dl"
-  if gh release download "$TAG" --repo "$REPO" \
-        --pattern "corpus-$t.tar.zst" --dir "$dl" --clobber >/dev/null 2>&1 \
-     && [ -f "$dl/corpus-$t.tar.zst" ]; then
-    tar --use-compress-program=unzstd -xf "$dl/corpus-$t.tar.zst" -C "$cdir" \
-        2>/dev/null || true
+  local cextract="$WORK/canon-x/$t"; mkdir -p "$cextract"
+  local canon_ok=0
+  local dl_rc=0
+  safe_download_asset "$TAG" "corpus-$t.tar.zst" "$dl" "$REPO" || dl_rc=$?
+  if [ "$dl_rc" -eq 0 ] && [ -f "$dl/corpus-$t.tar.zst" ]; then
+    if safe_extract_corpus "$dl/corpus-$t.tar.zst" "$cextract"; then
+      canon_ok=1
+    fi
+  elif [ "$dl_rc" -ne 2 ]; then
+    echo "sync: pull $t skipping target because canonical download failed (rc=$dl_rc)" >&2
+    rm -rf "$dl" "$cextract" "$before" 2>/dev/null || true
+    return 0
   fi
 
-  # canonical set = everything now present that came from the pulled asset.
+  # canonical set = verified regular files that came from the pulled asset.
   local canon="$WORK/canon-$t.lst"
-  local cextract="$WORK/canon-x/$t"; mkdir -p "$cextract"
-  if [ -f "$dl/corpus-$t.tar.zst" ]; then
-    tar --use-compress-program=unzstd -xf "$dl/corpus-$t.tar.zst" -C "$cextract" \
-        2>/dev/null || true
+  if [ "$canon_ok" -eq 1 ]; then
+    if ! safe_list_corpus_files "$cextract" > "$canon"; then
+      echo "sync: pull $t skipping target because canonical listing failed" >&2
+      rm -rf "$dl" "$cextract" "$before" "$canon" 2>/dev/null || true
+      return 0
+    fi
+  else
+    : > "$canon"
   fi
-  ( cd "$cextract" && find . -maxdepth 1 -type f ! -name '.*' -printf '%f\n' 2>/dev/null ) \
-      | sort > "$canon" || : > "$canon"
 
   # net-new = local files (pre-pull) NOT in the canonical asset.
-  # SHA1 filenames make this an exact content diff with no false positives.
+  # Stage net-new files directly from $cdir via O_NOFOLLOW before overlaying the
+  # canonical archive so downloaded members can never replace a local file with
+  # a symlink prior to publication.
   local newlist="$WORK/new-$t.lst"
-  comm -23 "$before" "$canon" > "$newlist" 2>/dev/null || : > "$newlist"
-  if [ ! -s "$newlist" ]; then
-    return 0  # nothing this node added since last sync; skip the upload.
-  fi
-
-  # stage only the net-new inputs and tar them as our contrib.
   local stage="$WORK/stage-$t"; mkdir -p "$stage"
-  local fn
-  while IFS= read -r fn; do
-    [ -n "$fn" ] || continue
-    [ -f "$cdir/$fn" ] && cp -p "$cdir/$fn" "$stage/$fn" 2>/dev/null || true
-  done < "$newlist"
-
-  local out="$WORK/contrib-$t-$NODE_ID.tar.zst"
-  tar_corpus "$stage" "$out" || return 0
-  local nn; nn="$(wc -l < "$newlist" | tr -d ' ')"
-  if retry gh release upload "$TAG" "$out" --repo "$REPO" --clobber >/dev/null 2>&1; then
-    echo "sync: pull $t shipped $nn net-new as contrib"
+  local staged_count=0
+  if safe_diff_corpus_lists "$before" "$canon" "$newlist"; then
+    if [ -s "$newlist" ]; then
+      staged_count="$(safe_stage_corpus_files "$cdir" "$newlist" "$stage" 2>/dev/null || echo 0)"
+    fi
   else
-    echo "sync: pull $t shipped $nn net-new — CONTRIB UPLOAD FAILED (will retry next tick)" >&2
+    echo "sync: pull $t skipping contrib upload because corpus diff failed" >&2
   fi
+
+  # Overlay verified regular canonical files into $cdir so libFuzzer reloads.
+  if [ "$canon_ok" -eq 1 ]; then
+    safe_overlay_corpus "$cextract" "$cdir" || true
+  fi
+
+  if [ "$staged_count" -gt 0 ]; then
+    local out="$WORK/contrib-$t-$NODE_ID.tar.zst"
+    if tar_corpus "$stage" "$out"; then
+      if retry gh release upload "$TAG" "$out" --repo "$REPO" --clobber >/dev/null 2>&1; then
+        echo "sync: pull $t shipped $staged_count net-new as contrib"
+      else
+        echo "sync: pull $t shipped $staged_count net-new — CONTRIB UPLOAD FAILED (will retry next tick)" >&2
+      fi
+    fi
+    rm -f "$out" 2>/dev/null || true
+  fi
+  rm -rf "$dl" "$cextract" "$stage" "$before" "$canon" "$newlist" 2>/dev/null || true
 }
 
 # --- main ---------------------------------------------------------------------

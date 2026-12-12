@@ -193,12 +193,22 @@ impl TargetObserver {
     }
 }
 
+fn is_expected_target_reset(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
 async fn serve_target(
     target: TcpListener,
     accepts: Arc<AtomicUsize>,
     mut checks: mpsc::UnboundedReceiver<oneshot::Sender<usize>>,
     send_without_request: Option<Arc<Notify>>,
     received_bytes: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    allow_reset: bool,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -214,29 +224,59 @@ async fn serve_target(
                     if let Some(send_without_request) = send_without_request {
                         tokio::select! {
                             result = tokio::io::copy(&mut read, &mut write) => {
-                                result.unwrap();
-                                write.shutdown().await.unwrap();
+                                match result {
+                                    Ok(_) => {
+                                        if let Err(err) = write.shutdown().await {
+                                            if !(allow_reset && is_expected_target_reset(&err)) {
+                                                panic!("target shutdown failed: {err}");
+                                            }
+                                        }
+                                    }
+                                    Err(err) if allow_reset && is_expected_target_reset(&err) => {}
+                                    Err(err) => panic!("target copy failed: {err}"),
+                                }
                                 return;
                             }
                             () = send_without_request.notified() => {
-                                write.write_all(INTERRUPTED_DOWNLOAD).await.unwrap();
+                                if let Err(err) = write.write_all(INTERRUPTED_DOWNLOAD).await {
+                                    if allow_reset && is_expected_target_reset(&err) {
+                                        return;
+                                    }
+                                    panic!("target download write failed: {err}");
+                                }
                             }
                         }
                     }
                     if let Some(received_bytes) = received_bytes {
                         let mut buf = [0; 8192];
                         loop {
-                            let n = read.read(&mut buf).await.unwrap();
+                            let n = match read.read(&mut buf).await {
+                                Ok(n) => n,
+                                Err(err) if allow_reset && is_expected_target_reset(&err) => return,
+                                Err(err) => panic!("target read failed: {err}"),
+                            };
                             if n == 0 {
                                 break;
                             }
                             let _ = received_bytes.send(buf[..n].to_vec());
-                            write.write_all(&buf[..n]).await.unwrap();
+                            if let Err(err) = write.write_all(&buf[..n]).await {
+                                if allow_reset && is_expected_target_reset(&err) {
+                                    return;
+                                }
+                                panic!("target echo write failed: {err}");
+                            }
                         }
-                    } else {
-                        tokio::io::copy(&mut read, &mut write).await.unwrap();
+                    } else if let Err(err) = tokio::io::copy(&mut read, &mut write).await {
+                        if allow_reset && is_expected_target_reset(&err) {
+                            return;
+                        }
+                        panic!("target copy failed: {err}");
                     }
-                    write.shutdown().await.unwrap();
+                    if let Err(err) = write.shutdown().await {
+                        if !(allow_reset && is_expected_target_reset(&err)) {
+                            panic!("target shutdown failed: {err}");
+                        }
+                    }
                 });
             }
             Some(check) = checks.recv() => {
@@ -738,6 +778,10 @@ async fn scenario(case: Case) {
         requests,
         download_trigger.clone(),
         matches!(case, Case::StalledQuicMux).then_some(target_received),
+        matches!(
+            case,
+            Case::StalledQuicMux | Case::InterruptedQuicRelay { .. }
+        ),
     ));
     let session = X25519KeyPair::generate();
     let identity = identity::keypair();
@@ -1363,6 +1407,7 @@ async fn target_observer_rejects_a_delayed_target_dial() {
         requests,
         None,
         None,
+        false,
     ));
     assert_eq!(observer.quiet_count(0).await, Ok(()));
 

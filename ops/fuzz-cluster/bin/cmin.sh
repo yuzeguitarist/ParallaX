@@ -59,6 +59,17 @@ for cand in \
   # shellcheck source=/dev/null
   if [ -r "$cand" ]; then . "$cand"; break; fi
 done
+CORPUS_ARCHIVE_LIB=""
+for cand in \
+  "$SCRIPT_DIR/lib/corpus-archive.sh" \
+  "$SCRIPT_DIR/../lib/corpus-archive.sh" \
+  "/usr/local/lib/plxfuzz/lib/corpus-archive.sh" \
+  "$SRC/ops/fuzz-cluster/lib/corpus-archive.sh"; do
+  if [ -r "$cand" ]; then CORPUS_ARCHIVE_LIB="$cand"; break; fi
+done
+[ -n "$CORPUS_ARCHIVE_LIB" ] || { echo "cmin: corpus-archive.sh not found" >&2; exit 0; }
+# shellcheck source=/dev/null
+. "$CORPUS_ARCHIVE_LIB"
 if ! declare -p ALL_TARGETS >/dev/null 2>&1; then
   ALL_TARGETS="tls_client_hello tls_server_hello tls_compressed_cert mux_frame server_decide_inbound client_hello_auth command_codecs http2_frame_header data_record_open replay_journal socks_connect_request udp_envelope udp_reorder replay_dedup"
 fi
@@ -130,22 +141,60 @@ count_features() {
   printf '%s' "${ft:-0}"
 }
 
-dl()  { gh release download "$TAG" --pattern "$1" --dir "$2" --clobber 2>/dev/null || true; }
-untar(){ tar --use-compress-program=unzstd -xf "$1" -C "$2" 2>/dev/null || true; }
-mktar(){ tar --use-compress-program='zstd -19 -T0' -cf "$1" -C "$2" . 2>/dev/null || true; }
+dl()  { safe_download_asset "$TAG" "$1" "$2"; }
+untar(){ safe_extract_corpus "$1" "$2" "$PLXFUZZ_MAX_FILE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_FILES" "${3:-}"; }
+mktar(){
+  local out="$1" dir="$2"
+  local tmp="${out}.tmp.$$"
+  rm -f "$tmp" "$out" 2>/dev/null || true
+  if ! COPYFILE_DISABLE=1 tar --use-compress-program='zstd -19 -T0' \
+      --exclude='.DS_Store' --exclude='._*' --exclude='.plxfuzz-tmp.*' \
+      -cf "$tmp" -C "$dir" . 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  if ! safe_validate_corpus_archive "$tmp" \
+      "$PLXFUZZ_MAX_FILE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_BYTES" "$PLXFUZZ_MAX_ARCHIVE_FILES"; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  mv -f "$tmp" "$out"
+}
 
 prune_one() {
   local t="$1"
   local d="$WORK/$t"
   rm -rf "$d" 2>/dev/null || true
   mkdir -p "$d/merged" "$d/dl" 2>/dev/null || true
+  local budget="$d/budget"
+  printf '0\n' > "$budget"
 
-  # 1. canonical + contribs -> union in merged/ (SHA1 names dedup naturally)
-  dl "corpus-$t.tar.zst" "$d/dl"
-  [ -f "$d/dl/corpus-$t.tar.zst" ] && untar "$d/dl/corpus-$t.tar.zst" "$d/merged"
-  dl "contrib-$t-*.tar.zst" "$d/dl"
-  for c in "$d"/dl/contrib-"$t"-*.tar.zst; do
-    [ -f "$c" ] && untar "$c" "$d/merged"
+  # 1. canonical + known-peer contribs -> union in merged/ under a single
+  # aggregate per-target extracted byte cap (no unbounded wildcard download).
+  local canon_rc=0
+  local had_canon=0
+  dl "corpus-$t.tar.zst" "$d/dl" || canon_rc=$?
+  if [ "$canon_rc" -eq 0 ]; then
+    if ! untar "$d/dl/corpus-$t.tar.zst" "$d/merged" "$budget"; then
+      echo "cmin[$t]: REFUSING to prune/publish because existing canonical failed validation" >&2
+      rm -rf "$d" 2>/dev/null || true
+      return 0
+    fi
+    had_canon=1
+  elif [ "$canon_rc" -ne 2 ]; then
+    echo "cmin[$t]: REFUSING to prune/publish because canonical download failed (rc=$canon_rc)" >&2
+    rm -rf "$d" 2>/dev/null || true
+    return 0
+  fi
+  local peer c contrib_count=0
+  for peer in $PLXFUZZ_PEER_NODES; do
+    [ "$peer" = "$NODE_ID" ] && continue
+    [ "$contrib_count" -ge "$PLXFUZZ_MAX_CONTRIB_ARCHIVES" ] && break
+    dl "contrib-$t-$peer.tar.zst" "$d/dl" || continue
+    c="$d/dl/contrib-$t-$peer.tar.zst"
+    [ -f "$c" ] || continue
+    contrib_count=$((contrib_count + 1))
+    untar "$c" "$d/merged" "$budget" || continue
   done
 
   # L-4: do NOT inject crash repros into the corpus. libFuzzer corpus inputs must
@@ -165,8 +214,18 @@ prune_one() {
   # 3. pre-prune features
   local pre; pre="$(count_features "$t" "$d/merged")"
 
-  # snapshot the pre-prune union as the one-gen rollback BEFORE cmin mutates it
-  mktar "$d/prev.tar.zst" "$d/merged"
+  # snapshot the pre-prune union as the one-gen rollback BEFORE cmin mutates it;
+  # if the union exceeds the single-archive cap, fall back to the already-validated
+  # previous canonical archive so an existing canonical always retains a rollback.
+  local has_prev=0
+  if mktar "$d/prev.tar.zst" "$d/merged"; then
+    has_prev=1
+  elif [ "$had_canon" -eq 1 ] && [ -f "$d/dl/corpus-$t.tar.zst" ]; then
+    echo "cmin[$t]: pre-prune union exceeded single-archive limit; using validated previous canonical as rollback snapshot" >&2
+    cp -f "$d/dl/corpus-$t.tar.zst" "$d/prev.tar.zst" && has_prev=1
+  else
+    echo "cmin[$t]: pre-prune backup exceeded reader limits or failed; continuing without rollback snapshot (no existing canonical)" >&2
+  fi
 
   # 4. minimize in place (cmin rewrites the first corpus dir)
   local rss; rss="$(rss_for "$t")"
@@ -194,12 +253,24 @@ prune_one() {
     return 0
   fi
 
-  # 6. one-gen backup, then publish pruned canonical
-  if [ -f "$d/prev.tar.zst" ]; then
+  # 6. build & validate pruned canonical FIRST, then upload backup + canonical
+  if ! mktar "$d/corpus-$t.tar.zst" "$d/merged"; then
+    echo "cmin[$t]: pruned archive failed validation or compression, skip publish (canonical unchanged)" >&2
+    rm -rf "$d" 2>/dev/null || true
+    return 0
+  fi
+  if [ "$had_canon" -eq 1 ]; then
+    if [ "$has_prev" -ne 1 ] || [ ! -f "$d/prev.tar.zst" ] \
+        || ! cp -f "$d/prev.tar.zst" "$d/corpus-$t.prev.tar.zst" 2>/dev/null \
+        || ! gh release upload "$TAG" "$d/corpus-$t.prev.tar.zst" --clobber 2>/dev/null; then
+      echo "cmin[$t]: rollback upload failed; refusing to overwrite existing canonical" >&2
+      rm -rf "$d" 2>/dev/null || true
+      return 0
+    fi
+  elif [ "$has_prev" -eq 1 ] && [ -f "$d/prev.tar.zst" ]; then
     cp -f "$d/prev.tar.zst" "$d/corpus-$t.prev.tar.zst" 2>/dev/null || true
     gh release upload "$TAG" "$d/corpus-$t.prev.tar.zst" --clobber 2>/dev/null || true
   fi
-  mktar "$d/corpus-$t.tar.zst" "$d/merged"
   if [ -f "$d/corpus-$t.tar.zst" ]; then
     # L-5: serialize with the owner's sync_owned upload via a per-target flock so
     # the two never clobber each other mid-upload (same lock path as sync.sh).
@@ -234,5 +305,7 @@ main() {
   done
 }
 
-main "$@"
-exit 0
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+  exit 0
+fi

@@ -41,6 +41,29 @@ fn load<T: serde::de::DeserializeOwned>(p: &PathBuf) -> Result<T> {
     serde_json::from_str(&data).with_context(|| format!("parse {}", p.display()))
 }
 
+struct PassiveTotals {
+    total_flows: usize,
+    flagged_flows: usize,
+    omitted_data_flows: usize,
+    incomplete_observation_flows: usize,
+}
+
+fn evaluate_passive(reports: &[GfwBoxReport]) -> (PassiveTotals, bool) {
+    let totals = PassiveTotals {
+        total_flows: reports.iter().map(|p| p.total_flows).sum(),
+        flagged_flows: reports.iter().map(|p| p.flagged_flows).sum(),
+        omitted_data_flows: reports.iter().map(|p| p.omitted_data_flows).sum(),
+        incomplete_observation_flows: reports.iter().map(|p| p.incomplete_observation_flows).sum(),
+    };
+    // Non-vacuous: require that flows were actually analysed, none were flagged,
+    // and no active flows or TLS record samples were omitted/truncated.
+    let ok = totals.total_flows > 0
+        && totals.flagged_flows == 0
+        && totals.omitted_data_flows == 0
+        && totals.incomplete_observation_flows == 0;
+    (totals, ok)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -58,8 +81,7 @@ fn main() -> Result<()> {
     for p in &cli.box_reports {
         passive_reports.push(load(p)?);
     }
-    let passive_total_flows: usize = passive_reports.iter().map(|p| p.total_flows).sum();
-    let passive_flagged_flows: usize = passive_reports.iter().map(|p| p.flagged_flows).sum();
+    let (passive_totals, passive_ok) = evaluate_passive(&passive_reports);
     // Keep the last profile's report as the representative artifact in the JSON.
     let passive: Option<GfwBoxReport> = passive_reports.last().cloned();
 
@@ -119,8 +141,6 @@ fn main() -> Result<()> {
         .filter(|s| !s.ok)
         .map(|s| s.scenario.as_str())
         .collect();
-    // Non-vacuous: require that flows were actually analysed, not just "0 of 0".
-    let passive_ok = passive_total_flows > 0 && passive_flagged_flows == 0;
     // Non-vacuous: the probe must have run (absent probe is NOT a free pass).
     let probe_ok = probe
         .as_ref()
@@ -130,7 +150,7 @@ fn main() -> Result<()> {
     let pass = scenarios_ok && passive_ok && probe_ok && control_ok;
 
     let summary = format!(
-        "transport={} scenarios={}/{} passed ({skipped} skipped){} | passive: {} ParallaX flows, {} flagged (across {} profile report(s)) | control: {} known-bad flows flagged (detector {}) | active probe: {} | verdict={}",
+        "transport={} scenarios={}/{} passed ({skipped} skipped){} | passive: {} ParallaX flows, {} flagged, {} omitted, {} incomplete (across {} profile report(s)) | control: {} known-bad flows flagged (detector {}) | active probe: {} | verdict={}",
         cli.transport,
         scenarios.iter().filter(|s| s.ok).count() - skipped,
         ran,
@@ -139,8 +159,10 @@ fn main() -> Result<()> {
         } else {
             format!(" (failed: {})", failed_scenarios.join(","))
         },
-        passive_total_flows,
-        passive_flagged_flows,
+        passive_totals.total_flows,
+        passive_totals.flagged_flows,
+        passive_totals.omitted_data_flows,
+        passive_totals.incomplete_observation_flows,
         passive_reports.len(),
         control_flagged,
         if control_ok { "HAS TEETH" } else { "NOT VALIDATED" },
@@ -176,5 +198,53 @@ fn main() -> Result<()> {
         Ok(())
     } else {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_report(
+        total_flows: usize,
+        flagged_flows: usize,
+        omitted_data_flows: usize,
+        incomplete_observation_flows: usize,
+    ) -> GfwBoxReport {
+        GfwBoxReport {
+            schema: GfwBoxReport::SCHEMA.to_string(),
+            link_profile: gfw_lab::link::LinkProfile::preset("perfect").unwrap(),
+            total_flows,
+            flagged_flows,
+            omitted_data_flows,
+            incomplete_observation_flows,
+            udp_datagrams_forwarded: 0,
+            udp_datagrams_dropped: 0,
+            udp_datagrams_reordered: 0,
+            udp_datagrams_duplicated: 0,
+            flows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn evaluate_passive_fails_when_flows_omitted_or_incomplete() {
+        let (totals, ok) = evaluate_passive(&[box_report(5, 0, 0, 0)]);
+        assert!(ok);
+        assert_eq!(totals.total_flows, 5);
+        assert_eq!(totals.omitted_data_flows, 0);
+        assert_eq!(totals.incomplete_observation_flows, 0);
+
+        let (totals_omitted, ok_omitted) =
+            evaluate_passive(&[box_report(5, 0, 0, 0), box_report(3, 0, 1, 0)]);
+        assert!(!ok_omitted, "omitted_data_flows > 0 must fail passive_ok");
+        assert_eq!(totals_omitted.omitted_data_flows, 1);
+
+        let (totals_incomplete, ok_incomplete) =
+            evaluate_passive(&[box_report(5, 0, 0, 2), box_report(3, 0, 0, 0)]);
+        assert!(
+            !ok_incomplete,
+            "incomplete_observation_flows > 0 must fail passive_ok"
+        );
+        assert_eq!(totals_incomplete.incomplete_observation_flows, 2);
     }
 }

@@ -104,6 +104,11 @@ const MAX_PENDING_INITIALS: usize = 4;
 /// fails closed on the origin cert and self-heals by redialing).
 const PENDING_DECIDE_DELAY: Duration = Duration::from_millis(50);
 
+/// Maximum wait for durable disk persistence of an origin-splice auth marker
+/// before failing closed to an origin splice. Bounds how long a held first
+/// flight can occupy `Driver::persisting` if the disk stalls.
+const MARKER_PERSIST_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Process-wide explicit SO_SNDBUF/SO_RCVBUF for the UDP carrier socket, installed
 /// once at startup (see [`configure_udp_socket_buffers`]). Either field `None` keeps
 /// kernel autotuning for that direction — the safe default, byte-identical to a build
@@ -583,6 +588,7 @@ impl Endpoint {
         let (connect_tx, connect_rx) = mpsc::unbounded_channel();
         let (close_tx, close_rx) = mpsc::unbounded_channel();
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
+        let (marker_persists_tx, marker_persists_rx) = mpsc::unbounded_channel();
         let driver = Driver {
             socket: socket.clone(),
             wake: wake.clone(),
@@ -590,6 +596,8 @@ impl Endpoint {
             splices: HashMap::new(),
             marker_replay: HashMap::new(),
             pending: HashMap::new(),
+            persisting: HashMap::new(),
+            next_persist_id: 0,
             dirty: Arc::new(Mutex::new(HashSet::new())),
             deadlines: BTreeSet::new(),
             conn_deadlines: HashMap::new(),
@@ -603,6 +611,8 @@ impl Endpoint {
             accept_tx,
             connect_rx,
             close_rx,
+            marker_persists_tx,
+            marker_persists_rx,
             #[cfg(target_os = "linux")]
             gso_scratch: Vec::new(),
         };
@@ -817,6 +827,14 @@ struct Driver {
     /// decision can replay them to the origin byte-for-byte. Only populated when
     /// `marker_key` is set (otherwise the cold-start path terminates immediately).
     pending: HashMap<SocketAddr, PendingInitial>,
+    /// Marked first flights whose ClientHello passed marker verification and
+    /// are waiting for durable replay-journal confirmation before calling
+    /// `authorize_client_hello()` or transmitting any local server bytes.
+    /// Paired with a monotonic generation ID so a stale persistence completion
+    /// for an evicted flight can never authorize or splice a newer flight from
+    /// the same source address.
+    persisting: HashMap<SocketAddr, (u64, PendingInitial)>,
+    next_persist_id: u64,
     dirty: Arc<Mutex<HashSet<SocketAddr>>>,
     deadlines: BTreeSet<(Instant, SocketAddr)>,
     conn_deadlines: HashMap<SocketAddr, Instant>,
@@ -830,6 +848,8 @@ struct Driver {
     accept_tx: mpsc::UnboundedSender<Arc<ConnShared>>,
     connect_rx: mpsc::UnboundedReceiver<ConnectRequest>,
     close_rx: mpsc::UnboundedReceiver<(u64, Vec<u8>)>,
+    marker_persists_tx: mpsc::UnboundedSender<(SocketAddr, u64, bool)>,
+    marker_persists_rx: mpsc::UnboundedReceiver<(SocketAddr, u64, bool)>,
     /// Reusable GSO coalescing buffer (Linux only). The per-flush, per-run buffer that
     /// concatenates a same-size run before the `UDP_SEGMENT` send was a fresh heap
     /// allocation + copy on every bulk flush; reusing one buffer across flushes drops
@@ -915,7 +935,17 @@ impl Driver {
                             c.nudge();
                             c.wake_handles();
                         }
+                        for (peer, (_, p)) in self.persisting.drain() {
+                            decrement(&mut self.pending_sources, source_key(peer));
+                            decrement(&mut self.source_counts, source_key(peer));
+                            p.shared.core.lock().unwrap().close(code, &reason);
+                            p.shared.nudge();
+                            p.shared.wake_handles();
+                        }
                     }
+                }
+                Some((peer, persist_id, durable)) = self.marker_persists_rx.recv() => {
+                    self.finish_persisting(peer, persist_id, durable, Instant::now());
                 }
                 _ = wake.notified() => {}
                 _ = sleep_until(deadline) => self.on_timeout(),
@@ -1012,7 +1042,10 @@ impl Driver {
         let retry_marker = !oversize
             && looks_like_initial(data)
             && self.server.as_ref().is_some_and(|c| c.marker_key.is_some());
-        if !retry_marker && !self.pending.contains_key(&peer) {
+        if !retry_marker
+            && !self.pending.contains_key(&peer)
+            && !self.persisting.contains_key(&peer)
+        {
             if let Some((flow, last)) = self.splices.get_mut(&peer) {
                 let _ = flow.forward(data);
                 *last = now;
@@ -1034,6 +1067,30 @@ impl Driver {
                 return;
             }
             self.feed_pending(peer, data, ecn, now);
+            return;
+        }
+        if self.persisting.contains_key(&peer) {
+            let at_cap = self
+                .persisting
+                .get(&peer)
+                .is_some_and(|(_, p)| p.datagrams.len() >= MAX_PENDING_INITIALS);
+            if oversize || at_cap {
+                let (_, mut p) = self.persisting.remove(&peer).expect("persisting entry");
+                decrement(&mut self.pending_sources, source_key(peer));
+                decrement(&mut self.source_counts, source_key(peer));
+                p.datagrams.push(data.to_vec());
+                if let Some(origin) = self.server.as_ref().and_then(|c| c.origin_udp_addr) {
+                    self.splice_pending(peer, origin, p.datagrams, now);
+                }
+                return;
+            }
+            if let Some((_, p)) = self.persisting.get_mut(&peer) {
+                let mut core = p.shared.core.lock().unwrap();
+                if let Err(error) = core.handle_datagram_ecn(data, ecn, now) {
+                    close_datagram_error(&mut core, error);
+                }
+                p.datagrams.push(data.to_vec());
+            }
             return;
         }
         // A datagram from an unknown peer: open a server connection if configured.
@@ -1072,9 +1129,9 @@ impl Driver {
         if now.duration_since(self.initial_budget.0) >= Duration::from_secs(1) {
             self.initial_budget = (now, 256);
         }
-        if self.conns.len() + self.pending.len() >= MAX_SERVER_CONNS
+        if self.conns.len() + self.pending.len() + self.persisting.len() >= MAX_SERVER_CONNS
             || self.source_counts.get(&source).copied().unwrap_or(0) >= MAX_SOURCE_CONNS
-            || self.pending.len() >= MAX_PENDING_CONNS
+            || self.pending.len() + self.persisting.len() >= MAX_PENDING_CONNS
             || self.pending_sources.get(&source).copied().unwrap_or(0) >= MAX_SOURCE_PENDING
             || self.initial_budget.1 == 0
         {
@@ -1237,29 +1294,94 @@ impl Driver {
             return;
         }
         let p = self.pending.remove(&peer).expect("pending entry present");
-        decrement(&mut self.pending_sources, source_key(peer));
         // Terminate ONLY on a parsed CH carrying a valid marker on its FIRST sighting;
-        // a replay (same nonce/ts) returns false and is spliced. `marker_fresh` runs
+        // a replay (same nonce/ts) returns Rejected and is spliced. `marker_fresh` runs
         // at most once per flight (only here, when the CH is decided), so a buffered
-        // or replayed flight never pollutes the replay cache.
-        let terminate =
-            !failed && processed && matches!(marker, Some(m) if self.marker_fresh(m, now));
-        if terminate {
-            // Promote intact: the buffered server flight flushes on the run loop's
-            // next `flush()`, right after this datagram is handled.
-            let result = p.shared.core.lock().unwrap().authorize_client_hello();
-            if result.is_err() {
-                p.shared.core.lock().unwrap().close_transport(
-                    0x100 + 80,
-                    0x06,
-                    b"handshake failed",
-                );
+        // or replayed flight never pollutes the replay cache. When a disk-backed
+        // journal is configured, `marker_fresh` returns `Pending(rx)` so local
+        // handshake authorization waits for durable `fsync` confirmation first.
+        let sighting = if !failed && processed {
+            match marker {
+                Some(m) => self.marker_fresh(m, now),
+                None => crate::transport::udp::marker_replay::MarkerSighting::Rejected,
             }
-            self.remove_splice(peer);
-            self.conns.insert(peer, p.shared);
-            self.dirty.lock().unwrap().insert(peer);
+        } else {
+            crate::transport::udp::marker_replay::MarkerSighting::Rejected
+        };
+        match sighting {
+            crate::transport::udp::marker_replay::MarkerSighting::Admitted => {
+                decrement(&mut self.pending_sources, source_key(peer));
+                self.promote_pending(peer, p);
+            }
+            crate::transport::udp::marker_replay::MarkerSighting::Pending(rx) => {
+                // Keep `p` off `self.conns` (and keep `pending_sources` /
+                // `source_counts` charged) until the journal durably commits.
+                // Zero server bytes escape while persistence is in flight.
+                // Tag the entry with a monotonic generation ID so an evicted
+                // flight's completion can never authorize a later flight from
+                // the same peer address.
+                self.next_persist_id = self.next_persist_id.wrapping_add(1);
+                let persist_id = self.next_persist_id;
+                self.persisting.insert(peer, (persist_id, p));
+                let tx = self.marker_persists_tx.clone();
+                tokio::spawn(async move {
+                    let durable = matches!(
+                        tokio::time::timeout(MARKER_PERSIST_TIMEOUT, rx).await,
+                        Ok(Ok(true))
+                    );
+                    let _ = tx.send((peer, persist_id, durable));
+                });
+            }
+            crate::transport::udp::marker_replay::MarkerSighting::Rejected => {
+                decrement(&mut self.pending_sources, source_key(peer));
+                self.splice_rejected_pending(peer, p, now);
+            }
+        }
+    }
+
+    fn finish_persisting(
+        &mut self,
+        peer: SocketAddr,
+        persist_id: u64,
+        durable: bool,
+        now: Instant,
+    ) {
+        if self
+            .persisting
+            .get(&peer)
+            .is_none_or(|(id, _)| *id != persist_id)
+        {
             return;
         }
+        let Some((_, p)) = self.persisting.remove(&peer) else {
+            return;
+        };
+        decrement(&mut self.pending_sources, source_key(peer));
+        let failed = p.shared.core.lock().unwrap().is_closed();
+        if durable && !failed {
+            self.promote_pending(peer, p);
+        } else {
+            self.splice_rejected_pending(peer, p, now);
+        }
+    }
+
+    fn promote_pending(&mut self, peer: SocketAddr, p: PendingInitial) {
+        // Promote intact: the buffered server flight flushes on the run loop's
+        // next `flush()`, right after this decision completes.
+        let result = p.shared.core.lock().unwrap().authorize_client_hello();
+        if result.is_err() {
+            p.shared
+                .core
+                .lock()
+                .unwrap()
+                .close_transport(0x100 + 80, 0x06, b"handshake failed");
+        }
+        self.remove_splice(peer);
+        self.conns.insert(peer, p.shared);
+        self.dirty.lock().unwrap().insert(peer);
+    }
+
+    fn splice_rejected_pending(&mut self, peer: SocketAddr, p: PendingInitial, now: Instant) {
         decrement(&mut self.source_counts, source_key(peer));
         // Splice: drop the held core (no ParallaX bytes ever left it) and replay the
         // buffered datagrams to the origin verbatim, so the prober reaches the TRUE
@@ -1310,7 +1432,12 @@ impl Driver {
     /// captured before a process / carrier restart is still spliced after it. Without
     /// one (cold-start / tests) it falls back to the in-memory cache, which is lost on
     /// restart.
-    fn marker_fresh(&mut self, m: crate::crypto::quic_marker::Marker, _now: Instant) -> bool {
+    fn marker_fresh(
+        &mut self,
+        m: crate::crypto::quic_marker::Marker,
+        _now: Instant,
+    ) -> crate::transport::udp::marker_replay::MarkerSighting {
+        use crate::transport::udp::marker_replay::MarkerSighting;
         if let Some(guard) = self
             .server
             .as_ref()
@@ -1323,14 +1450,18 @@ impl Driver {
             // clock recovers, reopening a replay window. A genuine client merely
             // fails to terminate this once and self-heals by redialing.
             let Ok(now_unix) = crate::crypto::replay::current_unix_timestamp() else {
-                return false;
+                return MarkerSighting::Rejected;
             };
-            return guard.first_sighting(&m, now_unix);
+            return guard.begin_first_sighting(&m, now_unix);
         }
         let Ok(now_unix) = crate::crypto::replay::current_unix_timestamp() else {
-            return false;
+            return MarkerSighting::Rejected;
         };
-        self.remember_marker(m, now_unix)
+        if self.remember_marker(m, now_unix) {
+            MarkerSighting::Admitted
+        } else {
+            MarkerSighting::Rejected
+        }
     }
 
     fn remember_marker(&mut self, m: crate::crypto::quic_marker::Marker, now_unix: u64) -> bool {
@@ -2102,6 +2233,7 @@ mod tests {
         let (_, connect_rx) = mpsc::unbounded_channel();
         let (_, close_rx) = mpsc::unbounded_channel();
         let (accept_tx, _) = mpsc::unbounded_channel();
+        let (marker_persists_tx, marker_persists_rx) = mpsc::unbounded_channel();
         Driver {
             socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
             wake: Arc::new(Notify::new()),
@@ -2109,6 +2241,8 @@ mod tests {
             splices: HashMap::new(),
             marker_replay: HashMap::new(),
             pending: HashMap::new(),
+            persisting: HashMap::new(),
+            next_persist_id: 0,
             server,
             dirty: Arc::new(Mutex::new(HashSet::new())),
             deadlines: BTreeSet::new(),
@@ -2122,6 +2256,8 @@ mod tests {
             accept_tx,
             connect_rx,
             close_rx,
+            marker_persists_tx,
+            marker_persists_rx,
             #[cfg(target_os = "linux")]
             gso_scratch: Vec::new(),
         }
@@ -3508,6 +3644,7 @@ mod tests {
         let (_, connect_rx) = mpsc::unbounded_channel();
         let (_, close_rx) = mpsc::unbounded_channel();
         let (accept_tx, _) = mpsc::unbounded_channel();
+        let (marker_persists_tx, marker_persists_rx) = mpsc::unbounded_channel();
         // Drive the endpoint directly so the final Handshake packet and the
         // authenticated invalid 1-RTT packet arrive in exactly one datagram.
         let mut driver = Driver {
@@ -3517,6 +3654,8 @@ mod tests {
             splices: HashMap::new(),
             marker_replay: HashMap::new(),
             pending: HashMap::new(),
+            persisting: HashMap::new(),
+            next_persist_id: 0,
             server: None,
             dirty: Arc::new(Mutex::new(HashSet::new())),
             deadlines: BTreeSet::new(),
@@ -3530,6 +3669,8 @@ mod tests {
             accept_tx,
             connect_rx,
             close_rx,
+            marker_persists_tx,
+            marker_persists_rx,
             #[cfg(target_os = "linux")]
             gso_scratch: Vec::new(),
         };
@@ -4387,5 +4528,351 @@ mod tests {
             "explicit recv buffer ({got}) must be >= baseline ({baseline})"
         );
         assert!(applied.send.is_none(), "send was not requested");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn marker_handshake_waits_for_durable_replay_commit_and_splices_on_persist_failure() {
+        // Regression test for F-025: a server with a persistent MarkerReplayGuard
+        // must NOT authorize local ClientHello processing or emit any server
+        // flight before the marker replay entry is durably committed on disk,
+        // and must splice to the origin if persistence fails.
+        use crate::crypto::replay::ReplayCache;
+        use crate::crypto::session::X25519KeyPair;
+        use crate::tls::quic::QuicMarkerConfig;
+        use crate::transport::udp::marker_replay::MarkerReplayGuard;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_key = b"endpoint-f025-marker-replay-key!";
+
+        // Part 1: Pause persistence and prove ZERO local server bytes are emitted
+        // until the journal write actually commits; once resumed, handshake completes
+        // and the marker is already durable on disk.
+        {
+            let server_kp = X25519KeyPair::generate();
+            let psk = zeroize::Zeroizing::new(b"parallax-f025-durable-commit-psk".to_vec());
+            let path = dir.path().join("f025-paused.cache");
+            let mut cache =
+                ReplayCache::load_or_create_authenticated_with_window(&path, 64, cache_key, 3600)
+                    .unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            cache.set_pause_persist_once(entered_tx, resume_rx);
+            let guard = Arc::new(MarkerReplayGuard::new(cache));
+
+            let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let origin_addr = origin.local_addr().unwrap();
+
+            let mut cfg = Arc::try_unwrap(server_config_marker(
+                origin_addr,
+                psk.clone(),
+                server_kp.private,
+            ))
+            .ok()
+            .expect("unique test config");
+            cfg.marker_replay_guard = Some(guard);
+            let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), Arc::new(cfg))
+                .await
+                .unwrap();
+            let server_addr = server.local_addr().unwrap();
+
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            client.set_default_client_config(Arc::new(
+                ClientConfig::new(Arc::new(AcceptAnyServerCert), vec![b"h3".to_vec()]).with_marker(
+                    QuicMarkerConfig {
+                        psk,
+                        server_static_public: server_kp.public,
+                    },
+                ),
+            ));
+
+            let mut connect = Box::pin(client.connect(server_addr, "example.com"));
+            let mut accept = Box::pin(server.accept());
+
+            // Drive client connect until server enters persist_pending().
+            let enter = tokio::task::spawn_blocking(move || {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("server must enter marker replay persistence")
+            });
+            tokio::select! {
+                _ = &mut connect => panic!("handshake must not complete while persistence is paused"),
+                _ = &mut accept => panic!("server must not accept while persistence is paused"),
+                res = enter => res.unwrap(),
+            }
+
+            // While paused, wait briefly and assert neither accept nor origin splice fired.
+            let mut origin_buf = [0u8; 2048];
+            tokio::select! {
+                _ = &mut connect => panic!("client must not complete handshake before durable commit"),
+                _ = &mut accept => panic!("server must not accept before durable commit"),
+                _ = origin.recv_from(&mut origin_buf) => panic!("must not splice while waiting on commit"),
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+            }
+
+            // Release the paused fsync: now the handshake authorizes and completes!
+            let _ = resume_tx.send(());
+            let (c_res, s_res) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(connect, accept)
+            })
+            .await
+            .expect("handshake completes promptly after durable commit");
+            c_res.expect("client connect succeeds");
+            s_res.expect("server accept succeeds");
+
+            // Confirm the journal on disk ALREADY contains the committed entry.
+            let lines = std::fs::read_to_string(&path)
+                .map(|raw| raw.lines().count())
+                .unwrap_or(0);
+            assert!(
+                lines >= 2,
+                "journal must contain the durable marker entry once handshake completes"
+            );
+        }
+
+        // Part 1b: Using a raw client UDP socket + Core::new_client, prove the
+        // server emits ZERO wire bytes (no ServerHello / Initial ACK) while
+        // marker replay persistence is paused, and emits its handshake flight
+        // only after durable commit completes.
+        {
+            let server_kp = X25519KeyPair::generate();
+            let psk = zeroize::Zeroizing::new(b"parallax-f025-zero-wire-paused-p".to_vec());
+            let path = dir.path().join("f025-zero-wire.cache");
+            let mut cache =
+                ReplayCache::load_or_create_authenticated_with_window(&path, 64, cache_key, 3600)
+                    .unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            cache.set_pause_persist_once(entered_tx, resume_rx);
+            let guard = Arc::new(MarkerReplayGuard::new(cache));
+
+            let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let origin_addr = origin.local_addr().unwrap();
+            let mut cfg = Arc::try_unwrap(server_config_marker(
+                origin_addr,
+                psk.clone(),
+                server_kp.private,
+            ))
+            .ok()
+            .expect("unique test config");
+            cfg.marker_replay_guard = Some(guard);
+            let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), Arc::new(cfg))
+                .await
+                .unwrap();
+            let server_addr = server.local_addr().unwrap();
+
+            let raw_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client_cfg = Arc::new(
+                ClientConfig::new(Arc::new(AcceptAnyServerCert), vec![b"h3".to_vec()]).with_marker(
+                    QuicMarkerConfig {
+                        psk,
+                        server_static_public: server_kp.public,
+                    },
+                ),
+            );
+            let mut core = Core::new_client(
+                client_cfg,
+                "example.com",
+                random_cid(),
+                ConnectionId::new(&[]),
+            )
+            .unwrap();
+            let now = Instant::now();
+            while let Some(datagram) = core.poll_transmit(now) {
+                raw_client.send_to(&datagram, server_addr).await.unwrap();
+            }
+
+            tokio::task::spawn_blocking(move || {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("server must enter marker replay persistence")
+            })
+            .await
+            .unwrap();
+
+            let mut wire_buf = [0u8; 2048];
+            let mut origin_buf = [0u8; 2048];
+            tokio::select! {
+                res = raw_client.recv_from(&mut wire_buf) => {
+                    panic!("server must emit zero handshake bytes before durable commit, got {res:?}");
+                }
+                res = origin.recv_from(&mut origin_buf) => {
+                    panic!("server must not splice while waiting on durable commit, got {res:?}");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+            }
+
+            let _ = resume_tx.send(());
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(5), raw_client.recv_from(&mut wire_buf))
+                    .await
+                    .expect("server must emit local handshake flight after durable commit")
+                    .unwrap();
+            assert_eq!(from, server_addr);
+            assert!(
+                n > 0,
+                "server emitted local handshake response after commit"
+            );
+        }
+
+        // Part 2: Inject a persist failure and prove the server NEVER authorizes
+        // locally and instead splices the Initial flight verbatim to the origin.
+        {
+            let server_kp = X25519KeyPair::generate();
+            let psk = zeroize::Zeroizing::new(b"parallax-f025-failed-persist-psk".to_vec());
+            let path = dir.path().join("f025-failed.cache");
+            let mut cache =
+                ReplayCache::load_or_create_authenticated_with_window(&path, 64, cache_key, 3600)
+                    .unwrap();
+            cache.fail_next_persists_for_test(1);
+            let guard = Arc::new(MarkerReplayGuard::new(cache));
+
+            let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let origin_addr = origin.local_addr().unwrap();
+            let (otx, mut orx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let mut b = vec![0u8; 2048];
+                while let Ok((n, _)) = origin.recv_from(&mut b).await {
+                    if otx.send(n).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut cfg = Arc::try_unwrap(server_config_marker(
+                origin_addr,
+                psk.clone(),
+                server_kp.private,
+            ))
+            .ok()
+            .expect("unique test config");
+            cfg.marker_replay_guard = Some(guard);
+            let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), Arc::new(cfg))
+                .await
+                .unwrap();
+            let server_addr = server.local_addr().unwrap();
+
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            client.set_default_client_config(Arc::new(
+                ClientConfig::new(Arc::new(AcceptAnyServerCert), vec![b"h3".to_vec()]).with_marker(
+                    QuicMarkerConfig {
+                        psk,
+                        server_static_public: server_kp.public,
+                    },
+                ),
+            ));
+
+            let failed_start = Instant::now();
+            let connect_res = tokio::time::timeout(
+                Duration::from_millis(250),
+                client.connect(server_addr, "example.com"),
+            )
+            .await;
+            assert!(
+                connect_res.is_err(),
+                "handshake must not succeed locally when marker replay persistence fails"
+            );
+            let spliced = tokio::time::timeout(Duration::from_millis(750), orx.recv())
+                .await
+                .expect("failed persist must splice promptly (well before MARKER_PERSIST_TIMEOUT)")
+                .expect("origin channel open");
+            assert!(
+                failed_start.elapsed() < Duration::from_secs(2),
+                "splice must be driven by persist failure, not MARKER_PERSIST_TIMEOUT (took {:?})",
+                failed_start.elapsed()
+            );
+            assert!(
+                spliced >= MIN_INITIAL_DATAGRAM,
+                "origin received full spliced Initial ({spliced} bytes)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_persist_completion_cannot_promote_replacement_flight_for_same_peer() {
+        // Regression test for F-025 generation-token guard: if persisting Flight #1
+        // from `peer` is evicted (e.g. by an oversize datagram) and Flight #2 from
+        // the same `peer` enters `persisting`, a stale `(peer, id1, true)` from
+        // Flight #1 MUST be ignored and MUST NOT promote Flight #2 before Flight #2's
+        // own persistence commits.
+        use crate::crypto::session::X25519KeyPair;
+        use crate::transport::udp::quic::transport_params::TransportParameters;
+
+        let server_kp = X25519KeyPair::generate();
+        let psk = zeroize::Zeroizing::new(b"parallax-f025-aba-generation-psk".to_vec());
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let cfg = server_config_marker(origin_addr, psk, server_kp.private);
+        let mut driver = test_driver(Some(cfg)).await;
+
+        let peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let make_pending = |dcid_byte: u8| {
+            let core = Core::new_server(
+                driver.server.as_ref().unwrap().cert_chain.clone(),
+                &driver.server.as_ref().unwrap().signing_key_pkcs8,
+                vec![b"h3".to_vec()],
+                TransportParameters::server(&[dcid_byte; 8]).encode_server(),
+                ConnectionId::new(&[dcid_byte; 8]),
+            )
+            .unwrap();
+            let shared = Arc::new(ConnShared {
+                core: Mutex::new(core),
+                peer,
+                initial_dcid: ConnectionId::new(&[dcid_byte; 8]),
+                event: Notify::new(),
+                relay_failure: watch::Sender::new(false),
+                wake: driver.wake.clone(),
+                dirty: driver.dirty.clone(),
+                read_wakers: Mutex::new(Vec::new()),
+                write_wakers: Mutex::new(Vec::new()),
+                accept_taken: std::sync::atomic::AtomicBool::new(false),
+            });
+            PendingInitial {
+                shared,
+                datagrams: vec![vec![0xc0; MIN_INITIAL_DATAGRAM]],
+                created: Instant::now(),
+            }
+        };
+
+        let pending1 = make_pending(1);
+        let pending2 = make_pending(2);
+
+        // Insert Flight #1 (gen 1), evict it via oversize datagram, insert Flight #2 (gen 2).
+        let src = source_key(peer);
+        driver.persisting.insert(peer, (1, pending1));
+        *driver.source_counts.entry(src).or_default() += 1;
+        *driver.pending_sources.entry(src).or_default() += 1;
+
+        let oversize = vec![0xff; driver.recv_cap() + 1];
+        driver.on_datagram(&oversize, peer, 0);
+        assert!(
+            !driver.persisting.contains_key(&peer),
+            "oversize datagram must evict Flight #1 from persisting"
+        );
+
+        driver.persisting.insert(peer, (2, pending2));
+        *driver.source_counts.entry(src).or_default() += 1;
+        *driver.pending_sources.entry(src).or_default() += 1;
+
+        // Stale completion for generation 1 MUST be ignored (neither promote nor splice gen 2).
+        driver.finish_persisting(peer, 1, true, Instant::now());
+        assert!(
+            driver.persisting.get(&peer).is_some_and(|(id, _)| *id == 2),
+            "stale gen-1 completion must leave gen-2 persisting untouched"
+        );
+        assert!(
+            !driver.conns.contains_key(&peer),
+            "gen-2 flight must not be promoted by gen-1 persistence completion"
+        );
+
+        // Stale failure for generation 1 MUST also be ignored.
+        driver.finish_persisting(peer, 1, false, Instant::now());
+        assert!(
+            driver.persisting.get(&peer).is_some_and(|(id, _)| *id == 2),
+            "stale gen-1 failure must not splice gen-2"
+        );
     }
 }

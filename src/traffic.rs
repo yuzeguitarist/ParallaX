@@ -181,6 +181,21 @@ impl PaddingProfile {
         Ok(())
     }
 
+    pub(crate) const EOF_SENTINEL_TRAILER: u16 = u16::MAX;
+
+    pub(crate) fn is_eof_trailer(padded: &[u8]) -> bool {
+        padded.len() >= 2
+            && u16::from_be_bytes([padded[padded.len() - 2], padded[padded.len() - 1]])
+                == Self::EOF_SENTINEL_TRAILER
+    }
+
+    pub(crate) fn sample_eof_pad_len<R>(&self, rng: &mut R) -> usize
+    where
+        R: Rng + ?Sized,
+    {
+        self.sample_padding_len(0, rng) as usize
+    }
+
     pub(crate) fn unpadded_len(padded: &[u8]) -> Result<usize, TrafficError> {
         if padded.len() < 2 {
             return Err(TrafficError::PaddedFrameTooShort);

@@ -8,15 +8,15 @@
 //! 1. [`ClientHandshake::new`] generates the X25519 + ML-KEM-768 hybrid key share
 //!    and the Safari-26 H3 ClientHello.
 //! 2. [`write_handshake`] emits the ClientHello (Initial CRYPTO).
-//! 3. [`read_handshake`] consumes the ServerHello (Initial), derives the handshake
+//! 3. [`read_handshake_at`] consumes the ServerHello (Initial), derives the handshake
 //!    secrets; the next [`write_handshake`] returns [`KeyChange::Handshake`].
-//! 4. [`read_handshake`] consumes EE / Certificate / CertificateVerify / Finished
+//! 4. [`read_handshake_at`] consumes EE / Certificate / CertificateVerify / Finished
 //!    (Handshake CRYPTO), verifies the server Finished MAC, derives the 1-RTT and
 //!    exporter secrets; the next [`write_handshake`] emits the client Finished and
 //!    returns [`KeyChange::OneRtt`].
 //!
 //! [`write_handshake`]: ClientHandshake::write_handshake
-//! [`read_handshake`]: ClientHandshake::read_handshake
+//! [`read_handshake_at`]: ClientHandshake::read_handshake_at
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,7 +39,7 @@ use super::schedule::{
 use super::suite::CipherSuite;
 use super::ticket::{decode_new_session_ticket, ClientTicket};
 use super::{
-    ClientConfig, QuicTlsError, Side, ALERT_BAD_CERTIFICATE, ALERT_DECODE_ERROR,
+    ClientConfig, CryptoLevel, QuicTlsError, Side, ALERT_BAD_CERTIFICATE, ALERT_DECODE_ERROR,
     ALERT_DECRYPT_ERROR, ALERT_ILLEGAL_PARAMETER, ALERT_MISSING_EXTENSION,
     ALERT_UNEXPECTED_MESSAGE, ALERT_UNSUPPORTED_EXTENSION, QUIC_VERSION_V1,
 };
@@ -123,8 +123,8 @@ pub struct ClientHandshake {
     pending_1rtt_keys: Option<Keys>,
     handshake_complete: bool,
 
-    // Inbound.
-    inbound: Vec<u8>,
+    // Inbound, strictly isolated per QUIC encryption level (RFC 9001 §4.1.3).
+    inbound: [Vec<u8>; 3],
     read_state: ReadState,
     failed_alert: Option<u8>,
     notified_handshake_data: bool,
@@ -342,7 +342,7 @@ impl ClientHandshake {
             pending_client_finished: None,
             pending_1rtt_keys: None,
             handshake_complete: false,
-            inbound: Vec::new(),
+            inbound: [Vec::new(), Vec::new(), Vec::new()],
             read_state: ReadState::ServerHello,
             failed_alert: None,
             notified_handshake_data: false,
@@ -514,19 +514,37 @@ impl ClientHandshake {
         Some(t)
     }
 
-    /// Feed reassembled CRYPTO-stream bytes. Returns `Ok(true)` the first time
-    /// handshake data (ALPN / completion) becomes available, else `Ok(false)`.
-    pub fn read_handshake(&mut self, data: &[u8]) -> Result<bool, QuicTlsError> {
+    fn expected_crypto_level(&self) -> CryptoLevel {
+        match self.read_state {
+            ReadState::ServerHello => CryptoLevel::Initial,
+            ReadState::EncryptedExtensions
+            | ReadState::Certificate
+            | ReadState::CertificateVerify
+            | ReadState::Finished => CryptoLevel::Handshake,
+            ReadState::Complete => CryptoLevel::OneRtt,
+        }
+    }
+
+    /// Feed reassembled CRYPTO-stream bytes carrying the QUIC encryption level
+    /// of the packet that delivered them (RFC 9001 §4.1.3). Returns `Ok(true)`
+    /// the first time handshake data (ALPN / completion) becomes available.
+    pub fn read_handshake_at(
+        &mut self,
+        level: CryptoLevel,
+        data: &[u8],
+    ) -> Result<bool, QuicTlsError> {
         if let Some(description) = self.failed_alert {
             return Err(QuicTlsError::alert(
                 description,
                 "TLS session already failed",
             ));
         }
-        let result = self.read_handshake_inner(data);
+        let result = self.read_handshake_at_inner(level, data);
         if let Err(error) = &result {
             self.failed_alert = Some(error.alert_description().unwrap_or(80));
-            self.inbound.clear();
+            for buf in &mut self.inbound {
+                buf.clear();
+            }
             self.pending_0rtt_keys = None;
             self.pending_handshake_keys = None;
             self.pending_client_finished = None;
@@ -536,27 +554,97 @@ impl ClientHandshake {
         result
     }
 
-    fn read_handshake_inner(&mut self, data: &[u8]) -> Result<bool, QuicTlsError> {
-        self.inbound.extend_from_slice(data);
+    /// Test-only helper for unit tests that pass combined handshake flights
+    /// without QUIC packet-space framing. Routes each message at the current
+    /// state's expected encryption level.
+    #[cfg(test)]
+    pub fn read_handshake(&mut self, data: &[u8]) -> Result<bool, QuicTlsError> {
+        let mut remaining = data;
+        let mut newly_ready = false;
+        while !remaining.is_empty() {
+            let level = self.expected_crypto_level();
+            let idx = level as usize;
+            let buffered = self.inbound[idx].len();
+            let take = if buffered >= 4 {
+                let len = ((self.inbound[idx][1] as usize) << 16)
+                    | ((self.inbound[idx][2] as usize) << 8)
+                    | (self.inbound[idx][3] as usize);
+                (4 + len).saturating_sub(buffered).min(remaining.len())
+            } else if buffered + remaining.len() >= 4 {
+                let mut hdr = [0u8; 4];
+                hdr[..buffered].copy_from_slice(&self.inbound[idx]);
+                hdr[buffered..].copy_from_slice(&remaining[..4 - buffered]);
+                let len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+                if len > MAX_HANDSHAKE_MESSAGE {
+                    remaining.len()
+                } else {
+                    (4 + len).saturating_sub(buffered).min(remaining.len())
+                }
+            } else {
+                remaining.len()
+            };
+            newly_ready |= self.read_handshake_at(level, &remaining[..take])?;
+            remaining = &remaining[take..];
+        }
+        Ok(newly_ready)
+    }
+
+    fn read_handshake_at_inner(
+        &mut self,
+        level: CryptoLevel,
+        data: &[u8],
+    ) -> Result<bool, QuicTlsError> {
+        if data.is_empty() {
+            return Ok(false);
+        }
+        let idx = level as usize;
+        if self.inbound[..idx].iter().any(|buf| !buf.is_empty()) {
+            return Err(QuicTlsError::alert(
+                ALERT_UNEXPECTED_MESSAGE,
+                "incomplete handshake message across encryption levels",
+            ));
+        }
+        if level != self.expected_crypto_level() {
+            return Err(QuicTlsError::alert(
+                ALERT_UNEXPECTED_MESSAGE,
+                format!(
+                    "unexpected CRYPTO data at {level:?}, expected {:?}",
+                    self.expected_crypto_level()
+                ),
+            ));
+        }
+        self.inbound[idx].extend_from_slice(data);
         let mut newly_ready = false;
         loop {
-            if self.inbound.len() < 4 {
+            if self.inbound[idx].is_empty() {
                 break;
             }
-            let len = ((self.inbound[1] as usize) << 16)
-                | ((self.inbound[2] as usize) << 8)
-                | (self.inbound[3] as usize);
+            if level != self.expected_crypto_level() {
+                return Err(QuicTlsError::alert(
+                    ALERT_UNEXPECTED_MESSAGE,
+                    format!(
+                        "unexpected trailing CRYPTO bytes at {level:?}, expected {:?}",
+                        self.expected_crypto_level()
+                    ),
+                ));
+            }
+            if self.inbound[idx].len() < 4 {
+                break;
+            }
+            let len = ((self.inbound[idx][1] as usize) << 16)
+                | ((self.inbound[idx][2] as usize) << 8)
+                | (self.inbound[idx][3] as usize);
             if len > MAX_HANDSHAKE_MESSAGE {
                 return Err(QuicTlsError::alert(
                     ALERT_DECODE_ERROR,
                     "handshake message exceeds maximum",
                 ));
             }
-            if self.inbound.len() < 4 + len {
+            if self.inbound[idx].len() < 4 + len {
                 break;
             }
-            let message = self.inbound[..4 + len].to_vec();
-            self.inbound.drain(..4 + len);
+            let message = self.inbound[idx][..4 + len].to_vec();
+            self.inbound[idx].drain(..4 + len);
             self.process_message(&message)?;
             // Handshake data is "ready" once EncryptedExtensions has been processed
             // (the negotiated ALPN + peer transport parameters are then available),
@@ -3140,5 +3228,142 @@ mod tests {
             .export_keying_material(&mut server_exporter, b"no early", b"context")
             .unwrap();
         assert_eq!(client_exporter, server_exporter);
+    }
+
+    #[test]
+    fn rejects_forged_initial_and_cross_level_new_session_ticket() {
+        // Regression test for F-029: NewSessionTicket must be accepted ONLY at
+        // CryptoLevel::OneRtt; Initial / Handshake / cross-level split bytes
+        // must fail closed with ALERT_UNEXPECTED_MESSAGE and never store a ticket.
+        use super::super::ticket::{
+            encode_new_session_ticket, NewSessionTicket, QUIC_MAX_EARLY_DATA,
+        };
+
+        let make_completed_client = || {
+            let mut client = ClientHandshake::new(
+                Arc::new(ClientConfig::new(
+                    Arc::new(super::super::AcceptAnyServerCert),
+                    vec![b"h3".to_vec()],
+                )),
+                QUIC_VERSION_V1,
+                "example.com",
+                vec![0x0f, 0],
+                &[],
+            )
+            .unwrap();
+            let mut server = authentication_test_server();
+            let mut hello = Vec::new();
+            assert!(client.write_handshake(&mut hello).is_none());
+            server
+                .read_handshake_at(CryptoLevel::Initial, &hello)
+                .unwrap();
+
+            let mut server_hello = Vec::new();
+            assert!(matches!(
+                server.write_handshake(&mut server_hello),
+                Some(KeyChange::Handshake { .. }) | None
+            ));
+            if server_hello.is_empty() {
+                panic!("server must emit ServerHello");
+            }
+            let mut handshake_flight = Vec::new();
+            let mut saw_one_rtt = false;
+            while let Some(kc) = server.write_handshake(&mut handshake_flight) {
+                if matches!(kc, KeyChange::OneRtt { .. }) {
+                    saw_one_rtt = true;
+                }
+            }
+            assert!(saw_one_rtt);
+
+            client
+                .read_handshake_at(CryptoLevel::Initial, &server_hello)
+                .unwrap();
+            client
+                .read_handshake_at(CryptoLevel::Handshake, &handshake_flight)
+                .unwrap();
+            let mut client_fin = Vec::new();
+            let _ = client.write_handshake(&mut client_fin);
+            let _ = client.write_handshake(&mut client_fin);
+            assert!(!client.is_handshaking());
+            client
+        };
+
+        let forged_ticket = encode_new_session_ticket(&NewSessionTicket {
+            lifetime_secs: 600,
+            age_add: 0x11223344,
+            nonce: vec![0xaa; 8],
+            ticket: vec![0xbb; 32],
+            max_early_data: Some(QUIC_MAX_EARLY_DATA),
+        })
+        .unwrap();
+
+        // 1. Forged Initial-level NewSessionTicket is rejected and never stored.
+        let mut client = make_completed_client();
+        let err = client
+            .read_handshake_at(CryptoLevel::Initial, &forged_ticket)
+            .unwrap_err();
+        assert_eq!(err.alert_description(), Some(ALERT_UNEXPECTED_MESSAGE));
+        assert!(client.take_session_ticket(1_000).is_none());
+
+        // 2. Forged Handshake-level NewSessionTicket is rejected and never stored.
+        let mut client = make_completed_client();
+        let err = client
+            .read_handshake_at(CryptoLevel::Handshake, &forged_ticket)
+            .unwrap_err();
+        assert_eq!(err.alert_description(), Some(ALERT_UNEXPECTED_MESSAGE));
+        assert!(client.take_session_ticket(1_000).is_none());
+
+        // 3. Cross-level split: buffer a valid partial Handshake-level message
+        //    at Handshake level (accepted into self.inbound[Handshake]), then
+        //    deliver OneRtt CRYPTO bytes — the lower-level residual guard must
+        //    reject with ALERT_UNEXPECTED_MESSAGE.
+        let mut partial_client = ClientHandshake::new(
+            Arc::new(ClientConfig::new(
+                Arc::new(super::super::AcceptAnyServerCert),
+                vec![b"h3".to_vec()],
+            )),
+            QUIC_VERSION_V1,
+            "example.com",
+            vec![0x0f, 0],
+            &[],
+        )
+        .unwrap();
+        let mut partial_server = authentication_test_server();
+        let mut partial_ch = Vec::new();
+        assert!(partial_client.write_handshake(&mut partial_ch).is_none());
+        partial_server
+            .read_handshake_at(CryptoLevel::Initial, &partial_ch)
+            .unwrap();
+        let mut partial_sh = Vec::new();
+        let _ = partial_server.write_handshake(&mut partial_sh);
+        let mut partial_hs = Vec::new();
+        while partial_server.write_handshake(&mut partial_hs).is_some() {}
+        partial_client
+            .read_handshake_at(CryptoLevel::Initial, &partial_sh)
+            .unwrap();
+        // Feed only a partial Handshake-level prefix (buffers cleanly without error).
+        partial_client
+            .read_handshake_at(CryptoLevel::Handshake, &partial_hs[..6])
+            .unwrap();
+        assert!(!partial_client.inbound[CryptoLevel::Handshake as usize].is_empty());
+        // Attempting to continue at OneRtt while Handshake has buffered partial bytes fails.
+        let err_split = partial_client
+            .read_handshake_at(CryptoLevel::OneRtt, &partial_hs[6..])
+            .unwrap_err();
+        assert_eq!(
+            err_split.alert_description(),
+            Some(ALERT_UNEXPECTED_MESSAGE)
+        );
+        assert!(err_split.to_string().contains("across encryption levels"));
+
+        // 4. Genuine 1-RTT NewSessionTicket is accepted and stored.
+        let mut client = make_completed_client();
+        client
+            .read_handshake_at(CryptoLevel::OneRtt, &forged_ticket)
+            .unwrap();
+        let stored = client
+            .take_session_ticket(1_000)
+            .expect("genuine 1-RTT NewSessionTicket must be accepted");
+        assert_eq!(stored.ticket, vec![0xbb; 32]);
     }
 }

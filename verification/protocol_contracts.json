@@ -1483,7 +1483,7 @@
         },
         {
           "file": "src/tls/quic/server.rs",
-          "symbol": "ServerHandshake::read_handshake",
+          "symbol": "ServerHandshake::read_handshake_at",
           "kind": "fn"
         },
         {

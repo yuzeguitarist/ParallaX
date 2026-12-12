@@ -522,5 +522,258 @@ class ShutdownTests(unittest.TestCase):
                 process.communicate(timeout=3)
 
 
+class CompletionAndLoggingSecurityTests(unittest.TestCase):
+    def start_server(self, output_dir, **kwargs):
+        server = relay.BoundedHTTPServer(("127.0.0.1", 0), relay.LabHandler, **kwargs)
+        server.args = arguments(host="example.com", output=output_dir)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread
+
+    def test_incomplete_post_done_times_out_and_bounded_handlers_reject_excess(self):
+        # F-006 regression: incomplete POST /done bodies hit a finite deadline
+        # and excess concurrent HTTP connections receive 503 instead of spawning
+        # unbounded threads.
+        with tempfile.TemporaryDirectory() as td:
+            server, thread = self.start_server(
+                pathlib.Path(td), max_handlers=2, request_timeout=1.0
+            )
+            port = server.server_port
+            stalled = []
+            try:
+                # Hold both handler slots with incomplete POST /done bodies.
+                for _ in range(2):
+                    sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+                    sock.sendall(
+                        b"POST /done HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length: 100\r\n\r\n{\"trial\":"
+                    )
+                    stalled.append(sock)
+
+                # Wait briefly until both slots are occupied, then verify a 3rd
+                # concurrent connection gets rejected immediately with 503.
+                deadline = relay.time.monotonic() + 2.0
+                got_503 = False
+                while relay.time.monotonic() < deadline:
+                    probe = socket.create_connection(("127.0.0.1", port), timeout=1)
+                    try:
+                        probe.settimeout(1.0)
+                        probe.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        resp = probe.recv(256)
+                        if b"503 Service Unavailable" in resp:
+                            got_503 = True
+                            break
+                    finally:
+                        probe.close()
+                    relay.time.sleep(0.02)
+                self.assertTrue(got_503, "expected 503 when concurrent handler limit is reached")
+
+                # Stalled handlers must terminate around request_timeout with 408.
+                for sock in stalled:
+                    sock.settimeout(3.0)
+                    reply = sock.recv(512)
+                    self.assertIn(b"408", reply)
+
+                # Slowloris trickle regression: trickling 1 byte every 0.15s
+                # must STILL hit the wall-clock request_timeout (1.0s) via
+                # BufferedReader.read1() instead of resetting socket timeout.
+                trickle = socket.create_connection(("127.0.0.1", port), timeout=2)
+                try:
+                    trickle.settimeout(3.0)
+                    trickle.sendall(
+                        b"POST /done HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length: 4096\r\n\r\n"
+                    )
+                    started = relay.time.monotonic()
+                    for _ in range(12):
+                        try:
+                            trickle.sendall(b" ")
+                        except OSError:
+                            break
+                        if relay.time.monotonic() - started > 1.4:
+                            break
+                        relay.time.sleep(0.15)
+                    reply = trickle.recv(512)
+                    elapsed = relay.time.monotonic() - started
+                    self.assertIn(b"408", reply)
+                    self.assertLess(elapsed, 2.5, f"trickled body exceeded wall deadline ({elapsed:.2f}s)")
+                finally:
+                    trickle.close()
+
+                # Slowloris header-trickle regression: trickling incomplete
+                # request headers 1 byte every 0.15s must STILL hit the absolute
+                # wall-clock deadline and release the handler slot.
+                hdr_trickle = socket.create_connection(("127.0.0.1", port), timeout=2)
+                try:
+                    hdr_trickle.settimeout(3.0)
+                    hdr_trickle.sendall(b"GET /health HTTP/1.1\r\nX-Slow: ")
+                    started = relay.time.monotonic()
+                    closed = False
+                    for _ in range(15):
+                        try:
+                            hdr_trickle.sendall(b"a")
+                        except OSError:
+                            closed = True
+                            break
+                        if relay.time.monotonic() - started > 1.8:
+                            break
+                        relay.time.sleep(0.15)
+                    if not closed:
+                        try:
+                            leftover = hdr_trickle.recv(256)
+                            closed = leftover == b"" or b"408" in leftover
+                        except OSError:
+                            closed = True
+                    elapsed = relay.time.monotonic() - started
+                    self.assertTrue(closed, "header-trickle connection was not closed by deadline")
+                    self.assertLess(elapsed, 2.5, f"header trickle exceeded wall deadline ({elapsed:.2f}s)")
+                finally:
+                    hdr_trickle.close()
+
+                # After stalled handlers release their slots, normal requests succeed.
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    conn.request("GET", "/health")
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                finally:
+                    conn.close()
+            finally:
+                for sock in stalled:
+                    sock.close()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+
+    def test_post_done_rejects_nested_json_bomb_and_writes_compact_bounded_schema(self):
+        # F-007 regression: deeply nested or arbitrary extra JSON fields must be
+        # rejected, and valid completions are stored compactly within budget.
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = pathlib.Path(td)
+            server, thread = self.start_server(out_dir, request_timeout=2.0)
+            port = server.server_port
+            try:
+                # 1. Deeply nested JSON expansion bomb (~16 KiB input that would
+                #    explode to ~14.8 MB under indent=2).
+                depth = 2000
+                bomb = ('{"trial":"bomb","x":' + "[" * depth + "0" + "]" * depth + "}").encode()
+                self.assertLessEqual(len(bomb), relay.MAX_DONE_BODY_BYTES)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                conn.request("POST", "/done", body=bomb, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 400)
+                self.assertFalse((out_dir / "bomb.json").exists())
+
+                # 2. Unknown extra field or wrong value type rejected.
+                for bad in (
+                    {"trial": "extra", "unexpected": [1, 2, 3]},
+                    {"trial": "bad_errs", "errors": [{"nested": 1}]},
+                    {"trial": "bad_num", "completed": True},
+                    {"trial": "bad_prof", "profile": "evil"},
+                    {"trial": "huge_elapsed", "elapsed_ms": 10**400},
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    conn.request("POST", "/done", body=json.dumps(bad).encode(),
+                                 headers={"Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    conn.close()
+                    self.assertEqual(resp.status, 400, bad)
+
+                # 3. Valid completion saves compactly (single line, no indentation explosion).
+                good = {
+                    "trial": "clean_trial_1",
+                    "profile": "single",
+                    "host": "example.com",
+                    "completed": 1,
+                    "verified_bodies": 1,
+                    "body_bytes": 8192,
+                    "opaque_bodies": 0,
+                    "resource_protocols": ["h2"],
+                    "errors": [],
+                    "elapsed_ms": 42.5,
+                }
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                conn.request("POST", "/done", body=json.dumps(good).encode(),
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                saved_bytes = (out_dir / "clean_trial_1.json").read_bytes()
+                self.assertLessEqual(len(saved_bytes), 512)
+                self.assertEqual(saved_bytes.count(b"\n"), 1)
+                saved = json.loads(saved_bytes)
+                self.assertEqual(saved["trial"], "clean_trial_1")
+                self.assertIn("observed_at_utc", saved)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+
+    def test_blocked_stdout_pipe_does_not_stall_event_loop_or_tunnels(self):
+        # F-020 regression: even when stdout is a pipe whose reader stops
+        # draining and fills the OS pipe buffer completely, rejected SOCKS floods
+        # drop excess diagnostics without blocking the asyncio loop.
+        reservations = [socket.socket() for _ in range(4)]
+        for sock in reservations:
+            sock.bind(("127.0.0.1", 0))
+        ports = [sock.getsockname()[1] for sock in reservations]
+        for sock in reservations:
+            sock.close()
+        pac_port, observe_port, socks_port, connect_port = ports
+
+        with tempfile.TemporaryDirectory() as directory:
+            command = [
+                sys.executable, "-B", str(pathlib.Path(relay.__file__).resolve()),
+                "--host", "example.invalid", "--output", directory,
+                "--pac-port", str(pac_port), "--observe-port", str(observe_port),
+                "--normal-socks-port", str(socks_port), "--http-connect-port", str(connect_port),
+            ]
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 5)[0], "relay did not start")
+                self.assertTrue(json.loads(process.stdout.readline().decode())["ready"])
+
+                # Stop reading process.stdout completely and flood enough
+                # rejected SOCKS requests (>128 KiB of JSON diagnostics) to fill
+                # the OS pipe buffer and the bounded diagnostic queue.
+                bad_req = b"\x05\x01\x00\x05\x01\x00\x03\x0bother.local\x00\x50"
+                for _ in range(1200):
+                    s = socket.create_connection(("127.0.0.1", socks_port), timeout=2)
+                    try:
+                        s.settimeout(2.0)
+                        s.sendall(bad_req)
+                        reply = bytearray()
+                        while len(reply) < 4:
+                            chunk = s.recv(16)
+                            if not chunk:
+                                break
+                            reply.extend(chunk)
+                        self.assertEqual(bytes(reply[:4]), b"\x05\x00\x05\x02")
+                    finally:
+                        s.close()
+
+                # Verify the asyncio HTTP CONNECT listener is STILL responsive
+                # right after the pipe is saturated.
+                s = socket.create_connection(("127.0.0.1", connect_port), timeout=2)
+                try:
+                    s.settimeout(2.0)
+                    s.sendall(b"CONNECT other.local:80 HTTP/1.1\r\nHost: other.local:80\r\n\r\n")
+                    reply = s.recv(128)
+                    self.assertIn(b"403 Forbidden", reply)
+                finally:
+                    s.close()
+            finally:
+                process.send_signal(signal.SIGTERM)
+                try:
+                    process.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate(timeout=3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -185,6 +185,41 @@ class ReassemblyTests(unittest.TestCase):
                     analyze.EvidenceError, "TCP timestamp"):
                 self.load_mock_packets(lines)
 
+    def test_max_pending_ranges_with_identical_retransmissions_stays_linear_and_bounded(self):
+        # F-009 regression: 4,096 separated intervals followed by thousands of
+        # identical retransmissions must run in O(log R) per retransmission
+        # without full-list scans/rebuilds, while still catching conflicting
+        # overlaps and rejecting adversarial cumulative shift thrashing.
+        import time
+        tracker = analyze.TcpDirection()
+        tracker.feed(100, b"", True, 0, 0)
+        # Create 4,096 disjoint 1-byte intervals separated by 1-byte gaps.
+        for i in range(analyze.MAX_PENDING_RANGES):
+            tracker.feed(101 + i * 2, b"a", False, i, 0)
+        self.assertEqual(len(tracker.ranges), analyze.MAX_PENDING_RANGES)
+
+        work_before = tracker.reassembly_work
+        started = time.monotonic()
+        for r in range(20_000):
+            idx = r % analyze.MAX_PENDING_RANGES
+            tracker.feed(101 + idx * 2, b"a", False, 10_000 + r, 0)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.0, f"retransmissions took too long: {elapsed:.2f}s")
+        self.assertEqual(tracker.reassembly_work - work_before, 20_000)
+        # Conflicting overlap in the middle of the retained ranges is still rejected.
+        with self.assertRaisesRegex(analyze.EvidenceError, "conflicting TCP overlap"):
+            tracker.feed(101 + 2048 * 2, b"b", False, 99_999, 0)
+
+        # Adversarial reverse-order / head-thrashing shifts hit MAX_REASSEMBLY_WORK
+        # deterministically instead of burning unbounded quadratic CPU.
+        thrasher = analyze.TcpDirection()
+        thrasher.feed(100, b"", True, 0, 0)
+        with self.assertRaisesRegex(analyze.EvidenceError, "reassembly work exceeds bound"):
+            # Insert intervals in descending offset order (every insert at index 0
+            # shifts all existing intervals).
+            for i in range(analyze.MAX_PENDING_RANGES, 0, -1):
+                thrasher.feed(101 + i * 2, b"z", False, i, 0)
+
 
 class StatisticalTests(unittest.TestCase):
     def test_absent_classes_and_nonfinite_data_never_return_chance(self):

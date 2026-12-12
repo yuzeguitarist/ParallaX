@@ -122,6 +122,14 @@ pub struct GfwBoxReport {
     pub flows: Vec<FlowFeatures>,
     pub total_flows: usize,
     pub flagged_flows: usize,
+    /// Number of flows that carried client data but could not be retained
+    /// because the flow-registry cap was reached.
+    #[serde(default)]
+    pub omitted_data_flows: usize,
+    /// Number of retained flows whose TLS record capture was truncated by the
+    /// shared sample budget (making passive shaping checks incomplete).
+    #[serde(default)]
+    pub incomplete_observation_flows: usize,
     /// Aggregate impairment counters (UDP path).
     pub udp_datagrams_forwarded: u64,
     pub udp_datagrams_dropped: u64,

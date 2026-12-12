@@ -42,6 +42,15 @@ pub(crate) trait LegReader: Send {
     /// only at a record boundary. A TCP RST or QUIC RESET_STREAM is an error.
     fn is_clean_close(&self, err: &io::Error) -> bool;
 
+    /// Whether single-stream relays over this leg require an AEAD-authenticated
+    /// EOF record before treating stream close as a clean application EOF.
+    /// Defaults to `true` (fail-closed for plain TCP legs where TCP FIN is
+    /// unauthenticated); QUIC/H3 legs override to `false` because QUIC stream
+    /// FIN is already 1-RTT AEAD-authenticated.
+    fn requires_authenticated_eof(&self) -> bool {
+        true
+    }
+
     /// The buffer this leg receives into, for a leg that lends records out in
     /// place. The default, `None`, means callers bring their own record buffers.
     fn window(&mut self) -> Option<&mut RecordWindow> {
@@ -61,6 +70,13 @@ pub(crate) trait LegReader: Send {
 pub(crate) trait LegWriter: Send {
     fn write_records(&mut self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
     fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Whether single-stream relays over this leg must emit an AEAD-authenticated
+    /// EOF record before shutting down the underlying transport stream.
+    /// Defaults to `true` (fail-closed); QUIC/H3 legs override to `false`.
+    fn requires_authenticated_eof(&self) -> bool {
+        true
+    }
 }
 
 /// Flush a sealed record batch while reading the next source burst concurrently
@@ -143,6 +159,10 @@ where
                 io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
             )
     }
+
+    fn requires_authenticated_eof(&self) -> bool {
+        true
+    }
 }
 
 impl<R> TcpLegReader<R>
@@ -203,6 +223,13 @@ where
         }
     }
 
+    fn requires_authenticated_eof(&self) -> bool {
+        match self {
+            Self::Buffered(leg) => leg.requires_authenticated_eof(),
+            Self::Window(leg) => leg.requires_authenticated_eof(),
+        }
+    }
+
     fn window(&mut self) -> Option<&mut RecordWindow> {
         match self {
             Self::Buffered(leg) => leg.window(),
@@ -229,6 +256,10 @@ impl LegWriter for TcpLegWriter {
 
     async fn shutdown(&mut self) -> io::Result<()> {
         self.0.shutdown().await
+    }
+
+    fn requires_authenticated_eof(&self) -> bool {
+        true
     }
 }
 
@@ -424,6 +455,10 @@ impl LegReader for H3DataFrameLegReader {
     fn is_clean_close(&self, err: &io::Error) -> bool {
         self.0.is_clean_close(err)
     }
+
+    fn requires_authenticated_eof(&self) -> bool {
+        false
+    }
 }
 
 /// QUIC-stream record-writer leg that frames each record batch as bounded HTTP/3
@@ -454,6 +489,10 @@ impl LegWriter for H3DataFrameLegWriter {
 
     async fn shutdown(&mut self) -> io::Result<()> {
         AsyncWriteExt::shutdown(&mut self.0).await
+    }
+
+    fn requires_authenticated_eof(&self) -> bool {
+        false
     }
 }
 
@@ -1398,5 +1437,37 @@ mod tests {
             writer.written, b"batch-bytes",
             "the in-flight write must complete (no dropped/partial batch) before a read error",
         );
+    }
+
+    #[tokio::test]
+    async fn authenticated_eof_requirement_matches_tcp_vs_quic_legs() {
+        let (_a, b) = tokio::io::duplex(64);
+        let tcp_reader = TcpLegReader::buffered(b);
+        assert!(tcp_reader.requires_authenticated_eof());
+
+        let (_a2, b2) = tokio::io::duplex(64);
+        let session_buffered = SessionLegReader::new(b2, None);
+        assert!(session_buffered.requires_authenticated_eof());
+
+        let (_a3, b3) = tokio::io::duplex(64);
+        let session_window = SessionLegReader::new(b3, Some(2));
+        assert!(session_window.requires_authenticated_eof());
+
+        // Real TCP OwnedWriteHalf also requires authenticated EOF.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_res, _server_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (_read_half, write_half) = client_res.unwrap().into_split();
+        let tcp_writer = TcpLegWriter(write_half);
+        assert!(tcp_writer.requires_authenticated_eof());
+
+        // QUIC/H3 legs carry AEAD-authenticated stream FINs and override to false.
+        let (_se, _ce, client, _server) = loopback_pair().await;
+        let (send, recv) = client.open_bi();
+        let h3_reader = H3DataFrameLegReader::buffered(recv);
+        let h3_writer = H3DataFrameLegWriter(send);
+        assert!(!h3_reader.requires_authenticated_eof());
+        assert!(!h3_writer.requires_authenticated_eof());
     }
 }

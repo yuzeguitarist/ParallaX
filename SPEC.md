@@ -427,7 +427,10 @@ plaintext  = inner_message || padding[pad_len] || pad_len(u16 BE)
 - `pad_len` is a 2-byte big-endian, **self-describing** trailer placed at the
   END of the plaintext: the last two bytes of the decrypted plaintext give the
   number of padding bytes that immediately precede them.
-- The receiver decrypts, reads the trailing `pad_len`, strips `pad_len + 2`
+- Single-stream TCP reserves the trailer `0xffff` for authenticated EOF.
+  Its plaintext consists only of optional random padding followed by `0xffff`.
+  This record ends one direction and delivers no application bytes.
+- For ordinary records the receiver decrypts, reads the trailing `pad_len`, strips `pad_len + 2`
   bytes, and is left with `inner_message`.
 - `AAD` is the fixed per-direction label (§5.4): `b"ParallaX v1 client appdata"`
   for client→server records, `b"ParallaX v1 server appdata"` for
@@ -836,12 +839,26 @@ offset  size      field
 6+H     2         port       (u16 BE, non-zero)
 8+H     4         payload_len (u32 BE)
 12+H    payload_len  initial_payload  (0-RTT application bytes, may be empty)
+12+H+payload_len  0 or 1    auth_eof_tag (0x01; REQUIRED on single-stream TCP, ABSENT on QUIC single-stream and mux Open)
 ```
 
 Validation (each maps to a `ConnectRequestError`, §16): empty host → `EmptyHost`; host > 255
 → `HostTooLong`; non-UTF-8 host → `InvalidHost`; port == 0 → `ZeroPort`;
-trailing bytes ≠ declared `payload_len` → `InvalidPayloadLength`; < 4 bytes →
-`Truncated`; wrong magic → `BadMagic`.
+trailing bytes ≠ declared `payload_len` (or single trailing byte ≠ `0x01` where allowed) →
+`InvalidPayloadLength`; < 4 bytes → `Truncated`; wrong magic → `BadMagic`.
+
+**Single-stream TCP authenticated-EOF capability trailer & upgrade note.** On
+single-stream TCP relays, clients MUST append the 1-byte `auth_eof_tag` (`0x01`)
+trailer to `PX1C` and both peers MUST terminate clean uploads/downloads with an
+AEAD-authenticated EOF record (`PaddingProfile::EOF_SENTINEL_TRAILER`, sealed by
+`seal_eof_into` and opened as `OpenedRecord::Eof`) so a bare TCP `FIN` cannot
+be forged to truncate a stream. Servers reject untagged single-stream TCP `PX1C`
+requests before dialing any target, and older servers reject tagged requests with
+`InvalidPayloadLength` before dialing any target (including when `data_target` is
+configured). Single-stream TCP deployments therefore require a coordinated
+client/server upgrade; QUIC single-stream relays (which use QUIC's authenticated
+stream `FIN`) and multiplexed relays (which use authenticated `MuxFrameKind::Fin`
+on `Open` payloads) keep the untagged `PX1C` wire format.
 
 `host` is a textual host (e.g. `"example.com"`, `"93.184.216.34"`,
 `"2606:2800:220:1:248:1893:25c8:1946"`), not a typed address — the server
@@ -1569,6 +1586,7 @@ handled by the QUIC/H3 layer (§12.5–12.6), not by the §11.2 bands.
 
 ```
 padded_plaintext = inner_message || padding[pad_len] || u16_be(pad_len)
+                 | padding || 0xffff    (single-stream TCP EOF only, §4.3)
 sealed_record    = TLS_header(0x17,0x0303,len) || AEAD_Seal(key,nonce,padded_plaintext,AAD)
 ```
 
@@ -2399,7 +2417,7 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
   does not let an attacker forge carrier auth or recover the masks, and a leaked
   PSK alone does not either. Do not swap the HKDF salt/IKM roles (PSK is always
   the salt for these derivations).
-- **PSK is mandatory.** The regular PSK MUST decode to at least 32 bytes.
+- **PSK is mandatory.** The regular PSK MUST decode to 32–4096 bytes.
   Absolute requires exactly 32 bytes for each input (§5.2.1). The reference
   also rejects obviously low-entropy PSKs by three independent structural checks,
   chosen so that CSPRNG output essentially never trips them (a false positive would

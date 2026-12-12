@@ -347,6 +347,7 @@ pub async fn run(config: Config) -> Result<(), ClientRuntimeError> {
         .client
         .clone()
         .ok_or(ClientRuntimeError::MissingClient)?;
+    config.validate()?;
     client.data_aead.validate_transport(config.udp.enabled)?;
     let psk = config.effective_psk()?;
     // Client UDP-negotiation parameters, read at the data-session seam to decide
@@ -1180,6 +1181,28 @@ impl ClientMuxHandle {
     }
 }
 
+/// Keep the writer guarded from registration through graceful shutdown. The
+/// reader can exit with registrations still queued, or the task can be cancelled.
+struct MuxDownloadWriter(Option<Box<dyn LocalWriter>>);
+
+impl MuxDownloadWriter {
+    fn new(writer: impl LocalWriter) -> Self {
+        Self(Some(Box::new(writer)))
+    }
+
+    fn writer(&mut self) -> &mut dyn LocalWriter {
+        self.0.as_deref_mut().expect("download writer is present")
+    }
+}
+
+impl Drop for MuxDownloadWriter {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take() {
+            writer.abort();
+        }
+    }
+}
+
 /// Hands a freshly opened stream's local write half + completion one-shot to the
 /// single mux reader loop, which spawns the stream's own download task (owning the
 /// write half) and keeps only a bounded event channel to it. `outcome_tx` lets
@@ -1187,9 +1210,10 @@ impl ClientMuxHandle {
 /// per-connection task that holds the slot permit.
 struct ClientStreamRegistration {
     stream_id: u32,
-    local_write: Box<dyn LocalWriter>,
+    local_write: MuxDownloadWriter,
     outcome_tx: oneshot::Sender<DownloadOutcome>,
     epoch: Option<(watch::Receiver<u64>, u64)>,
+    cancel_rx: Option<oneshot::Receiver<()>>,
 }
 
 /// A datagram stream's receive side, handed to the reader. Unlike a byte
@@ -2407,14 +2431,16 @@ where
         .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
 
     let (outcome_tx, outcome_rx) = oneshot::channel();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
     // Register the download half with the reader before announcing the stream,
     // so an immediate server response can never race ahead of the write half.
     if register_tx
         .send(ClientStreamControl::Register(ClientStreamRegistration {
             stream_id,
-            local_write: Box::new(local_write),
+            local_write: MuxDownloadWriter::new(local_write),
             outcome_tx,
             epoch: Some((mux_pool.signals.epoch.subscribe(), mux.epoch)),
+            cancel_rx: Some(cancel_rx),
         }))
         .await
         .is_err()
@@ -2423,10 +2449,15 @@ where
     }
     open_slot.send(open_frame);
     // From here the stream exists on both ends. If the caller drops this future
-    // (an embedder cancelling a flow), the guard still resets the server side and
-    // releases the reader's download half instead of leaking both until the
-    // session ends.
-    let mut teardown = MuxStreamTeardown::armed(frame_tx.clone(), register_tx.clone(), stream_id);
+    // (an embedder cancelling a flow), the guard still resets the server side,
+    // cancels any detached local writer shutdown, and releases the reader's
+    // download half instead of leaking them until the session ends.
+    let mut teardown = MuxStreamTeardown::armed(
+        frame_tx.clone(),
+        register_tx.clone(),
+        stream_id,
+        Some(cancel_tx),
+    );
     if frame_tx.is_closed() {
         teardown.disarm();
         let _ = register_tx
@@ -2499,15 +2530,18 @@ fn next_mux_stream_id(next: &AtomicU32) -> u32 {
     next.fetch_add(2, Ordering::Relaxed) | 1
 }
 
+struct MuxStreamTeardownChannels {
+    frame_tx: mpsc::Sender<MuxFrame>,
+    register_tx: mpsc::Sender<ClientStreamControl>,
+    stream_id: u32,
+    cancel_tx: Option<oneshot::Sender<()>>,
+}
+
 /// Resets and deregisters an announced TCP-mux stream whose owning future was
 /// dropped before its own teardown ran. Disarmed on every path that tears the
 /// stream down itself, so the CLI (which never cancels a stream) is unaffected.
 struct MuxStreamTeardown {
-    channels: Option<(
-        mpsc::Sender<MuxFrame>,
-        mpsc::Sender<ClientStreamControl>,
-        u32,
-    )>,
+    channels: Option<MuxStreamTeardownChannels>,
 }
 
 impl MuxStreamTeardown {
@@ -2515,9 +2549,15 @@ impl MuxStreamTeardown {
         frame_tx: mpsc::Sender<MuxFrame>,
         register_tx: mpsc::Sender<ClientStreamControl>,
         stream_id: u32,
+        cancel_tx: Option<oneshot::Sender<()>>,
     ) -> Self {
         Self {
-            channels: Some((frame_tx, register_tx, stream_id)),
+            channels: Some(MuxStreamTeardownChannels {
+                frame_tx,
+                register_tx,
+                stream_id,
+                cancel_tx,
+            }),
         }
     }
 
@@ -2528,9 +2568,16 @@ impl MuxStreamTeardown {
 
 impl Drop for MuxStreamTeardown {
     fn drop(&mut self) {
-        let Some((frame_tx, register_tx, stream_id)) = self.channels.take() else {
+        let Some(MuxStreamTeardownChannels {
+            frame_tx,
+            register_tx,
+            stream_id,
+            cancel_tx,
+        }) = self.channels.take()
+        else {
             return;
         };
+        drop(cancel_tx);
         let reset = MuxFrame {
             stream_id,
             kind: MuxFrameKind::Reset,
@@ -2809,6 +2856,7 @@ impl Drop for ClientUdpAssociation {
             self.frame_tx.clone(),
             self.register_tx.clone(),
             self.stream_id,
+            None,
         ));
     }
 }
@@ -3046,7 +3094,10 @@ where
             abort_local_writer(&mut local_write);
             Err(err)
         }
-        None => Ok(()),
+        None => {
+            abort_local_writer(&mut local_write);
+            Ok(())
+        }
     }
 }
 
@@ -3108,7 +3159,9 @@ async fn handle_local_connection_with_cid(
     // dropping its JoinHandle alone would detach a live TCP/QUIC handshake.
     let session_abort = server_session_task.abort_handle();
     let chunk_size = max_plaintext_len(traffic.max_padding);
-    let initial_payload_cap = ConnectRequest::max_initial_payload_len(&request.host, chunk_size);
+    // Reserve 1 byte for the single-stream TCP authenticated-EOF capability trailer.
+    let initial_payload_cap =
+        ConnectRequest::max_initial_payload_len(&request.host, chunk_size.saturating_sub(1));
     // Keep the zero-RTT-style initial payload capture, but hide its small wait
     // behind the remote TCP/TLS setup instead of putting it on the critical path.
     let initial_payload_fut = async {
@@ -3144,8 +3197,13 @@ async fn handle_local_connection_with_cid(
         port: request.port,
         initial_payload,
     };
-    let connect_plaintext_len = connect_request.encoded_len();
-    let connect_record = data_session.build_connect_record(connect_request, &mut OsRng)?;
+    let connect_plaintext_len =
+        connect_request.encoded_len() + usize::from(retained_quic.is_none());
+    let connect_record = if retained_quic.is_some() {
+        data_session.build_connect_record(connect_request, &mut OsRng)?
+    } else {
+        data_session.build_connect_record_with_auth_eof(connect_request, &mut OsRng)?
+    };
     log_outer_write(
         cid,
         "client->server",
@@ -4513,6 +4571,7 @@ impl ClientRelay {
             }
             match relay_outcome {
                 None => {
+                    abort_local_writer(&mut local_write);
                     conn.close(RELAY_IDLE_CLOSE_CODE.into(), b"relay-idle");
                     Ok(())
                 }
@@ -4540,6 +4599,7 @@ impl ClientRelay {
                     // tighten the server idle floor without the client reporting a
                     // failure. The close is an idempotent no-op (peer already closed).
                     if is_peer_idle_close(&conn) {
+                        abort_local_writer(&mut local_write);
                         conn.close(RELAY_IDLE_CLOSE_CODE.into(), b"relay-idle");
                         return Ok(());
                     }
@@ -4575,7 +4635,7 @@ impl ClientRelay {
                 cid,
                 ClientRelayLimits::STANDARD,
             );
-            tokio::select! {
+            let result = tokio::select! {
                 result = async {
                     tokio::try_join!(upload, download)
                         .map(|(_seal_to_server, _open_from_server)| ())
@@ -4584,7 +4644,11 @@ impl ClientRelay {
                     tracing::debug!(cid, "client relay idle backstop reached; tearing down");
                     Ok(())
                 }
+            };
+            if result.is_err() || local_write.is_some() {
+                abort_local_writer(&mut local_write);
             }
+            result
         }
     }
 }
@@ -4749,6 +4813,22 @@ async fn client_exchange_quic_done(
     Ok(())
 }
 
+async fn finish_client_upload_leg<W: LegWriter>(
+    server_write: &mut W,
+    seal_to_server: &mut DataRecordCodec,
+    rng: &mut StdRng,
+) -> Result<(), ClientRuntimeError> {
+    if server_write.requires_authenticated_eof() {
+        let mut eof_record = Vec::new();
+        seal_to_server
+            .seal_eof_into(rng, &mut eof_record)
+            .map_err(ClientHandshakeError::from)?;
+        server_write.write_records(&eof_record).await?;
+    }
+    let _ = server_write.shutdown().await;
+    Ok(())
+}
+
 /// Drains the local app -> server direction. Returns the owned `seal_to_server`
 /// codec on a clean finish so the QUIC fast-plane teardown can seal the local
 /// DONE marker on the SAME send-direction codec (sequence continues
@@ -4797,7 +4877,7 @@ where
         // Prime: read the first burst.
         let mut n = local_read.read(&mut local_buf).await?;
         if n == 0 {
-            let _ = server_write.shutdown().await;
+            finish_client_upload_leg(&mut server_write, &mut seal_to_server, &mut rng).await?;
             return Ok(seal_to_server);
         }
         bump_client_relay_activity(&activity);
@@ -4832,7 +4912,8 @@ where
                 )
                 .await?;
                 if next_n == 0 {
-                    let _ = server_write.shutdown().await;
+                    finish_client_upload_leg(&mut server_write, &mut seal_to_server, &mut rng)
+                        .await?;
                     return Ok(seal_to_server);
                 }
                 bump_client_relay_activity(&activity);
@@ -4854,7 +4935,8 @@ where
                     .await?;
                 let next_n = local_read.read(&mut local_buf).await?;
                 if next_n == 0 {
-                    let _ = server_write.shutdown().await;
+                    finish_client_upload_leg(&mut server_write, &mut seal_to_server, &mut rng)
+                        .await?;
                     return Ok(seal_to_server);
                 }
                 bump_client_relay_activity(&activity);
@@ -4883,7 +4965,7 @@ where
             read = local_read.read(&mut local_buf) => {
                 let n = read?;
                 if n == 0 {
-                    let _ = server_write.shutdown().await;
+                    finish_client_upload_leg(&mut server_write, &mut seal_to_server, &mut rng).await?;
                     return Ok(seal_to_server);
                 }
                 bump_client_relay_activity(&activity);
@@ -4965,6 +5047,32 @@ fn abort_local_writer<W: LocalWriter>(local_write: &mut Option<W>) {
     }
 }
 
+async fn finish_local_writer_gracefully<W: LocalWriter>(
+    local_write: &mut Option<W>,
+) -> Result<(), ClientRuntimeError> {
+    let shutdown_res = {
+        let writer = local_write.as_mut().expect("download writer is present");
+        timeout(client_relay_idle_timeout(), writer.shutdown()).await
+    };
+    match shutdown_res {
+        Ok(Ok(())) => {
+            let _ = local_write.take();
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            abort_local_writer(local_write);
+            Err(ClientRuntimeError::Io(err))
+        }
+        Err(_) => {
+            abort_local_writer(local_write);
+            Err(ClientRuntimeError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "local writer shutdown timed out",
+            )))
+        }
+    }
+}
+
 async fn client_download_loop<R, W>(
     mut server_records: R,
     local_write: &mut Option<W>,
@@ -4985,6 +5093,7 @@ where
     let mut batch_records = Vec::new();
     let mut batch_plaintext = Vec::new();
     let mut deferred_read_error: Option<io::Error> = None;
+    let require_auth_eof = server_records.requires_authenticated_eof();
 
     loop {
         let record = match deferred_read_error.take() {
@@ -4992,15 +5101,13 @@ where
             None => server_records.read_record_into(&mut server_record).await,
         };
         if let Err(err) = record {
-            if server_records.is_clean_close(&err) {
-                let mut writer = local_write.take().expect("download writer is present");
-                let _ = writer.shutdown().await;
+            if !require_auth_eof && server_records.is_clean_close(&err) {
+                finish_local_writer_gracefully(local_write).await?;
                 return Ok(open_from_server);
             }
             abort_local_writer(local_write);
             return Err(ClientRuntimeError::Io(err));
         }
-        let local_write = local_write.as_mut().expect("download writer is present");
         log_record_read(cid, "server->client", "client-outer-reader", &server_record);
 
         // Opportunistically grab any records already buffered so a bulk burst is
@@ -5018,14 +5125,36 @@ where
         deferred_read_error = deferred;
 
         if record_count == 1 {
-            match open_from_server.open_in_place_payload_range(&mut server_record) {
-                Ok(plaintext) => {
+            let opened = if require_auth_eof {
+                open_from_server.open_in_place_payload_range_or_eof(&mut server_record)
+            } else {
+                open_from_server
+                    .open_in_place_payload_range(&mut server_record)
+                    .map(crate::protocol::data::OpenedRecord::Data)
+            };
+            match opened {
+                Ok(crate::protocol::data::OpenedRecord::Data(plaintext)) => {
                     if !plaintext.is_empty() {
                         bump_client_relay_activity(&activity);
-                        local_write.write_all(&server_record[plaintext]).await?;
+                        let writer = local_write.as_mut().expect("download writer is present");
+                        if let Err(err) = writer.write_all(&server_record[plaintext]).await {
+                            abort_local_writer(local_write);
+                            return Err(ClientRuntimeError::Io(err));
+                        }
                     }
                 }
+                Ok(crate::protocol::data::OpenedRecord::Eof) => {
+                    if let Some(err) = deferred_read_error.take() {
+                        if !server_records.is_clean_close(&err) {
+                            abort_local_writer(local_write);
+                            return Err(ClientRuntimeError::Io(err));
+                        }
+                    }
+                    finish_local_writer_gracefully(local_write).await?;
+                    return Ok(open_from_server);
+                }
                 Err(err) => {
+                    abort_local_writer(local_write);
                     return Err(ClientRuntimeError::Handshake(err.into()));
                 }
             }
@@ -5033,19 +5162,54 @@ where
             batch_plaintext.clear();
             let payload_bytes =
                 batch_records.len() - record_count * crate::tls::record::TLS_HEADER_LEN;
-            let opened = if limits.parallel(record_count, payload_bytes) {
-                open_from_server.open_concat_records_parallel(
-                    parallel::global(),
-                    &batch_records,
-                    &mut batch_plaintext,
-                )
+            let opened = if require_auth_eof {
+                if limits.parallel(record_count, payload_bytes) {
+                    open_from_server.open_concat_records_parallel_or_eof(
+                        parallel::global(),
+                        &batch_records,
+                        &mut batch_plaintext,
+                    )
+                } else {
+                    open_from_server
+                        .open_concat_records_or_eof(&mut batch_records, &mut batch_plaintext)
+                }
+            } else if limits.parallel(record_count, payload_bytes) {
+                open_from_server
+                    .open_concat_records_parallel(
+                        parallel::global(),
+                        &batch_records,
+                        &mut batch_plaintext,
+                    )
+                    .map(|()| false)
             } else {
-                open_from_server.open_concat_records(&mut batch_records, &mut batch_plaintext)
+                open_from_server
+                    .open_concat_records(&mut batch_records, &mut batch_plaintext)
+                    .map(|()| false)
             };
-            opened.map_err(|err| ClientRuntimeError::Handshake(err.into()))?;
+            let saw_eof = match opened {
+                Ok(saw_eof) => saw_eof,
+                Err(err) => {
+                    abort_local_writer(local_write);
+                    return Err(ClientRuntimeError::Handshake(err.into()));
+                }
+            };
             if !batch_plaintext.is_empty() {
                 bump_client_relay_activity(&activity);
-                local_write.write_all(&batch_plaintext).await?;
+                let writer = local_write.as_mut().expect("download writer is present");
+                if let Err(err) = writer.write_all(&batch_plaintext).await {
+                    abort_local_writer(local_write);
+                    return Err(ClientRuntimeError::Io(err));
+                }
+            }
+            if saw_eof {
+                if let Some(err) = deferred_read_error.take() {
+                    if !server_records.is_clean_close(&err) {
+                        abort_local_writer(local_write);
+                        return Err(ClientRuntimeError::Io(err));
+                    }
+                }
+                finish_local_writer_gracefully(local_write).await?;
+                return Ok(open_from_server);
             }
         }
     }
@@ -5262,18 +5426,17 @@ struct ClientDownloadStream {
     direct: Option<Box<dyn DirectWriter>>,
 }
 
-/// Resolves once the reader loop reports the download direction is done: a
-/// server `Fin` (or the reader exiting) ends cleanly; a `Reset` surfaces as a
-/// connection-reset error, matching the previous per-stream download task.
+/// Only an explicit Fin completes a download. The reader can stop before
+/// handing a queued registration to its download task.
 async fn client_mux_await_download(
     outcome_rx: oneshot::Receiver<DownloadOutcome>,
     cid: u64,
 ) -> Result<(), ClientRuntimeError> {
     match outcome_rx.await {
-        Ok(DownloadOutcome::Fin) | Err(_) => Ok(()),
-        Ok(DownloadOutcome::Reset) => Err(io::Error::new(
+        Ok(DownloadOutcome::Fin) => Ok(()),
+        Ok(DownloadOutcome::Reset) | Err(_) => Err(io::Error::new(
             io::ErrorKind::ConnectionReset,
-            format!("server reset mux stream for cid {cid}"),
+            format!("mux download ended without a clean FIN for cid {cid}"),
         )
         .into()),
     }
@@ -5290,27 +5453,24 @@ async fn client_mux_await_download(
 /// the outcome defaults to `Reset` so a truncated download surfaces as a
 /// connection error rather than a clean, complete-looking EOF.
 async fn client_mux_download_loop(
-    mut local_write: Box<dyn LocalWriter>,
+    mut guard: MuxDownloadWriter,
     mut events: mpsc::Receiver<DownloadEvent>,
     terminal: StreamTerminal,
     outcome_tx: oneshot::Sender<DownloadOutcome>,
     idle: Duration,
     epoch: Option<(watch::Receiver<u64>, u64)>,
+    cancel_rx: Option<oneshot::Receiver<()>>,
 ) {
     // Drain queued data to the local socket. The channel closes (recv -> None)
     // once the reader has dropped its sender, which it does AFTER stamping the
     // terminal flag — so every queued byte is flushed before we read the outcome.
     //
-    // The write is bounded by `idle` (CLIENT_RELAY_IDLE_TIMEOUT in production): a
-    // local app that stops reading but holds its socket open wedges `write_all`
-    // once the kernel send buffer fills. Dropping the channel sender (the reader's
-    // stall reset, or the session idle backstop) only wakes `recv()`, never a task
-    // already parked in `write_all`, so without this bound such a task — and its
-    // socket fd + stream permit — would leak for the life of the process. The
-    // timeout reaps it, reporting a reset just like a dead local socket. A
-    // live-but-slow app keeps making progress well inside the window, so it is
-    // never falsely reset.
+    // Both payload writes AND graceful shutdown are bounded by `idle`
+    // (CLIENT_RELAY_IDLE_TIMEOUT in production), and a per-stream `cancel_rx`
+    // signal interrupts stalled I/O even after server FIN removed this stream
+    // from the reader's routing table.
     let drain = async {
+        let local_write = guard.writer();
         while let Some(DownloadEvent(payload)) = events.recv().await {
             if !payload.is_empty()
                 && !matches!(
@@ -5323,27 +5483,39 @@ async fn client_mux_download_loop(
             terminal.note_written();
         }
         let outcome = terminal.outcome();
-        if matches!(outcome, DownloadOutcome::Fin) {
-            let _ = local_write.shutdown().await;
+        if matches!(outcome, DownloadOutcome::Fin)
+            && !matches!(timeout(idle, local_write.shutdown()).await, Ok(Ok(())))
+        {
+            return DownloadOutcome::Reset;
         }
         outcome
     };
-    // Retiring the carrier also interrupts a download already on local I/O.
+    // Retiring the carrier or cancelling the owning stream interrupts a
+    // download already parked on local write or graceful shutdown.
     let retired = async {
         match epoch {
             Some((mut epoch, birth)) => epoch_left(&mut epoch, birth).await,
             None => std::future::pending::<()>().await,
         }
     };
+    let cancelled = async {
+        match cancel_rx {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
     let outcome = tokio::select! {
         biased;
         () = retired => DownloadOutcome::Reset,
+        () = cancelled => DownloadOutcome::Reset,
         outcome = drain => outcome,
     };
-    if matches!(outcome, DownloadOutcome::Reset) {
-        // For a socket: SO_LINGER(0) + no FIN, i.e. an abortive close (RST).
-        local_write.abort();
+    if matches!(outcome, DownloadOutcome::Fin) {
+        guard.0.take();
     }
+    drop(guard);
     let _ = outcome_tx.send(outcome);
 }
 
@@ -5376,10 +5548,10 @@ fn apply_client_stream_control(
     stream_channel: usize,
 ) {
     match control {
-        ClientStreamControl::Register(reg) => {
+        ClientStreamControl::Register(mut reg) => {
             let (events_tx, events_rx) = mpsc::channel(stream_channel.max(1));
             let terminal = StreamTerminal::new();
-            let direct = reg.local_write.direct();
+            let direct = reg.local_write.writer().direct();
             tokio::spawn(client_mux_download_loop(
                 reg.local_write,
                 events_rx,
@@ -5387,6 +5559,7 @@ fn apply_client_stream_control(
                 reg.outcome_tx,
                 idle,
                 reg.epoch,
+                reg.cancel_rx,
             ));
             local_writes.insert(
                 reg.stream_id,
@@ -5456,7 +5629,10 @@ where
                 // cannot starve the business-traffic backstop.
                 _ = &mut idle_backstop => {
                     tracing::debug!(cid, "client mux idle backstop reached; tearing down session");
-                    shutdown_client_download_streams(&mut local_writes, DownloadOutcome::Fin);
+                    // Streams that finished cleanly already received an
+                    // authenticated MuxFrameKind::Fin and left `local_writes`.
+                    // Any remaining stream is incomplete and must reset.
+                    shutdown_client_download_streams(&mut local_writes, DownloadOutcome::Reset);
                     return Ok(());
                 },
                 registration = register_rx.recv(), if register_open => {
@@ -5507,7 +5683,10 @@ where
         match read_result {
             Ok(()) => {}
             Err(err) if server_records.is_clean_close(&err) => {
-                shutdown_client_download_streams(&mut local_writes, DownloadOutcome::Fin);
+                // Record-aligned TCP EOF does not authenticate completion of
+                // in-flight mux streams: streams without an authenticated
+                // MuxFrameKind::Fin must reset rather than report graceful EOF.
+                shutdown_client_download_streams(&mut local_writes, DownloadOutcome::Reset);
                 return Ok(());
             }
             Err(err) => {
@@ -5553,9 +5732,7 @@ where
         // Open + dispatch the batch. Any AEAD-open, decode, or dispatch error
         // here (e.g. an on-path byte-flip surfacing as DataRecordError::Aead, or a
         // codec desync) must signal each in-flight stream a Reset, exactly like the
-        // hard read-error arm above — otherwise dropping `local_writes` drops every
-        // outcome_tx, which client_mux_await_download maps to Ok(()) and delivers a
-        // truncated download to the local app as a clean, complete response.
+        // hard read-error arm above.
         let processed: Result<(), ClientRuntimeError> = async {
             loop {
                 let frames_payload: &[u8] = if let Some(window) = server_records.window() {
@@ -8704,7 +8881,7 @@ mod tests {
         }
     }
 
-    fn padded_codec(seed: u8) -> DataRecordCodec {
+    pub(super) fn padded_codec(seed: u8) -> DataRecordCodec {
         DataRecordCodec::new(
             crate::crypto::session::AeadCodec::new([seed; 32], [0x62; 12]),
             crate::traffic::PaddingProfile::from_config(TrafficConfig::default()).unwrap(),
@@ -8725,9 +8902,10 @@ mod tests {
             register_tx
                 .send(ClientStreamControl::Register(ClientStreamRegistration {
                     stream_id,
-                    local_write: Box::new(PickyApp(Arc::clone(&inbox))),
+                    local_write: MuxDownloadWriter::new(PickyApp(Arc::clone(&inbox))),
                     outcome_tx,
                     epoch: None,
+                    cancel_rx: None,
                 }))
                 .await
                 .unwrap();
@@ -8807,9 +8985,10 @@ mod tests {
             &mut streams,
             ClientStreamControl::Register(ClientStreamRegistration {
                 stream_id: 1,
-                local_write: Box::new(PickyApp(Arc::clone(&inbox))),
+                local_write: MuxDownloadWriter::new(PickyApp(Arc::clone(&inbox))),
                 outcome_tx,
                 epoch: None,
+                cancel_rx: None,
             }),
             Duration::from_secs(5),
             4,
@@ -8943,9 +9122,10 @@ mod tests {
         register_tx
             .send(ClientStreamControl::Register(ClientStreamRegistration {
                 stream_id: 1,
-                local_write: Box::new(local_write),
+                local_write: MuxDownloadWriter::new(local_write),
                 outcome_tx,
                 epoch: None,
+                cancel_rx: None,
             }))
             .await
             .unwrap();
@@ -8986,12 +9166,25 @@ mod tests {
             "mux reader must return Ok after the idle backstop, got {loop_result:?}",
         );
 
-        // The parked per-connection download is released: the backstop teardown
-        // dropped the stream's outcome_tx, so await_download resolves Ok.
-        assert!(matches!(
-            client_mux_await_download(outcome_rx, 1).await,
-            Ok(())
-        ));
+        // F-024: an unfinished download must NOT receive a clean Fin on idle
+        // expiry; await_download resolves with a ConnectionReset error.
+        assert!(
+            client_mux_await_download(outcome_rx, 1).await.is_err(),
+            "unfinished stream must reset when the mux idle backstop fires"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_queued_mux_registration_resets_the_local_socket() {
+        let (controls, outcome, _, (mut app, local_read), _) = registered_mux_stream().await;
+        // The reader exits before it can spawn this stream's download task.
+        drop(controls);
+        assert!(client_mux_await_download(outcome, 1).await.is_err());
+        drop(local_read);
+        let closed = timeout(Duration::from_secs(5), app.read(&mut [0; 1]))
+            .await
+            .expect("queued writer must close promptly");
+        assert_eq!(closed.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
     }
 
     /// One registered substream on a reader-side mux session, over a real local
@@ -9014,9 +9207,10 @@ mod tests {
         register_tx
             .send(ClientStreamControl::Register(ClientStreamRegistration {
                 stream_id: 1,
-                local_write: Box::new(local_write),
+                local_write: MuxDownloadWriter::new(local_write),
                 outcome_tx,
                 epoch: None,
+                cancel_rx: None,
             }))
             .await
             .unwrap();
@@ -9121,9 +9315,10 @@ mod tests {
             register_tx
                 .send(ClientStreamControl::Register(ClientStreamRegistration {
                     stream_id,
-                    local_write: Box::new(local_write),
+                    local_write: MuxDownloadWriter::new(local_write),
                     outcome_tx,
                     epoch: None,
+                    cancel_rx: None,
                 }))
                 .await
                 .unwrap();
@@ -9505,11 +9700,12 @@ mod tests {
         // A short injected idle so the write bound fires in real time.
         let idle = Duration::from_millis(200);
         let task = tokio::spawn(client_mux_download_loop(
-            Box::new(parallax_write),
+            MuxDownloadWriter::new(parallax_write),
             events_rx,
             terminal,
             outcome_tx,
             idle,
+            None,
             None,
         ));
 
@@ -9552,11 +9748,12 @@ mod tests {
             let terminal = StreamTerminal::new();
             let (outcome_tx, outcome_rx) = oneshot::channel();
             let task = tokio::spawn(client_mux_download_loop(
-                Box::new(proxy_write),
+                MuxDownloadWriter::new(proxy_write),
                 events_rx,
                 terminal.clone(),
                 outcome_tx,
                 Duration::from_secs(5),
+                None,
                 None,
             ));
             events_tx
@@ -13032,16 +13229,29 @@ mod tests {
             let mut open = codec();
             let mut record = Vec::new();
             let mut plaintext = Vec::new();
+            let mut saw_eof = false;
             loop {
                 match reader.read_record_into(&mut record).await {
-                    Ok(()) => {
-                        let range = open.open_in_place_payload_range(&mut record).unwrap();
-                        plaintext.extend_from_slice(&record[range]);
-                    }
+                    Ok(()) => match open
+                        .open_in_place_payload_range_or_eof(&mut record)
+                        .unwrap()
+                    {
+                        crate::protocol::data::OpenedRecord::Data(range) => {
+                            plaintext.extend_from_slice(&record[range]);
+                        }
+                        crate::protocol::data::OpenedRecord::Eof => {
+                            saw_eof = true;
+                            break;
+                        }
+                    },
                     Err(err) if reader.is_clean_close(&err) => break,
                     Err(err) => panic!("unexpected reader error: {err}"),
                 }
             }
+            assert!(
+                saw_eof,
+                "TCP upload leg must end with an authenticated EOF record"
+            );
             plaintext
         });
         let server_for_loop = tokio::net::TcpStream::connect(server_addr).await.unwrap();
@@ -13080,3 +13290,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_security_tests.rs"]
+mod runtime_security_tests;
