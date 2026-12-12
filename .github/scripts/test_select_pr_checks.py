@@ -258,7 +258,7 @@ class SelectionModelTests(unittest.TestCase):
                 self.assert_matches_model(selector, paths)
 
 
-class GitSelectorTests(unittest.TestCase):
+class GitSelectorFixture(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -324,6 +324,8 @@ class GitSelectorTests(unittest.TestCase):
         self.assertEqual(len(entries), len(dict(entries)))
         return dict(entries)
 
+
+class GitSelectorTests(GitSelectorFixture):
     def test_actual_merge_tree_is_compared_to_its_first_parent(self):
         self.write(DOC, "changed in topic\n")
         event = self.merge(changed_base=True)

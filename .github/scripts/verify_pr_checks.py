@@ -22,6 +22,26 @@ CHOICES = {"scope": {"full", "scoped"}, "core": {"full", "targets", "none"},
 FULL = {**dict.fromkeys(FLAGS, "true"), **dict.fromkeys(CHOICES, "full"),
         "targets": "[]", "semgrep_source_paths": "[]"}
 TARGET = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
+KANI_SHARDS = ("crypto-buffers", "core", "quic-conn", "quic-params")
+
+
+def pending_shards(reused):
+    remaining = [name for name in KANI_SHARDS if f"kani/{name}" not in reused]
+    return "" if len(remaining) == len(KANI_SHARDS) else json.dumps(remaining, separators=(",", ":"))
+
+
+def reusable_checks(outputs):
+    checks = {"wiki"}
+    if outputs["clippy"] == "true":
+        checks.add("clippy")
+    if outputs["core"] != "none":
+        checks.add("test")
+    if outputs["gfw_sim"] == "true":
+        checks.add("gfw_sim")
+    if outputs["scope"] == "full":
+        checks.add("audit")
+        checks.update(f"kani/{name}" for name in KANI_SHARDS)
+    return checks
 
 
 def valid_source_path(path):
@@ -95,9 +115,25 @@ def verify(checks, event, base, suite):
             raise ValueError(f"Malformed result for {name}")
     if checks["select"].get("result") != "success":
         raise ValueError("CI selection did not succeed")
-    outputs = checks["select"]["outputs"]
+    outputs = checks["select"]["outputs"].copy()
+    reused = json.loads(outputs.pop("reused", "{}"))
+    shards = outputs.pop("kani_shards", "")
     validate_selection(outputs, event)
     required = required_jobs(event, base, suite, outputs)
+    if (not isinstance(reused, dict) or not reused.keys() <= reusable_checks(outputs)
+            or any(type(run) is not int or run <= 0 for run in reused.values())
+            or (reused and (event != "pull_request" or base not in {"main", "master"}))
+            or shards != pending_shards(reused)):
+        raise ValueError("Invalid CI reuse evidence or incomplete Kani shard selection")
+    # Substeps never exempt their parent jobs. Kani may skip only after all
+    # four shards have independently succeeded on equivalent inputs.
+    required = required.copy()
+    if "test" in reused:
+        required.remove("test")
+    if "gfw_sim" in reused:
+        required.remove("gfw-sim")
+    if shards == "[]":
+        required.remove("kani")
     failures = []
     for name in sorted(SUITES["all"]):
         expected = "success" if name in required else "skipped"

@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: semgrep-${{ github.ref }}
+  group: semgrep-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -52,25 +52,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned Semgrep
-        run: |
-          python3 -m venv /tmp/sg
-          /tmp/sg/bin/pip install --quiet --require-hashes --no-deps \
-            -r .github/semgrep-requirements.txt
       - name: Blocking project security rules
         id: guards
         env:
           GUARD_SHARD: ${{ matrix.shard }}
           SEMGREP_SOURCE_PATHS: ${{ inputs.source_paths }}
         run: |
-          export PATH="/tmp/sg/bin:$PATH"
-          python .github/scripts/run_semgrep_guards.py "$GUARD_SHARD" --semgrep /tmp/sg/bin/semgrep
+          empty=$(python3 .github/scripts/run_semgrep_guards.py "$GUARD_SHARD" --check-empty)
+          if [[ "$empty" != true ]]; then
+            python3 -m venv /tmp/sg
+            /tmp/sg/bin/pip install --quiet --require-hashes --no-deps \
+              -r .github/semgrep-requirements.txt
+            export PATH="/tmp/sg/bin:$PATH"
+          fi
+          python3 .github/scripts/run_semgrep_guards.py "$GUARD_SHARD" --semgrep /tmp/sg/bin/semgrep
           printf '%s=success\n' "$GUARD_SHARD" >> "$GITHUB_OUTPUT"
 
   semgrep:
     name: semgrep
     needs: project-guards
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

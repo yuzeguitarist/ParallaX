@@ -57,7 +57,39 @@ selected target names. The calibration tests exhaust the group combinations
 against an independent requirements table and exercise multiple different test
 targets. Temporary Git histories cover merge-tree differences, more than 300
 changed files, renames, file modes, submodules, malformed input, and fail-closed
-fallbacks. A selected job must report success for the aggregate to pass.
+fallbacks. The aggregate requires every selected job to succeed or have a
+matching success recorded by the base policy.
+
+## Successive pushes to one PR
+
+The workflow cancels superseded PR runs. On a new revision targeting `main`
+or `master`, the selector first computes the full requirements above. It then
+looks for completed work in the six most recent branch runs within 24 hours.
+The [Git project](https://github.com/git/git/blob/master/.github/workflows/main.yml)
+compares successful commits and trees. Here the comparison is per check, so a
+cancelled run can still supply an already successful check.
+
+The selector reads GitHub Actions job and step conclusions, verifies the PR
+merge ref and both parents, and compares each earlier tested merge tree to
+the current merge on the same base. It walks newest first. A skipped check
+cannot renew a result, and a failed execution blocks older successes for
+those inputs. The job summary links each reused check to its original run.
+History errors, changed CI policy, or unclassified differences leave the
+original requirements in place. Opening a PR, rerunning the whole workflow,
+and manual dispatch bypass lookup.
+
+- Content-only Rust edits in the listed source directories can reuse the
+  Wiki conversion and sidebar step and the Cargo Vet audit-debt comparison.
+- Audited prose and artwork, the formal README and coverage ledger, and
+  top-level Python maintenance tests can preserve Rust results. The selector
+  checks for literal input references, matches test targets and ignored-test
+  ownership, and reuses fmt and Clippy together, tests, the simulator and
+  each Kani shard independently. The aggregate checks the exact remaining
+  shard list against the full inventory.
+- Maintenance tests, dependency policy, release packaging, scans, sampled
+  runtime checks and network scenarios retain their original selection.
+  An empty Semgrep guard shard validates its inventory without installing
+  Semgrep. The repository-wide scan still runs when selected.
 
 The coverage argument applies to the audited input boundaries and presumes
 the underlying test guarantees. Arbitrary Rust edits, shared fixtures, Cargo

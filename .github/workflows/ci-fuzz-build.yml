@@ -44,7 +44,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-fuzz-build-${{ github.ref }}
+  group: ci-fuzz-build-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:

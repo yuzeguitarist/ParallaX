@@ -56,6 +56,19 @@ class PRCIWorkflowTests(unittest.TestCase):
                              jobs["select"], flags=re.MULTILINE)
         self.assertCountEqual(outputs, FULL)
 
+    def test_only_synchronized_pr_heads_can_use_history(self):
+        jobs = ci_jobs()
+        select = jobs["select"]
+        self.assertIn("github.event.action == 'synchronize'", select)
+        self.assertIn("github.run_attempt == 1", select)
+        self.assertIn("      reused: ${{ steps.reuse.outputs.reused || '{}' }}", select)
+        self.assertIn("      kani_shards: ${{ steps.reuse.outputs.kani_shards }}", select)
+        self.assertIn("needs.select.outputs.kani_shards != '[]'", jobs["kani"])
+        self.assertIn("shards: ${{ needs.select.outputs.kani_shards }}", jobs["kani"])
+        for job, key in (("test", "test"), ("gfw-sim", "gfw_sim"), ("lint", "wiki"),
+                         ("lint", "clippy"), ("dependency-assurance", "audit")):
+            self.assertIn(f"!fromJSON(needs.select.outputs.reused).{key}", jobs[job])
+
     def test_verifier_uses_base_for_an_unchanged_workflow(self):
         script = bash_step("check-selection", "name: Verify that the selected checks succeeded")
         with tempfile.TemporaryDirectory() as temp:
@@ -117,11 +130,27 @@ class PRCIWorkflowTests(unittest.TestCase):
                 self.assertRegex(triggers[1], r"(?m)^  workflow_call:")
                 self.assertRegex(triggers[1], r"(?m)^  workflow_dispatch:")
 
+    def test_concurrency_isolates_manual_runs_and_cancels_superseded_prs(self):
+        ci = (WORKFLOWS / "ci-pr.yml").read_text(encoding="utf-8")
+        called = re.findall(r"^    uses: \$/\.github/workflows/([a-z0-9-]+\.yml)$", ci, re.MULTILINE)
+        suffix = "${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}"
+        groups = set()
+        for name in ["ci-pr.yml", *called]:
+            with self.subTest(workflow=name):
+                workflow = (WORKFLOWS / name).read_text(encoding="utf-8")
+                group = re.search(r"^concurrency:\n  group: (.+)\n  cancel-in-progress: true$", workflow, re.MULTILINE)
+                self.assertIsNotNone(group)
+                self.assertTrue(group[1].endswith(suffix))
+                self.assertNotIn(group[1].lower(), groups)
+                groups.add(group[1].lower())
+                if name == "semgrep.yml":
+                    self.assertIn("    needs: project-guards\n    if: ${{ !cancelled() }}\n", workflow)
+
     def test_selector_uses_base_policy_or_falls_back_without_running_candidate(self):
         script = bash_step("select", "id: select")
         policy = (ROOT / POLICY).read_bytes()
         candidate = b'import os\nfrom pathlib import Path\nPath(os.environ["MARKER"]).touch()\n'
-        for state in ("unchanged", "changed", "added", "removed"):
+        for state in ("unchanged", "changed", "added", "removed", "reuse-edited", "driver-edited"):
             with self.subTest(state=state), tempfile.TemporaryDirectory() as temp:
                 repo = Path(temp) / "repo"
                 repo.mkdir()
@@ -131,6 +160,9 @@ class PRCIWorkflowTests(unittest.TestCase):
                 docs.write_text("original\n", encoding="utf-8")
                 if state != "added":
                     selector.write_bytes(policy)
+                reuse = selector.with_name("reuse_pr_checks.py")
+                reuse.write_text("print('base reuse policy')\n", encoding="utf-8")
+                selector.with_name("verify_pr_checks.py").write_text("", encoding="utf-8")
 
                 scratch = Path(temp) / "runner"
                 scratch.mkdir()
@@ -162,6 +194,12 @@ class PRCIWorkflowTests(unittest.TestCase):
                     selector.write_bytes(candidate)
                 elif state == "removed":
                     selector.unlink()
+                elif state == "reuse-edited":
+                    reuse.write_bytes(candidate)
+                elif state == "driver-edited":
+                    driver = repo / "scripts/wiki_sync/check_sidebar.py"
+                    driver.parent.mkdir(parents=True)
+                    driver.write_bytes(candidate)
                 git("add", "--all")
                 git("commit", "-qm", "topic")
                 env["HEAD_SHA"] = git("rev-parse", "HEAD")
@@ -174,6 +212,9 @@ class PRCIWorkflowTests(unittest.TestCase):
                 self.assertEqual(git("-C", str(checkout), "rev-parse", "--is-shallow-repository"), "true")
                 result = bash(script, checkout, env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                history = bash(bash_step("select", "id: reuse"), checkout, env)
+                self.assertEqual(history.returncode, 0, history.stderr)
+                self.assertEqual(history.stdout, "base reuse policy\n" if state == "unchanged" else "")
                 self.assertFalse(marker.exists(), "untrusted selector executed")
                 pairs = [line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()]
                 selection = dict(pairs)
@@ -184,7 +225,8 @@ class PRCIWorkflowTests(unittest.TestCase):
                     self.assertEqual(selection["core"], "none")
                     self.assertEqual((scratch / "select_pr_checks.py").read_bytes(), policy)
                 else:
-                    self.assertIn("base policy is unavailable or changed", summary.read_text(encoding="utf-8"))
+                    if state in {"changed", "added", "removed"}:
+                        self.assertIn("base policy is unavailable or changed", summary.read_text(encoding="utf-8"))
                     self.assertEqual(selection, FULL)
 
     def test_manual_fuzz_selection_includes_every_target(self):

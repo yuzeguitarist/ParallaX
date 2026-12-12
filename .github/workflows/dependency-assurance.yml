@@ -25,7 +25,7 @@ env:
   CARGO_HTTP_TIMEOUT: 120
 
 concurrency:
-  group: dependency-assurance-${{ github.ref }}
+  group: dependency-assurance-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:

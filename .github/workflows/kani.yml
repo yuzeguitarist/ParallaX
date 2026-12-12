@@ -39,12 +39,17 @@ on:
     - cron: '41 4 * * 1' # Mondays 04:41 UTC (offset from the miri lane)
   workflow_dispatch:
   workflow_call:
+    inputs:
+      shards:
+        description: Pending proof shards after verified PR results, or empty for all
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: parallax-kani-${{ github.ref }}
+  group: parallax-kani-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -64,7 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["crypto-buffers", "core", "quic-conn", "quic-params"]
+        shard: ${{ fromJSON(inputs.shards || '["crypto-buffers", "core", "quic-conn", "quic-params"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

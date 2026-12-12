@@ -46,7 +46,7 @@ on:
   workflow_call:
 
 concurrency:
-  group: ci-relay-teardown-${{ github.ref }}
+  group: ci-relay-teardown-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 # Least privilege: this job only needs to read the repo. No write scopes.

@@ -73,7 +73,9 @@ def select_guards(source_paths, event_name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shard", choices=[*SHARDS, "all"])
-    parser.add_argument("--semgrep", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--semgrep")
+    mode.add_argument("--check-empty", action="store_true", help="Check shard selection before installing Semgrep")
     args = parser.parse_args()
     shards = SHARDS.values() if args.shard == "all" else (SHARDS[args.shard],)
     scripts = Path(__file__).resolve().parent
@@ -82,6 +84,9 @@ def main():
     if len(rows) != 1 or sorted(json.loads(rows[0])) != sorted(SHARDS):
         parser.exit(1, "Semgrep workflow omits or duplicates a project guard shard\n")
     selected = select_guards(os.environ.get("SEMGREP_SOURCE_PATHS", "[]"), os.environ.get("GITHUB_EVENT_NAME"))
+    if args.check_empty:
+        print("false" if any(name in selected for shard in shards for name in shard) else "true")
+        return
     for shard in shards:
         for name in shard:
             if name not in selected:

@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: parallax-ci-pr-${{ github.ref }}
+  group: parallax-ci-pr-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -43,6 +43,9 @@ env:
 jobs:
   select:
     name: Select PR checks
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -60,6 +63,8 @@ jobs:
       package_smoke: ${{ steps.select.outputs.package_smoke }}
       assurance: ${{ steps.select.outputs.assurance }}
       sanitizers: ${{ steps.select.outputs.sanitizers }}
+      reused: ${{ steps.reuse.outputs.reused || '{}' }}
+      kani_shards: ${{ steps.reuse.outputs.kani_shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,6 +103,25 @@ jobs:
           EOF
             echo 'Full verification selected because the base policy is unavailable or changed.' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - id: reuse
+        if: >-
+          github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+          github.run_attempt == 1 && (github.base_ref == 'main' || github.base_ref == 'master')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+          SELECTION: ${{ toJSON(steps.select.outputs) }}
+        run: |
+          # Only the installed policy may authorize reuse. Never run PR code here.
+          if [[ -f "$RUNNER_TEMP/select_pr_checks.py" ]] &&
+             git diff --quiet --ignore-submodules=none "$BASE_SHA" HEAD -- .github/scripts .github/workflows \
+               .cargo ':(glob)**/.gitattributes' ':(glob)**/build.rs' scripts/wiki_sync scripts/security/dependencies.py &&
+             git show "$BASE_SHA:.github/scripts/reuse_pr_checks.py" > "$RUNNER_TEMP/reuse_pr_checks.py" &&
+             git show "$BASE_SHA:.github/scripts/verify_pr_checks.py" > "$RUNNER_TEMP/verify_pr_checks.py"; then
+            python3 "$RUNNER_TEMP/reuse_pr_checks.py"
+          fi
 
   lint:
     name: lint (fmt + clippy)
@@ -113,13 +137,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check wiki conversion and sidebar
+        if: ${{ !fromJSON(needs.select.outputs.reused).wiki }}
+        run: |
+          python3 scripts/wiki_sync/test_convert.py
+          python3 scripts/wiki_sync/check_sidebar.py
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
-        if: needs.select.outputs.clippy == 'true'
+        if: needs.select.outputs.clippy == 'true' && !fromJSON(needs.select.outputs.reused).clippy
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: needs.select.outputs.clippy == 'true'
+        if: needs.select.outputs.clippy == 'true' && !fromJSON(needs.select.outputs.reused).clippy
         with:
           shared-key: parallax-ci
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
@@ -127,7 +156,7 @@ jobs:
       # fmt is cheap (~seconds) and rides on this job's already-paid checkout +
       # toolchain rather than spending a separate rounded-up job-minute.
       - name: cargo fmt --check
-        if: needs.select.outputs.clippy == 'true'
+        if: needs.select.outputs.clippy == 'true' && !fromJSON(needs.select.outputs.reused).clippy
         run: cargo fmt --all -- --check
       - name: Blocking project security rules (AST fixtures and production mutations)
         # The Semgrep workflow runs these on PRs and pushes in parallel.
@@ -157,10 +186,8 @@ jobs:
           python3 scripts/verification/protocol_contracts.py --check
           python3 scripts/verification/security_catalog.py --check
           python3 scripts/security/test_timing.py
-          python3 scripts/wiki_sync/test_convert.py
-          python3 scripts/wiki_sync/check_sidebar.py
       - name: cargo clippy --all-targets -- -D warnings
-        if: needs.select.outputs.clippy == 'true'
+        if: needs.select.outputs.clippy == 'true' && !fromJSON(needs.select.outputs.reused).clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
   test:
@@ -168,7 +195,8 @@ jobs:
     needs: select
     if: >-
       github.event_name == 'push' ||
-      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.core != 'none') ||
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') &&
+       needs.select.outputs.core != 'none' && !fromJSON(needs.select.outputs.reused).test) ||
       (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'core'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -260,7 +288,8 @@ jobs:
     needs: select
     if: >-
       github.event_name == 'push' ||
-      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.gfw_sim == 'true') ||
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') &&
+       needs.select.outputs.gfw_sim == 'true' && !fromJSON(needs.select.outputs.reused).gfw_sim) ||
       (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'core'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -303,7 +332,7 @@ jobs:
     uses: $/.github/workflows/dependency-assurance.yml
     with:
       package_smoke: ${{ needs.select.outputs.package_smoke == 'true' }}
-      audit_delta: ${{ needs.select.outputs.scope == 'full' }}
+      audit_delta: ${{ needs.select.outputs.scope == 'full' && !fromJSON(needs.select.outputs.reused).audit }}
 
   dudect:
     needs: select
@@ -345,9 +374,12 @@ jobs:
   kani:
     needs: select
     if: >-
-      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') && needs.select.outputs.scope == 'full') ||
+      (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'master') &&
+       needs.select.outputs.scope == 'full' && needs.select.outputs.kani_shards != '[]') ||
       (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol'))
     uses: $/.github/workflows/kani.yml
+    with:
+      shards: ${{ needs.select.outputs.kani_shards }}
 
   miri:
     if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'protocol')
