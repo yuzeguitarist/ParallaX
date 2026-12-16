@@ -27,9 +27,13 @@
 //! never panics. The reductions/NTT/rounding are delegated to the already-ported
 //! `reduce`/`ntt`/`rounding` modules, which apply the same discipline.
 
-use super::fips202::{Shake128Stream, Shake256Stream, SHAKE128_RATE, SHAKE256_RATE};
+use super::fips202::{
+    Shake128Stream, Shake128StreamX2, Shake256Stream, Shake256StreamX2, SHAKE128_RATE,
+    SHAKE256_RATE,
+};
 use super::ntt::{invntt_tomont, ntt};
 use super::params::{CTILDEBYTES, ETA, GAMMA1, N, POLYZ_PACKEDBYTES, Q, SEEDBYTES, TAU};
+#[cfg(not(target_arch = "aarch64"))]
 use super::reduce::{caddq, montgomery_reduce, reduce32};
 use super::rounding;
 
@@ -68,6 +72,27 @@ impl Poly {
     /// `[-6283008, 6283008]` (`poly.c` `poly_reduce`).
     #[inline]
     pub fn reduce(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64; `self.coeffs` has length `N = 256`.
+            unsafe {
+                use core::arch::aarch64::*;
+                let ptr = self.coeffs.as_mut_ptr();
+                let vq = vdupq_n_s32(Q);
+                let vbias = vdupq_n_s32(1 << 22);
+                let mut i = 0;
+                while i < N {
+                    let v0 = vld1q_s32(ptr.add(i));
+                    let v1 = vld1q_s32(ptr.add(i + 4));
+                    let t0 = vshrq_n_s32::<23>(vaddq_s32(v0, vbias));
+                    let t1 = vshrq_n_s32::<23>(vaddq_s32(v1, vbias));
+                    vst1q_s32(ptr.add(i), vmlsq_s32(v0, t0, vq));
+                    vst1q_s32(ptr.add(i + 4), vmlsq_s32(v1, t1, vq));
+                    i += 8;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for c in self.coeffs.iter_mut() {
             *c = reduce32(*c);
         }
@@ -76,6 +101,26 @@ impl Poly {
     /// Add `Q` to every negative coefficient (`poly.c` `poly_caddq`).
     #[inline]
     pub fn caddq(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64; `self.coeffs` has length `N = 256`.
+            unsafe {
+                use core::arch::aarch64::*;
+                let ptr = self.coeffs.as_mut_ptr();
+                let vq = vdupq_n_s32(Q);
+                let mut i = 0;
+                while i < N {
+                    let v0 = vld1q_s32(ptr.add(i));
+                    let v1 = vld1q_s32(ptr.add(i + 4));
+                    let m0 = vandq_s32(vshrq_n_s32::<31>(v0), vq);
+                    let m1 = vandq_s32(vshrq_n_s32::<31>(v1), vq);
+                    vst1q_s32(ptr.add(i), vaddq_s32(v0, m0));
+                    vst1q_s32(ptr.add(i + 4), vaddq_s32(v1, m1));
+                    i += 8;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for c in self.coeffs.iter_mut() {
             *c = caddq(*c);
         }
@@ -148,6 +193,35 @@ impl Poly {
     /// * b[i])`.
     #[inline]
     pub fn pointwise_montgomery(&mut self, a: &Poly, b: &Poly) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64; all arrays have length `N = 256`.
+            unsafe {
+                use core::arch::aarch64::*;
+                let dst = self.coeffs.as_mut_ptr();
+                let pa = a.coeffs.as_ptr();
+                let pb = b.coeffs.as_ptr();
+                let vq = vdupq_n_s32(Q);
+                let vqinv = vdupq_n_s32(super::reduce::QINV);
+                let mut i = 0;
+                while i < N {
+                    let a0 = vld1q_s32(pa.add(i));
+                    let b0 = vld1q_s32(pb.add(i));
+                    let a1 = vld1q_s32(pa.add(i + 4));
+                    let b1 = vld1q_s32(pb.add(i + 4));
+
+                    let t0 = vmulq_s32(vmulq_s32(a0, b0), vqinv);
+                    let r0 = vhsubq_s32(vqdmulhq_s32(a0, b0), vqdmulhq_s32(t0, vq));
+                    let t1 = vmulq_s32(vmulq_s32(a1, b1), vqinv);
+                    let r1 = vhsubq_s32(vqdmulhq_s32(a1, b1), vqdmulhq_s32(t1, vq));
+
+                    vst1q_s32(dst.add(i), r0);
+                    vst1q_s32(dst.add(i + 4), r1);
+                    i += 8;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for i in 0..N {
             self.coeffs[i] = montgomery_reduce(a.coeffs[i] as i64 * b.coeffs[i] as i64);
         }
@@ -159,6 +233,34 @@ impl Poly {
     /// written in the same step, so no `Poly` Copy temporary of `self` is spilled.
     #[inline]
     pub fn pointwise_montgomery_assign(&mut self, a: &Poly) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64; all arrays have length `N = 256`.
+            unsafe {
+                use core::arch::aarch64::*;
+                let dst = self.coeffs.as_mut_ptr();
+                let pa = a.coeffs.as_ptr();
+                let vq = vdupq_n_s32(Q);
+                let vqinv = vdupq_n_s32(super::reduce::QINV);
+                let mut i = 0;
+                while i < N {
+                    let a0 = vld1q_s32(pa.add(i));
+                    let b0 = vld1q_s32(dst.add(i));
+                    let a1 = vld1q_s32(pa.add(i + 4));
+                    let b1 = vld1q_s32(dst.add(i + 4));
+
+                    let t0 = vmulq_s32(vmulq_s32(a0, b0), vqinv);
+                    let r0 = vhsubq_s32(vqdmulhq_s32(a0, b0), vqdmulhq_s32(t0, vq));
+                    let t1 = vmulq_s32(vmulq_s32(a1, b1), vqinv);
+                    let r1 = vhsubq_s32(vqdmulhq_s32(a1, b1), vqdmulhq_s32(t1, vq));
+
+                    vst1q_s32(dst.add(i), r0);
+                    vst1q_s32(dst.add(i + 4), r1);
+                    i += 8;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for i in 0..N {
             self.coeffs[i] = montgomery_reduce(a.coeffs[i] as i64 * self.coeffs[i] as i64);
         }
@@ -175,13 +277,57 @@ impl Poly {
         }
     }
 
+    /// In-place `power2round`: replaces `self` with high bits `a1` and writes
+    /// low bits into `a0`, avoiding an intermediate `Poly` copy.
+    #[inline]
+    pub fn power2round_in_place(&mut self, a0: &mut Poly) {
+        for i in 0..N {
+            let (h, l) = rounding::power2round(self.coeffs[i]);
+            self.coeffs[i] = h;
+            a0.coeffs[i] = l;
+        }
+    }
+
     /// Per-coefficient `decompose` (`poly.c` `poly_decompose`): writes high bits
     /// into `a1` and low bits into `a0`, both reading from `self`.
     #[inline]
     pub fn decompose(&self, a1: &mut Poly, a0: &mut Poly) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64; all arrays have length `N = 256`.
+            unsafe {
+                decompose_neon(
+                    self.coeffs.as_ptr(),
+                    a1.coeffs.as_mut_ptr(),
+                    a0.coeffs.as_mut_ptr(),
+                );
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for i in 0..N {
             let (h, l) = rounding::decompose(self.coeffs[i]);
             a1.coeffs[i] = h;
+            a0.coeffs[i] = l;
+        }
+    }
+
+    /// In-place `decompose`: replaces `self` with high bits `a1` and writes
+    /// low bits into `a0`, avoiding an intermediate `Poly` copy.
+    #[inline]
+    pub fn decompose_in_place(&mut self, a0: &mut Poly) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64; `decompose_neon` loads `src`
+            // before storing `a1` to the same lane, so `src == dst_a1` is safe.
+            unsafe {
+                let p = self.coeffs.as_mut_ptr();
+                decompose_neon(p, p, a0.coeffs.as_mut_ptr());
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for i in 0..N {
+            let (h, l) = rounding::decompose(self.coeffs[i]);
+            self.coeffs[i] = h;
             a0.coeffs[i] = l;
         }
     }
@@ -191,13 +337,46 @@ impl Poly {
     /// set bits.
     #[inline]
     pub fn make_hint(&mut self, a0: &Poly, a1: &Poly) -> u32 {
-        let mut s: u32 = 0;
-        for i in 0..N {
-            let h = rounding::make_hint(a0.coeffs[i], a1.coeffs[i]);
-            self.coeffs[i] = h as i32;
-            s += h;
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64; all arrays have length `N = 256`.
+            // All compares are branchless SIMD instructions (constant-time on secret `a0`).
+            unsafe {
+                use core::arch::aarch64::*;
+                let dst = self.coeffs.as_mut_ptr();
+                let p0 = a0.coeffs.as_ptr();
+                let p1 = a1.coeffs.as_ptr();
+                let vgamma2 = vdupq_n_s32(super::params::GAMMA2);
+                let vneg_gamma2 = vdupq_n_s32(-super::params::GAMMA2);
+                let vzero = vdupq_n_s32(0);
+                let vone = vdupq_n_u32(1);
+                let mut vsum = vdupq_n_u32(0);
+                let mut i = 0;
+                while i < N {
+                    let c0 = vld1q_s32(p0.add(i));
+                    let c1 = vld1q_s32(p1.add(i));
+                    let gt = vcgtq_s32(c0, vgamma2);
+                    let lt = vcltq_s32(c0, vneg_gamma2);
+                    let eq = vceqq_s32(c0, vneg_gamma2);
+                    let a1_nz = vmvnq_u32(vceqq_s32(c1, vzero));
+                    let h = vandq_u32(vorrq_u32(vorrq_u32(gt, lt), vandq_u32(eq, a1_nz)), vone);
+                    vst1q_s32(dst.add(i), vreinterpretq_s32_u32(h));
+                    vsum = vaddq_u32(vsum, h);
+                    i += 4;
+                }
+                vaddvq_u32(vsum)
+            }
         }
-        s
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut s: u32 = 0;
+            for i in 0..N {
+                let h = rounding::make_hint(a0.coeffs[i], a1.coeffs[i]);
+                self.coeffs[i] = h as i32;
+                s += h;
+            }
+            s
+        }
     }
 
     /// Per-coefficient `use_hint` (`poly.c` `poly_use_hint`): writes corrected
@@ -206,6 +385,14 @@ impl Poly {
     pub fn use_hint(&mut self, a: &Poly, h: &Poly) {
         for i in 0..N {
             self.coeffs[i] = rounding::use_hint(a.coeffs[i], h.coeffs[i] as u32);
+        }
+    }
+
+    /// In-place `use_hint`: replaces `self` with corrected high bits using hint `h`.
+    #[inline]
+    pub fn use_hint_in_place(&mut self, h: &Poly) {
+        for i in 0..N {
+            self.coeffs[i] = rounding::use_hint(self.coeffs[i], h.coeffs[i] as u32);
         }
     }
 
@@ -223,20 +410,42 @@ impl Poly {
         if b > (Q - 1) / 8 {
             return true;
         }
-        for &coefficient in self.coeffs.iter() {
-            // Branchless absolute value of the centered representative. The sign
-            // mask `a >> 31` is fed through `black_box` so the optimizer cannot
-            // prove it equals `a < 0` and lower the abs to a data-dependent
-            // branch (constant-time defense-in-depth, plan §5). `black_box` is a
-            // value-level identity, so the computed `t` — and thus every byte of
-            // the ACVP output — is unchanged.
-            let mut t = core::hint::black_box(coefficient >> 31);
-            t = coefficient.wrapping_sub(t & coefficient.wrapping_mul(2));
-            if t >= b {
-                return true;
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64; `self.coeffs` has length `N = 256`.
+            // `vabsq_s32` + `vcgeq_s32` is a straight-line branchless SIMD check.
+            unsafe {
+                use core::arch::aarch64::*;
+                let ptr = self.coeffs.as_ptr();
+                let vb = vdupq_n_s32(b);
+                let mut acc = vdupq_n_u32(0);
+                let mut i = 0;
+                while i < N {
+                    let v0 = vabsq_s32(vld1q_s32(ptr.add(i)));
+                    let v1 = vabsq_s32(vld1q_s32(ptr.add(i + 4)));
+                    acc = vorrq_u32(acc, vorrq_u32(vcgeq_s32(v0, vb), vcgeq_s32(v1, vb)));
+                    i += 8;
+                }
+                vmaxvq_u32(acc) != 0
             }
         }
-        false
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for &coefficient in self.coeffs.iter() {
+                // Branchless absolute value of the centered representative. The sign
+                // mask `a >> 31` is fed through `black_box` so the optimizer cannot
+                // prove it equals `a < 0` and lower the abs to a data-dependent
+                // branch (constant-time defense-in-depth, plan §5). `black_box` is a
+                // value-level identity, so the computed `t` — and thus every byte of
+                // the ACVP output — is unchanged.
+                let mut t = core::hint::black_box(coefficient >> 31);
+                t = coefficient.wrapping_sub(t & coefficient.wrapping_mul(2));
+                if t >= b {
+                    return true;
+                }
+            }
+            false
+        }
     }
 
     /// Sample a polynomial with uniformly random coefficients in `[0, Q-1]` by
@@ -273,6 +482,55 @@ impl Poly {
         }
     }
 
+    /// Sample two polynomials in parallel via 2-way SHAKE128 (`ExpandA`).
+    pub fn poly_uniform_x2(
+        p0: &mut Poly,
+        p1: &mut Poly,
+        seed: &[u8; SEEDBYTES],
+        nonce0: u16,
+        nonce1: u16,
+    ) {
+        const POLY_UNIFORM_NBLOCKS: usize = 768usize.div_ceil(SHAKE128_RATE);
+        let mut buf0 = [0u8; POLY_UNIFORM_NBLOCKS * SHAKE128_RATE + 2];
+        let mut buf1 = [0u8; POLY_UNIFORM_NBLOCKS * SHAKE128_RATE + 2];
+
+        let mut state = Shake128StreamX2::init(seed, nonce0, nonce1);
+        let mut buflen0 = POLY_UNIFORM_NBLOCKS * SHAKE128_RATE;
+        let mut buflen1 = POLY_UNIFORM_NBLOCKS * SHAKE128_RATE;
+        state.squeeze_blocks(
+            &mut buf0[..buflen0],
+            &mut buf1[..buflen1],
+            POLY_UNIFORM_NBLOCKS,
+        );
+
+        let mut ctr0 = rej_uniform(&mut p0.coeffs, N, &buf0[..buflen0]);
+        let mut ctr1 = rej_uniform(&mut p1.coeffs, N, &buf1[..buflen1]);
+
+        while ctr0 < N || ctr1 < N {
+            let off0 = buflen0 % 3;
+            let off1 = buflen1 % 3;
+            for i in 0..off0 {
+                buf0[i] = buf0[buflen0 - off0 + i];
+            }
+            for i in 0..off1 {
+                buf1[i] = buf1[buflen1 - off1 + i];
+            }
+            state.squeeze_blocks(
+                &mut buf0[off0..off0 + SHAKE128_RATE],
+                &mut buf1[off1..off1 + SHAKE128_RATE],
+                1,
+            );
+            buflen0 = SHAKE128_RATE + off0;
+            buflen1 = SHAKE128_RATE + off1;
+            if ctr0 < N {
+                ctr0 += rej_uniform(&mut p0.coeffs[ctr0..], N - ctr0, &buf0[..buflen0]);
+            }
+            if ctr1 < N {
+                ctr1 += rej_uniform(&mut p1.coeffs[ctr1..], N - ctr1, &buf1[..buflen1]);
+            }
+        }
+    }
+
     /// Sample a polynomial with uniformly random coefficients in `[-ETA, ETA]`
     /// (`ETA = 2`) by rejection sampling on the SHAKE256(`seed` || LE16(`nonce`))
     /// stream (`poly.c` `poly_uniform_eta`; the inner kernel of ExpandS).
@@ -299,6 +557,34 @@ impl Poly {
         }
     }
 
+    /// Sample two `[-ETA, ETA]` polynomials in parallel via 2-way SHAKE256 (`ExpandS`).
+    pub fn poly_uniform_eta_x2(
+        p0: &mut Poly,
+        p1: &mut Poly,
+        seed: &[u8; super::params::CRHBYTES],
+        nonce0: u16,
+        nonce1: u16,
+    ) {
+        let mut buf0 = zeroize::Zeroizing::new([0u8; SHAKE256_RATE]);
+        let mut buf1 = zeroize::Zeroizing::new([0u8; SHAKE256_RATE]);
+
+        let mut state = Shake256StreamX2::init(seed, nonce0, nonce1);
+        state.squeeze_blocks(&mut buf0[..], &mut buf1[..], 1);
+
+        let mut ctr0 = rej_eta(&mut p0.coeffs, N, &buf0[..]);
+        let mut ctr1 = rej_eta(&mut p1.coeffs, N, &buf1[..]);
+
+        while ctr0 < N || ctr1 < N {
+            state.squeeze_blocks(&mut buf0[..], &mut buf1[..], 1);
+            if ctr0 < N {
+                ctr0 += rej_eta(&mut p0.coeffs[ctr0..], N - ctr0, &buf0[..]);
+            }
+            if ctr1 < N {
+                ctr1 += rej_eta(&mut p1.coeffs[ctr1..], N - ctr1, &buf1[..]);
+            }
+        }
+    }
+
     /// Sample a polynomial with uniformly random coefficients in
     /// `[-(GAMMA1 - 1), GAMMA1]` by unpacking the SHAKE256(`seed` || LE16(`nonce`))
     /// stream (`poly.c` `poly_uniform_gamma1`; ExpandMask). `seed` is `CRHBYTES`
@@ -318,6 +604,24 @@ impl Poly {
         let mut state = Shake256Stream::init(seed, nonce);
         state.read(&mut buf[..]);
         self.polyz_unpack(&buf[..]);
+    }
+
+    /// Sample two `y`-range polynomials in parallel via 2-way SHAKE256 (`ExpandMask`).
+    pub fn poly_uniform_gamma1_x2(
+        p0: &mut Poly,
+        p1: &mut Poly,
+        seed: &[u8; super::params::CRHBYTES],
+        nonce0: u16,
+        nonce1: u16,
+    ) {
+        const POLY_UNIFORM_GAMMA1_NBLOCKS: usize = POLYZ_PACKEDBYTES.div_ceil(SHAKE256_RATE);
+        let mut buf0 = zeroize::Zeroizing::new([0u8; POLY_UNIFORM_GAMMA1_NBLOCKS * SHAKE256_RATE]);
+        let mut buf1 = zeroize::Zeroizing::new([0u8; POLY_UNIFORM_GAMMA1_NBLOCKS * SHAKE256_RATE]);
+
+        let mut state = Shake256StreamX2::init(seed, nonce0, nonce1);
+        state.squeeze_blocks(&mut buf0[..], &mut buf1[..], POLY_UNIFORM_GAMMA1_NBLOCKS);
+        p0.polyz_unpack(&buf0[..]);
+        p1.polyz_unpack(&buf1[..]);
     }
 
     /// Unpack a `z`-range polynomial (coefficients in `[-(GAMMA1-1), GAMMA1]`,
@@ -604,6 +908,32 @@ impl Poly {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn decompose_neon(src: *const i32, dst_a1: *mut i32, dst_a0: *mut i32) {
+    use core::arch::aarch64::*;
+    let v127 = vdupq_n_s32(127);
+    let v1025 = vdupq_n_s32(1025);
+    let v1shl21 = vdupq_n_s32(1 << 21);
+    let v15 = vdupq_n_s32(15);
+    let v2gamma2 = vdupq_n_s32(2 * super::params::GAMMA2);
+    let vqhalf = vdupq_n_s32((Q - 1) / 2);
+    let vq = vdupq_n_s32(Q);
+    let mut i = 0;
+    while i < N {
+        let a = vld1q_s32(src.add(i));
+        let mut a1 = vshrq_n_s32::<7>(vaddq_s32(a, v127));
+        a1 = vshrq_n_s32::<22>(vaddq_s32(vmulq_s32(a1, v1025), v1shl21));
+        a1 = vandq_s32(a1, v15);
+        let mut a0 = vmlsq_s32(a, a1, v2gamma2);
+        let mask = vandq_s32(vshrq_n_s32::<31>(vsubq_s32(vqhalf, a0)), vq);
+        a0 = vsubq_s32(a0, mask);
+        vst1q_s32(dst_a1.add(i), a1);
+        vst1q_s32(dst_a0.add(i), a0);
+        i += 4;
+    }
+}
+
 /// `rej_uniform` (`poly.c`, static): write up to `len` coefficients in `[0, Q-1]`
 /// into `a`, by reading little-endian 3-byte words from `buf`, masking to 23 bits,
 /// and accepting those `< Q`. Returns how many were written (may be `< len` if the
@@ -612,7 +942,16 @@ impl Poly {
 fn rej_uniform(a: &mut [i32], len: usize, buf: &[u8]) -> usize {
     let mut ctr = 0usize;
     let mut pos = 0usize;
-    while ctr < len && pos + 3 <= buf.len() {
+    let limit = len.min(a.len());
+    while ctr < limit && pos + 4 <= buf.len() {
+        let t = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) & 0x7FFFFF;
+        pos += 3;
+        if t < Q as u32 {
+            a[ctr] = t as i32;
+            ctr += 1;
+        }
+    }
+    while ctr < limit && pos + 3 <= buf.len() {
         let mut t: u32 = buf[pos] as u32;
         t |= (buf[pos + 1] as u32) << 8;
         t |= (buf[pos + 2] as u32) << 16;

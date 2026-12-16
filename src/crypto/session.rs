@@ -1,12 +1,20 @@
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
-use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305};
+use aws_lc_rs::{
+    aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305},
+    agreement::{self, PrivateKey as AgreementPrivateKey, UnparsedPublicKey},
+};
 use hkdf::Hkdf;
 use rand::{rngs::OsRng, RngCore};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const KEY_LEN: usize = 32;
@@ -34,15 +42,50 @@ impl X25519KeyPair {
 }
 
 pub fn x25519_public_from_private(private: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
-    let private = StaticSecret::from(*private);
-    PublicKey::from(&private).to_bytes()
+    let key = AgreementPrivateKey::from_private_key(&agreement::X25519, private)
+        .expect("32-byte X25519 private key is always valid");
+    let pub_key = key
+        .compute_public_key()
+        .expect("X25519 public key derivation is infallible");
+    let mut out = [0_u8; KEY_LEN];
+    out.copy_from_slice(pub_key.as_ref());
+    out
 }
 
 pub fn x25519_shared_secret(private: &[u8; KEY_LEN], peer_public: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
-    let private = StaticSecret::from(*private);
-    let peer_public = PublicKey::from(*peer_public);
-    let shared = private.diffie_hellman(&peer_public);
-    *shared.as_bytes()
+    let key = AgreementPrivateKey::from_private_key(&agreement::X25519, private)
+        .expect("32-byte X25519 private key is always valid");
+    let peer = UnparsedPublicKey::new(&agreement::X25519, peer_public);
+    agreement::agree(&key, peer, (), |shared| {
+        let mut out = [0_u8; KEY_LEN];
+        out.copy_from_slice(shared);
+        Ok(out)
+    })
+    .unwrap_or([0_u8; KEY_LEN])
+}
+
+/// Derives both the X25519 public key for `private` and the DH shared secret
+/// with `peer_public` from a single `EVP_PKEY`, avoiding a redundant
+/// `X25519_public_from_private` scalar multiplication when callers need both.
+pub(crate) fn x25519_public_and_shared(
+    private: &[u8; KEY_LEN],
+    peer_public: &[u8; KEY_LEN],
+) -> ([u8; KEY_LEN], [u8; KEY_LEN]) {
+    let key = AgreementPrivateKey::from_private_key(&agreement::X25519, private)
+        .expect("32-byte X25519 private key is always valid");
+    let pub_key = key
+        .compute_public_key()
+        .expect("X25519 public key derivation is infallible");
+    let mut public = [0_u8; KEY_LEN];
+    public.copy_from_slice(pub_key.as_ref());
+    let peer = UnparsedPublicKey::new(&agreement::X25519, peer_public);
+    let shared = agreement::agree(&key, peer, (), |shared| {
+        let mut out = [0_u8; KEY_LEN];
+        out.copy_from_slice(shared);
+        Ok(out)
+    })
+    .unwrap_or([0_u8; KEY_LEN]);
+    (public, shared)
 }
 
 impl fmt::Debug for X25519KeyPair {
@@ -108,15 +151,43 @@ impl SessionKeys {
     /// pinned there; this call additionally excludes the derivation material from
     /// core dumps. `ZeroizeOnDrop` wipes every field regardless of pinning.
     pub fn protect_secret_memory(&self) {
-        crate::process_hardening::protect_secret_bytes("session.client_key", &self.client_key);
-        crate::process_hardening::protect_secret_bytes("session.server_key", &self.server_key);
-        crate::process_hardening::protect_secret_bytes("session.client_nonce", &self.client_nonce);
-        crate::process_hardening::protect_secret_bytes("session.server_nonce", &self.server_nonce);
-        crate::process_hardening::protect_secret_bytes("session.chain_secret", &self.chain_secret);
-        crate::process_hardening::protect_secret_bytes(
-            "session.x25519_shared_secret",
-            &self.x25519_shared_secret,
-        );
+        // OS page size is always a multiple of 4096 bytes. Deduplicate
+        // `protect_secret_bytes` calls for fields residing entirely within a
+        // 4 KiB page already protected above, collapsing up to 6 `mlock`/
+        // `madvise` syscalls into 1 (or 2 when the struct straddles a page
+        // boundary) with identical page-level protection.
+        const MIN_PAGE_MASK: usize = !4095;
+        let fields: [(&'static str, &[u8]); 6] = [
+            ("session.client_key", &self.client_key),
+            ("session.server_key", &self.server_key),
+            ("session.client_nonce", &self.client_nonce),
+            ("session.server_nonce", &self.server_nonce),
+            ("session.chain_secret", &self.chain_secret),
+            ("session.x25519_shared_secret", &self.x25519_shared_secret),
+        ];
+        let mut locked_pages = [usize::MAX; 4];
+        let mut locked_count = 0_usize;
+        for (label, bytes) in fields {
+            let start_page = (bytes.as_ptr() as usize) & MIN_PAGE_MASK;
+            let end_page = (bytes.as_ptr() as usize + bytes.len() - 1) & MIN_PAGE_MASK;
+            let start_covered = locked_pages[..locked_count].contains(&start_page);
+            let end_covered =
+                end_page == start_page || locked_pages[..locked_count].contains(&end_page);
+            if start_covered && end_covered {
+                continue;
+            }
+            if !crate::process_hardening::protect_secret_bytes_locked(label, bytes) {
+                continue;
+            }
+            if !start_covered && locked_count < locked_pages.len() {
+                locked_pages[locked_count] = start_page;
+                locked_count += 1;
+            }
+            if end_page != start_page && !end_covered && locked_count < locked_pages.len() {
+                locked_pages[locked_count] = end_page;
+                locked_count += 1;
+            }
+        }
     }
 }
 
@@ -414,9 +485,7 @@ fn write_epoch_hkdf_info(
 /// HKDF-Expand for a per-substream key/nonce. Identical to [`expand`] but folds
 /// the `stream_id` into the info between `epoch` and the transcript hash, so the
 /// derivation is unique per `(epoch, stream_id)`. The substream labels are
-/// distinct from the epoch labels, so this never aliases an epoch key. The info
-/// layout (substream labels are short; `2 + label + 8 + 8 + 2 + 32`) always fits
-/// `HKDF_INFO_STACK_LEN`, so no heap fallback is needed.
+/// distinct from the epoch labels, so this never aliases an epoch key.
 fn expand_substream(
     hk: &Hkdf<Sha256>,
     label: &[u8],
@@ -425,10 +494,22 @@ fn expand_substream(
     transcript_hash: &[u8; KEY_LEN],
     out: &mut [u8],
 ) -> Result<(), SessionError> {
-    let mut info = [0_u8; HKDF_INFO_STACK_LEN];
-    let used = write_substream_hkdf_info(&mut info, label, epoch, stream_id, transcript_hash);
-    hk.expand(&info[..used], out)
-        .map_err(|_| SessionError::Hkdf)
+    let label_len = (label.len() as u16).to_be_bytes();
+    let epoch_be = epoch.to_be_bytes();
+    let stream_id_be = stream_id.to_be_bytes();
+    let transcript_len = (transcript_hash.len() as u16).to_be_bytes();
+    hk.expand_multi_info(
+        &[
+            &label_len,
+            label,
+            &epoch_be,
+            &stream_id_be,
+            &transcript_len,
+            transcript_hash,
+        ],
+        out,
+    )
+    .map_err(|_| SessionError::Hkdf)
 }
 
 /// Builds the substream HKDF info into `out`, returning the byte length written.
@@ -437,6 +518,7 @@ fn expand_substream(
 /// `(label, epoch, stream_id, transcript_hash)`: no two distinct tuples produce
 /// the same info string. The Kani proof checks distinct encoded inputs for
 /// distinct stream IDs. The resulting separation of keys relies on HKDF.
+#[cfg(kani)]
 fn write_substream_hkdf_info(
     out: &mut [u8; HKDF_INFO_STACK_LEN],
     label: &[u8],
@@ -520,6 +602,7 @@ pub struct AeadCodec {
     records: RecordSequence,
     suite: CipherSuite,
     cipher: SharedCipher,
+    memory_protected: AtomicBool,
 }
 
 impl Drop for AeadCodec {
@@ -778,6 +861,7 @@ impl AeadCodec {
             records: RecordSequence::default(),
             suite,
             cipher: make_cipher(suite, &key),
+            memory_protected: AtomicBool::new(false),
         };
         codec.protect_secret_memory();
         codec
@@ -873,11 +957,33 @@ impl AeadCodec {
     }
 
     pub fn protect_secret_memory(&self) {
-        crate::process_hardening::protect_secret_bytes("aead.key", self.key.as_slice());
-        crate::process_hardening::protect_secret_bytes(
-            "aead.nonce_base",
-            self.nonce_base.as_slice(),
-        );
+        // The boxed `key` and `nonce_base` allocations live at stable heap
+        // addresses for the codec's lifetime (even across `rekey_with_suite`,
+        // which overwrites them in place). Skip redundant `mlock`/`madvise`
+        // syscalls on subsequent idempotent calls, and avoid a second syscall
+        // when both boxes fall on the same 4 KiB page.
+        if self.memory_protected.load(Ordering::Relaxed) {
+            return;
+        }
+        const MIN_PAGE_MASK: usize = !4095;
+        let key_slice = self.key.as_slice();
+        let nonce_slice = self.nonce_base.as_slice();
+        let key_locked =
+            crate::process_hardening::protect_secret_bytes_locked("aead.key", key_slice);
+        let key_start = (key_slice.as_ptr() as usize) & MIN_PAGE_MASK;
+        let key_end = (key_slice.as_ptr() as usize + key_slice.len() - 1) & MIN_PAGE_MASK;
+        let nonce_start = (nonce_slice.as_ptr() as usize) & MIN_PAGE_MASK;
+        let nonce_end = (nonce_slice.as_ptr() as usize + nonce_slice.len() - 1) & MIN_PAGE_MASK;
+        let same_pages = (nonce_start == key_start || nonce_start == key_end)
+            && (nonce_end == key_start || nonce_end == key_end);
+        let nonce_locked = if key_locked && same_pages {
+            true
+        } else {
+            crate::process_hardening::protect_secret_bytes_locked("aead.nonce_base", nonce_slice)
+        };
+        if key_locked && nonce_locked {
+            self.memory_protected.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn seal(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, SessionError> {

@@ -195,6 +195,12 @@ pub(crate) fn safari_quic_cipher_suites(grease: GreaseSet) -> [u16; 4] {
 /// `supported_groups` extension body: GREASE-led, then X25519MLKEM768, x25519,
 /// secp256r1/384/521.
 pub(crate) fn supported_groups_extension(grease_group: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + 6 * 2);
+    write_supported_groups_extension(&mut out, grease_group);
+    out
+}
+
+pub(crate) fn write_supported_groups_extension(out: &mut Vec<u8>, grease_group: u16) {
     let groups = [
         grease_group,
         GROUP_X25519_MLKEM768,
@@ -203,16 +209,20 @@ pub(crate) fn supported_groups_extension(grease_group: u16) -> Vec<u8> {
         GROUP_SECP384R1,
         GROUP_SECP521R1,
     ];
-    let mut out = Vec::with_capacity(2 + groups.len() * 2);
-    push_u16_len_prefixed_u16s(&mut out, &groups);
-    out
+    push_u16_len_prefixed_u16s(out, &groups);
 }
 
 /// `signature_algorithms` extension body. KEEPS Apple's real duplicate `0x0805`
 /// (`rsa_pss_rsae_sha384` appears twice) and the trailing ecdsa_sha1 — both are
 /// intentional fidelity points, do NOT dedup.
 pub(crate) fn signature_algorithms_extension() -> Vec<u8> {
-    let schemes = [
+    let mut out = Vec::with_capacity(2 + 10 * 2);
+    write_signature_algorithms_extension(&mut out);
+    out
+}
+
+pub(crate) fn write_signature_algorithms_extension(out: &mut Vec<u8>) {
+    const SCHEMES: [u16; 10] = [
         SIG_ECDSA_SECP256R1_SHA256,
         SIG_RSA_PSS_RSAE_SHA256,
         SIG_RSA_PKCS1_SHA256,
@@ -224,9 +234,7 @@ pub(crate) fn signature_algorithms_extension() -> Vec<u8> {
         SIG_RSA_PKCS1_SHA512,
         SIG_ECDSA_SHA1,
     ];
-    let mut out = Vec::with_capacity(2 + schemes.len() * 2);
-    push_u16_len_prefixed_u16s(&mut out, &schemes);
-    out
+    push_u16_len_prefixed_u16s(out, &SCHEMES);
 }
 
 /// `key_share` extension body: GREASE entry (single throwaway byte) +
@@ -240,31 +248,45 @@ pub(crate) fn key_share_extension(
 ) -> Vec<u8> {
     let hybrid_len = MLKEM768_PUBLIC_KEY_LEN + X25519_KEY_LEN;
     let shares_len = (2 + 2 + 1) + (2 + 2 + hybrid_len) + (2 + 2 + X25519_KEY_LEN);
-    let mut shares = Vec::with_capacity(shares_len);
-    shares.extend_from_slice(&grease_group.to_be_bytes());
-    push_vec_u16(&mut shares, &[0]);
-
-    shares.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
-    push_u16_len(&mut shares, hybrid_len);
-    shares.extend_from_slice(mlkem768_public);
-    shares.extend_from_slice(x25519_public);
-
-    shares.extend_from_slice(&GROUP_X25519.to_be_bytes());
-    push_vec_u16(&mut shares, x25519_public);
-
     let mut out = Vec::with_capacity(2 + shares_len);
-    push_vec_u16(&mut out, &shares);
+    write_key_share_extension(&mut out, grease_group, mlkem768_public, x25519_public);
     out
 }
 
+pub(crate) fn write_key_share_extension(
+    out: &mut Vec<u8>,
+    grease_group: u16,
+    mlkem768_public: &[u8],
+    x25519_public: &[u8; 32],
+) {
+    let hybrid_len = MLKEM768_PUBLIC_KEY_LEN + X25519_KEY_LEN;
+    let shares_len = (2 + 2 + 1) + (2 + 2 + hybrid_len) + (2 + 2 + X25519_KEY_LEN);
+    push_u16_len(out, shares_len);
+    out.extend_from_slice(&grease_group.to_be_bytes());
+    push_vec_u16(out, &[0]);
+
+    out.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
+    push_u16_len(out, hybrid_len);
+    out.extend_from_slice(mlkem768_public);
+    out.extend_from_slice(x25519_public);
+
+    out.extend_from_slice(&GROUP_X25519.to_be_bytes());
+    push_vec_u16(out, x25519_public);
+}
+
 /// `supported_versions` extension body: GREASE-led, then TLS 1.3, TLS 1.2.
+#[cfg(test)]
 pub(crate) fn supported_versions_extension(grease_version: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(7);
+    write_supported_versions_extension(&mut out, grease_version);
+    out
+}
+
+pub(crate) fn write_supported_versions_extension(out: &mut Vec<u8>, grease_version: u16) {
     out.push(6);
     out.extend_from_slice(&grease_version.to_be_bytes());
     out.extend_from_slice(&TLS13.to_be_bytes());
     out.extend_from_slice(&TLS12.to_be_bytes());
-    out
 }
 
 /// `supported_versions` body for the H3/QUIC path: GREASE-led, then **TLS 1.3

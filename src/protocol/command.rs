@@ -174,12 +174,57 @@ pub const UDP_FEC_OFF: u8 = 0;
 pub const UDP_FEC_ADAPTIVE: u8 = 1;
 pub const UDP_FEC_RS: u8 = 2;
 
-#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectRequest {
     pub host: String,
     pub port: u16,
     pub initial_payload: Vec<u8>,
 }
+
+/// Volatile word-wide zeroization of a `Vec<u8>`'s full allocated buffer
+/// (including any spare capacity beyond `len`), followed by a SeqCst compiler
+/// fence matching `zeroize::Zeroize`.
+#[inline]
+fn fast_zeroize_vec(buf: &mut Vec<u8>) {
+    buf.clear();
+    let spare = buf.spare_capacity_mut();
+    // SAFETY: `MaybeUninit<u8>` and `MaybeUninit<u64>` have no validity
+    // invariant or drop glue; `align_to_mut` guarantees proper 8-byte alignment
+    // and bounds for `middle` without creating references to uninitialized
+    // integer values.
+    let (prefix, middle, suffix) = unsafe { spare.align_to_mut::<std::mem::MaybeUninit<u64>>() };
+    for b in prefix {
+        // SAFETY: `b` is a valid, aligned mutable reference to 1 byte within `buf`'s allocation.
+        unsafe { std::ptr::write_volatile(b.as_mut_ptr(), 0) };
+    }
+    for word in middle {
+        // SAFETY: `word` is a valid, 8-byte aligned mutable reference to 8 bytes within `buf`'s allocation.
+        unsafe { std::ptr::write_volatile(word.as_mut_ptr(), 0) };
+    }
+    for b in suffix {
+        // SAFETY: `b` is a valid, aligned mutable reference to 1 byte within `buf`'s allocation.
+        unsafe { std::ptr::write_volatile(b.as_mut_ptr(), 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Zeroize for ConnectRequest {
+    fn zeroize(&mut self) {
+        // SAFETY: `fast_zeroize_vec` clears the vector to length 0 (valid UTF-8)
+        // and overwrites its full allocated capacity with zeroes.
+        fast_zeroize_vec(unsafe { self.host.as_mut_vec() });
+        self.port.zeroize();
+        fast_zeroize_vec(&mut self.initial_payload);
+    }
+}
+
+impl Drop for ConnectRequest {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ConnectRequest {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectRequestRef<'a> {
@@ -289,11 +334,13 @@ fn encode_offset_chunk(
     if total_len == 0 || end > total_len {
         return Err(OffsetChunkError::InvalidOffset);
     }
+    let mut header = [0_u8; OFFSET_CHUNK_HEADER_LEN];
+    header[0..4].copy_from_slice(magic);
+    header[4..8].copy_from_slice(&total_len.to_be_bytes());
+    header[8..12].copy_from_slice(&offset.to_be_bytes());
+    header[12..16].copy_from_slice(&len.to_be_bytes());
     let mut out = Vec::with_capacity(OFFSET_CHUNK_HEADER_LEN + bytes.len());
-    out.extend_from_slice(magic);
-    out.extend_from_slice(&total_len.to_be_bytes());
-    out.extend_from_slice(&offset.to_be_bytes());
-    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&header);
     out.extend_from_slice(bytes);
     Ok(out)
 }
@@ -728,16 +775,19 @@ where
 {
     let raw_wire = encoded_len + DATA_RECORD_WIRE_OVERHEAD;
     // Fitting centers, kept ascending (the table is ascending) so `skewed_pick`
-    // biases toward the smaller ones.
-    let candidates: Vec<usize> = CONNECT_RECORD_SIZE_BANDS
-        .iter()
-        .copied()
-        .filter(|&band| band >= raw_wire && band - raw_wire <= max_extra_pad)
-        .collect();
-    if candidates.is_empty() {
+    // biases toward the smaller ones. Stack-allocated to avoid heap churn.
+    let mut candidates = [0_usize; CONNECT_RECORD_SIZE_BANDS.len()];
+    let mut count = 0;
+    for &band in &CONNECT_RECORD_SIZE_BANDS {
+        if band >= raw_wire && band - raw_wire <= max_extra_pad {
+            candidates[count] = band;
+            count += 1;
+        }
+    }
+    if count == 0 {
         return 0;
     }
-    let center = skewed_pick(&candidates, rng);
+    let center = skewed_pick(&candidates[..count], rng);
     // The base pad snaps the record onto the center; `base <= max_extra_pad` holds
     // by the filter above.
     let base = center - raw_wire;
@@ -4404,5 +4454,38 @@ mod tests {
             UdpDecline::decode(&bad_magic).unwrap_err(),
             UdpDeclineError::BadMagic
         );
+    }
+
+    #[test]
+    fn connect_request_zeroize_wipes_spare_capacity() {
+        let mut req = ConnectRequest {
+            host: String::from("secret.example.com"),
+            port: 443,
+            initial_payload: b"secret-initial-payload-bytes".to_vec(),
+        };
+        let host_cap = req.host.capacity();
+        let payload_cap = req.initial_payload.capacity();
+        assert!(host_cap >= 18);
+        assert!(payload_cap >= 28);
+
+        req.host.truncate(1);
+        req.initial_payload.truncate(1);
+        req.zeroize();
+
+        assert!(req.host.is_empty());
+        assert_eq!(req.port, 0);
+        assert!(req.initial_payload.is_empty());
+
+        // SAFETY: `ConnectRequest::zeroize` clears both buffers and writes `0u8`
+        // across their full allocated capacities, so every spare byte is initialized.
+        let host_spare = unsafe { req.host.as_mut_vec() }.spare_capacity_mut();
+        assert_eq!(host_spare.len(), host_cap);
+        assert!(host_spare.iter().all(|b| unsafe { b.assume_init() } == 0));
+
+        let payload_spare = req.initial_payload.spare_capacity_mut();
+        assert_eq!(payload_spare.len(), payload_cap);
+        assert!(payload_spare
+            .iter()
+            .all(|b| unsafe { b.assume_init() } == 0));
     }
 }

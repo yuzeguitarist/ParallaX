@@ -132,18 +132,16 @@ pub fn sign(sk: &[u8], msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, MlDsaError> {
 /// variant (not a panic); a cryptographic mismatch returns
 /// [`MlDsaError::VerificationFailed`]. All inputs are treated as public.
 pub fn verify(pk: &[u8], sig: &[u8], msg: &[u8], ctx: &[u8]) -> Result<(), MlDsaError> {
-    if pk.len() != PUBLICKEYBYTES {
-        return Err(MlDsaError::InvalidPublicKeyLength);
-    }
-    if sig.len() != SIGNBYTES {
-        return Err(MlDsaError::InvalidSignatureLength);
-    }
+    let pk_arr: &[u8; PUBLICKEYBYTES] = pk
+        .try_into()
+        .map_err(|_| MlDsaError::InvalidPublicKeyLength)?;
+    let sig_arr: &[u8; SIGNBYTES] = sig
+        .try_into()
+        .map_err(|_| MlDsaError::InvalidSignatureLength)?;
     if ctx.len() > 255 {
         return Err(MlDsaError::ContextTooLong);
     }
-    let pk_arr: [u8; PUBLICKEYBYTES] = core::array::from_fn(|i| pk[i]);
-    let sig_arr: [u8; SIGNBYTES] = core::array::from_fn(|i| sig[i]);
-    sign::verify_ctx(&pk_arr, &sig_arr, msg, ctx).map_err(|()| MlDsaError::VerificationFailed)
+    sign::verify_ctx(pk_arr, sig_arr, msg, ctx).map_err(|()| MlDsaError::VerificationFailed)
 }
 
 /// Deterministic signing with an injected 32-byte `rnd` (test-only).

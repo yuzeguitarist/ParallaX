@@ -19,6 +19,7 @@
 //! faithful and robust at the edge.)
 
 use super::params::N;
+#[cfg(not(target_arch = "aarch64"))]
 use super::reduce::montgomery_reduce;
 
 /// Powers of the 512th root of unity in Montgomery form and bit-reversed order,
@@ -68,6 +69,20 @@ const F: i32 = 41978;
 /// reduction is performed after additions or subtractions; the output is in
 /// bit-reversed order and in the NTT domain.
 pub fn ntt(a: &mut [i32; N]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets, and all pointer
+        // accesses stay strictly within the 256-element `a` array.
+        unsafe {
+            ntt_neon(a);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    ntt_scalar(a);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn ntt_scalar(a: &mut [i32; N]) {
     let mut k: usize = 0;
     let mut len: usize = 128;
     while len > 0 {
@@ -95,6 +110,20 @@ pub fn ntt(a: &mut [i32; N]) {
 /// additions/subtractions; input coefficients must be smaller than `Q` in
 /// absolute value, and outputs are smaller than `Q` in absolute value.
 pub fn invntt_tomont(a: &mut [i32; N]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets, and all pointer
+        // accesses stay strictly within the 256-element `a` array.
+        unsafe {
+            invntt_tomont_neon(a);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    invntt_tomont_scalar(a);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn invntt_tomont_scalar(a: &mut [i32; N]) {
     let mut k: usize = 256;
     let mut len: usize = 1;
     while len < N {
@@ -119,6 +148,297 @@ pub fn invntt_tomont(a: &mut [i32; N]) {
     // Final scale by f = mont^2 / 256.
     for x in a.iter_mut() {
         *x = montgomery_reduce(F as i64 * *x as i64);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+const ZETAS_QINV: [i32; N] = {
+    let mut out = [0i32; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = ZETAS[i].wrapping_mul(super::reduce::QINV);
+        i += 1;
+    }
+    out
+};
+
+#[cfg(target_arch = "aarch64")]
+const INV_ZETAS: [i32; N] = {
+    let mut out = [0i32; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = ZETAS[N - 1 - i].wrapping_neg();
+        i += 1;
+    }
+    out
+};
+
+#[cfg(target_arch = "aarch64")]
+const INV_ZETAS_QINV: [i32; N] = {
+    let mut out = [0i32; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = INV_ZETAS[i].wrapping_mul(super::reduce::QINV);
+        i += 1;
+    }
+    out
+};
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn mont_mul_const_neon(
+    a: core::arch::aarch64::int32x4_t,
+    zeta: core::arch::aarch64::int32x4_t,
+    zeta_qinv: core::arch::aarch64::int32x4_t,
+    vq: core::arch::aarch64::int32x4_t,
+) -> core::arch::aarch64::int32x4_t {
+    use core::arch::aarch64::*;
+    let t = vmulq_s32(a, zeta_qinv);
+    let hi = vqdmulhq_s32(a, zeta);
+    let lo = vqdmulhq_s32(t, vq);
+    vhsubq_s32(hi, lo)
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn ntt_neon(a: &mut [i32; N]) {
+    use core::arch::aarch64::*;
+
+    let ptr = a.as_mut_ptr();
+    let vq = vdupq_n_s32(super::params::Q);
+    let mut k: usize = 0;
+
+    // Layers len = 128, 64, 32, 16, 8: unrolled 2x (8 coeffs per inner step).
+    let mut len: usize = 128;
+    while len >= 8 {
+        let mut start: usize = 0;
+        while start < N {
+            k += 1;
+            let vz = vdupq_n_s32(*ZETAS.get_unchecked(k));
+            let vzq = vdupq_n_s32(*ZETAS_QINV.get_unchecked(k));
+            let mut j = start;
+            let end = start + len;
+            while j < end {
+                let lo0 = vld1q_s32(ptr.add(j));
+                let hi0 = vld1q_s32(ptr.add(j + len));
+                let lo1 = vld1q_s32(ptr.add(j + 4));
+                let hi1 = vld1q_s32(ptr.add(j + len + 4));
+
+                let t0 = mont_mul_const_neon(hi0, vz, vzq, vq);
+                let t1 = mont_mul_const_neon(hi1, vz, vzq, vq);
+
+                vst1q_s32(ptr.add(j + len), vsubq_s32(lo0, t0));
+                vst1q_s32(ptr.add(j), vaddq_s32(lo0, t0));
+                vst1q_s32(ptr.add(j + len + 4), vsubq_s32(lo1, t1));
+                vst1q_s32(ptr.add(j + 4), vaddq_s32(lo1, t1));
+                j += 8;
+            }
+            start = end + len;
+        }
+        len >>= 1;
+    }
+
+    // Layer len = 4 (32 butterflies, 4 coeffs each, k = 32..=63).
+    let mut start: usize = 0;
+    while start < N {
+        k += 1;
+        let vz = vdupq_n_s32(*ZETAS.get_unchecked(k));
+        let vzq = vdupq_n_s32(*ZETAS_QINV.get_unchecked(k));
+        let lo = vld1q_s32(ptr.add(start));
+        let hi = vld1q_s32(ptr.add(start + 4));
+        let t = mont_mul_const_neon(hi, vz, vzq, vq);
+        vst1q_s32(ptr.add(start + 4), vsubq_s32(lo, t));
+        vst1q_s32(ptr.add(start), vaddq_s32(lo, t));
+        start += 8;
+    }
+
+    // Fused layers len = 2 (k = 64..=127) and len = 1 (k = 128..=255) in registers.
+    for b in 0..32usize {
+        let base = 8 * b;
+        let v0 = vld1q_s32(ptr.add(base));
+        let v1 = vld1q_s32(ptr.add(base + 4));
+
+        // len = 2: pair [a0,a1,a4,a5] with [a2,a3,a6,a7].
+        let lo2 = vreinterpretq_s32_s64(vtrn1q_s64(
+            vreinterpretq_s64_s32(v0),
+            vreinterpretq_s64_s32(v1),
+        ));
+        let hi2 = vreinterpretq_s32_s64(vtrn2q_s64(
+            vreinterpretq_s64_s32(v0),
+            vreinterpretq_s64_s32(v1),
+        ));
+        let z2_pair = vld1_s32(ZETAS.as_ptr().add(64 + 2 * b));
+        let zq2_pair = vld1_s32(ZETAS_QINV.as_ptr().add(64 + 2 * b));
+        let z2 = vzip1q_s32(
+            vcombine_s32(z2_pair, z2_pair),
+            vcombine_s32(z2_pair, z2_pair),
+        );
+        let zq2 = vzip1q_s32(
+            vcombine_s32(zq2_pair, zq2_pair),
+            vcombine_s32(zq2_pair, zq2_pair),
+        );
+        let t2 = mont_mul_const_neon(hi2, z2, zq2, vq);
+        let lo2_new = vaddq_s32(lo2, t2);
+        let hi2_new = vsubq_s32(lo2, t2);
+
+        // Restore [a0',a1',a2',a3'] and [a4',a5',a6',a7'] for len = 1.
+        let m0 = vreinterpretq_s32_s64(vtrn1q_s64(
+            vreinterpretq_s64_s32(lo2_new),
+            vreinterpretq_s64_s32(hi2_new),
+        ));
+        let m1 = vreinterpretq_s32_s64(vtrn2q_s64(
+            vreinterpretq_s64_s32(lo2_new),
+            vreinterpretq_s64_s32(hi2_new),
+        ));
+
+        // len = 1: de-interleave even [a0',a2',a4',a6'] and odd [a1',a3',a5',a7'].
+        let even = vuzp1q_s32(m0, m1);
+        let odd = vuzp2q_s32(m0, m1);
+        let z1 = vld1q_s32(ZETAS.as_ptr().add(128 + 4 * b));
+        let zq1 = vld1q_s32(ZETAS_QINV.as_ptr().add(128 + 4 * b));
+        let t1 = mont_mul_const_neon(odd, z1, zq1, vq);
+        let even_new = vaddq_s32(even, t1);
+        let odd_new = vsubq_s32(even, t1);
+
+        let out0 = vzip1q_s32(even_new, odd_new);
+        let out1 = vzip2q_s32(even_new, odd_new);
+        vst1q_s32(ptr.add(base), out0);
+        vst1q_s32(ptr.add(base + 4), out1);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn invntt_tomont_neon(a: &mut [i32; N]) {
+    use core::arch::aarch64::*;
+
+    let ptr = a.as_mut_ptr();
+    let vq = vdupq_n_s32(super::params::Q);
+
+    // Fused layers len = 1 (INV_ZETAS[0..128]) and len = 2 (INV_ZETAS[128..192]).
+    for b in 0..32usize {
+        let base = 8 * b;
+        let v0 = vld1q_s32(ptr.add(base));
+        let v1 = vld1q_s32(ptr.add(base + 4));
+
+        // len = 1: Gentleman-Sande butterfly on even/odd.
+        let even = vuzp1q_s32(v0, v1);
+        let odd = vuzp2q_s32(v0, v1);
+        let z1 = vld1q_s32(INV_ZETAS.as_ptr().add(4 * b));
+        let zq1 = vld1q_s32(INV_ZETAS_QINV.as_ptr().add(4 * b));
+        let even_new = vaddq_s32(even, odd);
+        let diff1 = vsubq_s32(even, odd);
+        let odd_new = mont_mul_const_neon(diff1, z1, zq1, vq);
+
+        // Re-interleave into [a0',a1',a2',a3'] and [a4',a5',a6',a7'].
+        let m0 = vzip1q_s32(even_new, odd_new);
+        let m1 = vzip2q_s32(even_new, odd_new);
+
+        // len = 2: pair [a0',a1',a4',a5'] with [a2',a3',a6',a7'].
+        let lo2 = vreinterpretq_s32_s64(vtrn1q_s64(
+            vreinterpretq_s64_s32(m0),
+            vreinterpretq_s64_s32(m1),
+        ));
+        let hi2 = vreinterpretq_s32_s64(vtrn2q_s64(
+            vreinterpretq_s64_s32(m0),
+            vreinterpretq_s64_s32(m1),
+        ));
+        let z2_pair = vld1_s32(INV_ZETAS.as_ptr().add(128 + 2 * b));
+        let zq2_pair = vld1_s32(INV_ZETAS_QINV.as_ptr().add(128 + 2 * b));
+        let z2 = vzip1q_s32(
+            vcombine_s32(z2_pair, z2_pair),
+            vcombine_s32(z2_pair, z2_pair),
+        );
+        let zq2 = vzip1q_s32(
+            vcombine_s32(zq2_pair, zq2_pair),
+            vcombine_s32(zq2_pair, zq2_pair),
+        );
+        let lo2_new = vaddq_s32(lo2, hi2);
+        let diff2 = vsubq_s32(lo2, hi2);
+        let hi2_new = mont_mul_const_neon(diff2, z2, zq2, vq);
+
+        let out0 = vreinterpretq_s32_s64(vtrn1q_s64(
+            vreinterpretq_s64_s32(lo2_new),
+            vreinterpretq_s64_s32(hi2_new),
+        ));
+        let out1 = vreinterpretq_s32_s64(vtrn2q_s64(
+            vreinterpretq_s64_s32(lo2_new),
+            vreinterpretq_s64_s32(hi2_new),
+        ));
+        vst1q_s32(ptr.add(base), out0);
+        vst1q_s32(ptr.add(base + 4), out1);
+    }
+
+    // Layer len = 4 (INV_ZETAS[192..224]).
+    let mut idx: usize = 192;
+    let mut start: usize = 0;
+    while start < N {
+        let vz = vdupq_n_s32(*INV_ZETAS.get_unchecked(idx));
+        let vzq = vdupq_n_s32(*INV_ZETAS_QINV.get_unchecked(idx));
+        idx += 1;
+        let lo = vld1q_s32(ptr.add(start));
+        let hi = vld1q_s32(ptr.add(start + 4));
+        vst1q_s32(ptr.add(start), vaddq_s32(lo, hi));
+        vst1q_s32(
+            ptr.add(start + 4),
+            mont_mul_const_neon(vsubq_s32(lo, hi), vz, vzq, vq),
+        );
+        start += 8;
+    }
+
+    // Layers len = 8, 16, 32, 64 (INV_ZETAS[224..254]): unrolled 2x.
+    let mut len: usize = 8;
+    while len <= 64 {
+        let mut start: usize = 0;
+        while start < N {
+            let vz = vdupq_n_s32(*INV_ZETAS.get_unchecked(idx));
+            let vzq = vdupq_n_s32(*INV_ZETAS_QINV.get_unchecked(idx));
+            idx += 1;
+            let mut j = start;
+            let end = start + len;
+            while j < end {
+                let lo0 = vld1q_s32(ptr.add(j));
+                let hi0 = vld1q_s32(ptr.add(j + len));
+                let lo1 = vld1q_s32(ptr.add(j + 4));
+                let hi1 = vld1q_s32(ptr.add(j + len + 4));
+
+                vst1q_s32(ptr.add(j), vaddq_s32(lo0, hi0));
+                vst1q_s32(ptr.add(j + 4), vaddq_s32(lo1, hi1));
+                vst1q_s32(
+                    ptr.add(j + len),
+                    mont_mul_const_neon(vsubq_s32(lo0, hi0), vz, vzq, vq),
+                );
+                vst1q_s32(
+                    ptr.add(j + len + 4),
+                    mont_mul_const_neon(vsubq_s32(lo1, hi1), vz, vzq, vq),
+                );
+                j += 8;
+            }
+            start = end + len;
+        }
+        len <<= 1;
+    }
+
+    // Final layer len = 128 (INV_ZETAS[254]) fused with final scale by F.
+    let vz = vdupq_n_s32(*INV_ZETAS.get_unchecked(idx));
+    let vzq = vdupq_n_s32(*INV_ZETAS_QINV.get_unchecked(idx));
+    let vf = vdupq_n_s32(F);
+    let vfq = vdupq_n_s32(F.wrapping_mul(super::reduce::QINV));
+    let mut j: usize = 0;
+    while j < 128 {
+        let lo0 = vld1q_s32(ptr.add(j));
+        let hi0 = vld1q_s32(ptr.add(j + 128));
+        let lo1 = vld1q_s32(ptr.add(j + 4));
+        let hi1 = vld1q_s32(ptr.add(j + 132));
+
+        let sum0 = vaddq_s32(lo0, hi0);
+        let sum1 = vaddq_s32(lo1, hi1);
+        let diff0 = mont_mul_const_neon(vsubq_s32(lo0, hi0), vz, vzq, vq);
+        let diff1 = mont_mul_const_neon(vsubq_s32(lo1, hi1), vz, vzq, vq);
+
+        vst1q_s32(ptr.add(j), mont_mul_const_neon(sum0, vf, vfq, vq));
+        vst1q_s32(ptr.add(j + 4), mont_mul_const_neon(sum1, vf, vfq, vq));
+        vst1q_s32(ptr.add(j + 128), mont_mul_const_neon(diff0, vf, vfq, vq));
+        vst1q_s32(ptr.add(j + 132), mont_mul_const_neon(diff1, vf, vfq, vq));
+        j += 8;
     }
 }
 
