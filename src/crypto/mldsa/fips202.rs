@@ -231,6 +231,371 @@ impl Shake256Stream {
     }
 }
 
+/// 2-way parallel SHAKE128 stream for `seed (32 bytes) || LE16(nonce)` (ExpandA).
+/// Uses ARMv8.2-A SHA3 128-bit NEON instructions (`eor3`/`rax1`/`xar`/`bcax`)
+/// when available to compute two independent Keccak-f1600 permutations in parallel,
+/// falling back to two scalar [`Shake128Stream`]s otherwise.
+pub struct Shake128StreamX2 {
+    #[cfg(target_arch = "aarch64")]
+    inner: Shake128X2Inner,
+    #[cfg(not(target_arch = "aarch64"))]
+    s0: Shake128Stream,
+    #[cfg(not(target_arch = "aarch64"))]
+    s1: Shake128Stream,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::large_enum_variant)]
+enum Shake128X2Inner {
+    Sha3([u64; 50]),
+    Fallback(Box<(Shake128Stream, Shake128Stream)>),
+}
+
+impl Shake128StreamX2 {
+    /// Initialize two independent SHAKE128 streams sharing a 32-byte `seed`
+    /// with distinct 16-bit nonces `nonce0` and `nonce1`.
+    pub fn init(seed: &[u8; 32], nonce0: u16, nonce1: u16) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("sha3") {
+                let mut state = [0u64; 50];
+                for i in 0..4 {
+                    let w = u64::from_le_bytes(seed[8 * i..8 * i + 8].try_into().unwrap());
+                    state[2 * i] = w;
+                    state[2 * i + 1] = w;
+                }
+                state[8] = (nonce0 as u64) | (0x1Fu64 << 16);
+                state[9] = (nonce1 as u64) | (0x1Fu64 << 16);
+                state[40] = 0x8000_0000_0000_0000;
+                state[41] = 0x8000_0000_0000_0000;
+                return Self {
+                    inner: Shake128X2Inner::Sha3(state),
+                };
+            }
+            Self {
+                inner: Shake128X2Inner::Fallback(Box::new((
+                    Shake128Stream::init(seed, nonce0),
+                    Shake128Stream::init(seed, nonce1),
+                ))),
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        Self {
+            s0: Shake128Stream::init(seed, nonce0),
+            s1: Shake128Stream::init(seed, nonce1),
+        }
+    }
+
+    /// Squeeze `nblocks` full `SHAKE128_RATE` (168-byte) blocks from both
+    /// streams into `out0` and `out1`. Both buffers must be at least
+    /// `nblocks * SHAKE128_RATE` bytes long.
+    pub fn squeeze_blocks(&mut self, out0: &mut [u8], out1: &mut [u8], nblocks: usize) {
+        let total = nblocks * SHAKE128_RATE;
+        #[cfg(target_arch = "aarch64")]
+        match &mut self.inner {
+            Shake128X2Inner::Sha3(state) => {
+                // SAFETY: `Sha3` variant is only constructed when `sha3` feature is detected.
+                unsafe {
+                    squeeze_blocks_x2_sha3::<21>(state, &mut out0[..total], &mut out1[..total]);
+                }
+            }
+            Shake128X2Inner::Fallback(pair) => {
+                pair.0.read(&mut out0[..total]);
+                pair.1.read(&mut out1[..total]);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.s0.read(&mut out0[..total]);
+            self.s1.read(&mut out1[..total]);
+        }
+    }
+}
+
+/// 2-way parallel SHAKE256 stream for `seed (64 bytes) || LE16(nonce)`
+/// (ExpandS / ExpandMask). State is held in `Zeroizing` and scrubbed on drop.
+pub struct Shake256StreamX2 {
+    #[cfg(target_arch = "aarch64")]
+    inner: Shake256X2Inner,
+    #[cfg(not(target_arch = "aarch64"))]
+    s0: Shake256Stream,
+    #[cfg(not(target_arch = "aarch64"))]
+    s1: Shake256Stream,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::large_enum_variant)]
+enum Shake256X2Inner {
+    Sha3(Zeroizing<[u64; 50]>),
+    Fallback(Box<(Shake256Stream, Shake256Stream)>),
+}
+
+impl Shake256StreamX2 {
+    /// Initialize two independent SHAKE256 streams sharing a 64-byte `seed`
+    /// with distinct 16-bit nonces `nonce0` and `nonce1`.
+    pub fn init(seed: &[u8; 64], nonce0: u16, nonce1: u16) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("sha3") {
+                let mut state = Zeroizing::new([0u64; 50]);
+                for i in 0..8 {
+                    let w = u64::from_le_bytes(seed[8 * i..8 * i + 8].try_into().unwrap());
+                    state[2 * i] = w;
+                    state[2 * i + 1] = w;
+                }
+                state[16] = (nonce0 as u64) | (0x1Fu64 << 16);
+                state[17] = (nonce1 as u64) | (0x1Fu64 << 16);
+                state[32] = 0x8000_0000_0000_0000;
+                state[33] = 0x8000_0000_0000_0000;
+                return Self {
+                    inner: Shake256X2Inner::Sha3(state),
+                };
+            }
+            Self {
+                inner: Shake256X2Inner::Fallback(Box::new((
+                    Shake256Stream::init(seed, nonce0),
+                    Shake256Stream::init(seed, nonce1),
+                ))),
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        Self {
+            s0: Shake256Stream::init(seed, nonce0),
+            s1: Shake256Stream::init(seed, nonce1),
+        }
+    }
+
+    /// Squeeze `nblocks` full `SHAKE256_RATE` (136-byte) blocks from both
+    /// streams into `out0` and `out1`. Both buffers must be at least
+    /// `nblocks * SHAKE256_RATE` bytes long.
+    pub fn squeeze_blocks(&mut self, out0: &mut [u8], out1: &mut [u8], nblocks: usize) {
+        let total = nblocks * SHAKE256_RATE;
+        #[cfg(target_arch = "aarch64")]
+        match &mut self.inner {
+            Shake256X2Inner::Sha3(state) => {
+                // SAFETY: `Sha3` variant is only constructed when `sha3` feature is detected.
+                unsafe {
+                    squeeze_blocks_x2_sha3::<17>(state, &mut out0[..total], &mut out1[..total]);
+                }
+            }
+            Shake256X2Inner::Fallback(pair) => {
+                pair.0.read(&mut out0[..total]);
+                pair.1.read(&mut out1[..total]);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.s0.read(&mut out0[..total]);
+            self.s1.read(&mut out1[..total]);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+const KECCAK_RC: [u64; 24] = [
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_8082,
+    0x8000_0000_0000_808A,
+    0x8000_0000_8000_8000,
+    0x0000_0000_0000_808B,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8009,
+    0x0000_0000_0000_008A,
+    0x0000_0000_0000_0088,
+    0x0000_0000_8000_8009,
+    0x0000_0000_8000_000A,
+    0x0000_0000_8000_808B,
+    0x8000_0000_0000_008B,
+    0x8000_0000_0000_8089,
+    0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002,
+    0x8000_0000_0000_0080,
+    0x0000_0000_0000_800A,
+    0x8000_0000_8000_000A,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8080,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8008,
+];
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha3")]
+unsafe fn squeeze_blocks_x2_sha3<const RATE_WORDS: usize>(
+    state: &mut [u64; 50],
+    out0: &mut [u8],
+    out1: &mut [u8],
+) {
+    use core::arch::aarch64::*;
+
+    let rate_bytes = RATE_WORDS * 8;
+    let nblocks = out0.len() / rate_bytes;
+    debug_assert_eq!(out0.len(), nblocks * rate_bytes);
+    debug_assert_eq!(out1.len(), nblocks * rate_bytes);
+
+    let sptr = state.as_mut_ptr();
+    let mut a0 = vld1q_u64(sptr);
+    let mut a1 = vld1q_u64(sptr.add(2));
+    let mut a2 = vld1q_u64(sptr.add(4));
+    let mut a3 = vld1q_u64(sptr.add(6));
+    let mut a4 = vld1q_u64(sptr.add(8));
+    let mut a5 = vld1q_u64(sptr.add(10));
+    let mut a6 = vld1q_u64(sptr.add(12));
+    let mut a7 = vld1q_u64(sptr.add(14));
+    let mut a8 = vld1q_u64(sptr.add(16));
+    let mut a9 = vld1q_u64(sptr.add(18));
+    let mut a10 = vld1q_u64(sptr.add(20));
+    let mut a11 = vld1q_u64(sptr.add(22));
+    let mut a12 = vld1q_u64(sptr.add(24));
+    let mut a13 = vld1q_u64(sptr.add(26));
+    let mut a14 = vld1q_u64(sptr.add(28));
+    let mut a15 = vld1q_u64(sptr.add(30));
+    let mut a16 = vld1q_u64(sptr.add(32));
+    let mut a17 = vld1q_u64(sptr.add(34));
+    let mut a18 = vld1q_u64(sptr.add(36));
+    let mut a19 = vld1q_u64(sptr.add(38));
+    let mut a20 = vld1q_u64(sptr.add(40));
+    let mut a21 = vld1q_u64(sptr.add(42));
+    let mut a22 = vld1q_u64(sptr.add(44));
+    let mut a23 = vld1q_u64(sptr.add(46));
+    let mut a24 = vld1q_u64(sptr.add(48));
+
+    for blk in 0..nblocks {
+        for &rc in &KECCAK_RC {
+            // Theta
+            let c0 = veor3q_u64(veor3q_u64(a0, a5, a10), a15, a20);
+            let c1 = veor3q_u64(veor3q_u64(a1, a6, a11), a16, a21);
+            let c2 = veor3q_u64(veor3q_u64(a2, a7, a12), a17, a22);
+            let c3 = veor3q_u64(veor3q_u64(a3, a8, a13), a18, a23);
+            let c4 = veor3q_u64(veor3q_u64(a4, a9, a14), a19, a24);
+
+            let d0 = vrax1q_u64(c4, c1);
+            let d1 = vrax1q_u64(c0, c2);
+            let d2 = vrax1q_u64(c1, c3);
+            let d3 = vrax1q_u64(c2, c4);
+            let d4 = vrax1q_u64(c3, c0);
+
+            // Rho + Pi + Theta XOR
+            let b0 = veorq_u64(a0, d0);
+            let b1 = vxarq_u64::<20>(a6, d1);
+            let b2 = vxarq_u64::<21>(a12, d2);
+            let b3 = vxarq_u64::<43>(a18, d3);
+            let b4 = vxarq_u64::<50>(a24, d4);
+
+            let b5 = vxarq_u64::<36>(a3, d3);
+            let b6 = vxarq_u64::<44>(a9, d4);
+            let b7 = vxarq_u64::<61>(a10, d0);
+            let b8 = vxarq_u64::<19>(a16, d1);
+            let b9 = vxarq_u64::<3>(a22, d2);
+
+            let b10 = vxarq_u64::<63>(a1, d1);
+            let b11 = vxarq_u64::<58>(a7, d2);
+            let b12 = vxarq_u64::<39>(a13, d3);
+            let b13 = vxarq_u64::<56>(a19, d4);
+            let b14 = vxarq_u64::<46>(a20, d0);
+
+            let b15 = vxarq_u64::<37>(a4, d4);
+            let b16 = vxarq_u64::<28>(a5, d0);
+            let b17 = vxarq_u64::<54>(a11, d1);
+            let b18 = vxarq_u64::<49>(a17, d2);
+            let b19 = vxarq_u64::<8>(a23, d3);
+
+            let b20 = vxarq_u64::<2>(a2, d2);
+            let b21 = vxarq_u64::<9>(a8, d3);
+            let b22 = vxarq_u64::<25>(a14, d4);
+            let b23 = vxarq_u64::<23>(a15, d0);
+            let b24 = vxarq_u64::<62>(a21, d1);
+
+            // Chi + Iota
+            a0 = veorq_u64(vbcaxq_u64(b0, b2, b1), vdupq_n_u64(rc));
+            a1 = vbcaxq_u64(b1, b3, b2);
+            a2 = vbcaxq_u64(b2, b4, b3);
+            a3 = vbcaxq_u64(b3, b0, b4);
+            a4 = vbcaxq_u64(b4, b1, b0);
+
+            a5 = vbcaxq_u64(b5, b7, b6);
+            a6 = vbcaxq_u64(b6, b8, b7);
+            a7 = vbcaxq_u64(b7, b9, b8);
+            a8 = vbcaxq_u64(b8, b5, b9);
+            a9 = vbcaxq_u64(b9, b6, b5);
+
+            a10 = vbcaxq_u64(b10, b12, b11);
+            a11 = vbcaxq_u64(b11, b13, b12);
+            a12 = vbcaxq_u64(b12, b14, b13);
+            a13 = vbcaxq_u64(b13, b10, b14);
+            a14 = vbcaxq_u64(b14, b11, b10);
+
+            a15 = vbcaxq_u64(b15, b17, b16);
+            a16 = vbcaxq_u64(b16, b18, b17);
+            a17 = vbcaxq_u64(b17, b19, b18);
+            a18 = vbcaxq_u64(b18, b15, b19);
+            a19 = vbcaxq_u64(b19, b16, b15);
+
+            a20 = vbcaxq_u64(b20, b22, b21);
+            a21 = vbcaxq_u64(b21, b23, b22);
+            a22 = vbcaxq_u64(b22, b24, b23);
+            a23 = vbcaxq_u64(b23, b20, b24);
+            a24 = vbcaxq_u64(b24, b21, b20);
+        }
+
+        let base = blk * rate_bytes;
+        let p0 = out0.as_mut_ptr().add(base);
+        let p1 = out1.as_mut_ptr().add(base);
+        let lanes = [
+            a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18,
+            a19, a20,
+        ];
+        // Store 2 lanes (16 bytes) at a time using vst1q_u8 after vtrn1q_u64/vtrn2q_u64.
+        let mut i = 0;
+        while i + 1 < RATE_WORDS {
+            let l0 = lanes[i];
+            let l1 = lanes[i + 1];
+            vst1q_u8(p0.add(8 * i), vreinterpretq_u8_u64(vtrn1q_u64(l0, l1)));
+            vst1q_u8(p1.add(8 * i), vreinterpretq_u8_u64(vtrn2q_u64(l0, l1)));
+            i += 2;
+        }
+        if i < RATE_WORDS {
+            let last = lanes[i];
+            core::ptr::copy_nonoverlapping(
+                vgetq_lane_u64::<0>(last).to_le_bytes().as_ptr(),
+                p0.add(8 * i),
+                8,
+            );
+            core::ptr::copy_nonoverlapping(
+                vgetq_lane_u64::<1>(last).to_le_bytes().as_ptr(),
+                p1.add(8 * i),
+                8,
+            );
+        }
+    }
+
+    vst1q_u64(sptr, a0);
+    vst1q_u64(sptr.add(2), a1);
+    vst1q_u64(sptr.add(4), a2);
+    vst1q_u64(sptr.add(6), a3);
+    vst1q_u64(sptr.add(8), a4);
+    vst1q_u64(sptr.add(10), a5);
+    vst1q_u64(sptr.add(12), a6);
+    vst1q_u64(sptr.add(14), a7);
+    vst1q_u64(sptr.add(16), a8);
+    vst1q_u64(sptr.add(18), a9);
+    vst1q_u64(sptr.add(20), a10);
+    vst1q_u64(sptr.add(22), a11);
+    vst1q_u64(sptr.add(24), a12);
+    vst1q_u64(sptr.add(26), a13);
+    vst1q_u64(sptr.add(28), a14);
+    vst1q_u64(sptr.add(30), a15);
+    vst1q_u64(sptr.add(32), a16);
+    vst1q_u64(sptr.add(34), a17);
+    vst1q_u64(sptr.add(36), a18);
+    vst1q_u64(sptr.add(38), a19);
+    vst1q_u64(sptr.add(40), a20);
+    vst1q_u64(sptr.add(42), a21);
+    vst1q_u64(sptr.add(44), a22);
+    vst1q_u64(sptr.add(46), a23);
+    vst1q_u64(sptr.add(48), a24);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +777,44 @@ mod tests {
         let mut expected = [0u8; SHAKE256_RATE + 16];
         shake256(&mut expected, &[&seed256, &[0x02, 0x01]]);
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn stream_x2_matches_scalar_streams() {
+        let seed128 = [0xA5u8; 32];
+        let mut x2 = Shake128StreamX2::init(&seed128, 0x0102, 0x0304);
+        let mut out0 = [0u8; 5 * SHAKE128_RATE];
+        let mut out1 = [0u8; 5 * SHAKE128_RATE];
+        x2.squeeze_blocks(&mut out0, &mut out1, 5);
+        let mut ref0 = [0u8; 5 * SHAKE128_RATE];
+        let mut ref1 = [0u8; 5 * SHAKE128_RATE];
+        Shake128Stream::init(&seed128, 0x0102).read(&mut ref0);
+        Shake128Stream::init(&seed128, 0x0304).read(&mut ref1);
+        assert_eq!(out0, ref0);
+        assert_eq!(out1, ref1);
+
+        // Also check continuation block (refill).
+        let mut next0 = [0u8; SHAKE128_RATE];
+        let mut next1 = [0u8; SHAKE128_RATE];
+        x2.squeeze_blocks(&mut next0, &mut next1, 1);
+        let mut full0 = [0u8; 6 * SHAKE128_RATE];
+        let mut full1 = [0u8; 6 * SHAKE128_RATE];
+        Shake128Stream::init(&seed128, 0x0102).read(&mut full0);
+        Shake128Stream::init(&seed128, 0x0304).read(&mut full1);
+        assert_eq!(next0, full0[5 * SHAKE128_RATE..]);
+        assert_eq!(next1, full1[5 * SHAKE128_RATE..]);
+
+        let seed256 = [0x3Cu8; 64];
+        let mut x2_256 = Shake256StreamX2::init(&seed256, 0x0007, 0x0008);
+        let mut s0 = [0u8; 5 * SHAKE256_RATE];
+        let mut s1 = [0u8; 5 * SHAKE256_RATE];
+        x2_256.squeeze_blocks(&mut s0, &mut s1, 5);
+        let mut r0 = [0u8; 5 * SHAKE256_RATE];
+        let mut r1 = [0u8; 5 * SHAKE256_RATE];
+        Shake256Stream::init(&seed256, 0x0007).read(&mut r0);
+        Shake256Stream::init(&seed256, 0x0008).read(&mut r1);
+        assert_eq!(s0, r0);
+        assert_eq!(s1, r1);
     }
 }
 
