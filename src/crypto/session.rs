@@ -21,7 +21,6 @@ pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
 pub const AEAD_TAG_LEN: usize = 16;
 
-#[cfg(kani)]
 const HKDF_INFO_STACK_LEN: usize = 128;
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -177,7 +176,9 @@ impl SessionKeys {
             if start_covered && end_covered {
                 continue;
             }
-            crate::process_hardening::protect_secret_bytes(label, bytes);
+            if !crate::process_hardening::protect_secret_bytes_locked(label, bytes) {
+                continue;
+            }
             if !start_covered && locked_count < locked_pages.len() {
                 locked_pages[locked_count] = start_page;
                 locked_count += 1;
@@ -444,20 +445,41 @@ fn expand(
     transcript_hash: &[u8; KEY_LEN],
     out: &mut [u8],
 ) -> Result<(), SessionError> {
-    let label_len = (label.len() as u16).to_be_bytes();
-    let epoch_be = epoch.to_be_bytes();
-    let transcript_len = (transcript_hash.len() as u16).to_be_bytes();
-    hk.expand_multi_info(
-        &[
-            &label_len,
-            label,
-            &epoch_be,
-            &transcript_len,
-            transcript_hash,
-        ],
+    let info_len = 2 + label.len() + 8 + 2 + transcript_hash.len();
+    if info_len <= HKDF_INFO_STACK_LEN {
+        let mut info = [0_u8; HKDF_INFO_STACK_LEN];
+        let used = write_epoch_hkdf_info(&mut info, label, epoch, transcript_hash);
+        hk.expand(&info[..used], out)
+            .map_err(|_| SessionError::Hkdf)
+    } else {
+        let epoch = epoch.to_be_bytes();
+        let mut info = Vec::with_capacity(info_len);
+        info.extend_from_slice(&(label.len() as u16).to_be_bytes());
+        info.extend_from_slice(label);
+        info.extend_from_slice(&epoch);
+        info.extend_from_slice(&(transcript_hash.len() as u16).to_be_bytes());
+        info.extend_from_slice(transcript_hash);
+        hk.expand(&info, out).map_err(|_| SessionError::Hkdf)
+    }
+}
+
+fn write_epoch_hkdf_info(
+    out: &mut [u8; HKDF_INFO_STACK_LEN],
+    label: &[u8],
+    epoch: u64,
+    transcript_hash: &[u8; KEY_LEN],
+) -> usize {
+    let mut offset = 0;
+    write_bytes(out, &mut offset, &(label.len() as u16).to_be_bytes());
+    write_bytes(out, &mut offset, label);
+    write_bytes(out, &mut offset, &epoch.to_be_bytes());
+    write_bytes(
         out,
-    )
-    .map_err(|_| SessionError::Hkdf)
+        &mut offset,
+        &(transcript_hash.len() as u16).to_be_bytes(),
+    );
+    write_bytes(out, &mut offset, transcript_hash);
+    offset
 }
 
 /// HKDF-Expand for a per-substream key/nonce. Identical to [`expand`] but folds
@@ -940,21 +962,27 @@ impl AeadCodec {
         // which overwrites them in place). Skip redundant `mlock`/`madvise`
         // syscalls on subsequent idempotent calls, and avoid a second syscall
         // when both boxes fall on the same 4 KiB page.
-        if self.memory_protected.swap(true, Ordering::Relaxed) {
+        if self.memory_protected.load(Ordering::Relaxed) {
             return;
         }
         const MIN_PAGE_MASK: usize = !4095;
         let key_slice = self.key.as_slice();
         let nonce_slice = self.nonce_base.as_slice();
-        crate::process_hardening::protect_secret_bytes("aead.key", key_slice);
+        let key_locked =
+            crate::process_hardening::protect_secret_bytes_locked("aead.key", key_slice);
         let key_start = (key_slice.as_ptr() as usize) & MIN_PAGE_MASK;
         let key_end = (key_slice.as_ptr() as usize + key_slice.len() - 1) & MIN_PAGE_MASK;
         let nonce_start = (nonce_slice.as_ptr() as usize) & MIN_PAGE_MASK;
         let nonce_end = (nonce_slice.as_ptr() as usize + nonce_slice.len() - 1) & MIN_PAGE_MASK;
         let same_pages = (nonce_start == key_start || nonce_start == key_end)
             && (nonce_end == key_start || nonce_end == key_end);
-        if !same_pages {
-            crate::process_hardening::protect_secret_bytes("aead.nonce_base", nonce_slice);
+        let nonce_locked = if key_locked && same_pages {
+            true
+        } else {
+            crate::process_hardening::protect_secret_bytes_locked("aead.nonce_base", nonce_slice)
+        };
+        if key_locked && nonce_locked {
+            self.memory_protected.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1029,7 +1057,6 @@ impl AeadCodec {
     }
 }
 
-#[cfg(kani)]
 fn write_bytes(out: &mut [u8; HKDF_INFO_STACK_LEN], offset: &mut usize, bytes: &[u8]) {
     let end = *offset + bytes.len();
     out[*offset..end].copy_from_slice(bytes);

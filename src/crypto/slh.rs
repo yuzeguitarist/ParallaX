@@ -264,7 +264,7 @@ mod armv8_sha256 {
 
     #[target_feature(enable = "sha2")]
     pub(super) unsafe fn f(mid: &[u32; 8], adrs: &[u8; 22], m1: &[u8; 32]) -> [u8; 32] {
-        let mut block = [0u8; 64];
+        let mut block = zeroize::Zeroizing::new([0u8; 64]);
         block[..22].copy_from_slice(adrs);
         block[22..54].copy_from_slice(m1);
         block[54] = 0x80;
@@ -294,7 +294,7 @@ mod armv8_sha256 {
         if steps == 0 {
             return x;
         }
-        let mut block = [0u8; 64];
+        let mut block = zeroize::Zeroizing::new([0u8; 64]);
         block[..22].copy_from_slice(adrs);
         block[22..54].copy_from_slice(&x);
         block[54] = 0x80;
@@ -412,8 +412,8 @@ mod armv8_sha256 {
         hash_adrs1: &[u8; 22],
         steps: u32,
     ) -> ([u8; 32], [u8; 32]) {
-        let mut b0 = [0u8; 64];
-        let mut b1 = [0u8; 64];
+        let mut b0 = zeroize::Zeroizing::new([0u8; 64]);
+        let mut b1 = zeroize::Zeroizing::new([0u8; 64]);
         b0[..22].copy_from_slice(prf_adrs0);
         b0[22..54].copy_from_slice(sk_seed);
         b0[54] = 0x80;
@@ -527,11 +527,11 @@ impl Sha2Ctx {
             // SAFETY: `sha256_armv8_mid` is only `Some` when ARMv8 `sha2` is present.
             return unsafe { armv8_sha256::f(mid, &adrs.0, m1) };
         }
-        let mut buf = [0u8; 22 + N];
+        let mut buf = Zeroizing::new([0u8; 22 + N]);
         buf[..22].copy_from_slice(&adrs.0);
         buf[22..].copy_from_slice(m1);
         let mut h = self.sha256_mid.clone();
-        h.update(buf);
+        h.update(&buf[..]);
         h.finalize().into()
     }
 
@@ -547,13 +547,13 @@ impl Sha2Ctx {
             // SAFETY: `sha256_armv8_mid` is only `Some` when ARMv8 `sha2` is present.
             return unsafe { armv8_sha256::chain(mid, x, start, steps, &adrs.0) };
         }
-        let mut buf = [0u8; 22 + N];
+        let mut buf = Zeroizing::new([0u8; 22 + N]);
         buf[..22].copy_from_slice(&adrs.0);
         buf[22..].copy_from_slice(&x);
         for j in start..(start + steps) {
             buf[18..22].copy_from_slice(&j.to_be_bytes());
             let mut h = self.sha256_mid.clone();
-            h.update(buf);
+            h.update(&buf[..]);
             let out = h.finalize();
             buf[22..].copy_from_slice(&out);
         }
@@ -1003,6 +1003,7 @@ fn fors_sign_and_pk(
             top += 1;
         }
         roots[i * N..(i + 1) * N].copy_from_slice(&stack[0]);
+        scrub_hash_stack();
     }
 
     let mut pk_adrs = AdrsC::default();
@@ -1079,7 +1080,7 @@ fn sign_with_opt_rand(
     message: &[u8],
     ctx_bytes: &[u8],
     opt_rand: &[u8; N],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Error> {
     let sk_seed: &[u8; N] = secret_key[..N].try_into().unwrap();
     let sk_prf: &[u8; N] = secret_key[N..2 * N].try_into().unwrap();
     let pk_seed: &[u8; N] = secret_key[2 * N..3 * N].try_into().unwrap();
@@ -1123,9 +1124,12 @@ fn sign_with_opt_rand(
         idx_leaf = (idx_tree & ((1u64 << HP) - 1)) as u32;
         idx_tree >>= HP;
     }
-    let _ = core::hint::black_box(&root);
+    let valid_root = bool::from(root.ct_eq(pk_root));
     scrub_hash_stack();
-    sig
+    if !valid_root {
+        return Err(Error::SecretKey);
+    }
+    Ok(sig)
 }
 
 pub(crate) fn keypair() -> Result<KeyPair, Error> {
@@ -1150,7 +1154,7 @@ pub(crate) fn sign(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Error> 
     OsRng
         .try_fill_bytes(&mut opt_rand[..])
         .map_err(|_| Error::Randomness)?;
-    Ok(sign_with_opt_rand(bytes, message, CONTEXT, &opt_rand))
+    sign_with_opt_rand(bytes, message, CONTEXT, &opt_rand)
 }
 
 pub(crate) fn verify(public_key: &[u8], signature: &[u8], message: &[u8]) -> Result<(), Error> {
@@ -1248,10 +1252,21 @@ mod tests {
         let ref_sig = ref_sk
             .try_sign_with_rng(&mut OsRng, message, CONTEXT, false)
             .unwrap();
-        let fast_sig = sign_with_opt_rand(&keys.secret, message, CONTEXT, &pk_seed);
+        let fast_sig = sign_with_opt_rand(&keys.secret, message, CONTEXT, &pk_seed).unwrap();
         assert_eq!(fast_sig.as_slice(), ref_sig.as_slice());
 
         // Cross-verify: fips205-produced signature verified by our verifier.
         verify(&keys.public, &ref_sig, message).unwrap();
+    }
+
+    #[test]
+    fn slh_sign_rejects_corrupted_public_root() {
+        let keys = keypair().unwrap();
+        let mut corrupted = *keys.secret;
+        corrupted[SECRET_KEY_BYTES - 1] ^= 0x01;
+        assert!(matches!(
+            sign(&corrupted, b"corrupted root test"),
+            Err(Error::SecretKey)
+        ));
     }
 }

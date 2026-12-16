@@ -518,9 +518,22 @@ fn seccomp_enabled() -> bool {
 /// may exhaust the budget and fall back to core-dump exclusion only. Raise
 /// `RLIMIT_MEMLOCK` if per-session swap-pinning must hold past warmup.
 pub fn protect_secret_bytes(label: &'static str, bytes: &[u8]) {
+    let _ = protect_secret_bytes_locked(label, bytes);
+}
+
+/// Same as [`protect_secret_bytes`], returning `true` only when `mlock` (swap
+/// pinning) succeeded for the range. Callers that deduplicate page-level
+/// protection across fields must only mark pages covered on `true`, so a failed
+/// multi-page lock under a tight `RLIMIT_MEMLOCK` never suppresses a later
+/// single-page lock that can still succeed.
+pub(crate) fn protect_secret_bytes_locked(label: &'static str, bytes: &[u8]) -> bool {
     exclude_from_core_dump(label, bytes);
-    if let Err(err) = lock_memory(bytes) {
-        warn_mlock_failed_once(label, &err);
+    match lock_memory(bytes) {
+        Ok(()) => true,
+        Err(err) => {
+            warn_mlock_failed_once(label, &err);
+            false
+        }
     }
 }
 

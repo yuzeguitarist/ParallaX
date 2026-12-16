@@ -151,56 +151,17 @@ impl Polyvecl {
     /// products into the single output polynomial `w` (the inner product
     /// `<u, v>`). Used to form each row of `A . y`.
     pub fn pointwise_acc_montgomery(w: &mut Poly, u: &Polyvecl, v: &Polyvecl) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            // SAFETY: NEON is mandatory on aarch64; every `Poly` has length `N = 256`.
-            unsafe {
-                use super::params::{N, Q};
-                use core::arch::aarch64::*;
-                let dst = w.coeffs.as_mut_ptr();
-                let vq = vdupq_n_s32(Q);
-                let vqinv = vdupq_n_s32(super::reduce::QINV);
-                let mut j = 0;
-                while j < N {
-                    let a0 = vld1q_s32(u.vec[0].coeffs.as_ptr().add(j));
-                    let b0 = vld1q_s32(v.vec[0].coeffs.as_ptr().add(j));
-                    let a1 = vld1q_s32(u.vec[0].coeffs.as_ptr().add(j + 4));
-                    let b1 = vld1q_s32(v.vec[0].coeffs.as_ptr().add(j + 4));
-
-                    let t0 = vmulq_s32(vmulq_s32(a0, b0), vqinv);
-                    let mut acc0 = vhsubq_s32(vqdmulhq_s32(a0, b0), vqdmulhq_s32(t0, vq));
-                    let t1 = vmulq_s32(vmulq_s32(a1, b1), vqinv);
-                    let mut acc1 = vhsubq_s32(vqdmulhq_s32(a1, b1), vqdmulhq_s32(t1, vq));
-
-                    for i in 1..L {
-                        let ai0 = vld1q_s32(u.vec[i].coeffs.as_ptr().add(j));
-                        let bi0 = vld1q_s32(v.vec[i].coeffs.as_ptr().add(j));
-                        let ai1 = vld1q_s32(u.vec[i].coeffs.as_ptr().add(j + 4));
-                        let bi1 = vld1q_s32(v.vec[i].coeffs.as_ptr().add(j + 4));
-
-                        let ti0 = vmulq_s32(vmulq_s32(ai0, bi0), vqinv);
-                        let p0 = vhsubq_s32(vqdmulhq_s32(ai0, bi0), vqdmulhq_s32(ti0, vq));
-                        let ti1 = vmulq_s32(vmulq_s32(ai1, bi1), vqinv);
-                        let p1 = vhsubq_s32(vqdmulhq_s32(ai1, bi1), vqdmulhq_s32(ti1, vq));
-
-                        acc0 = vaddq_s32(acc0, p0);
-                        acc1 = vaddq_s32(acc1, p1);
-                    }
-
-                    vst1q_s32(dst.add(j), acc0);
-                    vst1q_s32(dst.add(j + 4), acc1);
-                    j += 8;
-                }
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            w.pointwise_montgomery(&u.vec[0], &v.vec[0]);
-            let mut t = zeroize::Zeroizing::new(Poly::zero());
-            for i in 1..L {
-                t.pointwise_montgomery(&u.vec[i], &v.vec[i]);
-                w.add_assign(&t);
-            }
+        w.pointwise_montgomery(&u.vec[0], &v.vec[0]);
+        let mut t = zeroize::Zeroizing::new(Poly::zero());
+        for i in 1..L {
+            t.pointwise_montgomery(&u.vec[i], &v.vec[i]);
+            // In-place accumulate (`w += t`) rather than `let wcur = *w; w.add(&wcur, &t)`:
+            // the accumulator holds secret-derived material on the sign/keygen path
+            // (`A·s1`, `A·y`), so this mirrors the plan §5 rationale already applied to
+            // `add_assign`/`sub_assign` — no full-polynomial Copy temporary is spilled.
+            // It also drops one accumulator Copy per step (L-1 per row, K·(L-1) per
+            // matrix-vector product).
+            w.add_assign(&t);
         }
     }
 
