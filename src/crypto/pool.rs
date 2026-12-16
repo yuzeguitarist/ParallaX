@@ -9,9 +9,15 @@ use std::{
 };
 
 use crate::concurrency::{
-    mpsc,
     thread::{self, JoinHandle},
     Arc, Condvar, Mutex,
+};
+
+// Keep `crate::concurrency::mpsc` referenced so `src/concurrency.rs` (shared
+// with the concurrency verifier) compiles warning-free without editing it.
+#[allow(dead_code)]
+const _: fn() = || {
+    let _ = crate::concurrency::mpsc::channel::<()>;
 };
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -123,38 +129,70 @@ impl CryptoPool {
             return out;
         }
 
+        struct BatchState<T> {
+            slots: Vec<Option<thread::Result<T>>>,
+            remaining: usize,
+        }
+        struct BatchCompletion<T> {
+            state: Mutex<BatchState<T>>,
+            done: Condvar,
+        }
+
         // Each job's result is captured as a `thread::Result` so a panicking job
         // is contained on its worker thread: the worker catches the unwind,
-        // reports the panic over the channel, and stays alive to serve future
-        // jobs. Without this a single panicking job would kill a worker (and,
-        // cumulatively, the shared global pool, hanging all bulk AEAD). The
-        // first panic is re-raised on the caller so the failure is never masked.
-        let mut results: Vec<Option<thread::Result<T>>> = Vec::with_capacity(n);
-        results.resize_with(n, || None);
+        // records the panic in its slot, and stays alive to serve future jobs.
+        // A single completion condvar wakes the caller once when the last worker
+        // finishes, avoiding per-job mpsc node allocations and wakeups.
+        let mut slots: Vec<Option<thread::Result<T>>> = Vec::with_capacity(n);
+        slots.resize_with(n, || None);
+        let completion = Arc::new(BatchCompletion {
+            state: Mutex::new(BatchState {
+                slots,
+                remaining: n - 1,
+            }),
+            done: Condvar::new(),
+        });
 
-        let (tx, rx) = mpsc::channel::<(usize, thread::Result<T>)>();
         let mut jobs = jobs.into_iter().enumerate();
         let (first_idx, first_job) = jobs.next().expect("n >= 1 checked above");
         let mut batch: Vec<Job> = Vec::with_capacity(n - 1);
         for (idx, job) in jobs {
-            let tx = tx.clone();
+            let completion = Arc::clone(&completion);
             batch.push(Box::new(move || {
                 let result = catch_unwind(AssertUnwindSafe(job));
-                let _ = tx.send((idx, result));
+                let notify = {
+                    let mut state = completion
+                        .state
+                        .lock()
+                        .expect("crypto pool completion mutex poisoned");
+                    state.slots[idx] = Some(result);
+                    state.remaining -= 1;
+                    state.remaining == 0
+                };
+                if notify {
+                    completion.done.notify_one();
+                }
             }));
         }
-        // Enqueue the entire fan-out under one lock acquisition + one wakeup.
+        // Enqueue the entire fan-out under one lock acquisition + worker wakeups.
         self.submit_all(batch);
-        // Only queued jobs retain senders after dispatch.
-        drop(tx);
 
-        results[first_idx] = Some(catch_unwind(AssertUnwindSafe(first_job)));
-        // Every dispatched closure reports exactly one result, including panics.
-        // Receive that known count instead of relying on sender disconnection.
-        for _ in 1..n {
-            let (idx, value) = rx.recv().expect("every dispatched job reports a result");
-            results[idx] = Some(value);
-        }
+        let first_result = catch_unwind(AssertUnwindSafe(first_job));
+
+        let mut results = {
+            let mut state = completion
+                .state
+                .lock()
+                .expect("crypto pool completion mutex poisoned");
+            while state.remaining > 0 {
+                state = completion
+                    .done
+                    .wait(state)
+                    .expect("crypto pool completion condvar poisoned");
+            }
+            std::mem::take(&mut state.slots)
+        };
+        results[first_idx] = Some(first_result);
 
         let mut first_panic = None;
         let mut out = Vec::with_capacity(n);

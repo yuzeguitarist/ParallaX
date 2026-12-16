@@ -63,8 +63,10 @@ impl PaddingProfile {
     where
         R: Rng + RngCore + ?Sized,
     {
-        let mut out = Vec::with_capacity(payload.len() + self.max as usize + 2);
-        self.apply_into(payload, rng, &mut out);
+        let pad_len = self.sample_padding_len(payload.len(), rng) as usize;
+        let mut out = Vec::with_capacity(payload.len() + pad_len + 2);
+        out.extend_from_slice(payload);
+        self.write_padding_suffix(pad_len, rng, &mut out);
         out
     }
 
@@ -73,6 +75,7 @@ impl PaddingProfile {
         R: Rng + RngCore + ?Sized,
     {
         let pad_len = self.sample_padding_len(payload.len(), rng) as usize;
+        out.reserve(payload.len() + pad_len + 2);
         out.extend_from_slice(payload);
         self.write_padding_suffix(pad_len, rng, out);
     }
@@ -132,12 +135,16 @@ impl PaddingProfile {
     where
         R: Rng + RngCore + ?Sized,
     {
+        let trailer = (pad_len as u16).to_be_bytes();
         if pad_len != 0 {
             let start = out.len();
-            out.resize(start + pad_len, 0);
-            rng.fill_bytes(&mut out[start..]);
+            out.resize(start + pad_len + 2, 0);
+            rng.fill_bytes(&mut out[start..start + pad_len]);
+            out[start + pad_len] = trailer[0];
+            out[start + pad_len + 1] = trailer[1];
+        } else {
+            out.extend_from_slice(&trailer);
         }
-        out.extend_from_slice(&(pad_len as u16).to_be_bytes());
     }
 
     fn sample_padding_len<R>(&self, payload_len: usize, rng: &mut R) -> u16
@@ -148,8 +155,22 @@ impl PaddingProfile {
             return self.min;
         }
 
-        if rng.gen_range(0..100) < 55 {
-            let target = OBSERVED_PACKET_TARGETS[rng.gen_range(0..OBSERVED_PACKET_TARGETS.len())];
+        // Single 64-bit draw split into four independent 16-bit uniforms via
+        // multiply-high range reduction, avoiding up to 4 separate rejection-
+        // sampling RNG calls per record.
+        let r = rng.next_u64();
+        let r0 = r as u16;
+        let r1 = (r >> 16) as u16;
+        let r2 = (r >> 32) as u16;
+        let r3 = (r >> 48) as u16;
+
+        // Max observed packet target is 1500; larger payloads always yield
+        // `needed == 0`, which cannot fall in `min + 1..=max`.
+        const MAX_OBSERVED_TARGET: usize = 1500;
+        if payload_len.saturating_add(2) < MAX_OBSERVED_TARGET && ((u32::from(r0) * 100) >> 16) < 55
+        {
+            let idx = ((u32::from(r1) * OBSERVED_PACKET_TARGETS.len() as u32) >> 16) as usize;
+            let target = OBSERVED_PACKET_TARGETS[idx];
             let needed = usize::from(target).saturating_sub(payload_len.saturating_add(2));
             // Unreachable targets fall through to the random draw. Clamping
             // them would concentrate record sizes at a configured bound.
@@ -159,7 +180,7 @@ impl PaddingProfile {
         }
 
         let span = self.max - self.min;
-        let bucket = rng.gen_range(0..100);
+        let bucket = (u32::from(r2) * 100) >> 16;
         let capped_span = if bucket < 70 {
             span.min(64)
         } else if bucket < 92 {
@@ -167,7 +188,8 @@ impl PaddingProfile {
         } else {
             span
         };
-        self.min + rng.gen_range(0..=capped_span)
+        let offset = ((u32::from(r3) * (u32::from(capped_span) + 1)) >> 16) as u16;
+        self.min + offset
     }
 
     pub fn remove(padded: &[u8]) -> Result<Vec<u8>, TrafficError> {

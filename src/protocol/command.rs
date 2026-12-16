@@ -174,12 +174,55 @@ pub const UDP_FEC_OFF: u8 = 0;
 pub const UDP_FEC_ADAPTIVE: u8 = 1;
 pub const UDP_FEC_RS: u8 = 2;
 
-#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectRequest {
     pub host: String,
     pub port: u16,
     pub initial_payload: Vec<u8>,
 }
+
+/// Volatile word-wide zeroization of a byte slice (8 bytes per volatile store
+/// instead of `zeroize`'s byte-by-byte loop), followed by a SeqCst compiler
+/// fence matching `zeroize::Zeroize`.
+#[inline]
+fn fast_zeroize_bytes(bytes: &mut [u8]) {
+    // SAFETY: `u8` has no invalid bit patterns and `u64` has no drop glue;
+    // `align_to_mut` guarantees proper alignment and bounds for `middle`.
+    let (prefix, middle, suffix) = unsafe { bytes.align_to_mut::<u64>() };
+    for b in prefix {
+        // SAFETY: `b` is a valid, aligned, mutable reference within `bytes`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    for word in middle {
+        // SAFETY: `word` is a valid, 8-byte aligned, mutable reference within `bytes`.
+        unsafe { std::ptr::write_volatile(word, 0) };
+    }
+    for b in suffix {
+        // SAFETY: `b` is a valid, aligned, mutable reference within `bytes`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Zeroize for ConnectRequest {
+    fn zeroize(&mut self) {
+        // SAFETY: overwriting all bytes with 0x00 keeps the buffer valid UTF-8
+        // before `clear()` resets the length to 0.
+        fast_zeroize_bytes(unsafe { self.host.as_bytes_mut() });
+        self.host.clear();
+        self.port.zeroize();
+        fast_zeroize_bytes(&mut self.initial_payload);
+        self.initial_payload.clear();
+    }
+}
+
+impl Drop for ConnectRequest {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ConnectRequest {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectRequestRef<'a> {
@@ -289,11 +332,13 @@ fn encode_offset_chunk(
     if total_len == 0 || end > total_len {
         return Err(OffsetChunkError::InvalidOffset);
     }
+    let mut header = [0_u8; OFFSET_CHUNK_HEADER_LEN];
+    header[0..4].copy_from_slice(magic);
+    header[4..8].copy_from_slice(&total_len.to_be_bytes());
+    header[8..12].copy_from_slice(&offset.to_be_bytes());
+    header[12..16].copy_from_slice(&len.to_be_bytes());
     let mut out = Vec::with_capacity(OFFSET_CHUNK_HEADER_LEN + bytes.len());
-    out.extend_from_slice(magic);
-    out.extend_from_slice(&total_len.to_be_bytes());
-    out.extend_from_slice(&offset.to_be_bytes());
-    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&header);
     out.extend_from_slice(bytes);
     Ok(out)
 }
@@ -728,16 +773,19 @@ where
 {
     let raw_wire = encoded_len + DATA_RECORD_WIRE_OVERHEAD;
     // Fitting centers, kept ascending (the table is ascending) so `skewed_pick`
-    // biases toward the smaller ones.
-    let candidates: Vec<usize> = CONNECT_RECORD_SIZE_BANDS
-        .iter()
-        .copied()
-        .filter(|&band| band >= raw_wire && band - raw_wire <= max_extra_pad)
-        .collect();
-    if candidates.is_empty() {
+    // biases toward the smaller ones. Stack-allocated to avoid heap churn.
+    let mut candidates = [0_usize; CONNECT_RECORD_SIZE_BANDS.len()];
+    let mut count = 0;
+    for &band in &CONNECT_RECORD_SIZE_BANDS {
+        if band >= raw_wire && band - raw_wire <= max_extra_pad {
+            candidates[count] = band;
+            count += 1;
+        }
+    }
+    if count == 0 {
         return 0;
     }
-    let center = skewed_pick(&candidates, rng);
+    let center = skewed_pick(&candidates[..count], rng);
     // The base pad snaps the record onto the center; `base <= max_extra_pad` holds
     // by the filter above.
     let base = center - raw_wire;

@@ -7360,6 +7360,7 @@ fn encode_mux_data_piece(
 ) -> Result<(), MuxFrameError> {
     let stream_id = frames[cursor.frame].stream_id;
     let payload_len = u32::try_from(remaining).map_err(|_| MuxFrameError::PayloadTooLong)?;
+    out.reserve(MuxFrame::encoded_len(remaining)?);
     MuxFrame::encode_borrowed_into(stream_id, MuxFrameKind::Data, &[], out)?;
     let header_end = out.len();
     while remaining > 0 {
@@ -7627,7 +7628,11 @@ where
     let mut cursor = MuxFrameCursor::default();
     let mut waited = Duration::ZERO;
     while cursor.frame < frames.len() {
-        let mut planned_budget = budget.for_write(Instant::now());
+        let mut planned_budget = if budget.profile == TcpMuxRecordProfile::CloudflareDynamic {
+            budget.for_write(Instant::now())
+        } else {
+            *budget
+        };
         plan_ready_mux_records(
             frames,
             &mut cursor,
@@ -7670,7 +7675,9 @@ where
             bump_relay_activity(activity);
         }
         waited = waited.saturating_add(write_started.elapsed());
-        planned_budget.last_write = Some(Instant::now());
+        if planned_budget.profile == TcpMuxRecordProfile::CloudflareDynamic {
+            planned_budget.last_write = Some(Instant::now());
+        }
         *budget = planned_budget;
         scratch.records_buf.clear();
     }

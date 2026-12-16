@@ -196,9 +196,10 @@ where
                 )
             })?;
             self.record.clear();
+            if self.record.capacity() < parsed.total_len {
+                self.record.reserve(parsed.total_len);
+            }
             self.record.extend_from_slice(&self.header);
-            let additional = parsed.total_len.saturating_sub(self.record.len());
-            self.record.reserve(additional);
             self.payload_len = Some(parsed.payload_len);
             self.payload_pos = 0;
         }
@@ -219,7 +220,6 @@ where
             self.payload_pos += n;
         }
 
-        self.header = [0_u8; TLS_HEADER_LEN];
         self.header_pos = 0;
         self.payload_len = None;
         self.payload_pos = 0;
