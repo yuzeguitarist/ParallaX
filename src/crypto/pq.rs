@@ -1,5 +1,7 @@
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_1024};
-use hkdf::{Hkdf, HkdfExtract};
+#[cfg(test)]
+use hkdf::Hkdf;
+use hkdf::HkdfExtract;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -7,7 +9,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{frodo, session::CipherSuite};
 
+#[cfg(test)]
 const HYBRID_REKEY_IKM_FIXED_LEN: usize = 7 + 32 + 11 + 32 + 5 + 4;
+#[cfg(test)]
 const HYBRID_REKEY_IKM_STACK_LEN: usize = 128;
 const FRODO_COMBINER_LABEL: &[u8] = b"ParallaX v1 ML-KEM-1024 + FrodoKEM-1344-AES";
 const ABSOLUTE_PSK_LABEL: &[u8] = b"ParallaX v1 Absolute PSK combiner";
@@ -300,35 +304,21 @@ pub fn hybrid_sandwich_rekey(
     if bool::from(x25519_shared_secret.ct_eq(&[0_u8; 32])) {
         return Err(PqError::DegenerateSharedSecret);
     }
+    let mut extract = HkdfExtract::<Sha256>::new(Some(old_chain_secret));
+    extract.input_ikm(b"x25519:");
+    extract.input_ikm(x25519_shared_secret);
+    extract.input_ikm(b"|mlkem1024:");
+    extract.input_ikm(pq_shared_secret);
+    extract.input_ikm(b"|psk:");
+    extract.input_ikm(&(symmetric_secret.len() as u32).to_be_bytes());
+    extract.input_ikm(symmetric_secret);
+    let (mut prk, _) = extract.finalize();
     let mut chain_secret = [0_u8; 32];
-    let ikm_len = HYBRID_REKEY_IKM_FIXED_LEN + symmetric_secret.len();
-    if ikm_len <= HYBRID_REKEY_IKM_STACK_LEN {
-        let mut ikm = [0_u8; HYBRID_REKEY_IKM_STACK_LEN];
-        let used = write_hybrid_rekey_ikm(
-            &mut ikm,
-            x25519_shared_secret,
-            pq_shared_secret,
-            symmetric_secret,
-        );
-        let (mut prk, _) = Hkdf::<Sha256>::extract(Some(old_chain_secret), &ikm[..used]);
-        chain_secret.copy_from_slice(&prk);
-        prk.zeroize();
-        ikm[..used].zeroize();
-    } else {
-        let mut ikm = Vec::with_capacity(ikm_len);
-        write_hybrid_rekey_ikm_vec(
-            &mut ikm,
-            x25519_shared_secret,
-            pq_shared_secret,
-            symmetric_secret,
-        );
-        let (mut prk, _) = Hkdf::<Sha256>::extract(Some(old_chain_secret), &ikm);
-        chain_secret.copy_from_slice(&prk);
-        prk.zeroize();
-        ikm.zeroize();
-    }
+    chain_secret.copy_from_slice(&prk);
+    prk.zeroize();
     Ok(chain_secret)
 }
+#[cfg(test)]
 fn write_hybrid_rekey_ikm(
     out: &mut [u8; HYBRID_REKEY_IKM_STACK_LEN],
     x25519_shared_secret: &[u8; 32],
@@ -350,12 +340,14 @@ fn write_hybrid_rekey_ikm(
     offset
 }
 
+#[cfg(test)]
 fn write_ikm_bytes(out: &mut [u8; HYBRID_REKEY_IKM_STACK_LEN], offset: &mut usize, bytes: &[u8]) {
     let end = *offset + bytes.len();
     out[*offset..end].copy_from_slice(bytes);
     *offset = end;
 }
 
+#[cfg(test)]
 fn write_hybrid_rekey_ikm_vec(
     out: &mut Vec<u8>,
     x25519_shared_secret: &[u8; 32],

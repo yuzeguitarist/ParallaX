@@ -347,7 +347,13 @@ impl ClientDataSession {
             .saturating_sub(payload.len());
         let shaping_pad =
             ConnectRequest::shaping_extra_pad_for_len(payload.len(), max_extra_pad, rng);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(
+            crate::tls::record::TLS_HEADER_LEN
+                + payload.len()
+                + shaping_pad
+                + 2
+                + crate::crypto::session::AEAD_TAG_LEN,
+        );
         self.seal_to_server.seal_into_exact_padded(
             payload.as_slice(),
             shaping_pad,
@@ -389,7 +395,13 @@ impl ClientDataSession {
             .saturating_sub(payload.len());
         let shaping_pad =
             crate::protocol::command::control_frame_shaping_pad(payload.len(), max_extra_pad, rng);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(
+            crate::tls::record::TLS_HEADER_LEN
+                + payload.len()
+                + shaping_pad
+                + 2
+                + crate::crypto::session::AEAD_TAG_LEN,
+        );
         self.seal_to_server
             .seal_into_exact_padded(payload, shaping_pad, rng, &mut out)?;
         Ok(out)
