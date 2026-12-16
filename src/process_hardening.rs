@@ -521,20 +521,32 @@ pub fn protect_secret_bytes(label: &'static str, bytes: &[u8]) {
     let _ = protect_secret_bytes_locked(label, bytes);
 }
 
-/// Same as [`protect_secret_bytes`], returning `true` only when `mlock` (swap
-/// pinning) succeeded for the range. Callers that deduplicate page-level
-/// protection across fields must only mark pages covered on `true`, so a failed
-/// multi-page lock under a tight `RLIMIT_MEMLOCK` never suppresses a later
-/// single-page lock that can still succeed.
+/// Same as [`protect_secret_bytes`], returning `true` only when **both**
+/// per-page core-dump exclusion (`MADV_DONTDUMP`/`MADV_NOCORE`, where supported)
+/// and `mlock` (swap pinning) succeeded for the range. Callers that deduplicate
+/// page-level protection across fields or in-place rekeys must only mark pages
+/// covered on `true`, so a failure in either protection never suppresses later
+/// retry attempts.
 pub(crate) fn protect_secret_bytes_locked(label: &'static str, bytes: &[u8]) -> bool {
-    exclude_from_core_dump(label, bytes);
-    match lock_memory(bytes) {
+    let dump_excluded = match dontdump_memory(bytes) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(
+                label,
+                error = %err,
+                "failed to exclude sensitive memory from core dumps"
+            );
+            false
+        }
+    };
+    let locked = match lock_memory(bytes) {
         Ok(()) => true,
         Err(err) => {
             warn_mlock_failed_once(label, &err);
             false
         }
-    }
+    };
+    dump_excluded && locked
 }
 
 /// Warn at most once that swap-pinning is degraded. `protect_secret_bytes` runs

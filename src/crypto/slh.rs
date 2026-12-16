@@ -323,7 +323,7 @@ mod portable_sha256 {
 
 /// Self-zeroizing FIPS 180-4 SHA-512 used for the secret-keyed signing HMAC (`PRF_msg`).
 mod zeroizing_sha512 {
-    use zeroize::Zeroizing;
+    use zeroize::{Zeroize, Zeroizing};
 
     const IV: [u64; 8] = [
         0x6a09_e667_f3bc_c908,
@@ -510,7 +510,7 @@ mod zeroizing_sha512 {
             }
         }
 
-        pub(super) fn finalize(mut self) -> Zeroizing<[u8; 64]> {
+        pub(super) fn finalize_into(&mut self, out: &mut [u8; 64]) {
             let bit_len = self.total_bytes.wrapping_mul(8);
             self.buf[self.buf_len] = 0x80;
             self.buf_len += 1;
@@ -524,11 +524,13 @@ mod zeroizing_sha512 {
             self.buf[112..128].copy_from_slice(&bit_len.to_be_bytes());
             Self::compress_block(&mut self.state, &self.buf);
 
-            let mut out = Zeroizing::new([0u8; 64]);
             for (i, &word) in self.state.iter().enumerate() {
                 out[8 * i..8 * (i + 1)].copy_from_slice(&word.to_be_bytes());
             }
-            out
+            self.state.zeroize();
+            self.buf.zeroize();
+            self.buf_len = 0;
+            self.total_bytes = 0;
         }
     }
 }
@@ -1012,21 +1014,27 @@ fn prf_msg(sk_prf: &[u8; N], opt_rand: &[u8; N], ctx: &[u8], message: &[u8]) -> 
     for (p, &k) in pad.iter_mut().zip(sk_prf.iter()) {
         *p ^= k;
     }
-    let mut inner = zeroizing_sha512::Hasher::new();
-    inner.update(&pad[..]);
-    inner.update(opt_rand);
-    inner.update(&[0u8, ctx.len() as u8]);
-    inner.update(ctx);
-    inner.update(message);
-    let inner_digest = inner.finalize();
+    let mut inner_digest = Zeroizing::new([0u8; 64]);
+    {
+        let mut inner = zeroizing_sha512::Hasher::new();
+        inner.update(&pad[..]);
+        inner.update(opt_rand);
+        inner.update(&[0u8, ctx.len() as u8]);
+        inner.update(ctx);
+        inner.update(message);
+        inner.finalize_into(&mut inner_digest);
+    }
 
     for p in pad.iter_mut() {
         *p ^= 0x6a;
     }
-    let mut outer = zeroizing_sha512::Hasher::new();
-    outer.update(&pad[..]);
-    outer.update(&inner_digest[..]);
-    let full = outer.finalize();
+    let mut full = Zeroizing::new([0u8; 64]);
+    {
+        let mut outer = zeroizing_sha512::Hasher::new();
+        outer.update(&pad[..]);
+        outer.update(&inner_digest[..]);
+        outer.finalize_into(&mut full);
+    }
     let mut out = [0u8; N];
     out.copy_from_slice(&full[..N]);
     out
@@ -1697,7 +1705,8 @@ mod tests {
             let split = len / 3;
             h.update(&data[..split]);
             h.update(&data[split..]);
-            let got = h.finalize();
+            let mut got = Zeroizing::new([0u8; 64]);
+            h.finalize_into(&mut got);
 
             let expected = Sha512::digest(&data);
             assert_eq!(got.as_slice(), expected.as_slice(), "len={len}");
