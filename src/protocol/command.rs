@@ -181,38 +181,40 @@ pub struct ConnectRequest {
     pub initial_payload: Vec<u8>,
 }
 
-/// Volatile word-wide zeroization of a byte slice (8 bytes per volatile store
-/// instead of `zeroize`'s byte-by-byte loop), followed by a SeqCst compiler
+/// Volatile word-wide zeroization of a `Vec<u8>`'s full allocated buffer
+/// (including any spare capacity beyond `len`), followed by a SeqCst compiler
 /// fence matching `zeroize::Zeroize`.
 #[inline]
-fn fast_zeroize_bytes(bytes: &mut [u8]) {
-    // SAFETY: `u8` has no invalid bit patterns and `u64` has no drop glue;
-    // `align_to_mut` guarantees proper alignment and bounds for `middle`.
-    let (prefix, middle, suffix) = unsafe { bytes.align_to_mut::<u64>() };
+fn fast_zeroize_vec(buf: &mut Vec<u8>) {
+    buf.clear();
+    let spare = buf.spare_capacity_mut();
+    // SAFETY: `MaybeUninit<u8>` and `MaybeUninit<u64>` have no validity
+    // invariant or drop glue; `align_to_mut` guarantees proper 8-byte alignment
+    // and bounds for `middle` without creating references to uninitialized
+    // integer values.
+    let (prefix, middle, suffix) = unsafe { spare.align_to_mut::<std::mem::MaybeUninit<u64>>() };
     for b in prefix {
-        // SAFETY: `b` is a valid, aligned, mutable reference within `bytes`.
-        unsafe { std::ptr::write_volatile(b, 0) };
+        // SAFETY: `b` is a valid, aligned mutable reference to 1 byte within `buf`'s allocation.
+        unsafe { std::ptr::write_volatile(b.as_mut_ptr(), 0) };
     }
     for word in middle {
-        // SAFETY: `word` is a valid, 8-byte aligned, mutable reference within `bytes`.
-        unsafe { std::ptr::write_volatile(word, 0) };
+        // SAFETY: `word` is a valid, 8-byte aligned mutable reference to 8 bytes within `buf`'s allocation.
+        unsafe { std::ptr::write_volatile(word.as_mut_ptr(), 0) };
     }
     for b in suffix {
-        // SAFETY: `b` is a valid, aligned, mutable reference within `bytes`.
-        unsafe { std::ptr::write_volatile(b, 0) };
+        // SAFETY: `b` is a valid, aligned mutable reference to 1 byte within `buf`'s allocation.
+        unsafe { std::ptr::write_volatile(b.as_mut_ptr(), 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 impl Zeroize for ConnectRequest {
     fn zeroize(&mut self) {
-        // SAFETY: overwriting all bytes with 0x00 keeps the buffer valid UTF-8
-        // before `clear()` resets the length to 0.
-        fast_zeroize_bytes(unsafe { self.host.as_bytes_mut() });
-        self.host.clear();
+        // SAFETY: `fast_zeroize_vec` clears the vector to length 0 (valid UTF-8)
+        // and overwrites its full allocated capacity with zeroes.
+        fast_zeroize_vec(unsafe { self.host.as_mut_vec() });
         self.port.zeroize();
-        fast_zeroize_bytes(&mut self.initial_payload);
-        self.initial_payload.clear();
+        fast_zeroize_vec(&mut self.initial_payload);
     }
 }
 
@@ -4452,5 +4454,38 @@ mod tests {
             UdpDecline::decode(&bad_magic).unwrap_err(),
             UdpDeclineError::BadMagic
         );
+    }
+
+    #[test]
+    fn connect_request_zeroize_wipes_spare_capacity() {
+        let mut req = ConnectRequest {
+            host: String::from("secret.example.com"),
+            port: 443,
+            initial_payload: b"secret-initial-payload-bytes".to_vec(),
+        };
+        let host_cap = req.host.capacity();
+        let payload_cap = req.initial_payload.capacity();
+        assert!(host_cap >= 18);
+        assert!(payload_cap >= 28);
+
+        req.host.truncate(1);
+        req.initial_payload.truncate(1);
+        req.zeroize();
+
+        assert!(req.host.is_empty());
+        assert_eq!(req.port, 0);
+        assert!(req.initial_payload.is_empty());
+
+        // SAFETY: `ConnectRequest::zeroize` clears both buffers and writes `0u8`
+        // across their full allocated capacities, so every spare byte is initialized.
+        let host_spare = unsafe { req.host.as_mut_vec() }.spare_capacity_mut();
+        assert_eq!(host_spare.len(), host_cap);
+        assert!(host_spare.iter().all(|b| unsafe { b.assume_init() } == 0));
+
+        let payload_spare = req.initial_payload.spare_capacity_mut();
+        assert_eq!(payload_spare.len(), payload_cap);
+        assert!(payload_spare
+            .iter()
+            .all(|b| unsafe { b.assume_init() } == 0));
     }
 }

@@ -1,6 +1,6 @@
 use fips205::slh_dsa_sha2_256f as algorithm;
 use rand::{rngs::OsRng, RngCore};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
@@ -95,94 +95,453 @@ impl AdrsC {
     }
 }
 
+const SHA256_IV: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Total bit length of `PK.seed(32) || 0^32 || ADRS_c(22) || M(32)` = 118 bytes = 944 bits.
+const F_BITLEN_BE: [u8; 8] = (118u64 * 8).to_be_bytes();
+
+/// Portable FIPS 180-4 SHA-256 single-block helpers that zeroize all secret-bearing
+/// message blocks, schedules, and working states in place.
+mod portable_sha256 {
+    use super::{F_BITLEN_BE, SHA256_IV, SHA256_K, W};
+    use subtle::{ConditionallySelectable, ConstantTimeEq};
+    use zeroize::Zeroizing;
+
+    #[inline]
+    fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = Zeroizing::new([0u32; 64]);
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[4 * i],
+                block[4 * i + 1],
+                block[4 * i + 2],
+                block[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let mut v = Zeroizing::new(*state);
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ ((!v[4]) & v[6]);
+            let temp1 = v[7]
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let temp2 = s0.wrapping_add(maj);
+
+            v[7] = v[6];
+            v[6] = v[5];
+            v[5] = v[4];
+            v[4] = v[3].wrapping_add(temp1);
+            v[3] = v[2];
+            v[2] = v[1];
+            v[1] = v[0];
+            v[0] = temp1.wrapping_add(temp2);
+        }
+
+        for (s, &x) in state.iter_mut().zip(v.iter()) {
+            *s = s.wrapping_add(x);
+        }
+    }
+
+    #[inline]
+    fn write_digest(state: &[u32; 8], out: &mut [u8]) {
+        for (i, &word) in state.iter().enumerate() {
+            out[4 * i..4 * (i + 1)].copy_from_slice(&word.to_be_bytes());
+        }
+    }
+
+    pub(super) fn midstate(pk_seed: &[u8; 32]) -> [u32; 8] {
+        let mut block = [0u8; 64];
+        block[..32].copy_from_slice(pk_seed);
+        let mut state = SHA256_IV;
+        compress_block(&mut state, &block);
+        state
+    }
+
+    #[inline]
+    pub(super) fn f_into(mid: &[u32; 8], adrs: &[u8; 22], m1: &[u8; 32], out: &mut [u8; 32]) {
+        let mut block = Zeroizing::new([0u8; 64]);
+        block[..22].copy_from_slice(adrs);
+        block[22..54].copy_from_slice(m1);
+        block[54] = 0x80;
+        block[56..64].copy_from_slice(&F_BITLEN_BE);
+
+        let mut state = Zeroizing::new(*mid);
+        compress_block(&mut state, &block);
+        write_digest(&state, out);
+    }
+
+    #[inline]
+    pub(super) fn chain(
+        mid: &[u32; 8],
+        x: &[u8; 32],
+        start: u32,
+        steps: u32,
+        adrs: &[u8; 22],
+    ) -> [u8; 32] {
+        if steps == 0 {
+            return *x;
+        }
+        let mut block = Zeroizing::new([0u8; 64]);
+        block[..22].copy_from_slice(adrs);
+        block[22..54].copy_from_slice(x);
+        block[54] = 0x80;
+        block[56..64].copy_from_slice(&F_BITLEN_BE);
+
+        let mut state = Zeroizing::new([0u32; 8]);
+        for j in start..(start + steps) {
+            block[18..22].copy_from_slice(&j.to_be_bytes());
+            *state = *mid;
+            compress_block(&mut state, &block);
+            write_digest(&state, &mut block[22..54]);
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&block[22..54]);
+        out
+    }
+
+    #[inline]
+    pub(super) fn chain_and_capture(
+        mid: &[u32; 8],
+        sk: &[u8; 32],
+        steps: u32,
+        adrs: &[u8; 22],
+        sig_out: &mut [u8; 32],
+    ) -> [u8; 32] {
+        let mut block = Zeroizing::new([0u8; 64]);
+        block[..22].copy_from_slice(adrs);
+        block[22..54].copy_from_slice(sk);
+        block[54] = 0x80;
+        block[56..64].copy_from_slice(&F_BITLEN_BE);
+
+        let mut sig = Zeroizing::new(*sk);
+        let mut state = Zeroizing::new([0u32; 8]);
+        for j in 0..(W as u32 - 1) {
+            block[18..22].copy_from_slice(&j.to_be_bytes());
+            *state = *mid;
+            compress_block(&mut state, &block);
+            write_digest(&state, &mut block[22..54]);
+            let take = (j + 1).ct_eq(&steps);
+            for (dst, &src) in sig.iter_mut().zip(block[22..54].iter()) {
+                dst.conditional_assign(&src, take);
+            }
+        }
+        sig_out.copy_from_slice(&sig[..]);
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(&block[22..54]);
+        pk
+    }
+}
+
+/// Self-zeroizing FIPS 180-4 SHA-512 used for the secret-keyed signing HMAC (`PRF_msg`).
+mod zeroizing_sha512 {
+    use zeroize::Zeroizing;
+
+    const IV: [u64; 8] = [
+        0x6a09_e667_f3bc_c908,
+        0xbb67_ae85_84ca_a73b,
+        0x3c6e_f372_fe94_f82b,
+        0xa54f_f53a_5f1d_36f1,
+        0x510e_527f_ade6_82d1,
+        0x9b05_688c_2b3e_6c1f,
+        0x1f83_d9ab_fb41_bd6b,
+        0x5be0_cd19_137e_2179,
+    ];
+
+    const K: [u64; 80] = [
+        0x428a_2f98_d728_ae22,
+        0x7137_4491_23ef_65cd,
+        0xb5c0_fbcf_ec4d_3b2f,
+        0xe9b5_dba5_8189_dbbc,
+        0x3956_c25b_f348_b538,
+        0x59f1_11f1_b605_d019,
+        0x923f_82a4_af19_4f9b,
+        0xab1c_5ed5_da6d_8118,
+        0xd807_aa98_a303_0242,
+        0x1283_5b01_4570_6fbe,
+        0x2431_85be_4ee4_b28c,
+        0x550c_7dc3_d5ff_b4e2,
+        0x72be_5d74_f27b_896f,
+        0x80de_b1fe_3b16_96b1,
+        0x9bdc_06a7_25c7_1235,
+        0xc19b_f174_cf69_2694,
+        0xe49b_69c1_9ef1_4ad2,
+        0xefbe_4786_384f_25e3,
+        0x0fc1_9dc6_8b8c_d5b5,
+        0x240c_a1cc_77ac_9c65,
+        0x2de9_2c6f_592b_0275,
+        0x4a74_84aa_6ea6_e483,
+        0x5cb0_a9dc_bd41_fbd4,
+        0x76f9_88da_8311_53b5,
+        0x983e_5152_ee66_dfab,
+        0xa831_c66d_2db4_3210,
+        0xb003_27c8_98fb_213f,
+        0xbf59_7fc7_beef_0ee4,
+        0xc6e0_0bf3_3da8_8fc2,
+        0xd5a7_9147_930a_a725,
+        0x06ca_6351_e003_826f,
+        0x1429_2967_0a0e_6e70,
+        0x27b7_0a85_46d2_2ffc,
+        0x2e1b_2138_5c26_c926,
+        0x4d2c_6dfc_5ac4_2aed,
+        0x5338_0d13_9d95_b3df,
+        0x650a_7354_8baf_63de,
+        0x766a_0abb_3c77_b2a8,
+        0x81c2_c92e_47ed_aee6,
+        0x9272_2c85_1482_353b,
+        0xa2bf_e8a1_4cf1_0364,
+        0xa81a_664b_bc42_3001,
+        0xc24b_8b70_d0f8_9791,
+        0xc76c_51a3_0654_be30,
+        0xd192_e819_d6ef_5218,
+        0xd699_0624_5565_a910,
+        0xf40e_3585_5771_202a,
+        0x106a_a070_32bb_d1b8,
+        0x19a4_c116_b8d2_d0c8,
+        0x1e37_6c08_5141_ab53,
+        0x2748_774c_df8e_eb99,
+        0x34b0_bcb5_e19b_48a8,
+        0x391c_0cb3_c5c9_5a63,
+        0x4ed8_aa4a_e341_8acb,
+        0x5b9c_ca4f_7763_e373,
+        0x682e_6ff3_d6b2_b8a3,
+        0x748f_82ee_5def_b2fc,
+        0x78a5_636f_4317_2f60,
+        0x84c8_7814_a1f0_ab72,
+        0x8cc7_0208_1a64_39ec,
+        0x90be_fffa_2363_1e28,
+        0xa450_6ceb_de82_bde9,
+        0xbef9_a3f7_b2c6_7915,
+        0xc671_78f2_e372_532b,
+        0xca27_3ece_ea26_619c,
+        0xd186_b8c7_21c0_c207,
+        0xeada_7dd6_cde0_eb1e,
+        0xf57d_4f7f_ee6e_d178,
+        0x06f0_67aa_7217_6fba,
+        0x0a63_7dc5_a2c8_98a6,
+        0x113f_9804_bef9_0dae,
+        0x1b71_0b35_131c_471b,
+        0x28db_77f5_2304_7d84,
+        0x32ca_ab7b_40c7_2493,
+        0x3c9e_be0a_15c9_bebc,
+        0x431d_67c4_9c10_0d4c,
+        0x4cc5_d4be_cb3e_42b6,
+        0x597f_299c_fc65_7e2a,
+        0x5fcb_6fab_3ad6_faec,
+        0x6c44_198c_4a47_5817,
+    ];
+
+    pub(super) struct Hasher {
+        state: Zeroizing<[u64; 8]>,
+        buf: Zeroizing<[u8; 128]>,
+        buf_len: usize,
+        total_bytes: u128,
+    }
+
+    impl Hasher {
+        pub(super) fn new() -> Self {
+            Self {
+                state: Zeroizing::new(IV),
+                buf: Zeroizing::new([0u8; 128]),
+                buf_len: 0,
+                total_bytes: 0,
+            }
+        }
+
+        fn compress_block(state: &mut [u64; 8], block: &[u8; 128]) {
+            let mut w = Zeroizing::new([0u64; 80]);
+            for i in 0..16 {
+                w[i] = u64::from_be_bytes([
+                    block[8 * i],
+                    block[8 * i + 1],
+                    block[8 * i + 2],
+                    block[8 * i + 3],
+                    block[8 * i + 4],
+                    block[8 * i + 5],
+                    block[8 * i + 6],
+                    block[8 * i + 7],
+                ]);
+            }
+            for i in 16..80 {
+                let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+                let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+
+            let mut v = Zeroizing::new(*state);
+            for i in 0..80 {
+                let s1 = v[4].rotate_right(14) ^ v[4].rotate_right(18) ^ v[4].rotate_right(41);
+                let ch = (v[4] & v[5]) ^ ((!v[4]) & v[6]);
+                let temp1 = v[7]
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = v[0].rotate_right(28) ^ v[0].rotate_right(34) ^ v[0].rotate_right(39);
+                let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+                let temp2 = s0.wrapping_add(maj);
+
+                v[7] = v[6];
+                v[6] = v[5];
+                v[5] = v[4];
+                v[4] = v[3].wrapping_add(temp1);
+                v[3] = v[2];
+                v[2] = v[1];
+                v[1] = v[0];
+                v[0] = temp1.wrapping_add(temp2);
+            }
+
+            for (s, &x) in state.iter_mut().zip(v.iter()) {
+                *s = s.wrapping_add(x);
+            }
+        }
+
+        pub(super) fn update(&mut self, mut data: &[u8]) {
+            self.total_bytes = self.total_bytes.wrapping_add(data.len() as u128);
+            if self.buf_len > 0 {
+                let take = (128 - self.buf_len).min(data.len());
+                self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+                self.buf_len += take;
+                data = &data[take..];
+                if self.buf_len == 128 {
+                    Self::compress_block(&mut self.state, &self.buf);
+                    self.buf_len = 0;
+                }
+            }
+            while data.len() >= 128 {
+                let block: &[u8; 128] = data[..128].try_into().unwrap();
+                Self::compress_block(&mut self.state, block);
+                data = &data[128..];
+            }
+            if !data.is_empty() {
+                self.buf[..data.len()].copy_from_slice(data);
+                self.buf_len = data.len();
+            }
+        }
+
+        pub(super) fn finalize(mut self) -> Zeroizing<[u8; 64]> {
+            let bit_len = self.total_bytes.wrapping_mul(8);
+            self.buf[self.buf_len] = 0x80;
+            self.buf_len += 1;
+            if self.buf_len > 112 {
+                self.buf[self.buf_len..128].fill(0);
+                Self::compress_block(&mut self.state, &self.buf);
+                self.buf[..112].fill(0);
+            } else {
+                self.buf[self.buf_len..112].fill(0);
+            }
+            self.buf[112..128].copy_from_slice(&bit_len.to_be_bytes());
+            Self::compress_block(&mut self.state, &self.buf);
+
+            let mut out = Zeroizing::new([0u8; 64]);
+            for (i, &word) in self.state.iter().enumerate() {
+                out[8 * i..8 * (i + 1)].copy_from_slice(&word.to_be_bytes());
+            }
+            out
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 mod armv8_sha256 {
+    use super::{F_BITLEN_BE, SHA256_IV as IV, SHA256_K as K, W};
     use core::arch::aarch64::{
         uint32x4_t, vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vreinterpretq_u8_u32,
         vrev32q_u8, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
         vst1q_u8,
     };
-
-    const IV: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-
-    /// Total bit length of `PK.seed(32) || 0^32 || ADRS_c(22) || M(32)` = 118 bytes = 944 bits.
-    const F_BITLEN_BE: [u8; 8] = (118u64 * 8).to_be_bytes();
+    use subtle::{ConditionallySelectable, ConstantTimeEq};
 
     #[inline(always)]
     unsafe fn compress_block(
@@ -263,7 +622,12 @@ mod armv8_sha256 {
     }
 
     #[target_feature(enable = "sha2")]
-    pub(super) unsafe fn f(mid: &[u32; 8], adrs: &[u8; 22], m1: &[u8; 32]) -> [u8; 32] {
+    pub(super) unsafe fn f_into(
+        mid: &[u32; 8],
+        adrs: &[u8; 22],
+        m1: &[u8; 32],
+        out: &mut [u8; 32],
+    ) {
         let mut block = zeroize::Zeroizing::new([0u8; 64]);
         block[..22].copy_from_slice(adrs);
         block[22..54].copy_from_slice(m1);
@@ -274,29 +638,27 @@ mod armv8_sha256 {
         let efgh_mid = vld1q_u32(mid.as_ptr().add(4));
         let (abcd, efgh) = compress_block(abcd_mid, efgh_mid, &block);
 
-        let mut out = [0u8; 32];
         vst1q_u8(out.as_mut_ptr(), vrev32q_u8(vreinterpretq_u8_u32(abcd)));
         vst1q_u8(
             out.as_mut_ptr().add(16),
             vrev32q_u8(vreinterpretq_u8_u32(efgh)),
         );
-        out
     }
 
     #[target_feature(enable = "sha2")]
     pub(super) unsafe fn chain(
         mid: &[u32; 8],
-        x: [u8; 32],
+        x: &[u8; 32],
         start: u32,
         steps: u32,
         adrs: &[u8; 22],
     ) -> [u8; 32] {
         if steps == 0 {
-            return x;
+            return *x;
         }
         let mut block = zeroize::Zeroizing::new([0u8; 64]);
         block[..22].copy_from_slice(adrs);
-        block[22..54].copy_from_slice(&x);
+        block[22..54].copy_from_slice(x);
         block[54] = 0x80;
         block[56..64].copy_from_slice(&F_BITLEN_BE);
 
@@ -318,6 +680,46 @@ mod armv8_sha256 {
         let mut out = [0u8; 32];
         out.copy_from_slice(&block[22..54]);
         out
+    }
+
+    #[target_feature(enable = "sha2")]
+    pub(super) unsafe fn chain_and_capture(
+        mid: &[u32; 8],
+        sk: &[u8; 32],
+        steps: u32,
+        adrs: &[u8; 22],
+        sig_out: &mut [u8; 32],
+    ) -> [u8; 32] {
+        let mut block = zeroize::Zeroizing::new([0u8; 64]);
+        block[..22].copy_from_slice(adrs);
+        block[22..54].copy_from_slice(sk);
+        block[54] = 0x80;
+        block[56..64].copy_from_slice(&F_BITLEN_BE);
+
+        let mut sig = zeroize::Zeroizing::new(*sk);
+        let abcd_mid = vld1q_u32(mid.as_ptr());
+        let efgh_mid = vld1q_u32(mid.as_ptr().add(4));
+
+        for j in 0..(W as u32 - 1) {
+            block[18..22].copy_from_slice(&j.to_be_bytes());
+            let (abcd, efgh) = compress_block(abcd_mid, efgh_mid, &block);
+            vst1q_u8(
+                block.as_mut_ptr().add(22),
+                vrev32q_u8(vreinterpretq_u8_u32(abcd)),
+            );
+            vst1q_u8(
+                block.as_mut_ptr().add(38),
+                vrev32q_u8(vreinterpretq_u8_u32(efgh)),
+            );
+            let take = (j + 1).ct_eq(&steps);
+            for (dst, &src) in sig.iter_mut().zip(block[22..54].iter()) {
+                dst.conditional_assign(&src, take);
+            }
+        }
+        sig_out.copy_from_slice(&sig[..]);
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(&block[22..54]);
+        pk
     }
 
     #[inline(always)]
@@ -486,80 +888,89 @@ mod armv8_sha256 {
 /// Precomputing those first-block compressions once per operation halves the
 /// SHA-2 compression count for `F`, `PRF`, and `H`.
 struct Sha2Ctx {
-    sha256_mid: Sha256,
+    sha256_mid: [u32; 8],
     sha512_mid: Sha512,
     #[cfg(target_arch = "aarch64")]
-    sha256_armv8_mid: Option<[u32; 8]>,
+    has_armv8_sha2: bool,
 }
 
 impl Sha2Ctx {
     fn new(pk_seed: &[u8; N]) -> Self {
-        let mut block256 = [0u8; 64];
-        block256[..N].copy_from_slice(pk_seed);
-        let mut sha256_mid = Sha256::new();
-        sha256_mid.update(block256);
-
         let mut block512 = [0u8; 128];
         block512[..N].copy_from_slice(pk_seed);
         let mut sha512_mid = Sha512::new();
         sha512_mid.update(block512);
 
         #[cfg(target_arch = "aarch64")]
-        let sha256_armv8_mid = if std::arch::is_aarch64_feature_detected!("sha2") {
+        let has_armv8_sha2 = std::arch::is_aarch64_feature_detected!("sha2");
+
+        #[cfg(target_arch = "aarch64")]
+        let sha256_mid = if has_armv8_sha2 {
             // SAFETY: Runtime feature check confirmed ARMv8 SHA-256 support.
-            Some(unsafe { armv8_sha256::midstate(pk_seed) })
+            unsafe { armv8_sha256::midstate(pk_seed) }
         } else {
-            None
+            portable_sha256::midstate(pk_seed)
         };
+        #[cfg(not(target_arch = "aarch64"))]
+        let sha256_mid = portable_sha256::midstate(pk_seed);
 
         Self {
             sha256_mid,
             sha512_mid,
             #[cfg(target_arch = "aarch64")]
-            sha256_armv8_mid,
+            has_armv8_sha2,
         }
+    }
+
+    #[inline]
+    fn f_into(&self, adrs: &AdrsC, m1: &[u8; N], out: &mut [u8; N]) {
+        #[cfg(target_arch = "aarch64")]
+        if self.has_armv8_sha2 {
+            // SAFETY: `has_armv8_sha2` is true only when ARMv8 `sha2` is present.
+            unsafe { armv8_sha256::f_into(&self.sha256_mid, &adrs.0, m1, out) };
+            return;
+        }
+        portable_sha256::f_into(&self.sha256_mid, &adrs.0, m1, out);
     }
 
     #[inline]
     fn f(&self, adrs: &AdrsC, m1: &[u8; N]) -> [u8; N] {
-        #[cfg(target_arch = "aarch64")]
-        if let Some(ref mid) = self.sha256_armv8_mid {
-            // SAFETY: `sha256_armv8_mid` is only `Some` when ARMv8 `sha2` is present.
-            return unsafe { armv8_sha256::f(mid, &adrs.0, m1) };
-        }
-        let mut buf = Zeroizing::new([0u8; 22 + N]);
-        buf[..22].copy_from_slice(&adrs.0);
-        buf[22..].copy_from_slice(m1);
-        let mut h = self.sha256_mid.clone();
-        h.update(&buf[..]);
-        h.finalize().into()
+        let mut out = [0u8; N];
+        self.f_into(adrs, m1, &mut out);
+        out
     }
 
     #[inline]
-    fn prf(&self, sk_seed: &[u8; N], adrs: &AdrsC) -> [u8; N] {
-        self.f(adrs, sk_seed)
+    fn prf_into(&self, sk_seed: &[u8; N], adrs: &AdrsC, out: &mut [u8; N]) {
+        self.f_into(adrs, sk_seed, out);
     }
 
     #[inline]
-    fn chain(&self, x: [u8; N], start: u32, steps: u32, adrs: &AdrsC) -> [u8; N] {
+    fn chain(&self, x: &[u8; N], start: u32, steps: u32, adrs: &AdrsC) -> [u8; N] {
         #[cfg(target_arch = "aarch64")]
-        if let Some(ref mid) = self.sha256_armv8_mid {
-            // SAFETY: `sha256_armv8_mid` is only `Some` when ARMv8 `sha2` is present.
-            return unsafe { armv8_sha256::chain(mid, x, start, steps, &adrs.0) };
+        if self.has_armv8_sha2 {
+            // SAFETY: `has_armv8_sha2` is true only when ARMv8 `sha2` is present.
+            return unsafe { armv8_sha256::chain(&self.sha256_mid, x, start, steps, &adrs.0) };
         }
-        let mut buf = Zeroizing::new([0u8; 22 + N]);
-        buf[..22].copy_from_slice(&adrs.0);
-        buf[22..].copy_from_slice(&x);
-        for j in start..(start + steps) {
-            buf[18..22].copy_from_slice(&j.to_be_bytes());
-            let mut h = self.sha256_mid.clone();
-            h.update(&buf[..]);
-            let out = h.finalize();
-            buf[22..].copy_from_slice(&out);
+        portable_sha256::chain(&self.sha256_mid, x, start, steps, &adrs.0)
+    }
+
+    #[inline]
+    fn chain_and_capture(
+        &self,
+        sk: &[u8; N],
+        steps: u32,
+        adrs: &AdrsC,
+        sig_out: &mut [u8; N],
+    ) -> [u8; N] {
+        #[cfg(target_arch = "aarch64")]
+        if self.has_armv8_sha2 {
+            // SAFETY: `has_armv8_sha2` is true only when ARMv8 `sha2` is present.
+            return unsafe {
+                armv8_sha256::chain_and_capture(&self.sha256_mid, sk, steps, &adrs.0, sig_out)
+            };
         }
-        let mut res = [0u8; N];
-        res.copy_from_slice(&buf[22..]);
-        res
+        portable_sha256::chain_and_capture(&self.sha256_mid, sk, steps, &adrs.0, sig_out)
     }
 
     #[inline]
@@ -601,10 +1012,10 @@ fn prf_msg(sk_prf: &[u8; N], opt_rand: &[u8; N], ctx: &[u8], message: &[u8]) -> 
     for (p, &k) in pad.iter_mut().zip(sk_prf.iter()) {
         *p ^= k;
     }
-    let mut inner = Sha512::new();
+    let mut inner = zeroizing_sha512::Hasher::new();
     inner.update(&pad[..]);
     inner.update(opt_rand);
-    inner.update([0u8, ctx.len() as u8]);
+    inner.update(&[0u8, ctx.len() as u8]);
     inner.update(ctx);
     inner.update(message);
     let inner_digest = inner.finalize();
@@ -612,9 +1023,9 @@ fn prf_msg(sk_prf: &[u8; N], opt_rand: &[u8; N], ctx: &[u8], message: &[u8]) -> 
     for p in pad.iter_mut() {
         *p ^= 0x6a;
     }
-    let mut outer = Sha512::new();
+    let mut outer = zeroizing_sha512::Hasher::new();
     outer.update(&pad[..]);
-    outer.update(inner_digest);
+    outer.update(&inner_digest[..]);
     let full = outer.finalize();
     let mut out = [0u8; N];
     out.copy_from_slice(&full[..N]);
@@ -697,7 +1108,7 @@ fn wots_pk_gen(ctx: &Sha2Ctx, sk_seed: &[u8; N], layer: u32, tree: u64, kp: u32)
     let start_chain = 0usize;
 
     #[cfg(target_arch = "aarch64")]
-    if let Some(ref mid) = ctx.sha256_armv8_mid {
+    if ctx.has_armv8_sha2 {
         let mut sk_adrs1 = sk_adrs;
         let mut hash_adrs1 = hash_adrs;
         let mut i = 0usize;
@@ -706,10 +1117,10 @@ fn wots_pk_gen(ctx: &Sha2Ctx, sk_seed: &[u8; N], layer: u32, tree: u64, kp: u32)
             sk_adrs1.set_chain_address((i + 1) as u32);
             hash_adrs.set_chain_address(i as u32);
             hash_adrs1.set_chain_address((i + 1) as u32);
-            // SAFETY: `sha256_armv8_mid` is only `Some` when ARMv8 `sha2` is present.
+            // SAFETY: `has_armv8_sha2` is true only when ARMv8 `sha2` is present.
             let (pk0, pk1) = unsafe {
                 armv8_sha256::chain_pair_full(
-                    mid,
+                    &ctx.sha256_mid,
                     sk_seed,
                     &sk_adrs.0,
                     &sk_adrs1.0,
@@ -725,12 +1136,14 @@ fn wots_pk_gen(ctx: &Sha2Ctx, sk_seed: &[u8; N], layer: u32, tree: u64, kp: u32)
         start_chain = i;
     }
 
-    let mut sk = Zeroizing::new([0u8; N]);
     for i in start_chain..LEN {
         sk_adrs.set_chain_address(i as u32);
-        *sk = ctx.prf(sk_seed, &sk_adrs);
         hash_adrs.set_chain_address(i as u32);
-        let pk_i = ctx.chain(*sk, 0, (W - 1) as u32, &hash_adrs);
+        let pk_i = {
+            let mut sk = Zeroizing::new([0u8; N]);
+            ctx.prf_into(sk_seed, &sk_adrs, &mut sk);
+            ctx.chain(&sk, 0, (W - 1) as u32, &hash_adrs)
+        };
         tmp[i * N..(i + 1) * N].copy_from_slice(&pk_i);
     }
 
@@ -743,8 +1156,8 @@ fn wots_pk_gen(ctx: &Sha2Ctx, sk_seed: &[u8; N], layer: u32, tree: u64, kp: u32)
 }
 
 /// Computes both the WOTS+ signature (written to `sig_out`) and the WOTS+
-/// public key in a single pass. Every chain runs all `W - 1` steps so signing
-/// time is independent of the message digits.
+/// public key in a single fixed-length pass of `W - 1` chain steps, selecting
+/// the signature element in constant time without branching on the message digit.
 fn wots_sign_and_pk(
     ctx: &Sha2Ctx,
     msg: &[u8; N],
@@ -769,15 +1182,16 @@ fn wots_sign_and_pk(
     hash_adrs.set_key_pair_address(kp);
 
     let mut tmp = [0u8; LEN * N];
-    let mut sk = Zeroizing::new([0u8; N]);
     for (i, &d) in digits.iter().enumerate() {
         let steps = u32::from(d);
         sk_adrs.set_chain_address(i as u32);
-        *sk = ctx.prf(sk_seed, &sk_adrs);
         hash_adrs.set_chain_address(i as u32);
-        let sig_i = ctx.chain(*sk, 0, steps, &hash_adrs);
-        sig_out[i * N..(i + 1) * N].copy_from_slice(&sig_i);
-        let pk_i = ctx.chain(sig_i, steps, (W as u32 - 1) - steps, &hash_adrs);
+        let sig_slot: &mut [u8; N] = (&mut sig_out[i * N..(i + 1) * N]).try_into().unwrap();
+        let pk_i = {
+            let mut sk = Zeroizing::new([0u8; N]);
+            ctx.prf_into(sk_seed, &sk_adrs, &mut sk);
+            ctx.chain_and_capture(&sk, steps, &hash_adrs, sig_slot)
+        };
         tmp[i * N..(i + 1) * N].copy_from_slice(&pk_i);
     }
 
@@ -810,7 +1224,7 @@ fn wots_pk_from_sig(
         hash_adrs.set_chain_address(i as u32);
         let mut sig_i = [0u8; N];
         sig_i.copy_from_slice(&sig_wots[i * N..(i + 1) * N]);
-        let pk_i = ctx.chain(sig_i, start, (W as u32 - 1) - start, &hash_adrs);
+        let pk_i = ctx.chain(&sig_i, start, (W as u32 - 1) - start, &hash_adrs);
         tmp[i * N..(i + 1) * N].copy_from_slice(&pk_i);
     }
 
@@ -959,7 +1373,6 @@ fn fors_sign_and_pk(
     tree_adrs.set_type_and_clear(FORS_TREE);
     tree_adrs.set_key_pair_address(kp);
 
-    let mut sk = Zeroizing::new([0u8; N]);
     let mut stack = [[0u8; N]; A + 1];
     let mut heights = [0u32; A + 1];
 
@@ -972,14 +1385,16 @@ fn fors_sign_and_pk(
         for leaf in 0..(1u32 << A) {
             let global_idx = (i_u32 << A) + leaf;
             prf_adrs.set_tree_index(global_idx);
-            *sk = ctx.prf(sk_seed, &prf_adrs);
-            if leaf == target {
-                tree_out[..N].copy_from_slice(&sk[..]);
-            }
-
-            tree_adrs.set_tree_height(0);
-            tree_adrs.set_tree_index(global_idx);
-            let mut node = ctx.f(&tree_adrs, &sk);
+            let mut node = {
+                let mut sk = Zeroizing::new([0u8; N]);
+                ctx.prf_into(sk_seed, &prf_adrs, &mut sk);
+                if leaf == target {
+                    tree_out[..N].copy_from_slice(&sk[..]);
+                }
+                tree_adrs.set_tree_height(0);
+                tree_adrs.set_tree_index(global_idx);
+                ctx.f(&tree_adrs, &sk)
+            };
 
             let mut h = 0u32;
             let mut idx = leaf;
@@ -1268,5 +1683,63 @@ mod tests {
             sign(&corrupted, b"corrupted root test"),
             Err(Error::SecretKey)
         ));
+    }
+
+    #[test]
+    fn zeroizing_sha512_matches_sha2_across_block_boundaries() {
+        for len in [
+            0usize, 1, 63, 64, 111, 112, 113, 127, 128, 129, 240, 256, 300,
+        ] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(37) ^ 0x5a)
+                .collect();
+            let mut h = zeroizing_sha512::Hasher::new();
+            let split = len / 3;
+            h.update(&data[..split]);
+            h.update(&data[split..]);
+            let got = h.finalize();
+
+            let expected = Sha512::digest(&data);
+            assert_eq!(got.as_slice(), expected.as_slice(), "len={len}");
+        }
+    }
+
+    #[test]
+    fn portable_sha256_path_matches_armv8_and_fips205() {
+        let decode = |hex| <[u8; 32]>::try_from(hex::decode(hex).unwrap()).unwrap();
+        let sk_seed = decode("18523702A0FE2C9E488948B127185BAB93D3F02C3D7C23A1B379F762DE0509E5");
+        let pk_seed = decode("D7125F5D00BA47F1FC8D4C32C2F57C444BD384D7CE770BC50DD5980C1D1264D0");
+
+        let mid = portable_sha256::midstate(&pk_seed);
+        let mut block512 = [0u8; 128];
+        block512[..N].copy_from_slice(&pk_seed);
+        let mut sha512_mid = Sha512::new();
+        sha512_mid.update(block512);
+        let portable_ctx = Sha2Ctx {
+            sha256_mid: mid,
+            sha512_mid,
+            #[cfg(target_arch = "aarch64")]
+            has_armv8_sha2: false,
+        };
+        let default_ctx = Sha2Ctx::new(&pk_seed);
+        assert_eq!(portable_ctx.sha256_mid, default_ctx.sha256_mid);
+
+        // Verify WOTS+ sign_and_pk across all possible digits (including 0 and 15).
+        let msg = [
+            0x0f, 0xf0, 0x00, 0xff, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0x01, 0x23, 0x45,
+            0x67, 0x89, 0xab, 0xcd, 0xef, 0x00, 0xff, 0x0f, 0xf0, 0x55, 0xaa, 0x11, 0x22, 0x33,
+            0x44, 0x66, 0x77, 0x88,
+        ];
+        let mut sig_portable = vec![0u8; LEN * N];
+        let mut sig_default = vec![0u8; LEN * N];
+        let pk_portable =
+            wots_sign_and_pk(&portable_ctx, &msg, &sk_seed, 3, 7, 2, &mut sig_portable);
+        let pk_default = wots_sign_and_pk(&default_ctx, &msg, &sk_seed, 3, 7, 2, &mut sig_default);
+        assert_eq!(sig_portable, sig_default);
+        assert_eq!(pk_portable, pk_default);
+        assert_eq!(
+            wots_pk_from_sig(&portable_ctx, &sig_portable, &msg, 3, 7, 2),
+            pk_portable
+        );
     }
 }

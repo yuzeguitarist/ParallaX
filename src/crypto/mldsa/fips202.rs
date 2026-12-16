@@ -781,15 +781,25 @@ mod tests {
 
     #[test]
     fn stream_x2_matches_scalar_streams() {
-        let seed128 = [0xA5u8; 32];
-        let mut x2 = Shake128StreamX2::init(&seed128, 0x0102, 0x0304);
+        use rand::{rngs::OsRng, RngCore};
+
+        let mut seed128 = [0u8; 32];
+        let mut seed256 = [0u8; 64];
+        OsRng.fill_bytes(&mut seed128);
+        OsRng.fill_bytes(&mut seed256);
+        let d0 = OsRng.next_u32() as u16;
+        let d1 = d0.wrapping_add(1);
+        let e0 = OsRng.next_u32() as u16;
+        let e1 = e0.wrapping_add(1);
+
+        let mut x2 = Shake128StreamX2::init(&seed128, d0, d1);
         let mut out0 = [0u8; 5 * SHAKE128_RATE];
         let mut out1 = [0u8; 5 * SHAKE128_RATE];
         x2.squeeze_blocks(&mut out0, &mut out1, 5);
         let mut ref0 = [0u8; 5 * SHAKE128_RATE];
         let mut ref1 = [0u8; 5 * SHAKE128_RATE];
-        Shake128Stream::init(&seed128, 0x0102).read(&mut ref0);
-        Shake128Stream::init(&seed128, 0x0304).read(&mut ref1);
+        Shake128Stream::init(&seed128, d0).read(&mut ref0);
+        Shake128Stream::init(&seed128, d1).read(&mut ref1);
         assert_eq!(out0, ref0);
         assert_eq!(out1, ref1);
 
@@ -799,20 +809,19 @@ mod tests {
         x2.squeeze_blocks(&mut next0, &mut next1, 1);
         let mut full0 = [0u8; 6 * SHAKE128_RATE];
         let mut full1 = [0u8; 6 * SHAKE128_RATE];
-        Shake128Stream::init(&seed128, 0x0102).read(&mut full0);
-        Shake128Stream::init(&seed128, 0x0304).read(&mut full1);
+        Shake128Stream::init(&seed128, d0).read(&mut full0);
+        Shake128Stream::init(&seed128, d1).read(&mut full1);
         assert_eq!(next0, full0[5 * SHAKE128_RATE..]);
         assert_eq!(next1, full1[5 * SHAKE128_RATE..]);
 
-        let seed256 = [0x3Cu8; 64];
-        let mut x2_256 = Shake256StreamX2::init(&seed256, 0x0007, 0x0008);
+        let mut x2_256 = Shake256StreamX2::init(&seed256, e0, e1);
         let mut s0 = [0u8; 5 * SHAKE256_RATE];
         let mut s1 = [0u8; 5 * SHAKE256_RATE];
         x2_256.squeeze_blocks(&mut s0, &mut s1, 5);
         let mut r0 = [0u8; 5 * SHAKE256_RATE];
         let mut r1 = [0u8; 5 * SHAKE256_RATE];
-        Shake256Stream::init(&seed256, 0x0007).read(&mut r0);
-        Shake256Stream::init(&seed256, 0x0008).read(&mut r1);
+        Shake256Stream::init(&seed256, e0).read(&mut r0);
+        Shake256Stream::init(&seed256, e1).read(&mut r1);
         assert_eq!(s0, r0);
         assert_eq!(s1, r1);
     }
