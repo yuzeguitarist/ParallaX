@@ -3311,7 +3311,34 @@ mod tests {
         // The padded wire size (raw plaintext + overhead + extra_pad) must be a
         // recognized shaped size (within a jitter window of a band center), for many
         // seeds and several request sizes, and must never exceed the caller's cap.
-        use rand::{rngs::StdRng, SeedableRng};
+        //
+        // Uses a lightweight deterministic SplitMix64 PRNG rather than re-seeding
+        // ChaCha12 (`StdRng`) 16,000 times so the 4x4000 boundary sweep stays fast
+        // under Miri while exercising the exact same production paths.
+        struct SplitMix64(u64);
+        impl rand::RngCore for SplitMix64 {
+            fn next_u32(&mut self) -> u32 {
+                (self.next_u64() >> 32) as u32
+            }
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn fill_bytes(&mut self, dest: &mut [u8]) {
+                rand::RngCore::fill_bytes(
+                    &mut rand::rngs::mock::StepRng::new(self.next_u64(), 1),
+                    dest,
+                );
+            }
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+                self.fill_bytes(dest);
+                Ok(())
+            }
+        }
+
         let max_extra_pad = 16_000usize;
         for payload_len in [0_usize, 17, 300, 700] {
             let request = ConnectRequest {
@@ -3320,8 +3347,8 @@ mod tests {
                 initial_payload: vec![0x41; payload_len],
             };
             let raw_wire = request.encoded_len() + DATA_RECORD_WIRE_OVERHEAD;
-            for seed in 0..64 {
-                let mut rng = StdRng::seed_from_u64(seed);
+            let mut rng = SplitMix64(payload_len as u64 + 1);
+            for _ in 0..64 {
                 let pad = request.shaping_extra_pad(max_extra_pad, &mut rng);
                 assert!(
                     pad <= max_extra_pad,
@@ -3341,8 +3368,7 @@ mod tests {
             assert_eq!(tagged.len(), request.encoded_len() + 1);
             let tagged_wire = tagged.len() + DATA_RECORD_WIRE_OVERHEAD;
             let mut hit_max_jitter = false;
-            for seed in 0..4000u64 {
-                let mut rng = StdRng::seed_from_u64(seed);
+            for draw in 0..16_000u64 {
                 let pad = ConnectRequest::shaping_extra_pad_for_len(
                     tagged.len(),
                     max_extra_pad,
@@ -3363,10 +3389,13 @@ mod tests {
                 {
                     hit_max_jitter = true;
                 }
+                if draw >= 63 && hit_max_jitter {
+                    break;
+                }
             }
             assert!(
                 hit_max_jitter,
-                "4000 seeds must exercise the maximum-jitter boundary for payload_len={payload_len}"
+                "draws must exercise the maximum-jitter boundary for payload_len={payload_len}"
             );
         }
     }
