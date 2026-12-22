@@ -35,29 +35,34 @@ use super::{
         TLS_CONTENT_APPLICATION_DATA,
     },
     safari_shape::{
-        key_share_extension, signature_algorithms_extension, supported_groups_extension,
-        supported_versions_extension, GreaseSet, GROUP_SECP256R1, GROUP_SECP384R1, GROUP_SECP521R1,
-        GROUP_X25519, GROUP_X25519_MLKEM768, MLKEM768_PUBLIC_KEY_LEN, SIG_ECDSA_SECP256R1_SHA256,
-        SIG_ECDSA_SECP384R1_SHA384, SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384,
-        SIG_RSA_PKCS1_SHA512, SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384,
-        SIG_RSA_PSS_RSAE_SHA512, TLS12, TLS13, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
-        TLS_CHACHA20_POLY1305_SHA256, X25519_KEY_LEN,
+        write_key_share_extension, write_signature_algorithms_extension,
+        write_supported_groups_extension, write_supported_versions_extension, GreaseSet,
+        GROUP_SECP256R1, GROUP_SECP384R1, GROUP_SECP521R1, GROUP_X25519, GROUP_X25519_MLKEM768,
+        MLKEM768_PUBLIC_KEY_LEN, SIG_ECDSA_SECP256R1_SHA256, SIG_ECDSA_SECP384R1_SHA384,
+        SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384, SIG_RSA_PKCS1_SHA512, SIG_RSA_PSS_RSAE_SHA256,
+        SIG_RSA_PSS_RSAE_SHA384, SIG_RSA_PSS_RSAE_SHA512, TLS12, TLS13, TLS_AES_128_GCM_SHA256,
+        TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, X25519_KEY_LEN,
     },
     server_hello::{
         is_compat_change_cipher_spec, parse_server_hello_records, server_hello_payload,
         ServerHelloReassembly, MAX_CHANGE_CIPHER_SPEC_RECORDS,
     },
 };
+#[cfg(test)]
+use crate::crypto::auth::recover_stateful_auth_material;
 use crate::crypto::{
     auth::{
-        build_auth_tail, build_masked_stateful_auth_session_id,
-        build_masked_stateful_client_random, derive_client_auth_key_from_shared,
-        recover_stateful_auth_material, verify_masked_stateful_client_hello_auth_with_material,
-        AuthError,
+        build_masked_stateful_auth_session_id_with_mask_key,
+        build_masked_stateful_client_random_with_mask_key, current_unix_timestamp,
+        derive_client_auth_key_from_shared, derive_mask_key,
+        recover_stateful_auth_material_from_parsed_with_mask_key,
+        verify_masked_stateful_client_hello_auth_with_parsed_material, AuthError,
+        AUTH_TIMESTAMP_LEN, STATEFUL_AUTH_TAIL_LEN,
     },
-    session::{x25519_shared_secret, X25519KeyPair},
+    session::{x25519_public_and_shared, x25519_shared_secret, X25519KeyPair},
 };
 use crate::fingerprint::http2::{Http2Fingerprint, Http2FingerprintError, Http2FrameHeader};
+use crate::tls::client_hello::parse_client_hello;
 #[cfg(test)]
 use crate::tls::server_hello::parse_server_hello;
 use crate::tls::server_hello::ServerHelloError;
@@ -293,11 +298,21 @@ impl Safari26TlsCamouflage {
         ServerName::try_from(sni.as_str())
             .map_err(|_| Safari26TlsError::InvalidServerName(sni.clone()))?;
 
-        let parallax_x25519 = X25519KeyPair::generate();
-        let parallax_shared_secret = Zeroizing::new(x25519_shared_secret(
-            &parallax_x25519.private,
-            server_public_key,
-        ));
+        // Batch all per-ClientHello randomness (parallax X25519 private [32],
+        // TLS X25519 private [32], auth tail nonce [8], GREASE seed [6]) into a
+        // single OS CSPRNG syscall and scrub the buffer on drop.
+        let mut entropy =
+            Zeroizing::new([0_u8; 32 + 32 + (STATEFUL_AUTH_TAIL_LEN - AUTH_TIMESTAMP_LEN) + 6]);
+        OsRng.fill_bytes(&mut *entropy);
+        let mut parallax_priv = Zeroizing::new([0_u8; 32]);
+        parallax_priv.copy_from_slice(&entropy[..32]);
+        let (parallax_pub, parallax_shared) =
+            x25519_public_and_shared(&parallax_priv, server_public_key);
+        let parallax_x25519 = X25519KeyPair {
+            private: *parallax_priv,
+            public: parallax_pub,
+        };
+        let parallax_shared_secret = Zeroizing::new(parallax_shared);
         let auth_key = derive_client_auth_key_from_shared(psk, &parallax_shared_secret)?;
 
         // Generate the TLS handshake ephemeral up-front: its public half is
@@ -306,21 +321,30 @@ impl Safari26TlsCamouflage {
         // observer (who lacks the server static private key) cannot recompute the
         // masks and therefore cannot run the v3 offline PSK-guessing oracle. This
         // MUST precede the mask builds below.
-        let tls_x25519 = X25519KeyPair::generate();
-        let mask_ecdh =
-            Zeroizing::new(x25519_shared_secret(&tls_x25519.private, server_public_key));
+        let mut tls_priv = Zeroizing::new([0_u8; 32]);
+        tls_priv.copy_from_slice(&entropy[32..64]);
+        let (tls_pub, mask_ecdh_raw) = x25519_public_and_shared(&tls_priv, server_public_key);
+        let tls_x25519 = X25519KeyPair {
+            private: *tls_priv,
+            public: tls_pub,
+        };
+        let mask_ecdh = Zeroizing::new(mask_ecdh_raw);
+        let mask_key = derive_mask_key(psk, &mask_ecdh)?;
 
-        let tail = build_auth_tail(&mut OsRng)?;
-        let encoded_client_random = build_masked_stateful_client_random(
-            psk,
-            &mask_ecdh,
+        let timestamp = current_unix_timestamp()?;
+        let mut tail = [0_u8; STATEFUL_AUTH_TAIL_LEN];
+        tail[..AUTH_TIMESTAMP_LEN].copy_from_slice(&timestamp.to_be_bytes());
+        tail[AUTH_TIMESTAMP_LEN..]
+            .copy_from_slice(&entropy[64..64 + (STATEFUL_AUTH_TAIL_LEN - AUTH_TIMESTAMP_LEN)]);
+
+        let encoded_client_random = build_masked_stateful_client_random_with_mask_key(
+            &mask_key,
             &sni,
             &parallax_x25519.public,
             &tail,
         )?;
-        let session_id = build_masked_stateful_auth_session_id(
-            psk,
-            &mask_ecdh,
+        let session_id = build_masked_stateful_auth_session_id_with_mask_key(
+            &mask_key,
             auth_key.as_slice(),
             &sni,
             &parallax_x25519.public,
@@ -331,35 +355,33 @@ impl Safari26TlsCamouflage {
         let mlkem_public = mlkem_dk
             .encapsulation_key()
             .and_then(|ek| ek.key_bytes())
-            .map_err(|_| Safari26TlsError::MlKem)?
-            .as_ref()
-            .to_vec();
-        let mlkem_secret = Zeroizing::new(
-            mlkem_dk
-                .key_bytes()
-                .map_err(|_| Safari26TlsError::MlKem)?
-                .as_ref()
-                .to_vec(),
-        );
+            .map_err(|_| Safari26TlsError::MlKem)?;
         let mut grease_seed = [0_u8; 6];
-        OsRng.fill_bytes(&mut grease_seed);
+        grease_seed.copy_from_slice(&entropy[72..78]);
         let grease = GreaseSet::from_seed(grease_seed);
         let client_hello = build_safari_client_hello(
             &sni,
             encoded_client_random,
             session_id,
             &tls_x25519.public,
-            &mlkem_public,
+            mlkem_public.as_ref(),
             grease,
         )?;
 
-        let Some(material) = recover_stateful_auth_material(&client_hello, psk, &mask_ecdh)? else {
+        let parsed = parse_client_hello(&client_hello).map_err(AuthError::from)?;
+        let Some(material) = recover_stateful_auth_material_from_parsed_with_mask_key(
+            &client_hello,
+            &mask_key,
+            &parsed,
+        )?
+        else {
             return Err(Safari26TlsError::UnauthenticatedClientHello);
         };
-        let auth = verify_masked_stateful_client_hello_auth_with_material(
+        let auth = verify_masked_stateful_client_hello_auth_with_parsed_material(
             &client_hello,
             auth_key.as_slice(),
             &material,
+            &parsed,
         )?;
         if !own_client_hello_is_authenticated(
             auth.authenticated,
@@ -374,7 +396,7 @@ impl Safari26TlsCamouflage {
             parallax_x25519,
             parallax_x25519_shared_secret: parallax_shared_secret,
             tls_x25519,
-            tls_mlkem768_secret: mlkem_secret,
+            tls_mlkem768_dk: mlkem_dk,
             sent_session_id: session_id,
             sni,
             accept_language: crate::fingerprint::http2::SAFARI26_ACCEPT_LANGUAGE.to_owned(),
@@ -403,7 +425,7 @@ pub struct Safari26TlsSession {
     parallax_x25519: X25519KeyPair,
     parallax_x25519_shared_secret: Zeroizing<[u8; 32]>,
     tls_x25519: X25519KeyPair,
-    tls_mlkem768_secret: Zeroizing<Vec<u8>>,
+    tls_mlkem768_dk: DecapsulationKey,
     /// The `legacy_session_id` this client placed in its ClientHello. RFC 8446
     /// §4.1.3 requires the server to echo it back verbatim in the ServerHello, so
     /// it is retained here to enforce that exact echo at parse time (matching the
@@ -786,9 +808,8 @@ impl Safari26TlsSession {
                 }
                 let (mlkem_ciphertext, server_x25519) =
                     server_hello.key_share.split_at(MLKEM768_CIPHERTEXT_LEN);
-                let secret = DecapsulationKey::new(&ML_KEM_768, &self.tls_mlkem768_secret)
-                    .map_err(|_| Safari26TlsError::MlKem)?;
-                let mlkem_shared = secret
+                let mlkem_shared = self
+                    .tls_mlkem768_dk
                     .decapsulate(Ciphertext::from(mlkem_ciphertext))
                     .map_err(|_| Safari26TlsError::MlKem)?;
                 let mut server_public = [0_u8; X25519_KEY_LEN];
@@ -1363,79 +1384,119 @@ fn build_safari_client_hello(
         return Err(Safari26TlsError::MlKem);
     }
 
-    let mut body = Vec::with_capacity(1536);
-    body.extend_from_slice(&TLS12.to_be_bytes());
-    body.extend_from_slice(&client_random);
-    body.push(session_id.len() as u8);
-    body.extend_from_slice(&session_id);
+    // Assemble the entire TLS record + ClientHello handshake message + extensions
+    // in a single pre-sized buffer, then patch the three length fields at the end.
+    const ALPN_EXTENSION_BYTES: [u8; 14] = [
+        0x00, 0x0c, 2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+    ];
+    let mut record = Vec::with_capacity(1560 + sni.len());
+    // 5-byte TLS record header (length patched below)
+    record.push(TLS_RECORD_HANDSHAKE);
+    record.extend_from_slice(&TLS_RECORD_VERSION_CLIENT_HELLO);
+    record.extend_from_slice(&[0, 0]);
+    // 4-byte Handshake header (length patched below)
+    record.push(HANDSHAKE_CLIENT_HELLO);
+    record.extend_from_slice(&[0, 0, 0]);
+    let body_start = record.len();
+
+    record.extend_from_slice(&TLS12.to_be_bytes());
+    record.extend_from_slice(&client_random);
+    record.push(session_id.len() as u8);
+    record.extend_from_slice(&session_id);
 
     push_u16_len_prefixed_u16s(
-        &mut body,
+        &mut record,
         &super::safari_shape::safari_cipher_suites(grease),
     )?;
-    body.push(1);
-    body.push(0);
+    record.push(1);
+    record.push(0);
 
-    let mut extensions = Vec::with_capacity(1410);
-    push_extension(&mut extensions, grease.extension, &[])?;
-    push_extension(
-        &mut extensions,
-        EXT_SERVER_NAME,
-        &server_name_extension(sni)?,
-    )?;
-    push_extension(&mut extensions, EXT_EXTENDED_MASTER_SECRET, &[])?;
-    push_extension(&mut extensions, EXT_RENEGOTIATION_INFO, &[0])?;
-    push_extension(
-        &mut extensions,
-        EXT_SUPPORTED_GROUPS,
-        &supported_groups_extension(grease.group),
-    )?;
-    push_extension(&mut extensions, EXT_EC_POINT_FORMATS, &[1, 0])?;
-    push_extension(&mut extensions, EXT_ALPN, &alpn_extension()?)?;
-    push_extension(&mut extensions, EXT_STATUS_REQUEST, &[1, 0, 0, 0, 0])?;
-    push_extension(
-        &mut extensions,
-        EXT_SIGNATURE_ALGORITHMS,
-        &signature_algorithms_extension(),
-    )?;
-    push_extension(&mut extensions, EXT_SIGNED_CERTIFICATE_TIMESTAMP, &[])?;
-    push_extension(
-        &mut extensions,
-        EXT_KEY_SHARE,
-        &key_share_extension(grease.group, mlkem768_public, x25519_public),
-    )?;
-    push_extension(&mut extensions, EXT_PSK_KEY_EXCHANGE_MODES, &[1, 1])?;
-    push_extension(
-        &mut extensions,
-        EXT_SUPPORTED_VERSIONS,
-        &supported_versions_extension(grease.version),
-    )?;
-    push_extension(&mut extensions, EXT_COMPRESS_CERTIFICATE, &[2, 0, 1])?;
-    push_extension(&mut extensions, grease.final_extension, &[0])?;
+    // 2-byte extensions length placeholder (patched below)
+    let ext_len_pos = record.len();
+    record.extend_from_slice(&[0, 0]);
+    let ext_start = record.len();
 
-    push_vec_u16(&mut body, &extensions)?;
-    handshake_record(
-        TLS_RECORD_VERSION_CLIENT_HELLO,
-        HANDSHAKE_CLIENT_HELLO,
-        &body,
-    )
+    push_extension(&mut record, grease.extension, &[])?;
+    push_server_name_extension(&mut record, sni)?;
+    push_extension(&mut record, EXT_EXTENDED_MASTER_SECRET, &[])?;
+    push_extension(&mut record, EXT_RENEGOTIATION_INFO, &[0])?;
+    push_extension_with(&mut record, EXT_SUPPORTED_GROUPS, |out| {
+        write_supported_groups_extension(out, grease.group);
+    })?;
+    push_extension(&mut record, EXT_EC_POINT_FORMATS, &[1, 0])?;
+    push_extension(&mut record, EXT_ALPN, &ALPN_EXTENSION_BYTES)?;
+    push_extension(&mut record, EXT_STATUS_REQUEST, &[1, 0, 0, 0, 0])?;
+    push_extension_with(&mut record, EXT_SIGNATURE_ALGORITHMS, |out| {
+        write_signature_algorithms_extension(out);
+    })?;
+    push_extension(&mut record, EXT_SIGNED_CERTIFICATE_TIMESTAMP, &[])?;
+    push_extension_with(&mut record, EXT_KEY_SHARE, |out| {
+        write_key_share_extension(out, grease.group, mlkem768_public, x25519_public);
+    })?;
+    push_extension(&mut record, EXT_PSK_KEY_EXCHANGE_MODES, &[1, 1])?;
+    push_extension_with(&mut record, EXT_SUPPORTED_VERSIONS, |out| {
+        write_supported_versions_extension(out, grease.version);
+    })?;
+    push_extension(&mut record, EXT_COMPRESS_CERTIFICATE, &[2, 0, 1])?;
+    push_extension(&mut record, grease.final_extension, &[0])?;
+
+    let ext_len = u16::try_from(record.len() - ext_start)
+        .map_err(|_| Safari26TlsError::Handshake("TLS vector too large".to_owned()))?;
+    record[ext_len_pos..ext_len_pos + 2].copy_from_slice(&ext_len.to_be_bytes());
+
+    let body_len = record.len() - body_start;
+    if body_len > 0x00ff_ffff {
+        return Err(Safari26TlsError::Handshake(
+            "TLS handshake message too large".to_owned(),
+        ));
+    }
+    record[6] = ((body_len >> 16) & 0xff) as u8;
+    record[7] = ((body_len >> 8) & 0xff) as u8;
+    record[8] = (body_len & 0xff) as u8;
+
+    let handshake_len = u16::try_from(4 + body_len)
+        .map_err(|_| Safari26TlsError::Handshake("TLS vector too large".to_owned()))?;
+    record[3..5].copy_from_slice(&handshake_len.to_be_bytes());
+
+    Ok(record)
 }
 
-fn server_name_extension(sni: &str) -> Result<Vec<u8>, Safari26TlsError> {
+fn push_server_name_extension(out: &mut Vec<u8>, sni: &str) -> Result<(), Safari26TlsError> {
     let name = sni.as_bytes();
     let name_len = u16::try_from(name.len())
         .map_err(|_| Safari26TlsError::Handshake("SNI too long".to_owned()))?;
     let list_len = name_len
         .checked_add(3)
         .ok_or_else(|| Safari26TlsError::Handshake("SNI too long".to_owned()))?;
-    let mut out = Vec::with_capacity(2 + list_len as usize);
+    let ext_len = list_len
+        .checked_add(2)
+        .ok_or_else(|| Safari26TlsError::Handshake("SNI too long".to_owned()))?;
+    out.extend_from_slice(&EXT_SERVER_NAME.to_be_bytes());
+    out.extend_from_slice(&ext_len.to_be_bytes());
     out.extend_from_slice(&list_len.to_be_bytes());
     out.push(0);
     out.extend_from_slice(&name_len.to_be_bytes());
     out.extend_from_slice(name);
-    Ok(out)
+    Ok(())
 }
 
+fn push_extension_with(
+    out: &mut Vec<u8>,
+    ext_type: u16,
+    write_body: impl FnOnce(&mut Vec<u8>),
+) -> Result<(), Safari26TlsError> {
+    out.extend_from_slice(&ext_type.to_be_bytes());
+    let len_pos = out.len();
+    out.extend_from_slice(&[0, 0]);
+    let body_start = out.len();
+    write_body(out);
+    let body_len = u16::try_from(out.len() - body_start)
+        .map_err(|_| Safari26TlsError::Handshake("TLS vector too large".to_owned()))?;
+    out[len_pos..len_pos + 2].copy_from_slice(&body_len.to_be_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
 fn alpn_extension() -> Result<Vec<u8>, Safari26TlsError> {
     let mut out = Vec::with_capacity(14);
     push_u16_len(&mut out, 12)?;

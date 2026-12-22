@@ -6,9 +6,9 @@ use rand::{CryptoRng, RngCore};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
+use crate::crypto::session::x25519_shared_secret;
 use crate::tls::client_hello::{parse_client_hello, ClientHello, ClientHelloError};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -60,7 +60,16 @@ pub fn build_masked_stateful_client_random(
     tail: &[u8; STATEFUL_AUTH_TAIL_LEN],
 ) -> Result<[u8; 32], AuthError> {
     let mask_key = derive_mask_key(psk, mask_ecdh)?;
-    let mask = stateful_client_random_mask(&mask_key, sni, tail)?;
+    build_masked_stateful_client_random_with_mask_key(&mask_key, sni, parallax_x25519_public, tail)
+}
+
+pub(crate) fn build_masked_stateful_client_random_with_mask_key(
+    mask_key: &[u8; 32],
+    sni: &str,
+    parallax_x25519_public: &[u8; 32],
+    tail: &[u8; STATEFUL_AUTH_TAIL_LEN],
+) -> Result<[u8; 32], AuthError> {
+    let mask = stateful_client_random_mask(mask_key, sni, tail)?;
     let mut encoded = [0_u8; 32];
     for (dst, (public, mask)) in encoded
         .iter_mut()
@@ -81,7 +90,25 @@ pub fn build_masked_stateful_auth_session_id(
     tail: &[u8; STATEFUL_AUTH_TAIL_LEN],
 ) -> Result<[u8; SESSION_ID_LEN], AuthError> {
     let mask_key = derive_mask_key(psk, mask_ecdh)?;
-    let encoded_tail = encode_stateful_auth_tail(&mask_key, sni, encoded_client_random, tail)?;
+    build_masked_stateful_auth_session_id_with_mask_key(
+        &mask_key,
+        auth_key,
+        sni,
+        parallax_x25519_public,
+        encoded_client_random,
+        tail,
+    )
+}
+
+pub(crate) fn build_masked_stateful_auth_session_id_with_mask_key(
+    mask_key: &[u8; 32],
+    auth_key: &[u8],
+    sni: &str,
+    parallax_x25519_public: &[u8; 32],
+    encoded_client_random: &[u8; 32],
+    tail: &[u8; STATEFUL_AUTH_TAIL_LEN],
+) -> Result<[u8; SESSION_ID_LEN], AuthError> {
+    let encoded_tail = encode_stateful_auth_tail(mask_key, sni, encoded_client_random, tail)?;
     let tag = compute_masked_stateful_tag(
         auth_key,
         sni,
@@ -114,16 +141,30 @@ pub(crate) fn recover_stateful_auth_material_from_parsed(
     if parsed.session_id_range.len() != SESSION_ID_LEN {
         return Ok(None);
     }
+    if parsed.sni.is_none() {
+        return Ok(None);
+    }
+    let mask_key = derive_mask_key(psk, mask_ecdh)?;
+    recover_stateful_auth_material_from_parsed_with_mask_key(record, &mask_key, parsed)
+}
+
+pub(crate) fn recover_stateful_auth_material_from_parsed_with_mask_key(
+    record: &[u8],
+    mask_key: &[u8; 32],
+    parsed: &ClientHello,
+) -> Result<Option<StatefulAuthMaterial>, AuthError> {
+    if parsed.session_id_range.len() != SESSION_ID_LEN {
+        return Ok(None);
+    }
     let Some(sni) = parsed.sni.as_deref() else {
         return Ok(None);
     };
-    let mask_key = derive_mask_key(psk, mask_ecdh)?;
     let mut encoded_tail = [0_u8; STATEFUL_AUTH_TAIL_LEN];
     encoded_tail.copy_from_slice(
         &record[parsed.session_id_range.start + AUTH_TAG_LEN..parsed.session_id_range.end],
     );
     Ok(Some(decode_stateful_auth_material(
-        &mask_key,
+        mask_key,
         sni,
         &parsed.client_random,
         &encoded_tail,
@@ -154,9 +195,7 @@ pub(crate) fn verify_masked_stateful_client_hello_auth_with_material(
     material: &StatefulAuthMaterial,
 ) -> Result<ClientAuth, AuthError> {
     let parsed = parse_client_hello(record)?;
-    verify_masked_stateful_client_hello_auth_with_parsed_material(
-        record, auth_key, material, &parsed,
-    )
+    verify_masked_stateful_client_hello_auth_owned(record, auth_key, material, parsed)
 }
 
 pub(crate) fn verify_masked_stateful_client_hello_auth_with_parsed_material(
@@ -183,7 +222,7 @@ pub(crate) fn verify_masked_stateful_client_hello_auth_with_parsed_material(
         let (timestamp, nonce) = auth_tail_timestamp_nonce(&material.tail);
         return Ok(ClientAuth {
             authenticated: false,
-            sni: parsed.sni.clone(),
+            sni: None,
             x25519_key_share: Some(material.x25519_public),
             timestamp: Some(timestamp),
             nonce: Some(nonce),
@@ -216,6 +255,63 @@ pub(crate) fn verify_masked_stateful_client_hello_auth_with_parsed_material(
     })
 }
 
+fn verify_masked_stateful_client_hello_auth_owned(
+    record: &[u8],
+    auth_key: &[u8],
+    material: &StatefulAuthMaterial,
+    parsed: ClientHello,
+) -> Result<ClientAuth, AuthError> {
+    if auth_key.is_empty() {
+        return Err(AuthError::EmptyPsk);
+    }
+
+    if parsed.session_id_range.len() != SESSION_ID_LEN {
+        return Ok(ClientAuth {
+            authenticated: false,
+            sni: parsed.sni,
+            x25519_key_share: Some(material.x25519_public),
+            timestamp: None,
+            nonce: None,
+        });
+    }
+
+    let Some(sni) = parsed.sni.as_deref() else {
+        let (timestamp, nonce) = auth_tail_timestamp_nonce(&material.tail);
+        return Ok(ClientAuth {
+            authenticated: false,
+            sni: None,
+            x25519_key_share: Some(material.x25519_public),
+            timestamp: Some(timestamp),
+            nonce: Some(nonce),
+        });
+    };
+
+    let actual =
+        &record[parsed.session_id_range.start..parsed.session_id_range.start + AUTH_TAG_LEN];
+    let mut encoded_tail = [0_u8; STATEFUL_AUTH_TAIL_LEN];
+    encoded_tail.copy_from_slice(
+        &record[parsed.session_id_range.start + AUTH_TAG_LEN..parsed.session_id_range.end],
+    );
+    let expected = compute_masked_stateful_tag(
+        auth_key,
+        sni,
+        &material.x25519_public,
+        &material.tail,
+        &parsed.client_random,
+        &encoded_tail,
+    )?;
+    let authenticated = bool::from(actual.ct_eq(&expected));
+    let (timestamp, nonce) = auth_tail_timestamp_nonce(&material.tail);
+
+    Ok(ClientAuth {
+        authenticated,
+        sni: parsed.sni,
+        x25519_key_share: Some(material.x25519_public),
+        timestamp: Some(timestamp),
+        nonce: Some(nonce),
+    })
+}
+
 fn auth_tail_timestamp_nonce(tail: &[u8; STATEFUL_AUTH_TAIL_LEN]) -> (u64, [u8; AUTH_NONCE_LEN]) {
     let timestamp = u64::from_be_bytes(
         tail[..AUTH_TIMESTAMP_LEN]
@@ -227,7 +323,7 @@ fn auth_tail_timestamp_nonce(tail: &[u8; STATEFUL_AUTH_TAIL_LEN]) -> (u64, [u8; 
     (timestamp, nonce)
 }
 
-fn current_unix_timestamp() -> Result<u64, AuthError> {
+pub(crate) fn current_unix_timestamp() -> Result<u64, AuthError> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| AuthError::Clock)?
@@ -273,10 +369,8 @@ fn derive_auth_key(
         return Err(AuthError::EmptyPsk);
     }
 
-    let private = StaticSecret::from(*private);
-    let peer_public = PublicKey::from(*peer_public);
-    let shared = private.diffie_hellman(&peer_public);
-    derive_auth_key_from_shared(psk, shared.as_bytes())
+    let shared = Zeroizing::new(x25519_shared_secret(private, peer_public));
+    derive_auth_key_from_shared(psk, &shared)
 }
 
 /// Reject a degenerate (all-zero) X25519 shared secret before it seeds an HKDF.
@@ -331,7 +425,10 @@ fn derive_auth_key_from_shared(
 /// HKDF-Extract PRK is unknown without the PSK — both secrets are required, just
 /// as [`derive_auth_key_from_shared`] requires both for the auth tag. Do NOT
 /// swap salt and IKM.
-fn derive_mask_key(psk: &[u8], mask_ecdh: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, AuthError> {
+pub(crate) fn derive_mask_key(
+    psk: &[u8],
+    mask_ecdh: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, AuthError> {
     if psk.is_empty() {
         return Err(AuthError::EmptyPsk);
     }

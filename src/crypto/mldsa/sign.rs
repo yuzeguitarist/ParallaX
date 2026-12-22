@@ -33,7 +33,10 @@ use super::params::{
     POLYW1_PACKEDBYTES, PUBLICKEYBYTES, RNDBYTES, SECRETKEYBYTES, SEEDBYTES, SIGNBYTES, TRBYTES,
 };
 use super::poly::Poly;
-use super::polyvec::{matrix_expand, matrix_pointwise_montgomery, Polyveck, Polyvecl};
+use super::polyvec::{
+    matrix_expand, matrix_expand_and_pointwise_montgomery, matrix_pointwise_montgomery, Polyveck,
+    Polyvecl,
+};
 
 /// The single failure mode of [`signature_ctx`]: the FIPS 204 context string
 /// exceeded the 255-byte cap. Modeled as an enum (not a unit `Err(())`) so the
@@ -79,21 +82,17 @@ pub fn keygen_internal(xi: &[u8; SEEDBYTES]) -> ([u8; PUBLICKEYBYTES], [u8; SECR
     let key: zeroize::Zeroizing<[u8; SEEDBYTES]> =
         zeroize::Zeroizing::new(core::array::from_fn(|i| seedbuf[SEEDBYTES + CRHBYTES + i]));
 
-    // Expand matrix A from rho.
-    let mut mat = [Polyvecl::zero(); K];
-    matrix_expand(&mut mat, &rho);
-
     // Sample short vectors s1, s2 (ExpandS).
     let mut s1 = Polyvecl::zero();
     s1.uniform_eta(&rhoprime, 0);
     let mut s2 = Polyveck::zero();
     s2.uniform_eta(&rhoprime, L as u16);
 
-    // t = A * s1 (in NTT domain) -> invntt; + s2.
+    // t = A * s1 (in NTT domain, expanding A on the fly) -> invntt; + s2.
     let mut s1hat = s1;
     s1hat.ntt();
     let mut t1 = Polyveck::zero();
-    matrix_pointwise_montgomery(&mut t1, &mat, &s1hat);
+    matrix_expand_and_pointwise_montgomery(&mut t1, &rho, &s1hat);
     t1.reduce();
     t1.invntt_tomont();
 
@@ -102,11 +101,7 @@ pub fn keygen_internal(xi: &[u8; SEEDBYTES]) -> ([u8; PUBLICKEYBYTES], [u8; SECR
     // Extract (t1, t0) = Power2Round(t), write pk.
     t1.caddq();
     let mut t0 = Polyveck::zero();
-    // C: power2round(&t1, &t0, &t1) — in place; we write the high part to a fresh
-    // Polyveck (read from `t1`) then move it back to avoid aliasing borrows.
-    let mut t1_hi = Polyveck::zero();
-    t1.power2round(&mut t1_hi, &mut t0);
-    t1 = t1_hi;
+    t1.power2round_in_place(&mut t0);
 
     let mut pk = [0u8; PUBLICKEYBYTES];
     pack_pk(&mut pk, &rho, &t1);
@@ -174,44 +169,37 @@ pub fn signature_ctx(
 
     let mut nonce: u16 = 0;
     let mut sig = [0u8; SIGNBYTES];
-    // `w0` (the secret low part of `w`) is hoisted out of the loop so it can be
-    // zeroized exactly once after the loop, rather than at each reject `continue`.
-    // It is fully overwritten by `decompose` every iteration before any read, so
-    // hoisting does not leak state across iterations (plan §5 BLOCKER 1).
+    // Per-iteration buffers hoisted out of the rejection loop to avoid repeated
+    // stack zero-fills; every buffer is fully overwritten before being read on
+    // each iteration, and all secret-bearing buffers are zeroized once after the
+    // loop (plan §5 BLOCKER 1).
+    let mut y = Polyvecl::zero();
+    let mut z;
+    let mut w1 = Polyveck::zero();
     let mut w0 = Polyveck::zero();
+    let mut h = Polyveck::zero();
+    let mut cp = Poly::zero();
 
     let result = loop {
         // Sample intermediate vector y (ExpandMask).
-        let mut y = Polyvecl::zero();
         y.uniform_gamma1(&rhoprime, nonce);
         nonce = nonce.wrapping_add(1);
 
         // w = A * y (NTT domain) -> invntt.
-        let mut z = y;
+        z = y;
         z.ntt();
-        let mut w1 = Polyveck::zero();
         matrix_pointwise_montgomery(&mut w1, &mat, &z);
         w1.reduce();
         w1.invntt_tomont();
 
-        // Decompose w and call the random oracle.
+        // Decompose w in place and call the random oracle.
         w1.caddq();
-        // C: decompose(&w1, &w0, &w1) — in place. `w0` is the hoisted buffer,
-        // fully rewritten here each iteration.
-        let mut w1_hi = Polyveck::zero();
-        w1.decompose(&mut w1_hi, &mut w0);
-        w1 = w1_hi;
+        w1.decompose_in_place(&mut w0);
         w1.pack_w1(&mut sig[..K * POLYW1_PACKEDBYTES]);
 
         // c~ = H(mu || w1packed); cp = SampleInBall(c~).
-        {
-            let w1_packed: [u8; K * POLYW1_PACKEDBYTES] = core::array::from_fn(|i| sig[i]);
-            let mut ctilde = [0u8; CTILDEBYTES];
-            fips202::shake256(&mut ctilde, &[&mu, &w1_packed]);
-            sig[..CTILDEBYTES].copy_from_slice(&ctilde);
-        }
-        let ctilde: [u8; CTILDEBYTES] = core::array::from_fn(|i| sig[i]);
-        let mut cp = Poly::zero();
+        let mut ctilde = [0u8; CTILDEBYTES];
+        fips202::shake256(&mut ctilde, &[&mu, &sig[..K * POLYW1_PACKEDBYTES]]);
         cp.poly_challenge(&ctilde);
         cp.ntt();
 
@@ -221,22 +209,16 @@ pub fn signature_ctx(
         z.add_assign(&y);
         z.reduce();
         if z.chknorm(GAMMA1_MINUS_BETA) {
-            y.zeroize();
-            z.zeroize();
             continue;
         }
 
         // Check that subtracting c*s2 does not change the high bits of w and that
         // the low bits do not reveal the secret.
-        let mut h = Polyveck::zero();
         h.pointwise_poly_montgomery(&cp, &s2);
         h.invntt_tomont();
         w0.sub_assign(&h);
         w0.reduce();
         if w0.chknorm(GAMMA2_MINUS_BETA) {
-            y.zeroize();
-            z.zeroize();
-            h.zeroize();
             continue;
         }
 
@@ -245,39 +227,30 @@ pub fn signature_ctx(
         h.invntt_tomont();
         h.reduce();
         if h.chknorm(GAMMA2) {
-            y.zeroize();
-            z.zeroize();
-            h.zeroize();
             continue;
         }
 
         w0.add_assign(&h);
         let n = h.make_hint(&w0, &w1);
         if n as usize > OMEGA {
-            y.zeroize();
-            z.zeroize();
-            h.zeroize();
             continue;
         }
 
-        // Write the signature (c~ is already in sig[..CTILDEBYTES]).
+        // Write the signature.
         pack_sig(&mut sig, &ctilde, &z, &h);
-
-        y.zeroize();
-        z.zeroize();
-        // h is the public hint at this point, no need to zeroize.
         break Ok(sig);
     };
 
-    // Zeroize the unpacked secret-key material and its NTT forms (plan §5).
+    // Zeroize the unpacked secret-key material, NTT forms, and loop temporaries (plan §5).
     key.zeroize();
     rhoprime.zeroize();
     s1.zeroize();
     s2.zeroize();
     t0.zeroize();
-    // `w0` holds the secret low part of `w` from the final iteration; scrub it
-    // once here (it was hoisted out of the loop for exactly this).
+    y.zeroize();
+    z.zeroize();
     w0.zeroize();
+    h.zeroize();
 
     result
 }
@@ -323,36 +296,25 @@ pub fn verify_ctx(
     // Matrix-vector multiplication; compute w' = A*z - c*2^d*t1.
     let mut cp = Poly::zero();
     cp.poly_challenge(&c);
-    let mut mat = [Polyvecl::zero(); K];
-    matrix_expand(&mut mat, &rho);
 
     z.ntt();
     let mut w1 = Polyveck::zero();
-    matrix_pointwise_montgomery(&mut w1, &mat, &z);
+    matrix_expand_and_pointwise_montgomery(&mut w1, &rho, &z);
 
     cp.ntt();
     t1.shiftl();
     t1.ntt();
-    // `t1 = cp * t1` in place rather than `t1.pointwise_poly_montgomery(&cp, &{ t1 })`,
-    // whose `&{ t1 }` block copies the whole `Polyveck` only to satisfy the borrow
-    // checker. This mirrors the C `polyveck_pointwise_poly_montgomery(&t1, &cp, &t1)`
-    // dest=src2 aliasing exactly and is byte-for-byte equivalent.
     t1.pointwise_poly_montgomery_assign(&cp);
 
-    // `w1 -= t1` in place rather than `w1.sub(&{ w1 }, &t1)`, whose `&{ w1 }` block
-    // copies the whole `Polyveck` only to satisfy the borrow checker. `sub_assign`
-    // is the established in-place idiom in this module (cf. `z.add_assign(&y)`,
-    // `w0.add_assign(&h)`) and is byte-for-byte equivalent here.
     w1.sub_assign(&t1);
     w1.reduce();
     w1.invntt_tomont();
 
-    // Reconstruct w1.
+    // Reconstruct w1 in place.
     w1.caddq();
-    let mut w1_used = Polyveck::zero();
-    w1_used.use_hint(&w1, &h);
+    w1.use_hint_in_place(&h);
     let mut buf = [0u8; K * POLYW1_PACKEDBYTES];
-    w1_used.pack_w1(&mut buf);
+    w1.pack_w1(&mut buf);
 
     // Call the random oracle and verify the challenge.
     let mut c2 = [0u8; CTILDEBYTES];

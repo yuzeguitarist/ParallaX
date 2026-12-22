@@ -59,12 +59,20 @@ impl Polyvecl {
     /// from `SHAKE256(seed || LE16(nonce))`, incrementing `nonce` per polynomial.
     /// `seed` is `CRHBYTES` (64) long. (ExpandS for the `s1` half.)
     pub fn uniform_eta(&mut self, seed: &[u8; CRHBYTES], nonce: u16) {
-        // C: `poly_uniform_eta(&v->vec[i], seed, nonce++)` — element i uses
-        // nonce + i (post-increment from the starting value). Widen-then-truncate
-        // matching the C `(uint16_t)` wrap (never panics on overflow-checked
-        // builds), consistent with `uniform_gamma1` even though this sum is small.
-        for (i, p) in self.vec.iter_mut().enumerate() {
-            p.poly_uniform_eta(seed, (nonce as u32 + i as u32) as u16);
+        let mut i = 0;
+        while i + 1 < L {
+            let (left, right) = self.vec.split_at_mut(i + 1);
+            Poly::poly_uniform_eta_x2(
+                &mut left[i],
+                &mut right[0],
+                seed,
+                (nonce as u32 + i as u32) as u16,
+                (nonce as u32 + (i + 1) as u32) as u16,
+            );
+            i += 2;
+        }
+        if i < L {
+            self.vec[i].poly_uniform_eta(seed, (nonce as u32 + i as u32) as u16);
         }
     }
 
@@ -72,11 +80,21 @@ impl Polyvecl {
     /// `[-(GAMMA1-1), GAMMA1]` via `poly_uniform_gamma1` with per-element nonce
     /// `L * nonce + i`. `seed` is `CRHBYTES` (64) long. (ExpandMask for `y`.)
     pub fn uniform_gamma1(&mut self, seed: &[u8; CRHBYTES], nonce: u16) {
-        // C: `(uint16_t)(L*nonce + i)` — widen to u32, add, then truncate, so an
-        // overflow-checked (debug/test) build cannot panic on a large `nonce`
-        // (the multiply alone overflows u16 well before nonce's u16 max).
-        for (i, p) in self.vec.iter_mut().enumerate() {
-            p.poly_uniform_gamma1(seed, ((L as u32) * (nonce as u32) + i as u32) as u16);
+        let base = (L as u32) * (nonce as u32);
+        let mut i = 0;
+        while i + 1 < L {
+            let (left, right) = self.vec.split_at_mut(i + 1);
+            Poly::poly_uniform_gamma1_x2(
+                &mut left[i],
+                &mut right[0],
+                seed,
+                (base + i as u32) as u16,
+                (base + (i + 1) as u32) as u16,
+            );
+            i += 2;
+        }
+        if i < L {
+            self.vec[i].poly_uniform_gamma1(seed, (base + i as u32) as u16);
         }
     }
 
@@ -194,10 +212,20 @@ impl Polyveck {
     /// (ExpandS for the `s2` half; the caller passes `nonce = L` so `s1`/`s2`
     /// share one contiguous nonce range.)
     pub fn uniform_eta(&mut self, seed: &[u8; CRHBYTES], nonce: u16) {
-        // C: `poly_uniform_eta(&v->vec[i], seed, nonce++)`. Widen-then-truncate
-        // matching the C `(uint16_t)` wrap (never panics), as in `uniform_gamma1`.
-        for (i, p) in self.vec.iter_mut().enumerate() {
-            p.poly_uniform_eta(seed, (nonce as u32 + i as u32) as u16);
+        let mut i = 0;
+        while i + 1 < K {
+            let (left, right) = self.vec.split_at_mut(i + 1);
+            Poly::poly_uniform_eta_x2(
+                &mut left[i],
+                &mut right[0],
+                seed,
+                (nonce as u32 + i as u32) as u16,
+                (nonce as u32 + (i + 1) as u32) as u16,
+            );
+            i += 2;
+        }
+        if i < K {
+            self.vec[i].poly_uniform_eta(seed, (nonce as u32 + i as u32) as u16);
         }
     }
 
@@ -311,11 +339,25 @@ impl Polyveck {
         }
     }
 
+    /// In-place `power2round`: replaces `self` with high bits and writes low bits into `v0`.
+    pub fn power2round_in_place(&mut self, v0: &mut Polyveck) {
+        for i in 0..K {
+            self.vec[i].power2round_in_place(&mut v0.vec[i]);
+        }
+    }
+
     /// `polyveck_decompose`: per coefficient, split into high bits (into `v1`) and
     /// low bits (into `v0`), reading from `self`. Assumes standard representatives.
     pub fn decompose(&self, v1: &mut Polyveck, v0: &mut Polyveck) {
         for i in 0..K {
             self.vec[i].decompose(&mut v1.vec[i], &mut v0.vec[i]);
+        }
+    }
+
+    /// In-place `decompose`: replaces `self` with high bits and writes low bits into `v0`.
+    pub fn decompose_in_place(&mut self, v0: &mut Polyveck) {
+        for i in 0..K {
+            self.vec[i].decompose_in_place(&mut v0.vec[i]);
         }
     }
 
@@ -338,6 +380,13 @@ impl Polyveck {
         }
     }
 
+    /// In-place `use_hint`: replaces `self` with corrected high bits using hint `h`.
+    pub fn use_hint_in_place(&mut self, h: &Polyveck) {
+        for i in 0..K {
+            self.vec[i].use_hint_in_place(&h.vec[i]);
+        }
+    }
+
     /// `polyveck_pack_w1`: pack each of the `K` `w1` polynomials (4 bits/coeff)
     /// into `r`, contiguously at `POLYW1_PACKEDBYTES`-byte offsets. `r` must be at
     /// least `K * POLYW1_PACKEDBYTES` bytes.
@@ -354,10 +403,77 @@ impl Polyveck {
 /// per entry, where the per-entry nonce is `(i << 8) + j` (row `i`, column `j`).
 /// `rho` is `SEEDBYTES` (32) long. The matrix is returned as `[Polyvecl; K]`.
 pub fn matrix_expand(mat: &mut [Polyvecl; K], rho: &[u8; SEEDBYTES]) {
-    for (i, row) in mat.iter_mut().enumerate() {
-        for (j, p) in row.vec.iter_mut().enumerate() {
-            p.poly_uniform(rho, ((i << 8) + j) as u16);
+    // Expand 2 entries at a time across the K*L = 56 matrix entries (28 exact pairs).
+    let mut idx = 0usize;
+    let total = K * L;
+    while idx + 1 < total {
+        let i0 = idx / L;
+        let j0 = idx % L;
+        let i1 = (idx + 1) / L;
+        let j1 = (idx + 1) % L;
+        let n0 = ((i0 << 8) + j0) as u16;
+        let n1 = ((i1 << 8) + j1) as u16;
+        if i0 == i1 {
+            let (left, right) = mat[i0].vec.split_at_mut(j1);
+            Poly::poly_uniform_x2(&mut left[j0], &mut right[0], rho, n0, n1);
+        } else {
+            let (rows0, rows1) = mat.split_at_mut(i1);
+            Poly::poly_uniform_x2(&mut rows0[i0].vec[j0], &mut rows1[0].vec[j1], rho, n0, n1);
         }
+        idx += 2;
+    }
+    if idx < total {
+        let i = idx / L;
+        let j = idx % L;
+        mat[i].vec[j].poly_uniform(rho, ((i << 8) + j) as u16);
+    }
+}
+
+/// Fused ExpandA + `A . v`: expands two rows of `A` at a time on the fly (using
+/// 2-way SHAKE128 for all 14 entries per row-pair = 7 exact pairs) and computes
+/// `t[i] = <A[i], v>` without materializing the 56 KB matrix on the stack.
+pub fn matrix_expand_and_pointwise_montgomery(
+    t: &mut Polyveck,
+    rho: &[u8; SEEDBYTES],
+    v: &Polyvecl,
+) {
+    let mut row0 = Polyvecl::zero();
+    let mut row1 = Polyvecl::zero();
+    let mut i = 0;
+    while i + 1 < K {
+        // 14 entries across row i and row i+1: 7 exact pairs.
+        for j in (0..L - 1).step_by(2) {
+            let (left, right) = row0.vec.split_at_mut(j + 1);
+            Poly::poly_uniform_x2(
+                &mut left[j],
+                &mut right[0],
+                rho,
+                ((i << 8) + j) as u16,
+                ((i << 8) + j + 1) as u16,
+            );
+        }
+        // Pair last entry of row i with first entry of row i+1.
+        Poly::poly_uniform_x2(
+            &mut row0.vec[L - 1],
+            &mut row1.vec[0],
+            rho,
+            ((i << 8) + (L - 1)) as u16,
+            ((i + 1) << 8) as u16,
+        );
+        Polyvecl::pointwise_acc_montgomery(&mut t.vec[i], &row0, v);
+
+        for j in (1..L).step_by(2) {
+            let (left, right) = row1.vec.split_at_mut(j + 1);
+            Poly::poly_uniform_x2(
+                &mut left[j],
+                &mut right[0],
+                rho,
+                (((i + 1) << 8) + j) as u16,
+                (((i + 1) << 8) + j + 1) as u16,
+            );
+        }
+        Polyvecl::pointwise_acc_montgomery(&mut t.vec[i + 1], &row1, v);
+        i += 2;
     }
 }
 

@@ -439,6 +439,47 @@ impl DataRecordCodec {
     where
         R: rand::Rng + rand::RngCore + ?Sized,
     {
+        if self.padding.max_len() == 0 && self.tls_in_tls_shaper.is_none() {
+            let padded_len = payload
+                .len()
+                .checked_add(PADDING_LEN_FIELD)
+                .ok_or(record::TlsRecordError::PayloadTooLarge(usize::MAX))?;
+            let tls_payload_len = padded_len
+                .checked_add(AEAD_TAG_LEN)
+                .ok_or(record::TlsRecordError::PayloadTooLarge(usize::MAX))?;
+            if tls_payload_len > OUTER_TLS_RECORD_LIMIT {
+                return Err(record::TlsRecordError::PayloadTooLarge(tls_payload_len).into());
+            }
+            if reserve_capacity {
+                out.reserve(record::TLS_HEADER_LEN + tls_payload_len);
+            }
+            let record_start = out.len();
+            let len_bytes = (tls_payload_len as u16).to_be_bytes();
+            out.extend_from_slice(&[
+                TLS_CONTENT_APPLICATION_DATA,
+                TLS_LEGACY_VERSION[0],
+                TLS_LEGACY_VERSION[1],
+                len_bytes[0],
+                len_bytes[1],
+            ]);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&[0_u8; PADDING_LEN_FIELD]);
+            let ciphertext_start = record_start + record::TLS_HEADER_LEN;
+            crate::process_hardening::exclude_transient_from_core_dump(
+                "data_record.seal_plaintext",
+                &out[ciphertext_start..],
+            );
+            let tag = match self.seal_padded_payload(&mut out[ciphertext_start..]) {
+                Ok(tag) => tag,
+                Err(err) => {
+                    out[ciphertext_start..].zeroize();
+                    out.truncate(record_start);
+                    return Err(err);
+                }
+            };
+            out.extend_from_slice(&tag);
+            return Ok(record_start..out.len());
+        }
         if reserve_capacity {
             out.reserve(record_capacity(payload.len(), self.padding.max_len()));
         }
@@ -940,9 +981,14 @@ impl DataRecordCodec {
         // satisfy this; the guard turns a contract violation into a clean error.
         validate_record_lens(record_lens, plaintext.len())?;
         self.ensure_seal_budget(record_lens.len())?;
+        out.reserve(chunked_records_capacity(
+            plaintext.len(),
+            record_lens.len(),
+            self.padding.max_len(),
+        ));
         let mut offset = 0;
         for &len in record_lens {
-            self.seal_into(&plaintext[offset..offset + len], rng, out)?;
+            self.seal_into_reserved(&plaintext[offset..offset + len], rng, out, false)?;
             offset += len;
         }
         Ok(())
@@ -1864,8 +1910,8 @@ fn record_overhead(padding: &PaddingProfile) -> usize {
 /// and open inline so they never pay the cross-thread dispatch latency; only
 /// bulk transfers — where a single core's AEAD throughput is the ceiling — go
 /// parallel. Tuned against the loopback throughput/latency benchmark.
-pub const PARALLEL_AEAD_MIN_RECORDS: usize = 3;
-pub const PARALLEL_AEAD_MIN_BYTES: usize = 48 * 1024;
+pub const PARALLEL_AEAD_MIN_RECORDS: usize = 6;
+pub const PARALLEL_AEAD_MIN_BYTES: usize = 96 * 1024;
 
 /// Whether a batch of `record_count` records totalling `total_bytes` of payload
 /// is large enough to seal/open across the crypto pool rather than inline.
