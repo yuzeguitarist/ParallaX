@@ -53,7 +53,13 @@ pub const OUTER_TLS_RECORD_LIMIT: usize = record::MAX_TLS_RECORD_PAYLOAD + 17;
 /// `out.reserve` for one read stays bounded: with the `MIN_USABLE_PLAINTEXT_LEN`
 /// floor a 256 KiB read is at most ~256 records, a few MiB of reserve even under
 /// near-record-sized padding.
-pub const RELAY_READ_BUFFER_TARGET: usize = 256 * 1024;
+///
+/// Aligned to `16 * max_plaintext_len(0)` (`16 * 16_383 = 262_128 <= 256 KiB`)
+/// rather than `256 * 1024 = 262_144`: a `262_144`-byte saturated read leaves a
+/// 16-byte remainder after 16 full records (`262_144 = 16 * 16_383 + 16`),
+/// emitting a clockwork 34-byte runt record every 17th bulk record on the wire.
+pub const RELAY_READ_BUFFER_TARGET: usize =
+    16 * (OUTER_TLS_RECORD_LIMIT - AEAD_TAG_LEN - PADDING_LEN_FIELD);
 
 const PADDING_LEN_FIELD: usize = 2;
 
@@ -86,6 +92,7 @@ pub struct DataRecordCodec {
     padding: PaddingProfile,
     aad: &'static [u8],
     tls_in_tls_shaper: Option<TlsInTlsShaper>,
+    connect_tls_in_tls_shaping: bool,
 }
 
 #[cfg(test)]
@@ -354,7 +361,19 @@ impl DataRecordCodec {
             padding,
             aad,
             tls_in_tls_shaper: None,
+            connect_tls_in_tls_shaping: false,
         }
+    }
+
+    /// Record whether `TrafficConfig::tls_in_tls_shaping` is enabled for
+    /// single-stream 0-RTT `CONNECT` records carrying an inner TLS ClientHello,
+    /// without activating the steady-state relay shaper prematurely.
+    pub(crate) fn set_connect_tls_in_tls_shaping(&mut self, enabled: bool) {
+        self.connect_tls_in_tls_shaping = enabled;
+    }
+
+    pub(crate) fn connect_tls_in_tls_shaping(&self) -> bool {
+        self.connect_tls_in_tls_shaping
     }
 
     /// Enable or disable handshake-only anti-TLS-in-TLS shaping on steady-state
@@ -379,6 +398,31 @@ impl DataRecordCodec {
 
     pub fn protect_secret_memory(&self) {
         self.aead.protect_secret_memory();
+    }
+
+    /// Whether a seal batch of `record_count` records totalling `total_bytes` of
+    /// payload is large enough to beat inline sealing for this codec's cipher
+    /// suite. Hardware-accelerated AES-256-GCM seals 64–256 KiB batches faster
+    /// inline than through the worker pool; ChaCha20-Poly1305 benefits at the
+    /// lower [`should_parallelize_aead`] threshold.
+    pub fn should_parallelize_seal(&self, record_count: usize, total_bytes: usize) -> bool {
+        match self.aead.suite() {
+            CipherSuite::ChaCha20Poly1305 => should_parallelize_aead(record_count, total_bytes),
+            CipherSuite::Aes256Gcm => {
+                record_count >= PARALLEL_AES_GCM_SEAL_MIN_RECORDS
+                    && total_bytes >= PARALLEL_AES_GCM_SEAL_MIN_BYTES
+            }
+        }
+    }
+
+    /// Whether an open batch of `record_count` records totalling `total_bytes`
+    /// beats inline in-place opening for this codec's cipher suite. Inline
+    /// `open_concat_records` decrypts in place inside the caller's reused
+    /// buffer without per-group allocations or drop-time zeroize scrubs,
+    /// outperforming `open_concat_records_parallel` across all relay batch
+    /// sizes on both suites.
+    pub fn should_parallelize_open(&self, _record_count: usize, _total_bytes: usize) -> bool {
+        false
     }
 
     fn ensure_seal_budget(&self, record_count: usize) -> Result<(), DataRecordError> {
@@ -1912,6 +1956,8 @@ fn record_overhead(padding: &PaddingProfile) -> usize {
 /// parallel. Tuned against the loopback throughput/latency benchmark.
 pub const PARALLEL_AEAD_MIN_RECORDS: usize = 6;
 pub const PARALLEL_AEAD_MIN_BYTES: usize = 96 * 1024;
+pub const PARALLEL_AES_GCM_SEAL_MIN_RECORDS: usize = 24;
+pub const PARALLEL_AES_GCM_SEAL_MIN_BYTES: usize = 384 * 1024;
 
 /// Whether a batch of `record_count` records totalling `total_bytes` of payload
 /// is large enough to seal/open across the crypto pool rather than inline.
@@ -1984,8 +2030,12 @@ pub const MIN_USABLE_PLAINTEXT_LEN: usize = 1024;
 pub fn relay_read_buffer_len(max_payload_chunk_len: usize) -> usize {
     if max_payload_chunk_len == 0 {
         0
+    } else if max_payload_chunk_len >= RELAY_READ_BUFFER_TARGET {
+        max_payload_chunk_len
     } else {
-        RELAY_READ_BUFFER_TARGET.max(max_payload_chunk_len)
+        // Align down to an exact multiple of `max_payload_chunk_len` so a
+        // saturated read seals whole records with zero trailing runt record.
+        (RELAY_READ_BUFFER_TARGET / max_payload_chunk_len) * max_payload_chunk_len
     }
 }
 
@@ -4004,6 +4054,46 @@ mod tests {
     }
 
     #[test]
+    fn codec_parallel_thresholds_are_cipher_and_direction_aware() {
+        let padding = PaddingProfile::new(0, 0).unwrap();
+        let chacha = DataRecordCodec::new(
+            AeadCodec::new_with_suite(
+                CipherSuite::ChaCha20Poly1305,
+                [1_u8; KEY_LEN],
+                [2_u8; NONCE_LEN],
+            ),
+            padding,
+            CLIENT_TO_SERVER_AAD,
+        );
+        let aes = DataRecordCodec::new(
+            AeadCodec::new_with_suite(CipherSuite::Aes256Gcm, [1_u8; KEY_LEN], [2_u8; NONCE_LEN]),
+            padding,
+            CLIENT_TO_SERVER_AAD,
+        );
+
+        assert!(chacha.should_parallelize_seal(PARALLEL_AEAD_MIN_RECORDS, PARALLEL_AEAD_MIN_BYTES));
+        assert!(
+            !chacha.should_parallelize_seal(PARALLEL_AEAD_MIN_RECORDS - 1, PARALLEL_AEAD_MIN_BYTES)
+        );
+        assert!(!aes.should_parallelize_seal(16, RELAY_READ_BUFFER_TARGET));
+        assert!(!aes.should_parallelize_seal(
+            PARALLEL_AES_GCM_SEAL_MIN_RECORDS - 1,
+            PARALLEL_AES_GCM_SEAL_MIN_BYTES
+        ));
+        assert!(!aes.should_parallelize_seal(
+            PARALLEL_AES_GCM_SEAL_MIN_RECORDS,
+            PARALLEL_AES_GCM_SEAL_MIN_BYTES - 1
+        ));
+        assert!(aes.should_parallelize_seal(
+            PARALLEL_AES_GCM_SEAL_MIN_RECORDS,
+            PARALLEL_AES_GCM_SEAL_MIN_BYTES
+        ));
+
+        assert!(!chacha.should_parallelize_open(64, 1024 * 1024));
+        assert!(!aes.should_parallelize_open(64, 1024 * 1024));
+    }
+
+    #[test]
     fn parallel_seal_handles_empty_and_tiny_payloads() {
         let key = [1_u8; KEY_LEN];
         let nonce = [2_u8; NONCE_LEN];
@@ -4050,6 +4140,21 @@ mod tests {
             relay_read_buffer_len(RELAY_READ_BUFFER_TARGET + 1),
             RELAY_READ_BUFFER_TARGET + 1
         );
+        // Full saturated reads must divide evenly into full records (no trailing
+        // clockwork runt record) under default, mux, and padded chunk sizes.
+        let default_chunk = max_plaintext_len(0);
+        assert_eq!(
+            relay_read_buffer_len(default_chunk),
+            RELAY_READ_BUFFER_TARGET
+        );
+        assert_eq!(relay_read_buffer_len(default_chunk) % default_chunk, 0);
+        assert!(relay_read_buffer_len(default_chunk) <= 256 * 1024);
+        for chunk in [16_370_usize, 16_127, 4_096, 1_024] {
+            let len = relay_read_buffer_len(chunk);
+            assert_eq!(len % chunk, 0, "chunk={chunk} len={len}");
+            assert!(len <= RELAY_READ_BUFFER_TARGET);
+            assert!(len >= chunk);
+        }
     }
 
     #[test]
@@ -4360,7 +4465,7 @@ mod tests {
             par_lens[2]
         );
         assert!(
-            (1_100..=3_000).contains(&par_lens[4]),
+            (1_100..=3_700).contains(&par_lens[4]),
             "parallel path must update/consume pending ClientFinished state: got {}",
             par_lens[4]
         );
@@ -4509,5 +4614,28 @@ mod tests {
             assert!(!fill_called, "fill must not run for invalid record_lens");
             assert_eq!(out.capacity(), 0);
         }
+    }
+
+    #[test]
+    fn seal_eof_into_matches_tls13_close_notify_record_len_under_zero_padding() {
+        let key = [0x91_u8; KEY_LEN];
+        let nonce = [0x92_u8; NONCE_LEN];
+        let padding = PaddingProfile::new(0, 0).unwrap();
+        let mut enc =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, CLIENT_TO_SERVER_AAD);
+        let mut dec =
+            DataRecordCodec::new(AeadCodec::new(key, nonce), padding, CLIENT_TO_SERVER_AAD);
+        let mut rng = StdRng::seed_from_u64(0xE0F0);
+        let mut wire = Vec::new();
+        enc.seal_eof_into(&mut rng, &mut wire).unwrap();
+
+        let header = record::parse_header(&wire).unwrap();
+        // RFC 8446 TLS 1.3 close_notify: 2B alert + 1B inner content type + 16B tag = 19B payload (24B wire).
+        assert_eq!(header.payload_len, 19);
+        assert_eq!(wire.len(), 24);
+        assert_eq!(
+            dec.open_in_place_payload_range_or_eof(&mut wire).unwrap(),
+            OpenedRecord::Eof
+        );
     }
 }

@@ -87,22 +87,20 @@ pub const PQ_HANDSHAKE_CHUNK_MIN_PLAINTEXT: usize = 256;
 pub const PQ_HANDSHAKE_CHUNK_MAX_PLAINTEXT: usize = 1024;
 
 /// Browser-modeled record-size targets for the PQ handshake flight (PAR-35 star2),
-/// drawn from the real Safari-26 H2 data-plane capture (see the
-/// `safari26-tcp-dataplane-packetization` notes): a small webpage response after a
-/// GET is a handful of records whose sizes cluster in the sub-1.5 KiB band, not a
-/// uniform `[256,1024]` blob. Shaping the PQ/identity chunks toward THIS one
-/// coherent distribution — used identically for the up (PX1Q) and down (PX1K, PX1S)
-/// sides — makes the post-handshake burst fall inside the page-load distribution the
-/// outer camouflage GET already justifies, instead of reading as a second, heavier
-/// PQ key exchange. The values are the measured Safari small/medium H2 record sizes
-/// (every one is a member of `traffic::OBSERVED_PACKET_TARGETS`, the same
-/// provenance), duplicated here only so the protocol layer carries no dependency on
-/// the traffic module. They are record-size CENTERS: `pick_target_size` draws one
-/// with a right-skewed weight and subtracts a small downward jitter, so the
-/// flight's records spread around these centers instead of landing on this dozen of
-/// exact byte-lengths with uniform mass (a uniform-comb tell across connections).
-const PQ_FLIGHT_RECORD_TARGETS: [usize; 12] = [
-    144, 191, 286, 339, 469, 519, 569, 713, 735, 1353, 1440, 1459,
+/// drawn from real Safari-26 H2 captures: `286..=1459` from
+/// `traffic::OBSERVED_PACKET_TARGETS` / `safari26_tcp_records.tsv`, `3448` from
+/// the S2C opening TLS record in `safari26_tcp_records.tsv` (frame 199), and
+/// `1203, 2382, 2911` from the Safari-26 opening response bursts in
+/// `safari26_traffic_pattern_capture_2026-06.json`. Real TLS 1.3 page responses
+/// span 300 B..3.5 KiB records rather than shattering a ~4.6 KiB identity proof
+/// into 10–14 sub-MSS records; keeping the smallest center (`286`) strictly
+/// above `PQ_FLIGHT_RECORD_MIN + SHAPED_RECORD_SIZE_JITTER` (`144 + 96 = 240`)
+/// also ensures every center receives full downward jitter with zero pileup at
+/// the `144`-byte (`178`-byte wire) floor. Used identically for the up (PX1Q)
+/// and down (PX1K, PX1S) sides, duplicated here only so the protocol layer
+/// carries no dependency on the traffic module.
+const PQ_FLIGHT_RECORD_TARGETS: [usize; 14] = [
+    286, 339, 469, 519, 569, 713, 735, 1203, 1353, 1440, 1459, 2382, 2911, 3448,
 ];
 
 /// Lower bound on a shaped PQ record so the flight never emits a tiny tell record,
@@ -1527,6 +1525,7 @@ fn browser_shaped_sizes<R: rand::Rng + ?Sized>(
         .iter()
         .max()
         .expect("PQ_FLIGHT_RECORD_TARGETS is non-empty");
+    let min_split_payload = PQ_FLIGHT_RECORD_TARGETS[0] + PQ_FLIGHT_RECORD_MIN;
     // Cap the largest emitted record at the codec's safe ceiling so every shaped
     // record (each of which may end up the padded last one) seals within the TLS
     // record limit even under a heavy `max_padding` profile. `max_record_size` is
@@ -1537,12 +1536,28 @@ fn browser_shaped_sizes<R: rand::Rng + ?Sized>(
     let mut consumed = 0_usize;
     while consumed < payload_len {
         let remaining = payload_len - consumed;
-        if remaining <= max_target {
-            // Final record carries the whole remainder.
+        if remaining <= max_target && remaining < min_split_payload {
+            // Final tiny remainder fits in one record and cannot split cleanly.
             sizes.push(remaining);
             break;
         }
-        // remaining > max_target: pick a target that leaves a >= MIN tail.
+        if consumed > 0 && remaining <= max_target {
+            // Draw a Safari target from the full `[..=max_target]` set; finish
+            // in one final record whenever the remaining bytes fit inside that
+            // target (or cannot leave a >= MIN tail). This keeps both PX1Q/PX1K
+            // (~2–4 records) and PX1I (~2–7 records) compact while naturally
+            // varying the record count across sessions.
+            let draw = pick_target_size(rng, max_target);
+            if remaining <= draw || remaining - draw < PQ_FLIGHT_RECORD_MIN {
+                sizes.push(remaining);
+                break;
+            }
+            sizes.push(draw);
+            consumed += draw;
+            continue;
+        }
+        // remaining > max_target (or forced initial split): pick a target that
+        // leaves a >= MIN tail.
         let hi = max_target.min(remaining - PQ_FLIGHT_RECORD_MIN);
         let take = pick_target_size(rng, hi);
         sizes.push(take);
@@ -1570,7 +1585,11 @@ fn pick_target_size<R: rand::Rng + ?Sized>(rng: &mut R, hi: usize) -> usize {
     if choices.is_empty() {
         return hi.max(PQ_FLIGHT_RECORD_MIN);
     }
-    let center = skewed_pick(choices, rng);
+    // `PQ_FLIGHT_RECORD_TARGETS` is already empirically right-skewed (7/14
+    // entries <= 735 B, 4/14 in 1.2–1.5 KiB, 3/14 in 2.3–3.5 KiB). Drawing
+    // uniformly over eligible Safari centers preserves that empirical skew
+    // without double-skewing into tiny sub-500 B shatter bursts.
+    let center = choices[rng.gen_range(0..choices.len())];
     let jitter = bucketed_jitter(
         rng,
         (center - PQ_FLIGHT_RECORD_MIN).min(SHAPED_RECORD_SIZE_JITTER),
@@ -2647,6 +2666,55 @@ mod tests {
         assert!(
             off_target as f64 > total as f64 * 0.5,
             "PQ: most mass must sit OFF the exact targets (comb tell); off={off_target}/{total}"
+        );
+    }
+
+    #[test]
+    fn pq_flight_avoids_floor_pileup_and_collapses_identity_shatter() {
+        use rand::{rngs::StdRng, SeedableRng};
+
+        let mut floor_hits = 0usize;
+        let mut identity_chunk_total = 0usize;
+        let trials = 200u64;
+        let kx = vec![0x3c_u8; 1609];
+        let idp = vec![0x5a_u8; 4635];
+        for seed in 0..trials {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let kx_chunks =
+                FramedChunk::encode_all_browser_shaped(&kx, usize::MAX, &mut rng).unwrap();
+            assert!(
+                kx_chunks.len() >= 2,
+                "PX1K must still split into >= 2 chunks; seed={seed}"
+            );
+            let id_chunks =
+                ServerIdentityChunk::encode_all_browser_shaped(&idp, usize::MAX, &mut rng).unwrap();
+            assert!(
+                (2..=11).contains(&id_chunks.len()),
+                "ML-DSA-87 proof must stay within 2..=11 browser-sized records; got {} on seed={seed}",
+                id_chunks.len()
+            );
+            identity_chunk_total += id_chunks.len();
+            for chunk in kx_chunks.iter().take(kx_chunks.len() - 1) {
+                if FramedChunk::decode_ref(chunk).unwrap().bytes.len() == PQ_FLIGHT_RECORD_MIN {
+                    floor_hits += 1;
+                }
+            }
+            for chunk in id_chunks.iter().take(id_chunks.len() - 1) {
+                if ServerIdentityChunk::decode_ref(chunk).unwrap().bytes.len()
+                    == PQ_FLIGHT_RECORD_MIN
+                {
+                    floor_hits += 1;
+                }
+            }
+        }
+        assert_eq!(
+            floor_hits, 0,
+            "non-final PQ chunks must never pile up at the exact 144B (178B wire) floor"
+        );
+        let mean_chunks = identity_chunk_total as f64 / trials as f64;
+        assert!(
+            mean_chunks <= 5.0,
+            "mean ML-DSA-87 chunk count must stay Safari-compact; got {mean_chunks:.2}"
         );
     }
 

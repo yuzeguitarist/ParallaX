@@ -211,11 +211,17 @@ impl PaddingProfile {
                 == Self::EOF_SENTINEL_TRAILER
     }
 
+    /// Sample padding for an AEAD-authenticated single-stream EOF record.
+    /// Always emits at least 1 pad byte so the sealed outer TLS record carries
+    /// at least `1 + 2 (trailer) + 16 (tag) = 19` payload bytes (`24` wire
+    /// bytes) — matching a real TLS 1.3 `close_notify` alert (`2` alert bytes
+    /// `+ 1` inner content type `+ 16` tag = `19`) rather than an impossible
+    /// `18`-byte record under the default `0/0` profile.
     pub(crate) fn sample_eof_pad_len<R>(&self, rng: &mut R) -> usize
     where
         R: Rng + ?Sized,
     {
-        self.sample_padding_len(0, rng) as usize
+        (self.sample_padding_len(0, rng) as usize).max(1)
     }
 
     pub(crate) fn unpadded_len(padded: &[u8]) -> Result<usize, TrafficError> {
@@ -289,35 +295,56 @@ impl CoverTrafficProfile {
     }
 }
 
-/// Handshake-only anti-TLS-in-TLS shaper (mitigates USENIX Security 2024
-/// encapsulated-TLS 3-turn flight fingerprinting without touching steady-state
-/// bulk transfers).
+/// Handshake-only anti-TLS-in-TLS and mux-control shaper (mitigates USENIX
+/// Security 2024 encapsulated-TLS 3-turn flight fingerprinting and standalone
+/// mux control tells without touching steady-state bulk or non-TLS user data).
 ///
 /// Unlike global random padding — which destroys Safari's native `16401`-byte
 /// full TLS record regime and creates an easily learnable ML/DL signature — this
-/// shaper acts ONLY on the 2–3 outer records that carry an inner TLS handshake:
-/// - **ClientHello (C2S)**: expands into a smooth browser-magnitude HTTP/2
-///   request range (`[2500, 5400]` bytes, above all inner ClientHello bands).
-/// - **ServerHello + Certificate + Finished (S2C)**: expands into a realistic
-///   browser HTML/JS response range (`[8600, 14800]` bytes, above all inner
-///   ServerHello/Cert bands).
-/// - **ClientFinished / CCS (C2S)**: expands into `[1100, 2900]` bytes (above
-///   all inner ClientFinished bands).
+/// shaper acts ONLY on:
+/// - **Inner TLS handshake turns** (2–3 records per inner TLS session):
+///   - **ClientHello (C2S)**: right-skewed browser-magnitude range (`[2500, 5600]`
+///     bytes, above all classical and PQ inner ClientHello bands).
+///   - **ServerHello + Certificate + Finished (S2C)**: right-skewed response
+///     range (`[8600, 14200]` bytes — above all inner ServerHello/Cert bands
+///     while fitting comfortably inside TCP IW10 = 14,480 B to avoid WAN TTFB
+///     stalls).
+///   - **ClientFinished / CCS (C2S)**: right-skewed range (`[1100, 3600]` bytes,
+///     overlapping the ClientHello range to avoid a rigid `FIN < CH` staircase).
+/// - **ParallaX mux protocol control frames** (NEVER any record carrying
+///   non-empty user `Data`):
+///   - **Non-TLS `MuxFrame::Open`-only records**: snapped onto C3
+///     `CONNECT_RECORD_SIZE_BANDS` (+ jitter) so mux `Open` and `PX1A` UDP
+///     associate never leak `host.len()`.
+///   - **Standalone zero-payload control-only mux records** (`Fin`, `Reset`,
+///     `Cover`, empty `Data` ACK): sampled onto directional Safari 26 HTTP/2
+///     small-control record lengths observed in `safari26_tcp*_records.tsv`,
+///     eliminating the constant `31`-byte (`0` occurrences in Safari 26) tell.
 ///
-/// Every subsequent record on the stream (and every non-TLS stream) receives
+/// Every post-handshake data record and every non-TLS user data record receives
 /// **zero** extra padding and **zero** artificial delay, preserving native
 /// `16401`-byte bulk records and full parallel-AEAD throughput. Padding rides on
 /// the existing self-describing 2-byte record trailer, so wire compatibility with
 /// older peers is preserved unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct MuxStreamTlsState {
+    stream_id: u32,
+    /// Remaining bytes of a fragmented inner TLS ClientHello record still
+    /// expected on this stream before the one-shot ClientFinished pad may fire.
+    ch_remaining: u16,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsInTlsShaper {
     client_to_server: bool,
     /// Single-stream (non-mux) flag: set when an inner ClientHello was shaped,
-    /// consumed on the very next small C2S record (inner ClientFinished).
+    /// consumed on the very next small C2S record once `single_ch_remaining`
+    /// reaches zero.
     single_pending_finished: bool,
+    single_ch_remaining: u16,
     /// Bounded ring of active mux stream IDs awaiting their one-shot C2S
-    /// ClientFinished pad (`0` = empty slot; mux stream IDs are always >= 1).
-    mux_pending_finished: [u32; Self::MUX_SLOTS],
+    /// ClientFinished pad (`stream_id == 0` = empty slot; mux stream IDs >= 1).
+    mux_pending_finished: [MuxStreamTlsState; Self::MUX_SLOTS],
     mux_cursor: usize,
 }
 
@@ -328,31 +355,62 @@ enum InnerTlsTurn {
     ClientFinished,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapingAction {
+    InnerTls(InnerTlsTurn),
+    MuxNonTlsOpen,
+    MuxControlOnly,
+}
+
 impl TlsInTlsShaper {
-    const MUX_SLOTS: usize = 8;
+    /// 32 concurrent stream slots (~256 B inline, zero heap allocation) prevents
+    /// ring eviction during parallel browser page loads while staying negligible
+    /// under `MemoryProfile::Constrained`.
+    const MUX_SLOTS: usize = 32;
     const MUX_MAGIC: &'static [u8; 4] = b"PX1M";
     const CONNECT_MAGIC: &'static [u8; 4] = b"PX1C";
     const MUX_HEADER_LEN: usize = 13;
     const MUX_KIND_OPEN: u8 = 1;
     const MUX_KIND_DATA: u8 = 2;
+    const MUX_KIND_FIN: u8 = 3;
+    const MUX_KIND_RESET: u8 = 4;
+    const DATA_RECORD_WIRE_OVERHEAD: usize = 2 + 16;
 
     // Target plaintext ranges chosen to sit cleanly above USENIX'24 TLS-in-TLS
-    // 3-turn windows (CH <= 2200, SH+Cert <= 7000, Finished <= 680) while
-    // landing inside normal Safari 26 HTTP/2 request/response record buckets
-    // with no mod-64 or power-of-two quantization.
+    // 3-turn windows (CH <= 2400, SH+Cert <= 8500, Finished <= 700), keep S2C
+    // inside TCP IW10 (14,480 B wire), overlap CH/FIN to prevent a rigid size
+    // staircase, and use right-skewed sampling (no flat uniform box and no
+    // mod-64 or power-of-two quantization).
     const CH_TARGET_MIN: usize = 2_500;
-    const CH_TARGET_MAX: usize = 5_400;
+    const CH_TARGET_SPLIT: usize = 4_100;
+    const CH_TARGET_MAX: usize = 5_600;
     const SH_TARGET_MIN: usize = 8_600;
-    const SH_TARGET_MAX: usize = 14_800;
+    const SH_TARGET_SPLIT: usize = 11_600;
+    const SH_TARGET_MAX: usize = 14_200;
     const FIN_TARGET_MIN: usize = 1_100;
-    const FIN_TARGET_MAX: usize = 2_900;
+    const FIN_TARGET_SPLIT: usize = 2_400;
+    const FIN_TARGET_MAX: usize = 3_600;
     const FIN_MAX_PAYLOAD: usize = 2_048;
+
+    // Directional Safari 26 HTTP/2 small-control TLS 1.3 record payload lengths
+    // (>= 44 B for C2S, >= 32 B for S2C) directly observed in
+    // `tests/fixtures/safari26_tcp_records.tsv` and
+    // `tests/fixtures/safari26_tcp_bigpost_records.tsv`. Every single length is
+    // present in that direction's real Safari capture (31 B occurs 0 times in
+    // 6,062 Safari records). Duplicated entries reflect empirical prevalence.
+    const SAFARI_C2S_MUX_CONTROL_TARGETS: [usize; 10] = [44, 44, 44, 44, 47, 53, 55, 98, 98, 102];
+    const SAFARI_S2C_MUX_CONTROL_TARGETS: [usize; 14] =
+        [32, 32, 32, 43, 53, 55, 56, 56, 56, 69, 82, 108, 108, 151];
 
     pub const fn new(client_to_server: bool) -> Self {
         Self {
             client_to_server,
             single_pending_finished: false,
-            mux_pending_finished: [0; Self::MUX_SLOTS],
+            single_ch_remaining: 0,
+            mux_pending_finished: [MuxStreamTlsState {
+                stream_id: 0,
+                ch_remaining: 0,
+            }; Self::MUX_SLOTS],
             mux_cursor: 0,
         }
     }
@@ -363,35 +421,65 @@ impl TlsInTlsShaper {
     pub fn note_initial_client_hello(&mut self) {
         if self.client_to_server {
             self.single_pending_finished = true;
+            self.single_ch_remaining = 0;
         }
+    }
+
+    /// Compute extra padding for a single-stream `CONNECT` record whose 0-RTT
+    /// `initial_payload` carries an inner TLS ClientHello (classical or PQ
+    /// X25519MLKEM768 > 1500 B). Keeps the outer `CONNECT` record cleanly above
+    /// USENIX'24's ClientHello bands instead of falling through `CONNECT_RECORD_SIZE_BANDS`
+    /// unshaped.
+    pub fn client_hello_shaping_pad<R>(
+        payload_len: usize,
+        max_extra_pad: usize,
+        rng: &mut R,
+    ) -> usize
+    where
+        R: Rng + ?Sized,
+    {
+        if max_extra_pad == 0 {
+            return 0;
+        }
+        Self::sample_turn_extra_pad(InnerTlsTurn::ClientHello, payload_len, max_extra_pad, rng)
     }
 
     /// Returns whether `bytes` begins with a plausible TLS 1.0–1.3 ClientHello
     /// record (`0x16 0x03 0x01..=0x03 <len> 0x01`).
     pub fn looks_like_tls_client_hello(bytes: &[u8]) -> bool {
-        Self::looks_like_tls_handshake(bytes, 0x01)
+        Self::tls_handshake_record_len(bytes, 0x01).is_some()
     }
 
     /// Returns whether `bytes` begins with a plausible TLS 1.0–1.3 ServerHello
     /// record (`0x16 0x03 0x01..=0x03 <len> 0x02`).
     pub fn looks_like_tls_server_hello(bytes: &[u8]) -> bool {
-        Self::looks_like_tls_handshake(bytes, 0x02)
+        Self::tls_handshake_record_len(bytes, 0x02).is_some()
     }
 
-    fn looks_like_tls_handshake(bytes: &[u8], hs_type: u8) -> bool {
+    fn tls_handshake_record_len(bytes: &[u8], hs_type: u8) -> Option<usize> {
         if bytes.len() < 6 {
-            return false;
+            return None;
         }
         if bytes[0] != 0x16 || bytes[1] != 0x03 || !(0x01..=0x03).contains(&bytes[2]) {
-            return false;
+            return None;
         }
         let rec_len = u16::from_be_bytes([bytes[3], bytes[4]]) as usize;
-        (32..=16_384).contains(&rec_len) && bytes[5] == hs_type
+        ((32..=16_384).contains(&rec_len) && bytes[5] == hs_type).then_some(rec_len)
+    }
+
+    /// If `bytes` starts a TLS ClientHello record, return how many trailing
+    /// bytes of that ClientHello record have not yet arrived in `bytes` (`0`
+    /// when the full record is already contained in `bytes`).
+    fn client_hello_remaining(bytes: &[u8]) -> Option<u16> {
+        let rec_len = Self::tls_handshake_record_len(bytes, 0x01)?;
+        let total_rec_len = 5usize.saturating_add(rec_len);
+        let remaining = total_rec_len.saturating_sub(bytes.len());
+        Some(remaining.min(u16::MAX as usize) as u16)
     }
 
     /// Compute the extra padding suffix length (in `[0, max_extra_pad]`) for
     /// `payload`, updating internal one-shot ClientFinished state. Returns `0`
-    /// for all non-TLS traffic and all post-handshake steady-state records.
+    /// for all non-TLS user data and all post-handshake steady-state records.
     pub fn extra_pad_for_record<R>(
         &mut self,
         payload: &[u8],
@@ -404,55 +492,171 @@ impl TlsInTlsShaper {
         if max_extra_pad == 0 || payload.is_empty() {
             return 0;
         }
-        let turn = if payload.len() >= Self::MUX_HEADER_LEN && &payload[..4] == Self::MUX_MAGIC {
+        let action = if payload.len() >= Self::MUX_HEADER_LEN && &payload[..4] == Self::MUX_MAGIC {
             self.classify_mux_batch(payload)
         } else {
             self.classify_raw_stream(payload)
         };
-        let Some(turn) = turn else {
+        let Some(action) = action else {
             return 0;
         };
 
-        let (target_min, target_max, overflow_min, overflow_max) = match turn {
-            InnerTlsTurn::ClientHello => (Self::CH_TARGET_MIN, Self::CH_TARGET_MAX, 317, 1_189),
-            InnerTlsTurn::ServerHello => (Self::SH_TARGET_MIN, Self::SH_TARGET_MAX, 613, 2_411),
-            InnerTlsTurn::ClientFinished => (Self::FIN_TARGET_MIN, Self::FIN_TARGET_MAX, 193, 743),
-        };
-        let target = rng.gen_range(target_min..=target_max);
-        let desired = if payload.len() < target {
-            target - payload.len()
+        match action {
+            ShapingAction::InnerTls(turn) => {
+                Self::sample_turn_extra_pad(turn, payload.len(), max_extra_pad, rng)
+            }
+            ShapingAction::MuxNonTlsOpen => crate::protocol::command::control_frame_shaping_pad(
+                payload.len(),
+                max_extra_pad,
+                rng,
+            ),
+            ShapingAction::MuxControlOnly => {
+                self.sample_mux_control_pad(payload.len(), max_extra_pad, rng)
+            }
+        }
+    }
+
+    fn sample_skewed_range<R: Rng + ?Sized>(lo: usize, hi: usize, rng: &mut R) -> usize {
+        if hi <= lo {
+            return lo;
+        }
+        let a = rng.gen_range(lo..=hi);
+        let b = rng.gen_range(lo..=hi);
+        a.min(b)
+    }
+
+    fn sample_two_stage_skewed<R: Rng + ?Sized>(
+        min: usize,
+        split: usize,
+        max: usize,
+        rng: &mut R,
+    ) -> usize {
+        if rng.gen_range(0..100) < 65 {
+            Self::sample_skewed_range(min, split, rng)
         } else {
-            rng.gen_range(overflow_min..=overflow_max)
+            Self::sample_skewed_range(split + 1, max, rng)
+        }
+    }
+
+    fn sample_turn_extra_pad<R: Rng + ?Sized>(
+        turn: InnerTlsTurn,
+        payload_len: usize,
+        max_extra_pad: usize,
+        rng: &mut R,
+    ) -> usize {
+        let (target, max_band, overflow_min, overflow_max) = match turn {
+            InnerTlsTurn::ClientHello => (
+                Self::sample_two_stage_skewed(
+                    Self::CH_TARGET_MIN,
+                    Self::CH_TARGET_SPLIT,
+                    Self::CH_TARGET_MAX,
+                    rng,
+                ),
+                Self::CH_TARGET_MAX,
+                257,
+                1_189,
+            ),
+            InnerTlsTurn::ServerHello => (
+                Self::sample_two_stage_skewed(
+                    Self::SH_TARGET_MIN,
+                    Self::SH_TARGET_SPLIT,
+                    Self::SH_TARGET_MAX,
+                    rng,
+                ),
+                Self::SH_TARGET_MAX,
+                419,
+                1_913,
+            ),
+            InnerTlsTurn::ClientFinished => (
+                Self::sample_two_stage_skewed(
+                    Self::FIN_TARGET_MIN,
+                    Self::FIN_TARGET_SPLIT,
+                    Self::FIN_TARGET_MAX,
+                    rng,
+                ),
+                Self::FIN_TARGET_MAX,
+                193,
+                743,
+            ),
+        };
+        // If a handshake frame was already coalesced with bulk/application data
+        // beyond the target ceiling, it is already outside every handshake
+        // window — do not tack extra padding onto a large record.
+        if payload_len >= max_band {
+            return 0;
+        }
+        let desired = if payload_len < target {
+            target - payload_len
+        } else {
+            let cap = (max_band - payload_len).max(overflow_min).min(overflow_max);
+            Self::sample_skewed_range(overflow_min.min(cap), cap, rng)
         };
         desired.min(max_extra_pad)
     }
 
-    fn classify_raw_stream(&mut self, payload: &[u8]) -> Option<InnerTlsTurn> {
+    fn sample_mux_control_pad<R: Rng + ?Sized>(
+        &self,
+        payload_len: usize,
+        max_extra_pad: usize,
+        rng: &mut R,
+    ) -> usize {
+        let raw_wire = payload_len.saturating_add(Self::DATA_RECORD_WIRE_OVERHEAD);
+        let targets: &[usize] = if self.client_to_server {
+            &Self::SAFARI_C2S_MUX_CONTROL_TARGETS
+        } else {
+            &Self::SAFARI_S2C_MUX_CONTROL_TARGETS
+        };
+        let mut candidates = [0usize; 14];
+        let mut count = 0usize;
+        for &target in targets {
+            if target >= raw_wire && target - raw_wire <= max_extra_pad {
+                candidates[count] = target - raw_wire;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0;
+        }
+        candidates[rng.gen_range(0..count)]
+    }
+
+    fn classify_raw_stream(&mut self, payload: &[u8]) -> Option<ShapingAction> {
         if self.client_to_server {
-            if Self::looks_like_tls_client_hello(payload) {
+            if let Some(ch_rem) = Self::client_hello_remaining(payload) {
                 self.single_pending_finished = true;
-                return Some(InnerTlsTurn::ClientHello);
+                self.single_ch_remaining = ch_rem;
+                return Some(ShapingAction::InnerTls(InnerTlsTurn::ClientHello));
             }
             if self.single_pending_finished {
+                if self.single_ch_remaining > 0 {
+                    let consumed = payload.len().min(u16::MAX as usize) as u16;
+                    self.single_ch_remaining = self.single_ch_remaining.saturating_sub(consumed);
+                    return None;
+                }
                 self.single_pending_finished = false;
                 if payload.len() <= Self::FIN_MAX_PAYLOAD {
-                    return Some(InnerTlsTurn::ClientFinished);
+                    return Some(ShapingAction::InnerTls(InnerTlsTurn::ClientFinished));
                 }
             }
             None
         } else if Self::looks_like_tls_server_hello(payload) {
-            Some(InnerTlsTurn::ServerHello)
+            Some(ShapingAction::InnerTls(InnerTlsTurn::ServerHello))
         } else {
             None
         }
     }
 
-    fn classify_mux_batch(&mut self, payload: &[u8]) -> Option<InnerTlsTurn> {
+    fn classify_mux_batch(&mut self, payload: &[u8]) -> Option<ShapingAction> {
         let mut pos = 0usize;
-        let mut detected: Option<InnerTlsTurn> = None;
+        let mut detected_tls: Option<InnerTlsTurn> = None;
+        let mut saw_any_frame = false;
+        let mut saw_non_empty_data = false;
+        let mut saw_open = false;
+        let mut parsed_cleanly = true;
 
         while pos + Self::MUX_HEADER_LEN <= payload.len() {
             if &payload[pos..pos + 4] != Self::MUX_MAGIC {
+                parsed_cleanly = false;
                 break;
             }
             let stream_id = u32::from_be_bytes([
@@ -470,13 +674,28 @@ impl TlsInTlsShaper {
             ]) as usize;
             let body_start = pos + Self::MUX_HEADER_LEN;
             let Some(body_end) = body_start.checked_add(frame_len) else {
+                parsed_cleanly = false;
                 break;
             };
             if body_end > payload.len() {
+                parsed_cleanly = false;
                 break;
             }
             let body = &payload[body_start..body_end];
             pos = body_end;
+            saw_any_frame = true;
+
+            if kind == Self::MUX_KIND_OPEN {
+                saw_open = true;
+            } else if kind == Self::MUX_KIND_DATA {
+                if !body.is_empty() {
+                    saw_non_empty_data = true;
+                }
+            } else if !body.is_empty() {
+                // Defensive: standard Fin/Reset/Cover have empty bodies; never
+                // classify a non-empty unknown frame as control-only.
+                saw_non_empty_data = true;
+            }
 
             if stream_id == 0 {
                 continue;
@@ -485,28 +704,43 @@ impl TlsInTlsShaper {
             if self.client_to_server {
                 if kind == Self::MUX_KIND_OPEN {
                     if let Some(init) = Self::extract_connect_initial_payload(body) {
-                        if Self::looks_like_tls_client_hello(init) {
-                            self.record_mux_pending(stream_id);
-                            detected = Some(InnerTlsTurn::ClientHello);
+                        if let Some(ch_rem) = Self::client_hello_remaining(init) {
+                            self.record_mux_pending(stream_id, ch_rem);
+                            detected_tls = Some(InnerTlsTurn::ClientHello);
                         }
                     }
                 } else if kind == Self::MUX_KIND_DATA {
-                    if Self::looks_like_tls_client_hello(body) {
-                        self.record_mux_pending(stream_id);
-                        detected = Some(InnerTlsTurn::ClientHello);
-                    } else if self.take_mux_pending(stream_id)
+                    if let Some(ch_rem) = Self::client_hello_remaining(body) {
+                        self.record_mux_pending(stream_id, ch_rem);
+                        detected_tls = Some(InnerTlsTurn::ClientHello);
+                    } else if !body.is_empty()
+                        && self.consume_mux_pending_after_ch(stream_id, body.len())
                         && payload.len() <= Self::FIN_MAX_PAYLOAD
-                        && detected.is_none()
+                        && detected_tls.is_none()
                     {
-                        detected = Some(InnerTlsTurn::ClientFinished);
+                        detected_tls = Some(InnerTlsTurn::ClientFinished);
                     }
+                } else if kind == Self::MUX_KIND_FIN || kind == Self::MUX_KIND_RESET {
+                    self.clear_mux_pending(stream_id);
                 }
             } else if kind == Self::MUX_KIND_DATA && Self::looks_like_tls_server_hello(body) {
-                detected = Some(InnerTlsTurn::ServerHello);
+                detected_tls = Some(InnerTlsTurn::ServerHello);
             }
         }
 
-        detected
+        if let Some(turn) = detected_tls {
+            return Some(ShapingAction::InnerTls(turn));
+        }
+        if saw_non_empty_data {
+            return None;
+        }
+        if parsed_cleanly && pos == payload.len() && saw_any_frame {
+            if saw_open && self.client_to_server {
+                return Some(ShapingAction::MuxNonTlsOpen);
+            }
+            return Some(ShapingAction::MuxControlOnly);
+        }
+        None
     }
 
     fn extract_connect_initial_payload(open_body: &[u8]) -> Option<&[u8]> {
@@ -533,28 +767,51 @@ impl TlsInTlsShaper {
         Some(&open_body[payload_start..payload_end])
     }
 
-    fn record_mux_pending(&mut self, stream_id: u32) {
-        if self.mux_pending_finished.contains(&stream_id) {
-            return;
-        }
+    fn record_mux_pending(&mut self, stream_id: u32, ch_remaining: u16) {
         for slot in &mut self.mux_pending_finished {
-            if *slot == 0 {
-                *slot = stream_id;
+            if slot.stream_id == stream_id {
+                slot.ch_remaining = ch_remaining;
                 return;
             }
         }
-        self.mux_pending_finished[self.mux_cursor] = stream_id;
+        for slot in &mut self.mux_pending_finished {
+            if slot.stream_id == 0 {
+                slot.stream_id = stream_id;
+                slot.ch_remaining = ch_remaining;
+                return;
+            }
+        }
+        self.mux_pending_finished[self.mux_cursor] = MuxStreamTlsState {
+            stream_id,
+            ch_remaining,
+        };
         self.mux_cursor = (self.mux_cursor + 1) % Self::MUX_SLOTS;
     }
 
-    fn take_mux_pending(&mut self, stream_id: u32) -> bool {
+    fn consume_mux_pending_after_ch(&mut self, stream_id: u32, body_len: usize) -> bool {
         for slot in &mut self.mux_pending_finished {
-            if *slot == stream_id {
-                *slot = 0;
+            if slot.stream_id == stream_id {
+                if slot.ch_remaining > 0 {
+                    let consumed = body_len.min(u16::MAX as usize) as u16;
+                    slot.ch_remaining = slot.ch_remaining.saturating_sub(consumed);
+                    return false;
+                }
+                slot.stream_id = 0;
+                slot.ch_remaining = 0;
                 return true;
             }
         }
         false
+    }
+
+    fn clear_mux_pending(&mut self, stream_id: u32) {
+        for slot in &mut self.mux_pending_finished {
+            if slot.stream_id == stream_id {
+                slot.stream_id = 0;
+                slot.ch_remaining = 0;
+                return;
+            }
+        }
     }
 }
 
@@ -917,20 +1174,20 @@ mod tests {
         let mut s2c = TlsInTlsShaper::new(false);
         let mut rng = StdRng::seed_from_u64(202);
 
-        // Turn 0: ClientHello (517 B) -> padded into [2500, 5400].
+        // Turn 0: ClientHello (517 B) -> padded into [2500, 5600].
         let ch = synthetic_tls_hs(0x01, 517);
         let pad0 = c2s.extra_pad_for_record(&ch, 15_000, &mut rng);
-        assert!((2_500..=5_400).contains(&(ch.len() + pad0)));
+        assert!((2_500..=5_600).contains(&(ch.len() + pad0)));
 
-        // Turn 1: ServerHello + Cert (4100 B) -> padded into [8600, 14800].
+        // Turn 1: ServerHello + Cert (4100 B) -> padded into [8600, 14200] (within IW10).
         let sh = synthetic_tls_hs(0x02, 4_100);
         let pad1 = s2c.extra_pad_for_record(&sh, 12_000, &mut rng);
-        assert!((8_600..=14_800).contains(&(sh.len() + pad1)));
+        assert!((8_600..=14_200).contains(&(sh.len() + pad1)));
 
-        // Turn 2: ClientFinished (120 B) -> padded into [1100, 2900].
+        // Turn 2: ClientFinished (120 B) -> padded into [1100, 3600].
         let fin = vec![0x17, 0x03, 0x03, 0x00, 0x73];
         let pad2 = c2s.extra_pad_for_record(&fin, 15_000, &mut rng);
-        assert!((1_100..=2_900).contains(&(fin.len() + pad2)));
+        assert!((1_100..=3_600).contains(&(fin.len() + pad2)));
 
         // Turn 3+: steady-state HTTPS records get ZERO extra padding.
         let app_req = vec![0x17, 0x03, 0x03, 0x01, 0x20, 0x99];
@@ -956,30 +1213,182 @@ mod tests {
         connect.extend_from_slice(&ch1);
         let open1 = encode_mux_frame(1, 1, &connect);
         let pad_open1 = c2s.extra_pad_for_record(&open1, 15_000, &mut rng);
-        assert!((2_500..=5_400).contains(&(open1.len() + pad_open1)));
+        assert!((2_500..=5_600).contains(&(open1.len() + pad_open1)));
 
         // Stream 2: Data frame carrying ClientHello coalesced after an empty Open.
         let ch2 = synthetic_tls_hs(0x01, 512);
         let mut batch2 = encode_mux_frame(2, 1, b"PX1C\x00\x01a\x01\xbb\x00\x00\x00\x00");
         batch2.extend_from_slice(&encode_mux_frame(2, 2, &ch2));
         let pad_batch2 = c2s.extra_pad_for_record(&batch2, 15_000, &mut rng);
-        assert!((2_500..=5_400).contains(&(batch2.len() + pad_batch2)));
+        assert!((2_500..=5_600).contains(&(batch2.len() + pad_batch2)));
 
-        // ServerHello on stream 1 -> padded into [8600, 14800].
+        // ServerHello on stream 1 -> padded into [8600, 14200] (within IW10).
         let sh1 = encode_mux_frame(1, 2, &synthetic_tls_hs(0x02, 3_200));
         let pad_sh1 = s2c.extra_pad_for_record(&sh1, 13_000, &mut rng);
-        assert!((8_600..=14_800).contains(&(sh1.len() + pad_sh1)));
+        assert!((8_600..=14_200).contains(&(sh1.len() + pad_sh1)));
 
         // ClientFinished on stream 1 and stream 2 both shaped once, then zero.
         let fin1 = encode_mux_frame(1, 2, &[0x17, 0x03, 0x03, 0x00, 0x40, 0x11]);
         let pad_fin1 = c2s.extra_pad_for_record(&fin1, 15_000, &mut rng);
-        assert!((1_100..=2_900).contains(&(fin1.len() + pad_fin1)));
+        assert!((1_100..=3_600).contains(&(fin1.len() + pad_fin1)));
         assert_eq!(c2s.extra_pad_for_record(&fin1, 15_000, &mut rng), 0);
 
         let fin2 = encode_mux_frame(2, 2, &[0x17, 0x03, 0x03, 0x00, 0x40, 0x22]);
         let pad_fin2 = c2s.extra_pad_for_record(&fin2, 15_000, &mut rng);
-        assert!((1_100..=2_900).contains(&(fin2.len() + pad_fin2)));
+        assert!((1_100..=3_600).contains(&(fin2.len() + pad_fin2)));
         assert_eq!(c2s.extra_pad_for_record(&fin2, 15_000, &mut rng), 0);
+    }
+
+    #[test]
+    fn tls_in_tls_shaper_handles_fragmented_pq_client_hello_and_hrr() {
+        let mut c2s = TlsInTlsShaper::new(true);
+        let mut rng = StdRng::seed_from_u64(505);
+
+        // 1544 B PQ X25519MLKEM768 ClientHello split across MSS (1448 B + 96 B).
+        let pq_ch = synthetic_tls_hs(0x01, 1_544);
+        let (part1, part2) = pq_ch.split_at(1_448);
+
+        // Single-stream: part1 shapes as ClientHello; part2 (CH tail) does NOT
+        // consume pending ClientFinished; real ClientFinished is shaped.
+        let pad1 = c2s.extra_pad_for_record(part1, 14_000, &mut rng);
+        assert!((2_500..=5_600).contains(&(part1.len() + pad1)));
+        assert_eq!(
+            c2s.extra_pad_for_record(part2, 14_000, &mut rng),
+            0,
+            "trailing fragment of ClientHello must not consume ClientFinished"
+        );
+        let fin = vec![
+            0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 0x35,
+        ];
+        let pad_fin = c2s.extra_pad_for_record(&fin, 14_000, &mut rng);
+        assert!((1_100..=3_600).contains(&(fin.len() + pad_fin)));
+        assert_eq!(c2s.extra_pad_for_record(&fin, 14_000, &mut rng), 0);
+
+        // Mux stream 7: fragmented PQ ClientHello followed by empty ACK, CH tail,
+        // HRR ClientHello2, and finally ClientFinished.
+        let f1 = encode_mux_frame(7, 2, part1);
+        let f_empty_ack = encode_mux_frame(7, 2, &[]);
+        let f2 = encode_mux_frame(7, 2, part2);
+        let f_ch2 = encode_mux_frame(7, 2, &synthetic_tls_hs(0x01, 1_560));
+        let f_fin = encode_mux_frame(7, 2, &fin);
+
+        assert!(
+            (2_500..=5_600).contains(&(f1.len() + c2s.extra_pad_for_record(&f1, 14_000, &mut rng)))
+        );
+        // Empty Data ACK is control-only (shaped onto C2S Safari control, never consumes pending).
+        let ack_wire =
+            f_empty_ack.len() + 18 + c2s.extra_pad_for_record(&f_empty_ack, 14_000, &mut rng);
+        assert!(TlsInTlsShaper::SAFARI_C2S_MUX_CONTROL_TARGETS.contains(&ack_wire));
+        // CH tail gets 0 pad and preserves pending state.
+        assert_eq!(c2s.extra_pad_for_record(&f2, 14_000, &mut rng), 0);
+        // HRR ClientHello2 re-arms pending state and shapes as CH.
+        assert!((2_500..=5_600)
+            .contains(&(f_ch2.len() + c2s.extra_pad_for_record(&f_ch2, 14_000, &mut rng))));
+        // Real ClientFinished fires once, then stops.
+        assert!((1_100..=3_600)
+            .contains(&(f_fin.len() + c2s.extra_pad_for_record(&f_fin, 14_000, &mut rng))));
+        assert_eq!(c2s.extra_pad_for_record(&f_fin, 14_000, &mut rng), 0);
+    }
+
+    #[test]
+    fn tls_in_tls_shaper_tracks_32_concurrent_mux_streams() {
+        let mut c2s = TlsInTlsShaper::new(true);
+        let mut rng = StdRng::seed_from_u64(606);
+        let ch = synthetic_tls_hs(0x01, 512);
+        let fin = [0x17, 0x03, 0x03, 0x00, 0x35, 0xaa];
+
+        for i in 0..32u32 {
+            let sid = i * 2 + 1;
+            let frame = encode_mux_frame(sid, 2, &ch);
+            assert!(c2s.extra_pad_for_record(&frame, 15_000, &mut rng) > 0);
+        }
+        // Every one of the 32 streams must still have its ClientFinished shaped.
+        for i in 0..32u32 {
+            let sid = i * 2 + 1;
+            let frame = encode_mux_frame(sid, 2, &fin);
+            let pad = c2s.extra_pad_for_record(&frame, 15_000, &mut rng);
+            assert!(
+                (1_100..=3_600).contains(&(frame.len() + pad)),
+                "stream {sid} ClientFinished evicted early"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_in_tls_shaper_shapes_standalone_mux_controls_and_non_tls_open_but_never_user_data() {
+        use std::collections::BTreeSet;
+
+        let mut c2s = TlsInTlsShaper::new(true);
+        let mut s2c = TlsInTlsShaper::new(false);
+        let mut rng = StdRng::seed_from_u64(707);
+
+        // Standalone Fin/Reset/Cover never emit 31B and spread across real
+        // directional Safari 26 H2 control sizes (never a single constant).
+        let mut c2s_wires = BTreeSet::new();
+        let mut s2c_wires = BTreeSet::new();
+        for kind in [3u8, 4u8, 5u8] {
+            let sid = if kind == 5 { 0 } else { 1 };
+            let frame = encode_mux_frame(sid, kind, &[]);
+            for _ in 0..64 {
+                let cp = c2s.extra_pad_for_record(&frame, 15_000, &mut rng);
+                let cw = frame.len() + 18 + cp;
+                assert_ne!(cw, 31);
+                assert!(TlsInTlsShaper::SAFARI_C2S_MUX_CONTROL_TARGETS.contains(&cw));
+                c2s_wires.insert(cw);
+
+                let sp = s2c.extra_pad_for_record(&frame, 15_000, &mut rng);
+                let sw = frame.len() + 18 + sp;
+                assert_ne!(sw, 31);
+                assert!(TlsInTlsShaper::SAFARI_S2C_MUX_CONTROL_TARGETS.contains(&sw));
+                s2c_wires.insert(sw);
+            }
+        }
+        assert!(
+            c2s_wires.len() >= 4,
+            "C2S mux controls collapsed: {c2s_wires:?}"
+        );
+        assert!(
+            s2c_wires.len() >= 5,
+            "S2C mux controls collapsed: {s2c_wires:?}"
+        );
+
+        // Non-TLS MuxFrame::Open (both PX1C and PX1A) is shaped onto C3 bands.
+        let open_px1c = encode_mux_frame(1, 1, b"PX1C\x00\x0bexample.com\x01\xbb\x00\x00\x00\x00");
+        let open_px1a = encode_mux_frame(3, 1, b"PX1A\x00\x071.1.1.1\x00\x35");
+        for frame in [&open_px1c, &open_px1a] {
+            let pad = c2s.extra_pad_for_record(frame, 15_000, &mut rng);
+            let wire = frame.len() + 18 + pad;
+            assert!(
+                crate::protocol::command::connect_record_size_is_shaped(wire),
+                "non-TLS mux Open wire {wire} not on C3 band"
+            );
+        }
+
+        // ANY non-empty non-TLS MuxFrame::Data (even coalesced with Fin!) gets
+        // ZERO extra padding — never touches user data or bulk transfers.
+        let small_data = encode_mux_frame(1, 2, b"GET / HTTP/1.1\r\n\r\n");
+        assert_eq!(c2s.extra_pad_for_record(&small_data, 15_000, &mut rng), 0);
+        assert_eq!(s2c.extra_pad_for_record(&small_data, 15_000, &mut rng), 0);
+        let mut data_plus_fin = small_data.clone();
+        data_plus_fin.extend_from_slice(&encode_mux_frame(1, 3, &[]));
+        assert_eq!(
+            c2s.extra_pad_for_record(&data_plus_fin, 15_000, &mut rng),
+            0
+        );
+        assert_eq!(
+            s2c.extra_pad_for_record(&data_plus_fin, 15_000, &mut rng),
+            0
+        );
+        let bulk_data = encode_mux_frame(1, 2, &vec![0x5A; 16_370]);
+        assert_eq!(c2s.extra_pad_for_record(&bulk_data, 0, &mut rng), 0);
+        assert_eq!(s2c.extra_pad_for_record(&bulk_data, 0, &mut rng), 0);
+    }
+
+    #[test]
+    fn eof_pad_len_is_at_least_one_byte_matching_tls13_close_notify() {
+        let profile = PaddingProfile::new(0, 0).unwrap();
+        let mut rng = StdRng::seed_from_u64(808);
+        assert_eq!(profile.sample_eof_pad_len(&mut rng), 1);
     }
 
     #[test]
