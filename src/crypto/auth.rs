@@ -73,7 +73,7 @@ pub(crate) fn build_masked_stateful_client_random_with_mask_key(
     let mut encoded = [0_u8; 32];
     for (dst, (public, mask)) in encoded
         .iter_mut()
-        .zip(parallax_x25519_public.iter().zip(mask))
+        .zip(parallax_x25519_public.iter().zip(mask.iter().copied()))
     {
         *dst = public ^ mask;
     }
@@ -482,7 +482,7 @@ fn decode_stateful_auth_material(
     let mut x25519_public = [0_u8; 32];
     for (dst, (encoded, mask)) in x25519_public
         .iter_mut()
-        .zip(encoded_client_random.iter().zip(mask))
+        .zip(encoded_client_random.iter().zip(mask.iter().copied()))
     {
         *dst = encoded ^ mask;
     }
@@ -500,7 +500,10 @@ fn encode_stateful_auth_tail(
 ) -> Result<[u8; STATEFUL_AUTH_TAIL_LEN], AuthError> {
     let mask = stateful_auth_tail_mask(mask_key, sni, encoded_client_random)?;
     let mut encoded = [0_u8; STATEFUL_AUTH_TAIL_LEN];
-    for (dst, (plain, mask)) in encoded.iter_mut().zip(tail.iter().zip(mask)) {
+    for (dst, (plain, mask)) in encoded
+        .iter_mut()
+        .zip(tail.iter().zip(mask.iter().copied()))
+    {
         *dst = plain ^ mask;
     }
     Ok(encoded)
@@ -514,7 +517,10 @@ fn decode_stateful_auth_tail(
 ) -> Result<[u8; STATEFUL_AUTH_TAIL_LEN], AuthError> {
     let mask = stateful_auth_tail_mask(mask_key, sni, encoded_client_random)?;
     let mut tail = [0_u8; STATEFUL_AUTH_TAIL_LEN];
-    for (dst, (encoded, mask)) in tail.iter_mut().zip(encoded_tail.iter().zip(mask)) {
+    for (dst, (encoded, mask)) in tail
+        .iter_mut()
+        .zip(encoded_tail.iter().zip(mask.iter().copied()))
+    {
         *dst = encoded ^ mask;
     }
     Ok(tail)
@@ -524,7 +530,7 @@ fn stateful_client_random_mask(
     mask_key: &[u8; 32],
     sni: &str,
     tail: &[u8; STATEFUL_AUTH_TAIL_LEN],
-) -> Result<[u8; 32], AuthError> {
+) -> Result<Zeroizing<[u8; 32]>, AuthError> {
     stateful_mask(
         mask_key,
         b"ParallaX v4 ClientHello.random mask",
@@ -538,7 +544,7 @@ fn stateful_auth_tail_mask(
     mask_key: &[u8; 32],
     sni: &str,
     encoded_client_random: &[u8; 32],
-) -> Result<[u8; 32], AuthError> {
+) -> Result<Zeroizing<[u8; 32]>, AuthError> {
     stateful_mask(
         mask_key,
         b"ParallaX v4 ClientHello session_id tail mask",
@@ -563,7 +569,7 @@ fn stateful_mask(
     sni: &str,
     first: &[u8],
     second: &[u8],
-) -> Result<[u8; 32], AuthError> {
+) -> Result<Zeroizing<[u8; 32]>, AuthError> {
     let mut mac =
         <HmacSha256 as Mac>::new_from_slice(mask_key).expect("HMAC accepts any key length");
     mac.update(label);
@@ -573,7 +579,7 @@ fn stateful_mask(
     mac.update(first);
     mac.update(&(second.len() as u16).to_be_bytes());
     mac.update(second);
-    Ok(mac.finalize().into_bytes().into())
+    Ok(Zeroizing::new(mac.finalize().into_bytes().into()))
 }
 
 #[cfg(test)]
@@ -985,5 +991,247 @@ mod tests {
             verify_masked_stateful_client_hello_auth_with_material(&hello, b"", &material),
             Err(AuthError::EmptyPsk)
         ));
+    }
+
+    // ---- Statistical uniformity & zero bit/curve-bias verification ----
+
+    /// Minimal radix-2^51 field arithmetic mod p = 2^255 - 19 to test whether a
+    /// 32-byte value (interpreted as a Curve25519 Montgomery u-coordinate) is a
+    /// quadratic residue on the curve (u^3 + 486662*u^2 + u is a square mod p).
+    /// Raw X25519 public keys are 100% on-curve with bit 255 == 0; uniform
+    /// 256-bit random strings (and properly masked ParallaX ClientHello.random
+    /// carriers) must be ~50% on-curve and ~50% bit-255 == 1.
+    fn is_curve25519_u_on_curve(bytes: &[u8; 32]) -> bool {
+        const MASK51: u64 = (1_u64 << 51) - 1;
+        fn from_bytes(b: &[u8; 32]) -> [u64; 5] {
+            let load64 =
+                |off: usize| -> u64 { u64::from_le_bytes(b[off..off + 8].try_into().unwrap()) };
+            [
+                load64(0) & MASK51,
+                (load64(6) >> 3) & MASK51,
+                (load64(12) >> 6) & MASK51,
+                (load64(19) >> 1) & MASK51,
+                (load64(24) >> 12) & MASK51, // clears bit 255 automatically
+            ]
+        }
+        fn reduce(mut t: [u128; 5]) -> [u64; 5] {
+            for _ in 0..2 {
+                for i in 0..4 {
+                    let c = t[i] >> 51;
+                    t[i] &= u128::from(MASK51);
+                    t[i + 1] += c;
+                }
+                let c = t[4] >> 51;
+                t[4] &= u128::from(MASK51);
+                t[0] += c * 19;
+            }
+            let c = t[0] >> 51;
+            t[0] &= u128::from(MASK51);
+            t[1] += c;
+            [
+                t[0] as u64,
+                t[1] as u64,
+                t[2] as u64,
+                t[3] as u64,
+                t[4] as u64,
+            ]
+        }
+        fn add(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+            reduce([
+                u128::from(a[0]) + u128::from(b[0]),
+                u128::from(a[1]) + u128::from(b[1]),
+                u128::from(a[2]) + u128::from(b[2]),
+                u128::from(a[3]) + u128::from(b[3]),
+                u128::from(a[4]) + u128::from(b[4]),
+            ])
+        }
+        fn mul(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+            let mut t = [0_u128; 5];
+            for i in 0..5 {
+                for j in 0..5 {
+                    let prod = u128::from(a[i]) * u128::from(b[j]);
+                    if i + j < 5 {
+                        t[i + j] += prod;
+                    } else {
+                        t[i + j - 5] += prod * 19;
+                    }
+                }
+            }
+            reduce(t)
+        }
+        fn canonical_is_one(a: [u64; 5]) -> bool {
+            let mut x = reduce([
+                u128::from(a[0]),
+                u128::from(a[1]),
+                u128::from(a[2]),
+                u128::from(a[3]),
+                u128::from(a[4]),
+            ]);
+            // Subtract p = 2^255 - 19 if x >= p (equivalently x + 19 >= 2^255).
+            let mut q = (x[0] + 19) >> 51;
+            q = (x[1] + q) >> 51;
+            q = (x[2] + q) >> 51;
+            q = (x[3] + q) >> 51;
+            q = (x[4] + q) >> 51;
+            if q != 0 {
+                x[0] += 19;
+                for i in 0..4 {
+                    x[i + 1] += x[i] >> 51;
+                    x[i] &= MASK51;
+                }
+                x[4] &= MASK51;
+            }
+            x == [1, 0, 0, 0, 0]
+        }
+
+        let u = from_bytes(bytes);
+        let u2 = mul(u, u);
+        let u3 = mul(u2, u);
+        let a24_term = mul(u2, [486_662, 0, 0, 0, 0]);
+        let rhs = add(add(u3, a24_term), u);
+        // Euler's criterion: rhs^((p-1)/2) mod p == 1 iff rhs is a quadratic residue.
+        // (p - 1) / 2 = 2^254 - 10: bits 253..=4 are 1, bit 3 = 0, bit 2 = 1, bit 1 = 1, bit 0 = 0.
+        let mut acc = [1_u64, 0, 0, 0, 0];
+        let mut base = rhs;
+        for bit in 0..254 {
+            let set = if bit >= 4 { true } else { matches!(bit, 1 | 2) };
+            if set {
+                acc = mul(acc, base);
+            }
+            base = mul(base, base);
+        }
+        canonical_is_one(acc)
+    }
+
+    #[test]
+    fn masked_client_random_and_session_id_are_statistically_uniform_with_no_curve_or_bit_bias() {
+        use crate::crypto::session::x25519_public_from_private;
+        use rand::{rngs::StdRng, SeedableRng};
+
+        const N: usize = 2048;
+        let mut rng = StdRng::seed_from_u64(0x5061_7261_6c6c_6158);
+        let psk = b"0123456789abcdef0123456789abcdef";
+        let mut server_priv = [0_u8; 32];
+        rng.fill_bytes(&mut server_priv);
+        let server_pub = x25519_public_from_private(&server_priv);
+
+        let mut raw_bit255_ones = 0_usize;
+        let mut raw_on_curve = 0_usize;
+
+        let mut enc_bit255_ones = 0_usize;
+        let mut enc_on_curve = 0_usize;
+        let mut random_ones = 0_usize;
+        let mut sid_ones = 0_usize;
+        let mut cross_xor_ones = 0_usize;
+        let mut random_hist = [0_u64; 256];
+        let mut sid_hist = [0_u64; 256];
+        // Specifically audit the 8 timestamp bytes (session_id[16..24]), where
+        // unmasked big-endian UNIX timestamps carry near-zero entropy.
+        let mut ts_region_hist = [0_u64; 256];
+
+        for i in 0..N {
+            let mut parallax_priv = [0_u8; 32];
+            let mut tls_priv = [0_u8; 32];
+            rng.fill_bytes(&mut parallax_priv);
+            rng.fill_bytes(&mut tls_priv);
+            let parallax_pub = x25519_public_from_private(&parallax_priv);
+            let auth_key = derive_client_auth_key(psk, &parallax_priv, &server_pub).unwrap();
+            let mask_ecdh = x25519_shared_secret(&tls_priv, &server_pub);
+            let tail = build_auth_tail_at(1_760_000_000 + (i as u64 / 4), &mut rng);
+
+            // Negative control on raw X25519 public keys: proves our distinguisher
+            // has full discriminating power if carrier masking were ever broken.
+            if (parallax_pub[31] & 0x80) != 0 {
+                raw_bit255_ones += 1;
+            }
+            if is_curve25519_u_on_curve(&parallax_pub) {
+                raw_on_curve += 1;
+            }
+
+            let encoded_random = build_masked_stateful_client_random(
+                psk,
+                &mask_ecdh,
+                "apple.com",
+                &parallax_pub,
+                &tail,
+            )
+            .unwrap();
+            let session_id = build_masked_stateful_auth_session_id(
+                psk,
+                &mask_ecdh,
+                auth_key.as_slice(),
+                "apple.com",
+                &parallax_pub,
+                &encoded_random,
+                &tail,
+            )
+            .unwrap();
+
+            if (encoded_random[31] & 0x80) != 0 {
+                enc_bit255_ones += 1;
+            }
+            if is_curve25519_u_on_curve(&encoded_random) {
+                enc_on_curve += 1;
+            }
+            for (&rb, &sb) in encoded_random.iter().zip(session_id.iter()) {
+                random_ones += rb.count_ones() as usize;
+                sid_ones += sb.count_ones() as usize;
+                cross_xor_ones += (rb ^ sb).count_ones() as usize;
+                random_hist[rb as usize] += 1;
+                sid_hist[sb as usize] += 1;
+            }
+            for &b in &session_id[AUTH_TAG_LEN..AUTH_TAG_LEN + AUTH_TIMESTAMP_LEN] {
+                ts_region_hist[b as usize] += 1;
+            }
+        }
+
+        // Negative control assertions: raw X25519 keys MUST trip both detectors.
+        assert_eq!(raw_bit255_ones, 0, "raw X25519 always has bit 255 == 0");
+        assert_eq!(raw_on_curve, N, "raw X25519 keys are always on-curve QRs");
+
+        // Masked ClientHello.random MUST eliminate both bit-255 and Legendre bias.
+        assert!(
+            (890..=1158).contains(&enc_bit255_ones),
+            "masked ClientHello.random bit-255 bias detected: {enc_bit255_ones}/{N}"
+        );
+        assert!(
+            (890..=1158).contains(&enc_on_curve),
+            "masked ClientHello.random Curve25519 Legendre bias detected: {enc_on_curve}/{N}"
+        );
+
+        // Global monobit & cross-field XOR balance across 524,288 bits (~50% +/- 6 sigma).
+        let total_bits = N * 32 * 8;
+        let expected_ones = total_bits / 2;
+        let tol = 2_200; // >6 sigma (sigma = 362)
+        for (name, count) in [
+            ("ClientHello.random", random_ones),
+            ("ClientHello.session_id", sid_ones),
+            ("random^session_id", cross_xor_ones),
+        ] {
+            assert!(
+                count.abs_diff(expected_ones) <= tol,
+                "{name} monobit skew: {count}/{total_bits}"
+            );
+        }
+
+        // Pearson chi-square byte uniformity (df = 255; critical value at p=1e-6 is ~373).
+        let chi2 = |hist: &[u64; 256], total: usize| -> f64 {
+            let exp = total as f64 / 256.0;
+            hist.iter()
+                .map(|&c| {
+                    let d = c as f64 - exp;
+                    d * d / exp
+                })
+                .sum()
+        };
+        let chi2_rand = chi2(&random_hist, N * 32);
+        let chi2_sid = chi2(&sid_hist, N * 32);
+        let chi2_ts = chi2(&ts_region_hist, N * AUTH_TIMESTAMP_LEN);
+        assert!(chi2_rand < 370.0, "random byte chi2={chi2_rand:.2}");
+        assert!(chi2_sid < 370.0, "session_id byte chi2={chi2_sid:.2}");
+        assert!(
+            chi2_ts < 370.0,
+            "masked timestamp region byte chi2={chi2_ts:.2}"
+        );
     }
 }

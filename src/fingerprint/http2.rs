@@ -114,10 +114,13 @@ impl Http2Fingerprint {
         authority: &str,
         accept_language: &str,
     ) -> Result<Vec<u8>, Http2FingerprintError> {
-        // Defense-in-depth: `ClientConfig` already validates this, but as a public
+        // Defense-in-depth: `ClientConfig` already validates these, but as a public
         // API reject any non-ASCII / control-char value so a future caller cannot
         // corrupt the H2 fingerprint (or splice CRLF-like bytes) through us.
-        if accept_language.trim().is_empty()
+        if authority.trim().is_empty()
+            || !authority.is_ascii()
+            || authority.bytes().any(|b| b.is_ascii_control())
+            || accept_language.trim().is_empty()
             || !accept_language.is_ascii()
             || accept_language.bytes().any(|b| b.is_ascii_control())
         {
@@ -644,5 +647,17 @@ mod tests {
                 .any(|window| window == expected_al),
             "the configured accept-language must be HPACK/Huffman-encoded in place",
         );
+    }
+
+    #[test]
+    fn headers_frame_rejects_empty_or_control_authority() {
+        let fp = Http2Fingerprint::safari26();
+        for bad in ["", "   ", "example.com\r\n", "exämple.com"] {
+            assert_eq!(
+                fp.headers_frame(bad),
+                Err(Http2FingerprintError::InvalidHeaderValue),
+                "invalid authority {bad:?} must be rejected"
+            );
+        }
     }
 }

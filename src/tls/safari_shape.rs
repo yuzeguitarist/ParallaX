@@ -241,15 +241,38 @@ pub(crate) fn write_signature_algorithms_extension(out: &mut Vec<u8>) {
 /// X25519MLKEM768 hybrid (1216B) + x25519 (32B).
 ///
 /// `mlkem768_public` MUST be [`MLKEM768_PUBLIC_KEY_LEN`] bytes; the caller checks.
+/// Prefer [`key_share_extension_distinct`] so the hybrid share's X25519 component
+/// and the standalone X25519 share carry independent keys, matching real Safari 26.
 pub(crate) fn key_share_extension(
     grease_group: u16,
     mlkem768_public: &[u8],
     x25519_public: &[u8; 32],
 ) -> Vec<u8> {
+    key_share_extension_distinct(grease_group, mlkem768_public, x25519_public, x25519_public)
+}
+
+/// `key_share` extension body with independent X25519 public keys for the
+/// X25519MLKEM768 hybrid share and the standalone X25519 share — matching real
+/// Safari 26 wire captures (`tests/fixtures/safari26_*_clienthello.bin`), where
+/// reusing the same 32-byte key in both shares is a 100%-TPR DPI signature.
+///
+/// `mlkem768_public` MUST be [`MLKEM768_PUBLIC_KEY_LEN`] bytes; the caller checks.
+pub(crate) fn key_share_extension_distinct(
+    grease_group: u16,
+    mlkem768_public: &[u8],
+    hybrid_x25519_public: &[u8; 32],
+    x25519_public: &[u8; 32],
+) -> Vec<u8> {
     let hybrid_len = MLKEM768_PUBLIC_KEY_LEN + X25519_KEY_LEN;
     let shares_len = (2 + 2 + 1) + (2 + 2 + hybrid_len) + (2 + 2 + X25519_KEY_LEN);
     let mut out = Vec::with_capacity(2 + shares_len);
-    write_key_share_extension(&mut out, grease_group, mlkem768_public, x25519_public);
+    write_key_share_extension(
+        &mut out,
+        grease_group,
+        mlkem768_public,
+        hybrid_x25519_public,
+        x25519_public,
+    );
     out
 }
 
@@ -257,6 +280,7 @@ pub(crate) fn write_key_share_extension(
     out: &mut Vec<u8>,
     grease_group: u16,
     mlkem768_public: &[u8],
+    hybrid_x25519_public: &[u8; 32],
     x25519_public: &[u8; 32],
 ) {
     let hybrid_len = MLKEM768_PUBLIC_KEY_LEN + X25519_KEY_LEN;
@@ -268,7 +292,7 @@ pub(crate) fn write_key_share_extension(
     out.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
     push_u16_len(out, hybrid_len);
     out.extend_from_slice(mlkem768_public);
-    out.extend_from_slice(x25519_public);
+    out.extend_from_slice(hybrid_x25519_public);
 
     out.extend_from_slice(&GROUP_X25519.to_be_bytes());
     push_vec_u16(out, x25519_public);
@@ -574,5 +598,47 @@ mod tests {
                 .any(|&c| u16::from_be_bytes(c) == TLS12),
             "QUIC supported_versions must NOT offer TLS 1.2"
         );
+    }
+
+    #[test]
+    fn key_share_extension_distinct_places_independent_x25519_keys() {
+        let g = grease();
+        let mlkem = [0x11_u8; MLKEM768_PUBLIC_KEY_LEN];
+        let hybrid_x25519 = [0x22_u8; X25519_KEY_LEN];
+        let standalone_x25519 = [0x33_u8; X25519_KEY_LEN];
+        let body =
+            key_share_extension_distinct(g.group, &mlkem, &hybrid_x25519, &standalone_x25519);
+
+        assert_eq!(read_u16(&body, 0) as usize + 2, body.len());
+        // Entry 0: GREASE (2B group + 2B len + 1B zero)
+        assert_eq!(read_u16(&body, 2), g.group);
+        assert_eq!(read_u16(&body, 4), 1);
+        assert_eq!(body[6], 0);
+        // Entry 1: X25519MLKEM768 (1184B ML-KEM || 32B hybrid X25519)
+        let hybrid_off = 7;
+        assert_eq!(read_u16(&body, hybrid_off), GROUP_X25519_MLKEM768);
+        assert_eq!(
+            read_u16(&body, hybrid_off + 2) as usize,
+            MLKEM768_PUBLIC_KEY_LEN + X25519_KEY_LEN
+        );
+        let mlkem_start = hybrid_off + 4;
+        assert_eq!(
+            &body[mlkem_start..mlkem_start + MLKEM768_PUBLIC_KEY_LEN],
+            &mlkem
+        );
+        let hybrid_x_start = mlkem_start + MLKEM768_PUBLIC_KEY_LEN;
+        assert_eq!(
+            &body[hybrid_x_start..hybrid_x_start + X25519_KEY_LEN],
+            &hybrid_x25519
+        );
+        // Entry 2: standalone X25519 (32B independent key)
+        let standalone_off = hybrid_x_start + X25519_KEY_LEN;
+        assert_eq!(read_u16(&body, standalone_off), GROUP_X25519);
+        assert_eq!(read_u16(&body, standalone_off + 2) as usize, X25519_KEY_LEN);
+        assert_eq!(
+            &body[standalone_off + 4..standalone_off + 4 + X25519_KEY_LEN],
+            &standalone_x25519
+        );
+        assert_eq!(standalone_off + 4 + X25519_KEY_LEN, body.len());
     }
 }
