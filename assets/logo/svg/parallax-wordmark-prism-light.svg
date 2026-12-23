@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1152" height="148" viewBox="-24 -16 1152 148" fill="none">
+  <defs>
+    <g id="plx-g" fill-rule="evenodd" clip-rule="evenodd">
+      <path d="M19.00 39.00H92.30C102.28 39.00 109.50 46.22 109.50 56.20V65.80C109.50 75.78 102.28 83.00 92.30 83.00H38.50V108.00H19.00ZM38.50 54.00V68.50H85.80C88.32 68.50 90.00 66.82 90.00 64.30V58.20C90.00 55.68 88.32 54.00 85.80 54.00Z"/>
+      <path d="M185.20 38.00L239.10 108.00L214.50 108.00L202.18 92.00L136.00 92.00L149.21 77.50L191.02 77.50L171.87 52.63Z"/>
+      <path d="M267.00 39.00H340.30C350.28 39.00 357.50 46.22 357.50 56.20V65.80C357.50 75.78 350.28 83.00 340.30 83.00H331.00L360.50 108.00H334.00L304.50 83.00H286.50V108.00H267.00ZM286.50 54.00V68.50H333.80C336.32 68.50 338.00 66.82 338.00 64.30V58.20C338.00 55.68 336.32 54.00 333.80 54.00Z"/>
+      <path d="M440.20 38.00L494.10 108.00L469.50 108.00L457.18 92.00L391.00 92.00L404.21 77.50L446.01 77.50L426.87 52.63Z"/>
+      <path d="M522.00 39.00H541.50V93.00H605.00V108.00H537.50C528.51 108.00 522.00 101.49 522.00 92.50Z"/>
+      <path d="M635.00 39.00H654.50V93.00H718.00V108.00H650.50C641.51 108.00 635.00 101.49 635.00 92.50Z"/>
+      <path d="M798.70 38.00L852.60 108.00L828.00 108.00L815.68 92.00L749.50 92.00L762.71 77.50L804.51 77.50L785.37 52.63Z"/>
+      <path d="M870.00 108.00C927.50 44.50 994.00 17.00 1094.00 8.00C1020.00 21.20 954.00 50.00 901.00 108.00Z"/>
+      <path d="M872.00 39.00H903.50L923.96 54.21C918.44 57.82 913.06 61.63 907.82 65.63Z"/>
+      <path d="M933.21 84.51C938.18 80.33 943.29 76.31 948.52 72.47L996.30 108.00H964.80Z"/>
+    </g>
+
+    <clipPath id="plx-clip">
+      <use href="#plx-g"/>
+    </clipPath>
+
+    <linearGradient id="glass-body" x1="0%" y1="90%" x2="100%" y2="10%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="28%" stop-color="#334155"/>
+      <stop offset="54%" stop-color="#253247"/>
+      <stop offset="80%" stop-color="#3b4c63"/>
+      <stop offset="100%" stop-color="#1f2a3c"/>
+    </linearGradient>
+
+    <linearGradient id="glass-sheen" x1="8%" y1="0%" x2="86%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.38"/>
+      <stop offset="28%" stop-color="#e0f2fe" stop-opacity="0.22"/>
+      <stop offset="48%" stop-color="#ffffff" stop-opacity="0.04"/>
+      <stop offset="70%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.1"/>
+    </linearGradient>
+
+    <linearGradient id="glass-rim" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.78"/>
+      <stop offset="42%" stop-color="#e2e8f0" stop-opacity="0.72"/>
+      <stop offset="76%" stop-color="#38bdf8" stop-opacity="0.84"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.94"/>
+    </linearGradient>
+
+    <filter id="glass-chamfer" x="-2%" y="-10%" width="104%" height="120%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="1.25" result="h"/>
+
+      <feSpecularLighting in="h" surfaceScale="5.0" specularConstant="1.25" specularExponent="38" lighting-color="#f0f9ff" result="sk">
+        <feDistantLight azimuth="335" elevation="44"/>
+      </feSpecularLighting>
+      <feComposite in="sk" in2="SourceAlpha" operator="in" result="skClip"/>
+
+      <feOffset in="SourceAlpha" dx="0.8" dy="-1.25" result="iwOff"/>
+      <feComposite in="SourceAlpha" in2="iwOff" operator="out" result="iwMask"/>
+      <feGaussianBlur in="iwMask" stdDeviation="0.35" result="iwBlur"/>
+      <feFlood flood-color="#f59e0b" flood-opacity="0.58" result="iwCol"/>
+      <feComposite in="iwCol" in2="iwBlur" operator="in" result="iw"/>
+
+      <feOffset in="SourceAlpha" dx="-0.8" dy="1.25" result="icOff"/>
+      <feComposite in="SourceAlpha" in2="icOff" operator="out" result="icMask"/>
+      <feGaussianBlur in="icMask" stdDeviation="0.35" result="icBlur"/>
+      <feFlood flood-color="#0ea5e9" flood-opacity="0.62" result="icCol"/>
+      <feComposite in="icCol" in2="icBlur" operator="in" result="ic"/>
+
+      <feMerge result="m">
+        <feMergeNode in="SourceGraphic"/>
+        <feMergeNode in="iw"/>
+        <feMergeNode in="ic"/>
+        <feMergeNode in="skClip"/>
+      </feMerge>
+      <feComposite in="m" in2="SourceAlpha" operator="in"/>
+    </filter>
+  </defs>
+
+  <g>
+    <use href="#plx-g" fill="#7c2d12" transform="translate(556.0 62.0) scale(1.01080 1.02100) translate(-556.0 -62.0) translate(-0.45 1.50)"/>
+    <use href="#plx-g" fill="#b45309" transform="translate(556.0 62.0) scale(1.00920 1.01800) translate(-556.0 -62.0) translate(-0.38 1.28)"/>
+    <use href="#plx-g" fill="#ea580c" transform="translate(556.0 62.0) scale(1.00760 1.01500) translate(-556.0 -62.0) translate(-0.31 1.06)"/>
+    <use href="#plx-g" fill="#f97316" transform="translate(556.0 62.0) scale(1.00600 1.01200) translate(-556.0 -62.0) translate(-0.24 0.84)"/>
+    <use href="#plx-g" fill="#f59e0b" transform="translate(556.0 62.0) scale(1.00440 1.00900) translate(-556.0 -62.0) translate(-0.17 0.62)"/>
+    <use href="#plx-g" fill="#fbbf24" transform="translate(556.0 62.0) scale(1.00280 1.00600) translate(-556.0 -62.0) translate(-0.10 0.40)"/>
+    <use href="#plx-g" fill="#fef08a" transform="translate(556.0 62.0) scale(1.00140 1.00300) translate(-556.0 -62.0) translate(-0.05 0.20)"/>
+    <use href="#plx-g" fill="#1e3a8a" transform="translate(556.0 62.0) scale(0.98920 0.97900) translate(-556.0 -62.0) translate(0.45 -1.50)"/>
+    <use href="#plx-g" fill="#1d4ed8" transform="translate(556.0 62.0) scale(0.99080 0.98200) translate(-556.0 -62.0) translate(0.38 -1.28)"/>
+    <use href="#plx-g" fill="#2563eb" transform="translate(556.0 62.0) scale(0.99240 0.98500) translate(-556.0 -62.0) translate(0.31 -1.06)"/>
+    <use href="#plx-g" fill="#0284c7" transform="translate(556.0 62.0) scale(0.99400 0.98800) translate(-556.0 -62.0) translate(0.24 -0.84)"/>
+    <use href="#plx-g" fill="#0ea5e9" transform="translate(556.0 62.0) scale(0.99560 0.99100) translate(-556.0 -62.0) translate(0.17 -0.62)"/>
+    <use href="#plx-g" fill="#38bdf8" transform="translate(556.0 62.0) scale(0.99720 0.99400) translate(-556.0 -62.0) translate(0.10 -0.40)"/>
+    <use href="#plx-g" fill="#bae6fd" transform="translate(556.0 62.0) scale(0.99860 0.99700) translate(-556.0 -62.0) translate(0.05 -0.20)"/>
+  </g>
+
+  <use href="#plx-g" fill="url(#glass-body)" filter="url(#glass-chamfer)"/>
+
+  <g clip-path="url(#plx-clip)">
+    <rect x="0" y="0" width="1110" height="120" fill="url(#glass-sheen)"/>
+    <use href="#plx-g" fill="none" stroke="url(#glass-rim)" stroke-width="1.25"/>
+  </g>
+</svg>
