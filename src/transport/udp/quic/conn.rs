@@ -3227,10 +3227,51 @@ impl Connection {
         packet::encode_packet_number(pn, self.spaces[space].sent.largest_acked()).1
     }
 
+    /// Compute the exact compact 1-RTT ACK that can be piggybacked onto a
+    /// `STREAM` packet for stream `id` at packet number `pn`, or `None` if no
+    /// ACK is pending or the encoded ACK would exceed the 64-byte piggyback cap
+    /// or leave no room for stream payload inside `current_mtu()`.
+    ///
+    /// Both `can_piggyback_data_ack` and `build_stream_packet` call this single
+    /// predicate so `poll_transmit_inner` NEVER skips a standalone ACK unless
+    /// `build_stream_packet` is guaranteed to carry it in the same datagram.
+    fn piggyback_data_ack_for_stream(
+        &self,
+        id: u64,
+        now: Instant,
+        pn: u64,
+    ) -> Option<(Ack, usize)> {
+        if !self.spaces[SPACE_DATA].ack_pending {
+            return None;
+        }
+        let ranges = self.spaces[SPACE_DATA].recv.range_count();
+        if ranges == 0 || ranges > 4 {
+            return None;
+        }
+        let keys = self.spaces[SPACE_DATA].keys.as_ref()?;
+        let tag_len = keys.local.packet.tag_len();
+        let pn_len = self.encoded_pn_len(SPACE_DATA, pn);
+        let pn_offset = self.make_header(SPACE_DATA, pn, pn_len).pn_offset();
+        let s = self.streams.get(&id)?;
+        let offset = s.retransmit.front().map_or(s.send_off, |range| range.0);
+        let frame_hdr = 1
+            + super::varint::size(id)
+            + if offset == 0 {
+                0
+            } else {
+                super::varint::size(offset)
+            }
+            + 2;
+        let ack = self.build_ack_frame(SPACE_DATA, now)?;
+        let ack_len = ack.encoded_len()?;
+        let overhead = pn_offset + pn_len + tag_len + frame_hdr + ack_len;
+        (ack_len <= 64 && overhead < self.pmtud.current_mtu()).then_some((ack, ack_len))
+    }
+
     /// Whether `poll_transmit_inner` is guaranteed to immediately invoke
-    /// `build_stream_packet` in this call and can piggyback the pending 1-RTT ACK
-    /// without delaying it behind congestion control, pacing, or higher-priority
-    /// control frames.
+    /// `build_stream_packet` in this call and piggyback the pending 1-RTT ACK
+    /// without delaying or starving it behind congestion control, pacing, or
+    /// higher-priority control frames.
     fn can_piggyback_data_ack(&self, now: Instant) -> bool {
         if !self.handshake_confirmed
             || self.spaces[SPACE_DATA].keys.is_none()
@@ -3238,10 +3279,6 @@ impl Connection {
             || self.flow_update_pending()
             || self.next_stream_to_reset().is_some()
         {
-            return false;
-        }
-        let ranges = self.spaces[SPACE_DATA].recv.range_count();
-        if ranges == 0 || ranges > 4 {
             return false;
         }
         if self.spaces.iter().any(|sp| {
@@ -3254,7 +3291,14 @@ impl Connection {
         let congestion_ok =
             probing || self.bytes_in_flight() + self.pmtud.current_mtu() as u64 <= self.cc.window();
         let pacing_ok = probing || self.pacer.can_send(now);
-        congestion_ok && pacing_ok && self.next_stream_to_send().is_some()
+        if !(congestion_ok && pacing_ok) {
+            return false;
+        }
+        let Some(id) = self.next_stream_to_send() else {
+            return false;
+        };
+        let pn = self.spaces[SPACE_DATA].send.peek();
+        self.piggyback_data_ack_for_stream(id, now, pn).is_some()
     }
 
     fn build_ack_frame(&self, space: usize, now: Instant) -> Option<Ack> {
@@ -3575,6 +3619,11 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn test_peer_bidi_limit(&self) -> u64 {
         self.send_max_streams[0]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_arm_wake_all_writes(&mut self) {
+        self.wake_events.wake_all_writes = true;
     }
 
     /// Build a 1-RTT packet carrying HANDSHAKE_DONE (RFC 9001 §4.1.2). Ack-eliciting
@@ -3947,19 +3996,9 @@ impl Connection {
             + 2;
         // RFC 9000 §13.2.1: piggyback a compact pending 1-RTT ACK onto this
         // outgoing STREAM packet whenever it fits cleanly within the current
-        // path MTU, eliminating redundant standalone 22–34B ACK datagrams during
-        // interactive / bidirectional traffic while keeping bulk senders untouched.
-        let piggyback_ack = if self.spaces[SPACE_DATA].ack_pending
-            && (1..=4).contains(&self.spaces[SPACE_DATA].recv.range_count())
-        {
-            self.build_ack_frame(SPACE_DATA, now).and_then(|ack| {
-                let ack_len = ack.encoded_len()?;
-                let overhead = pn_offset + pn_len + tag_len + frame_hdr + ack_len;
-                (ack_len <= 64 && overhead < self.pmtud.current_mtu()).then_some((ack, ack_len))
-            })
-        } else {
-            None
-        };
+        // path MTU, using the exact same predicate checked by
+        // `can_piggyback_data_ack`.
+        let piggyback_ack = self.piggyback_data_ack_for_stream(id, now, pn);
         let ack_len = piggyback_ack.as_ref().map_or(0, |&(_, len)| len);
         // A lost range may have been sent before a PMTU blackhole reset, so size
         // retransmissions and fresh data against the current validated MTU.
@@ -12945,5 +12984,62 @@ mod tests {
         assert!(saw_ack, "piggybacked packet must carry ACK");
         client.handle_datagram(&resp, now).unwrap();
         assert_eq!(client.read_stream(id), b"pong-resp");
+    }
+
+    #[test]
+    fn oversize_four_range_ecn_ack_is_not_starved_by_stream_piggybacking() {
+        let mut now = Instant::now();
+        let (mut client, mut server) = connected_pair();
+        drive_acked_at(&mut client, &mut server, &mut now);
+
+        // Construct a 4-range ECN ACK whose encoded wire length exceeds the 64B
+        // piggyback ceiling (large 8-byte varint PNs/gaps + 8-byte ECN counters).
+        let huge = 1u64 << 40;
+        for pn in [huge, huge * 2, huge * 3, huge * 4] {
+            server.spaces[SPACE_DATA].recv.insert(pn);
+        }
+        server.spaces[SPACE_DATA].recv_ecn.ect0 = 1u64 << 40;
+        server.spaces[SPACE_DATA].recv_ecn.ect1 = 1u64 << 40;
+        server.spaces[SPACE_DATA].recv_ecn.ce = 1u64 << 40;
+        server.spaces[SPACE_DATA].largest_recv_time = Some(now);
+        server.schedule_ack(SPACE_DATA, true, true, now);
+        let ack_len = server
+            .build_ack_frame(SPACE_DATA, now)
+            .unwrap()
+            .encoded_len()
+            .unwrap();
+        assert!(
+            ack_len > 64,
+            "test precondition: 4-range ECN ACK must exceed 64B (got {ack_len}B)"
+        );
+
+        // Queue outgoing stream data on the server at the same time.
+        let id = server.open_bi();
+        server.send_stream(id, b"stream-data-must-not-starve-ack");
+        assert!(
+            !server.can_piggyback_data_ack(now),
+            "oversize >64B ACK must not be deferred to stream piggybacking"
+        );
+
+        // First poll_transmit MUST emit the standalone ACK immediately (never starve).
+        let mut first = server
+            .poll_transmit(now)
+            .expect("server must emit standalone ACK");
+        assert!(
+            !server.spaces[SPACE_DATA].ack_pending,
+            "standalone ACK must clear ack_pending immediately"
+        );
+        let keys = &client.spaces[SPACE_DATA].keys.as_ref().unwrap().remote;
+        let largest = client.spaces[SPACE_DATA].recv.largest();
+        let (_, range) = open_packet(keys, &mut first, client.scid.len(), largest).unwrap();
+        let mut saw_ack = false;
+        for frame in Iter::new(&first[range]) {
+            if matches!(frame.unwrap(), Frame::Ack(_)) {
+                saw_ack = true;
+            }
+        }
+        assert!(saw_ack, "first emitted packet must carry the oversize ACK");
+        // Next poll_transmit emits the queued stream packet normally.
+        assert!(server.poll_transmit(now).is_some());
     }
 }

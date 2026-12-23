@@ -490,13 +490,22 @@ impl ConnShared {
 
     /// Drop any parked `poll_read` waker for stream `id` when its handle drops.
     fn remove_read_waker(&self, id: u64) {
-        self.read_wakers.lock().unwrap().remove(&id);
+        if let Ok(mut wakers) = self.read_wakers.lock() {
+            wakers.remove(&id);
+        }
     }
 
     /// Register a `poll_write` waker for stream `id`. Called while holding the
     /// core lock so the driver cannot ack + wake between the capacity check and here.
     fn register_write_waker(&self, id: u64, w: &Waker) {
         self.write_wakers.lock().unwrap().insert(id, w.clone());
+    }
+
+    /// Drop any parked `poll_write` waker for stream `id` when its handle drops.
+    fn remove_write_waker(&self, id: u64) {
+        if let Ok(mut wakers) = self.write_wakers.lock() {
+            wakers.remove(&id);
+        }
     }
 
     /// Wake only the streams and async waiters whose state changed in `wakes`.
@@ -2202,6 +2211,12 @@ impl SendStream {
     }
 }
 
+impl Drop for SendStream {
+    fn drop(&mut self) {
+        self.shared.remove_write_waker(self.id);
+    }
+}
+
 impl AsyncWrite for SendStream {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -2307,8 +2322,10 @@ impl Drop for RecvStream {
             return;
         };
         core.discard_stream_recv(self.id);
+        let wakes = core.take_wake_events();
         let should_nudge = core.flow_update_pending();
         drop(core);
+        self.shared.dispatch_wakes(wakes);
         // Wake the driver only when discarding actually armed a flow/stream credit
         // grant (a blocked sender transmits nothing, so nothing else would).
         if should_nudge {
@@ -2346,12 +2363,14 @@ impl AsyncRead for RecvStream {
         let data = core.read_stream(me.id);
         if !data.is_empty() {
             // Consuming bytes grows the receive windows, so `read_stream` may have
-            // re-armed a MAX_DATA / MAX_STREAM_DATA / MAX_STREAMS grant. Nudge the
-            // driver ONLY when a grant is actually pending — nudging on every read
-            // chunk wakes the single driver task unnecessarily and contends on its
-            // dirty/core locks.
+            // re-armed a MAX_DATA / MAX_STREAM_DATA / MAX_STREAMS grant or retired
+            // the stream (freeing send-buffer / wide-slot capacity for sibling
+            // writers). Dispatch any wake events and nudge the driver ONLY when a
+            // flow-control grant is actually pending.
+            let wakes = core.take_wake_events();
             let should_nudge = core.flow_update_pending();
             drop(core);
+            me.shared.dispatch_wakes(wakes);
             if should_nudge {
                 me.shared.nudge();
             }
@@ -2368,8 +2387,10 @@ impl AsyncRead for RecvStream {
         if let Some(code) = me.reset.or_else(|| core.stream_reset(me.id)) {
             me.reset = Some(code);
             core.discard_stream_recv(me.id);
+            let wakes = core.take_wake_events();
             let should_nudge = core.flow_update_pending();
             drop(core);
+            me.shared.dispatch_wakes(wakes);
             if should_nudge {
                 me.shared.nudge();
             }
@@ -2379,6 +2400,13 @@ impl AsyncRead for RecvStream {
             )));
         }
         if core.stream_recv_finished(me.id) {
+            let wakes = core.take_wake_events();
+            let should_nudge = core.flow_update_pending();
+            drop(core);
+            me.shared.dispatch_wakes(wakes);
+            if should_nudge {
+                me.shared.nudge();
+            }
             return Poll::Ready(Ok(())); // clean FIN → EOF (buf left unfilled)
         }
         if core.is_closed() {
@@ -5350,6 +5378,119 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(40),
             "event-driven closed() must resolve promptly without 50ms polling (took {elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_stream_drop_cleans_write_waker_and_recv_drop_dispatches_wake_all_writes() {
+        use crate::transport::udp::test_support::loopback_pair;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Wake, Waker};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct FlagWaker(AtomicBool);
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (_se, _ce, client, _server) = loopback_pair().await;
+        // Part 1: Dropping a parked SendStream removes its entry from write_wakers.
+        let (mut send, _recv) = client.open_bi();
+        let send_id = send.id();
+        // Saturate this stream's send buffer so poll_write registers a write waker.
+        let big = vec![0x42u8; 4 * 1024 * 1024];
+        let wflag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(wflag.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut parked = false;
+        for _ in 0..64 {
+            match Pin::new(&mut send).poll_write(&mut cx, &big) {
+                Poll::Ready(Ok(_)) => continue,
+                Poll::Pending => {
+                    parked = true;
+                    break;
+                }
+                Poll::Ready(Err(e)) => panic!("unexpected write error: {e}"),
+            }
+        }
+        assert!(parked, "stream write must park once send buffer fills");
+        assert!(
+            client
+                .shared
+                .write_wakers
+                .lock()
+                .unwrap()
+                .contains_key(&send_id),
+            "parked SendStream must have registered a write waker"
+        );
+        drop(send);
+        assert!(
+            !client
+                .shared
+                .write_wakers
+                .lock()
+                .unwrap()
+                .contains_key(&send_id),
+            "dropping SendStream must remove its write_wakers entry (no leak)"
+        );
+
+        // Part 2: Dropping a RecvStream dispatches any WakeEvents produced by
+        // `discard_stream_recv` (e.g. `wake_all_writes` when retiring frees capacity).
+        let sibling_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let sibling_waker = Waker::from(sibling_flag.clone());
+        client.shared.register_write_waker(999, &sibling_waker);
+        let (_s2, recv2) = client.open_bi();
+        client
+            .shared
+            .core
+            .lock()
+            .unwrap()
+            .test_arm_wake_all_writes();
+        drop(recv2);
+        assert!(
+            sibling_flag.0.load(Ordering::SeqCst),
+            "RecvStream::drop must drain and dispatch pending WakeEvents to parked sibling writers"
+        );
+
+        // Part 3: RecvStream::poll_read (data / EOF path) also dispatches pending
+        // WakeEvents to parked sibling writers.
+        let (mut srv_send, mut cli_recv) = {
+            let (mut s3, _r3) = _server.open_bi();
+            tokio::io::AsyncWriteExt::write_all(&mut s3, b"x")
+                .await
+                .unwrap();
+            s3.finish();
+            let (_c3, r3) = client.accept_bi().await.unwrap();
+            (s3, r3)
+        };
+        let _ = &mut srv_send;
+        // Wait briefly for the byte to arrive at client core.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let sibling_flag2 = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let sibling_waker2 = Waker::from(sibling_flag2.clone());
+        client.shared.register_write_waker(1000, &sibling_waker2);
+        client
+            .shared
+            .core
+            .lock()
+            .unwrap()
+            .test_arm_wake_all_writes();
+        let mut rbuf_backing = [0u8; 8];
+        let mut rbuf = ReadBuf::new(&mut rbuf_backing);
+        let dummy_waker = Waker::from(Arc::new(FlagWaker(AtomicBool::new(false))));
+        let mut rcx = Context::from_waker(&dummy_waker);
+        assert!(matches!(
+            Pin::new(&mut cli_recv).poll_read(&mut rcx, &mut rbuf),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(
+            sibling_flag2.0.load(Ordering::SeqCst),
+            "RecvStream::poll_read must drain and dispatch pending WakeEvents to parked sibling writers"
         );
     }
 
