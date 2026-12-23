@@ -18,7 +18,7 @@ class RegistryTests(unittest.TestCase):
         for current, stale in [
             ("[286, 339, 469, 519, 569, 713, 735, 1353]",
              "[286, 469, 569, 735, 911, 1180, 1353, 1600]"),
-            ("735, 1353, 1440, 1459]", "735, 911, 1180, 1353]"),
+            ("1440, 1459, 2382, 2911, 3448]", "735, 911, 1180, 1353]"),
         ]:
             with self.subTest(stale=stale):
                 self.assertIn(current, self.spec)

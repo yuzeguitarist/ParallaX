@@ -240,6 +240,7 @@ fn assert_real_safari_shape(fields: &ClientHelloFields, host: &str) {
         ],
         "{host}: Safari key_share GREASE/hybrid/X25519 lengths changed"
     );
+    assert_distinct_hybrid_and_standalone_x25519(fields, host);
 
     assert_eq!(
         fields.ec_point_formats,
@@ -355,6 +356,8 @@ fn assert_parallax_matches_safari(safari: &ClientHelloFields, parallax: &ClientH
         ],
         "ParallaX key_share GREASE/hybrid/X25519 lengths must match Safari"
     );
+    assert_distinct_hybrid_and_standalone_x25519(parallax, "ParallaX");
+    assert_distinct_hybrid_and_standalone_x25519(safari, "apple.com Safari fixture");
     let safari_ks = non_grease_key_share_groups(safari);
     assert_eq!(
         safari_ks,
@@ -482,11 +485,32 @@ struct ClientHelloFields {
     ec_point_formats: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct KeyShare {
     group: u16,
     #[allow(dead_code)] // Retained for diagnostic logging.
     len: usize,
+    bytes: Vec<u8>,
+}
+
+fn assert_distinct_hybrid_and_standalone_x25519(fields: &ClientHelloFields, label: &str) {
+    let hybrid = fields
+        .key_shares
+        .iter()
+        .find(|share| share.group == GROUP_X25519_MLKEM768)
+        .expect("hybrid X25519MLKEM768 key_share present");
+    let standalone = fields
+        .key_shares
+        .iter()
+        .find(|share| share.group == GROUP_X25519)
+        .expect("standalone X25519 key_share present");
+    assert_eq!(hybrid.bytes.len(), 1216, "{label}: hybrid key_share len");
+    assert_eq!(standalone.bytes.len(), 32, "{label}: X25519 key_share len");
+    assert_ne!(
+        &hybrid.bytes[1184..1216],
+        &standalone.bytes[..32],
+        "{label}: hybrid X25519MLKEM768 trailing X25519 share must be distinct from standalone X25519 share"
+    );
 }
 
 fn parse_client_hello(record: &[u8]) -> Result<ClientHelloFields, String> {
@@ -916,8 +940,8 @@ fn parse_key_shares(data: &[u8]) -> Result<Vec<KeyShare>, String> {
     while inner.pos < body.len() {
         let group = inner.u16()?;
         let len = inner.u16()? as usize;
-        inner.skip(len)?;
-        shares.push(KeyShare { group, len });
+        let bytes = inner.bytes(len)?.to_vec();
+        shares.push(KeyShare { group, len, bytes });
     }
     Ok(shares)
 }
@@ -964,11 +988,6 @@ impl<'a> Cursor<'a> {
         let out = &self.data[self.pos..self.pos + len];
         self.pos += len;
         Ok(out)
-    }
-
-    fn skip(&mut self, len: usize) -> Result<(), String> {
-        let _ = self.bytes(len)?;
-        Ok(())
     }
 }
 

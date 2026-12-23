@@ -290,7 +290,7 @@ Carried as the trailing byte of `SERVER_KEY_EXCHANGE` (§5.6).
 | Name | Values |
 |------|--------|
 | `CONNECT_RECORD_SIZE_BANDS` | `[286, 339, 469, 519, 569, 713, 735, 1353]` |
-| `PQ_FLIGHT_RECORD_TARGETS` | `[144, 191, 286, 339, 469, 519, 569, 713, 735, 1353, 1440, 1459]` |
+| `PQ_FLIGHT_RECORD_TARGETS` | `[286, 339, 469, 519, 569, 713, 735, 1203, 1353, 1440, 1459, 2382, 2911, 3448]` |
 | `SHAPED_RECORD_SIZE_JITTER` | `96` |
 | `PQ_FLIGHT_RECORD_MIN` | `144` |
 | `PQ_FLIGHT_AGGREGATE_PAD_MIN` / `_MAX` | `64` / `512` |
@@ -1614,8 +1614,8 @@ target sizes drawn from fixed bands:
   unchanged. If no band fits (large 0-RTT payload) shaping is skipped for that
   record and its size is dominated by the payload.
 - **PQ handshake flight (`PX1Q`, `PX1K`, identity).** Chunked and shaped to
-  `PQ_FLIGHT_RECORD_TARGETS = [144, 191, 286, 339, 469, 519, 569, 713, 735, 1353,
-  1440, 1459]`, with a minimum chunk body size of `PQ_FLIGHT_RECORD_MIN = 144`
+  `PQ_FLIGHT_RECORD_TARGETS = [286, 339, 469, 519, 569, 713, 735, 1203, 1353,
+  1440, 1459, 2382, 2911, 3448]`, with a minimum chunk body size of `PQ_FLIGHT_RECORD_MIN = 144`
   (no tiny records), and a per-session aggregate pad in
   `[PQ_FLIGHT_AGGREGATE_PAD_MIN, PQ_FLIGHT_AGGREGATE_PAD_MAX] = [64, 512]`
   applied by the seal layer to decorrelate the total flight size. Centers use
