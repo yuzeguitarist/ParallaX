@@ -2199,6 +2199,7 @@ impl ClientMuxPool {
             // QUIC accept loop; the substreams themselves then flow over QUIC bidis.
             let (mut server_read_half, mut server_write_half) = server.into_split();
             let (mut seal_to_server, _open_from_server) = data_session.into_data_codecs();
+            seal_to_server.set_tls_in_tls_shaping(self.traffic.tls_in_tls_shaping);
             let signal = MuxFrame::encode_borrowed(0, MuxFrameKind::Cover, &[])?;
             let signal_record = seal_to_server
                 .seal(&signal, &mut OsRng)
@@ -5189,16 +5190,21 @@ where
         let mut flush_unaligned = false;
 
         loop {
-            // For multi-record partial-buffer bulk bursts (e.g. a 64 KiB socket
-            // burst = 4*16383 + 4), seal and write the full records first, then
-            // carry the tiny remainder into the next read (non-blocking drain
-            // first, then a bounded 1ms tail-hold so paced bulk writes merge
-            // without periodic runts while HTTP/1.1 keep-alive never stalls).
-            // Single-record interactive reads (n <= max_chunk_len) pay 0ms.
+            // For multi-record partial-buffer bulk bursts with a tiny
+            // kernel-alignment remainder (<= BULK_RUNT_CARRY_MAX, e.g. 64 KiB =
+            // 4*16383 + 4), seal and write the full records first, then carry
+            // the tiny remainder into the next read (non-blocking drain first,
+            // then a bounded 1ms tail-hold). Larger non-aligned keep-alive/RPC
+            // writes and single-record interactive reads pay 0ms tail delay.
+            const BULK_RUNT_CARRY_MAX: usize = 512;
             let (seal_len, rem) =
                 if !flush_unaligned && n < cap && max_chunk_len > 0 && n > max_chunk_len {
                     let rem = n % max_chunk_len;
-                    (n - rem, rem)
+                    if rem > 0 && rem <= BULK_RUNT_CARRY_MAX {
+                        (n - rem, rem)
+                    } else {
+                        (n, 0)
+                    }
                 } else {
                     (n, 0)
                 };
@@ -15209,7 +15215,7 @@ mod tests {
             .unwrap();
         let fb_payload_len = fb_rec.len() - crate::tls::record::TLS_HEADER_LEN;
         assert!(
-            [30, 44, 47, 53, 98].contains(&fb_payload_len),
+            [30, 44].contains(&fb_payload_len),
             "unexpected C2S feedback payload len {fb_payload_len}"
         );
         let fb_pt = server_open.open(&fb_rec).unwrap();

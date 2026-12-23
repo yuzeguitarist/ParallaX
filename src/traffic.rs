@@ -835,13 +835,17 @@ impl BulkFeedbackCadence {
     const MAX_THRESHOLD_BYTES: usize = 256 * 1024;
     const DATA_RECORD_WIRE_OVERHEAD: usize = 18; // 2B pad-len trailer + 16B AEAD tag
 
-    /// Observed Safari 27 C2S H2 small control record payload lengths
-    /// (`safari27_tcp_records.tsv` / `safari27_tcp_bigpost_records.tsv`).
-    const SAFARI_C2S_FEEDBACK_TARGETS: [usize; 8] = [30, 30, 30, 44, 44, 47, 53, 98];
+    /// Observed Safari 27 C2S H2 small control record payload lengths during
+    /// bulk downloads (`safari27_tcp_records.tsv`: 44B = 51.7%, 30B = 47.9%,
+    /// combined 99.6% of small C2S AppData records).
+    const SAFARI_C2S_FEEDBACK_TARGETS: [usize; 10] = [44, 44, 44, 44, 44, 30, 30, 30, 30, 30];
 
     /// Observed Safari 27 S2C H2 `WINDOW_UPDATE` / control record payload
-    /// lengths during bulk uploads (`safari27_tcp_bigpost_records.tsv`).
-    const SAFARI_S2C_FEEDBACK_TARGETS: [usize; 9] = [26, 26, 30, 30, 30, 43, 56, 56, 108];
+    /// lengths during bulk uploads (`safari27_tcp_bigpost_records.tsv`:
+    /// 26B = 45.7%, 30B = 28.2%, 56B = 18.1%, 108B = 6.0%; combined 98.0%).
+    const SAFARI_S2C_FEEDBACK_TARGETS: [usize; 16] = [
+        26, 26, 26, 26, 26, 26, 26, 30, 30, 30, 30, 30, 56, 56, 56, 108,
+    ];
 
     pub fn new<R: Rng + ?Sized>(rng: &mut R) -> Self {
         Self {
@@ -1493,8 +1497,8 @@ mod tests {
             "byte cadence must be jittered, not fixed-period: {unique:?}"
         );
 
-        let c2s_expected = [30usize, 44, 47, 53, 98];
-        let s2c_expected = [26usize, 30, 43, 56, 108];
+        let c2s_expected = [30usize, 44];
+        let s2c_expected = [26usize, 30, 56, 108];
         let mut c2s_seen = std::collections::BTreeSet::new();
         let mut s2c_seen = std::collections::BTreeSet::new();
         for _ in 0..256 {

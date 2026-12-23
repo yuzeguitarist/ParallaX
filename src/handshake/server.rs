@@ -5924,6 +5924,51 @@ async fn server_mux_upstream_task(
 /// reader). The channel closing (client `Fin` — the reader dropped the upload
 /// sender) half-closes the target write and returns Ok, so the target can keep
 /// streaming back (the paired reader stays live).
+async fn write_all_vectored_chunks(
+    writer: &mut OwnedWriteHalf,
+    chunks: &[Zeroizing<Vec<u8>>],
+) -> io::Result<()> {
+    let mut chunk_idx = 0usize;
+    let mut byte_off = 0usize;
+    let mut slices = [io::IoSlice::new(&[]); 16];
+    while chunk_idx < chunks.len() {
+        let mut count = 0usize;
+        for (i, chunk) in chunks[chunk_idx..].iter().enumerate() {
+            if count == slices.len() {
+                break;
+            }
+            let start = if i == 0 { byte_off } else { 0 };
+            if start < chunk.len() {
+                slices[count] = io::IoSlice::new(&chunk[start..]);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        let written = writer.write_vectored(&slices[..count]).await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "mux target vectored write returned 0 bytes",
+            ));
+        }
+        let mut rem = written;
+        while chunk_idx < chunks.len() && rem > 0 {
+            let avail = chunks[chunk_idx].len() - byte_off;
+            if rem < avail {
+                byte_off += rem;
+                rem = 0;
+            } else {
+                rem -= avail;
+                chunk_idx += 1;
+                byte_off = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn server_mux_upload_drain(
     mut upload_rx: mpsc::Receiver<Zeroizing<Vec<u8>>>,
     mut target_write: OwnedWriteHalf,
@@ -5933,11 +5978,36 @@ async fn server_mux_upload_drain(
     downlink: &ServerMuxStreamTx,
     activity: RelayActivity,
 ) -> Result<(), HandshakeServerError> {
+    let mut batch: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(16);
     while let Some(payload) = upload_rx.recv().await {
-        if payload.is_empty() {
+        batch.clear();
+        if !payload.is_empty() {
+            batch.push(payload);
+        }
+        while batch.len() < 16 {
+            match upload_rx.try_recv() {
+                Ok(next) => {
+                    if !next.is_empty() {
+                        batch.push(next);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if batch.is_empty() {
             continue;
         }
-        match timeout(write_timeout, target_write.write_all(&payload)).await {
+        let write_res = if batch.len() == 1 {
+            timeout(write_timeout, target_write.write_all(&batch[0])).await
+        } else {
+            timeout(
+                write_timeout,
+                write_all_vectored_chunks(&mut target_write, &batch),
+            )
+            .await
+        };
+        batch.clear();
+        match write_res {
             Ok(Ok(())) => bump_relay_activity(&activity),
             Ok(Err(err)) => {
                 tracing::debug!(cid, stream_id, "mux target write failed; resetting stream");
@@ -6014,7 +6084,7 @@ impl DataRelay {
             retained_quic,
             cid,
         } = self;
-        let target_buf = Zeroizing::new(vec![0_u8; relay_read_buffer_len(chunk_size)]);
+        let target_buf = ZeroizePrefixBuf::new(relay_read_buffer_len(chunk_size));
 
         // QUIC fast-plane path: the client (the bidi opener) ran the probe over an
         // HTTP/3 request bidi during establishment and committed its relay to that
@@ -6795,7 +6865,7 @@ async fn serve_mux_quic_substream_inner(
     let idle_timeout = fallback_idle_timeout();
     let timing = TimingProfile::from_config(traffic);
     let cover = CoverTrafficProfile::from_config(traffic);
-    let target_buf = Zeroizing::new(vec![0_u8; relay_read_buffer_len(chunk_size)]);
+    let target_buf = ZeroizePrefixBuf::new(relay_read_buffer_len(chunk_size));
     let mut server_seal = server_seal;
     server_seal.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
 
@@ -7571,7 +7641,7 @@ async fn server_mux_target_reader_loop(
             crate::tls::record::TlsRecordError::PayloadTooLarge(0).into(),
         ));
     }
-    let mut target_buf = Zeroizing::new(vec![0_u8; relay_read_buffer_len(max_payload_len)]);
+    let mut target_buf = ZeroizePrefixBuf::new(relay_read_buffer_len(max_payload_len));
     let mut rng = StdRng::from_entropy();
     let mut tail = payload_pool.take();
     let mut tail_deadline = None;
@@ -7599,7 +7669,10 @@ async fn server_mux_target_reader_loop(
             target_read.read(&mut target_buf).await
         };
         let n = match read {
-            Ok(n) => n,
+            Ok(n) => {
+                target_buf.note_written(n);
+                n
+            }
             Err(err) => {
                 // Target read failed: tell the client to tear down this substream
                 // promptly (best-effort) instead of letting it dangle until the
@@ -7621,8 +7694,11 @@ async fn server_mux_target_reader_loop(
         let received_at = Instant::now();
         bump_relay_activity(&activity);
         let (n, eof_ready) =
-            match drain_ready_tcp_read_detecting_eof(&target_read, &mut target_buf, n) {
-                Ok(pair) => pair,
+            match drain_ready_tcp_read_detecting_eof(&target_read, target_buf.as_mut_slice(), n) {
+                Ok(pair) => {
+                    target_buf.note_written(pair.0);
+                    pair
+                }
                 Err(err) => {
                     // Drain of additional ready bytes failed: same prompt teardown as
                     // the primary read-error path above.
@@ -7638,7 +7714,7 @@ async fn server_mux_target_reader_loop(
             // Target already closed immediately after this payload: flush any
             // buffered tail + full chunks and atomically pair the final payload
             // chunk with `Fin` so the writer packs `Data + Fin` in one record.
-            let mut input = &target_buf[..n];
+            let mut input = &target_buf.as_slice()[..n];
             if !tail.is_empty() {
                 let take = mux_tail_append_len(tail.len(), input.len(), max_payload_len);
                 tail.extend_from_slice(&input[..take]);
@@ -7674,13 +7750,13 @@ async fn server_mux_target_reader_loop(
             && (first_reply || n <= SERVER_MUX_SHORT_REPLY_MAX);
         first_reply = false;
         if timing.is_enabled() || flush_short_reply {
-            for chunk in target_buf[..n].chunks(max_payload_len) {
+            for chunk in target_buf.as_slice()[..n].chunks(max_payload_len) {
                 downlink
                     .send(MuxFrameKind::Data, payload_pool.take_filled(chunk))
                     .await?;
             }
         } else {
-            let mut input = &target_buf[..n];
+            let mut input = &target_buf.as_slice()[..n];
             while !input.is_empty() {
                 if tail.is_empty() && input.len() >= max_payload_len {
                     downlink
@@ -9200,6 +9276,72 @@ impl<W: LegWriter> LegWriter for BoundedLegWriter<'_, W> {
     }
 }
 
+/// Maximum sub-record remainder (bytes) held for up to 1 ms on non-saturated
+/// multi-record single-stream reads so kernel socket alignment tails
+/// (`64 KiB % 16383 = 4`, `128 KiB % 16383 = 8`, `256 KiB % 16383 = 16`, etc.)
+/// coalesce into full records without delaying normal keep-alive responses.
+const BULK_RUNT_CARRY_MAX: usize = 512;
+
+/// Zero-initialized read buffer that tracks the high-water written prefix and
+/// zeroizes only `&mut buf[..written]` on drop. Prevents faulting untouched
+/// demand-zero OS pages on short substreams while guaranteeing every byte read
+/// from a target socket is wiped before the buffer is freed.
+struct ZeroizePrefixBuf {
+    buf: Vec<u8>,
+    written: usize,
+}
+
+impl ZeroizePrefixBuf {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: vec![0_u8; len],
+            written: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_vec(buf: Vec<u8>) -> Self {
+        let written = buf.len();
+        Self { buf, written }
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+
+    fn note_written(&mut self, end: usize) {
+        self.written = self.written.max(end.min(self.buf.len()));
+    }
+}
+
+impl std::ops::Deref for ZeroizePrefixBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for ZeroizePrefixBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for ZeroizePrefixBuf {
+    fn drop(&mut self) {
+        self.buf[..self.written].zeroize();
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn server_download_loop<W>(
@@ -9219,7 +9361,7 @@ where
         target_read,
         &mut client_write,
         server_seal,
-        Zeroizing::new(target_buf),
+        ZeroizePrefixBuf::from_vec(target_buf),
         timing,
         cover,
         activity,
@@ -9234,7 +9376,7 @@ async fn server_download_loop_with_idle_timeout<W>(
     target_read: OwnedReadHalf,
     client_write: &mut W,
     server_seal: DataRecordCodec,
-    target_buf: Zeroizing<Vec<u8>>,
+    target_buf: ZeroizePrefixBuf,
     timing: TimingProfile,
     cover: CoverTrafficProfile,
     activity: RelayActivity,
@@ -9278,7 +9420,7 @@ async fn server_download_relay<W>(
     mut target_read: OwnedReadHalf,
     client_write: &mut W,
     mut server_seal: DataRecordCodec,
-    mut target_buf: Zeroizing<Vec<u8>>,
+    mut target_buf: ZeroizePrefixBuf,
     timing: TimingProfile,
     cover: CoverTrafficProfile,
     activity: RelayActivity,
@@ -9297,10 +9439,10 @@ where
     // Align the read capacity down to an exact multiple of `max_chunk_len`
     // (e.g. `16 * 16383 = 262,128` rather than `262,144`) so saturated reads
     // emit exact `16401B` full records with zero periodic `34B` runt remainder.
-    // On non-saturated multi-record bulk reads (e.g. 64 KiB / 128 KiB kernel
-    // socket chunks), flush the aligned full-record prefix first and check
-    // non-blocking `drain_ready_tcp_read` for the next bulk burst before flushing
-    // the tiny tail (0ms delay if the target stopped sending or hit EOF).
+    // On non-saturated multi-record bulk reads with a tiny kernel-alignment tail
+    // (e.g. 64 KiB = 4*16383 + 4 or 128 KiB = 8*16383 + 8, `rem <= 512`), flush
+    // the aligned full-record prefix first and check non-blocking
+    // `drain_ready_tcp_read` before holding the tiny tail for at most 1ms.
     if !cover.is_enabled() && !timing.is_enabled() {
         let max_chunk_len = server_seal.max_plaintext_len().max(1);
         let cap = if target_buf.len() > max_chunk_len {
@@ -9308,42 +9450,49 @@ where
         } else {
             target_buf.len()
         };
-        let mut spare_buf: Option<Zeroizing<Vec<u8>>> = None;
+        let mut spare_buf: Option<ZeroizePrefixBuf> = None;
         let mut spare_scratch: Option<RelaySealScratch> = None;
 
         // Prime: read the first burst.
-        let mut n = target_read.read(&mut target_buf[..cap]).await?;
+        let mut n = target_read
+            .read(&mut target_buf.as_mut_slice()[..cap])
+            .await?;
+        target_buf.note_written(n);
         if n == 0 {
             finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
             return Ok(server_seal);
         }
         bump_relay_activity(&activity);
-        n = drain_ready_tcp_read(&target_read, &mut target_buf[..cap], n)?;
+        n = drain_ready_tcp_read(&target_read, &mut target_buf.as_mut_slice()[..cap], n)?;
+        target_buf.note_written(n);
 
         loop {
             if n == cap {
                 seal_server_data_records_chunked(
                     &mut server_seal,
-                    &target_buf[..n],
+                    &target_buf.as_slice()[..n],
                     &mut rng,
                     &mut seal_scratch,
                     RelayWriteLog::new(cid, "server->client", "server-download-writer"),
                 )?;
                 #[cfg(test)]
                 DOWNLOAD_READ_AHEAD_ENGAGED.fetch_add(1, Ordering::Relaxed);
-                let spare = spare_buf.get_or_insert_with(|| Zeroizing::new(vec![0_u8; cap]));
+                let spare = spare_buf.get_or_insert_with(|| ZeroizePrefixBuf::new(cap));
                 let next_n = write_batch_with_read_ahead(
                     &mut *client_write,
                     seal_scratch.records_buf.as_slice(),
-                    target_read.read(&mut spare[..cap]),
+                    target_read.read(&mut spare.as_mut_slice()[..cap]),
                 )
                 .await?;
+                spare.note_written(next_n);
                 if next_n == 0 {
                     finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
                     return Ok(server_seal);
                 }
                 bump_relay_activity(&activity);
-                let next_n = drain_ready_tcp_read(&target_read, &mut spare[..cap], next_n)?;
+                let next_n =
+                    drain_ready_tcp_read(&target_read, &mut spare.as_mut_slice()[..cap], next_n)?;
+                spare.note_written(next_n);
 
                 let scratch_slot = spare_scratch
                     .get_or_insert_with(|| RelaySealScratch::with_payload_capacity(cap));
@@ -9352,20 +9501,20 @@ where
                 n = next_n;
             } else {
                 // Non-saturated burst: if multiple full records arrived with a
-                // small sub-record tail (e.g. 65536 = 4*16383 + 4 or 131072 =
-                // 8*16383 + 8), seal/write the aligned full records first, try
-                // non-blocking `drain_ready_tcp_read` (0us), and if still
-                // pending hold the tail for at most 1ms on the next read so
-                // bulk socket chunks never emit clockwork 22B/26B runts while
-                // interactive (< max_chunk_len) replies pay 0ms and keep-alive
-                // responses flush promptly.
+                // tiny kernel-alignment tail (rem <= BULK_RUNT_CARRY_MAX, e.g.
+                // 65536 = 4*16383 + 4 or 131072 = 8*16383 + 8), seal/write the
+                // aligned full records first, try non-blocking
+                // `drain_ready_tcp_read` (0us), and if still pending hold the
+                // tiny tail for at most 1ms so bulk socket chunks never emit
+                // clockwork 22B/26B/34B runts while larger non-aligned
+                // keep-alive/RPC responses flush with 0ms tail delay.
                 let full_len = (n / max_chunk_len) * max_chunk_len;
                 let rem = n - full_len;
                 let mut pending = 0usize;
-                if full_len > 0 && rem > 0 {
+                if full_len > 0 && rem > 0 && rem <= BULK_RUNT_CARRY_MAX {
                     seal_server_data_records_chunked(
                         &mut server_seal,
-                        &target_buf[..full_len],
+                        &target_buf.as_slice()[..full_len],
                         &mut rng,
                         &mut seal_scratch,
                         RelayWriteLog::new(cid, "server->client", "server-download-writer"),
@@ -9373,8 +9522,13 @@ where
                     client_write
                         .write_records(seal_scratch.records_buf.as_slice())
                         .await?;
-                    target_buf.copy_within(full_len..n, 0);
-                    let carried = drain_ready_tcp_read(&target_read, &mut target_buf[..cap], rem)?;
+                    target_buf.as_mut_slice().copy_within(full_len..n, 0);
+                    let carried = drain_ready_tcp_read(
+                        &target_read,
+                        &mut target_buf.as_mut_slice()[..cap],
+                        rem,
+                    )?;
+                    target_buf.note_written(carried);
                     if carried > rem {
                         bump_relay_activity(&activity);
                         n = carried;
@@ -9384,7 +9538,7 @@ where
                 } else {
                     seal_server_data_records_chunked(
                         &mut server_seal,
-                        &target_buf[..n],
+                        &target_buf.as_slice()[..n],
                         &mut rng,
                         &mut seal_scratch,
                         RelayWriteLog::new(cid, "server->client", "server-download-writer"),
@@ -9395,7 +9549,7 @@ where
                 }
                 let next_read = tokio::select! {
                     biased;
-                    read = target_read.read(&mut target_buf[pending..cap]) => Some(read),
+                    read = target_read.read(&mut target_buf.as_mut_slice()[pending..cap]) => Some(read),
                     _ = sleep(Duration::from_millis(1)), if pending > 0 => None,
                 };
                 let next_n = match next_read {
@@ -9403,7 +9557,7 @@ where
                         if pending > 0 {
                             seal_server_data_records_chunked(
                                 &mut server_seal,
-                                &target_buf[..pending],
+                                &target_buf.as_slice()[..pending],
                                 &mut rng,
                                 &mut seal_scratch,
                                 RelayWriteLog::new(cid, "server->client", "server-download-writer"),
@@ -9416,7 +9570,10 @@ where
                             .await?;
                         return Ok(server_seal);
                     }
-                    Some(Ok(read_n)) => read_n,
+                    Some(Ok(read_n)) => {
+                        target_buf.note_written(pending + read_n);
+                        read_n
+                    }
                     Some(Err(err)) => return Err(err.into()),
                     None => {
                         // 1ms carry window elapsed without more bytes: flush the
@@ -9426,20 +9583,27 @@ where
                     }
                 };
                 bump_relay_activity(&activity);
-                n = drain_ready_tcp_read(&target_read, &mut target_buf[..cap], pending + next_n)?;
+                n = drain_ready_tcp_read(
+                    &target_read,
+                    &mut target_buf.as_mut_slice()[..cap],
+                    pending + next_n,
+                )?;
+                target_buf.note_written(n);
             }
         }
     }
 
     if !cover.is_enabled() {
         loop {
-            let n = target_read.read(&mut target_buf).await?;
+            let n = target_read.read(target_buf.as_mut_slice()).await?;
+            target_buf.note_written(n);
             if n == 0 {
                 finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
                 return Ok(server_seal);
             }
             bump_relay_activity(&activity);
-            let n = drain_ready_tcp_read(&target_read, &mut target_buf, n)?;
+            let n = drain_ready_tcp_read(&target_read, target_buf.as_mut_slice(), n)?;
+            target_buf.note_written(n);
 
             let delay = timing.sample_delay(&mut rng);
             if !delay.is_zero() {
@@ -9449,7 +9613,7 @@ where
             write_server_data_records_chunked(
                 &mut *client_write,
                 &mut server_seal,
-                &target_buf[..n],
+                &target_buf.as_slice()[..n],
                 &mut rng,
                 &mut seal_scratch,
                 RelayWriteLog::new(cid, "server->client", "server-download-writer"),
@@ -9476,14 +9640,16 @@ where
                     Instant::now() + cover.sample_interval(&mut rng),
                 );
             }
-            read = target_read.read(&mut target_buf) => {
+            read = target_read.read(target_buf.as_mut_slice()) => {
                 let n = read?;
+                target_buf.note_written(n);
                 if n == 0 {
                     finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
                     return Ok(server_seal);
                 }
                 bump_relay_activity(&activity);
-                let n = drain_ready_tcp_read(&target_read, &mut target_buf, n)?;
+                let n = drain_ready_tcp_read(&target_read, target_buf.as_mut_slice(), n)?;
+                target_buf.note_written(n);
 
                 let delay = timing.sample_delay(&mut rng);
                 if !delay.is_zero() {
@@ -9493,7 +9659,7 @@ where
                 write_server_data_records_chunked(
                     &mut *client_write,
                     &mut server_seal,
-                    &target_buf[..n],
+                    &target_buf.as_slice()[..n],
                     &mut rng,
                     &mut seal_scratch,
                     RelayWriteLog::new(cid, "server->client", "server-download-writer"),
@@ -19818,7 +19984,7 @@ mod tests {
                 target_read,
                 &mut writer,
                 codec,
-                Zeroizing::new(vec![0_u8; max_plaintext_len(0)]),
+                ZeroizePrefixBuf::new(max_plaintext_len(0)),
                 TimingProfile::from_config(TrafficConfig::default()),
                 CoverTrafficProfile::from_config(TrafficConfig::default()),
                 Arc::new(AtomicU64::new(relay_now_millis())),
@@ -19899,7 +20065,7 @@ mod tests {
             target_read,
             &mut writer,
             make_codec(),
-            Zeroizing::new(vec![0_u8; 256 * 1024]),
+            ZeroizePrefixBuf::new(256 * 1024),
             TimingProfile::from_config(TrafficConfig::default()),
             CoverTrafficProfile::from_config(TrafficConfig::default()),
             Arc::new(AtomicU64::new(relay_now_millis())),
@@ -20234,7 +20400,7 @@ mod tests {
         });
 
         // 1) Trigger S2C reverse feedback and verify exact Safari BigPost S2C
-        //    size ({26, 30, 43, 56, 108}), empty plaintext, and zero activity bump.
+        //    size ({26, 30, 56, 108}), empty plaintext, and zero activity bump.
         downlink.request_bulk_feedback();
         let fb_rec = timeout(Duration::from_secs(2), read_record(&mut s2c_client))
             .await
@@ -20242,7 +20408,7 @@ mod tests {
             .unwrap();
         let fb_payload_len = fb_rec.len() - TLS_HEADER_LEN;
         assert!(
-            [26, 30, 43, 56, 108].contains(&fb_payload_len),
+            [26, 30, 56, 108].contains(&fb_payload_len),
             "unexpected S2C feedback payload len {fb_payload_len}"
         );
         let fb_pt = client_open.open(&fb_rec).unwrap();
@@ -20266,5 +20432,51 @@ mod tests {
 
         drop(downlink);
         writer.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn zeroize_prefix_buf_tracks_high_water_written_prefix() {
+        let mut zbuf = ZeroizePrefixBuf::new(64 * 1024);
+        assert_eq!(zbuf.written, 0);
+        zbuf.as_mut_slice()[..12].copy_from_slice(b"secret-bytes");
+        zbuf.note_written(12);
+        assert_eq!(zbuf.written, 12);
+        // High-water mark never regresses on shorter subsequent reads and clamps to len.
+        zbuf.note_written(4);
+        assert_eq!(zbuf.written, 12);
+        zbuf.note_written(usize::MAX);
+        assert_eq!(zbuf.written, 64 * 1024);
+        zbuf.written = 12;
+        zbuf.buf[..zbuf.written].zeroize();
+        assert!(zbuf.as_slice()[..12].iter().all(|&b| b == 0));
+    }
+
+    #[tokio::test]
+    async fn write_all_vectored_chunks_roundtrips_multi_chunk_and_empty_entries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let (_cr, mut writer) = client.unwrap().into_split();
+        let mut reader = server.unwrap().0;
+
+        let chunks: Vec<Zeroizing<Vec<u8>>> = vec![
+            Zeroizing::new(vec![0x11; 16_370]),
+            Zeroizing::new(Vec::new()),
+            Zeroizing::new(vec![0x22; 16_370]),
+            Zeroizing::new(vec![0x33; 1_024]),
+        ];
+        let expected: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+        let reader_task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        write_all_vectored_chunks(&mut writer, &chunks)
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+        assert_eq!(reader_task.await.unwrap(), expected);
     }
 }
