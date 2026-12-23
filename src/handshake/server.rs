@@ -592,22 +592,25 @@ impl Drop for PendingReplayEntry {
     fn drop(&mut self) {
         if self.reserved {
             match self.cache.try_lock() {
-                Ok(mut cache) => cache.release_pending(&self.entry.transcript_fingerprint),
+                Ok(mut cache) => {
+                    cache.release_pending(&self.entry.nonce, &self.entry.transcript_fingerprint)
+                }
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned
                     .into_inner()
-                    .release_pending(&self.entry.transcript_fingerprint),
+                    .release_pending(&self.entry.nonce, &self.entry.transcript_fingerprint),
                 Err(std::sync::TryLockError::WouldBlock) => {
                     let cache = Arc::clone(&self.cache);
+                    let nonce = self.entry.nonce;
                     let transcript = self.entry.transcript_fingerprint;
                     let admission = self.admission.clone();
-                    // A journal fsync may own the cache lock. Cleanup must not
-                    // block the async executor behind that filesystem operation.
+                    // A journal operation or concurrent staging may own the cache lock.
+                    // Cleanup must not block the async executor behind it.
                     tokio::task::spawn_blocking(move || {
                         let _admission = admission;
                         cache
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .release_pending(&transcript)
+                            .release_pending(&nonce, &transcript)
                     });
                 }
             }
@@ -1342,7 +1345,7 @@ async fn handle_connection_inner(
             } else {
                 None
             };
-            let handshake = accept_authenticated_with_origin(
+            let handshake = match accept_authenticated_with_origin(
                 client,
                 config,
                 psk,
@@ -1351,8 +1354,31 @@ async fn handle_connection_inner(
                 first_record,
                 client_hello,
                 predialed_origin,
+                true,
             )
-            .await?;
+            .await?
+            {
+                AuthenticatedAcceptOutcome::Established(handshake) => handshake,
+                AuthenticatedAcceptOutcome::FallbackSplice {
+                    client,
+                    fallback,
+                    pending_to_fallback,
+                } => {
+                    // Release the provisional replay reservation (and never derive
+                    // epoch-0 ParallaX keys) before handing the live origin splice
+                    // to the fallback relay pool so mutated-ClientHello active
+                    // probes see the bare origin's complete TLS flight or alert.
+                    drop(pending_replay);
+                    return relay_admitted_fallback(
+                        client,
+                        "",
+                        pending_to_fallback,
+                        Some(PredialedOrigin::Ready(fallback)),
+                        &mut admission,
+                    )
+                    .await;
+                }
+            };
             tracing::info!(
                 cid,
                 sni = %handshake.client_hello.sni,
@@ -1646,6 +1672,36 @@ fn authenticated_decision(
     }))
 }
 
+#[allow(clippy::large_enum_variant)]
+enum AuthenticatedAcceptOutcome {
+    Established(AuthenticatedHandshake),
+    /// The origin rejected or downgraded the handshake (TLS alert, TLS 1.2 under
+    /// `strict_tls13`, second HRR, or invalid HRR retry) BEFORE any ParallaX
+    /// session keys were derived. Splice the live sockets transparently so a
+    /// keyless active prober mutating unauthenticated ClientHello fields sees
+    /// the bare origin's complete response.
+    FallbackSplice {
+        client: TcpStream,
+        fallback: TcpStream,
+        pending_to_fallback: Vec<u8>,
+    },
+}
+
+enum ForwardedServerHelloOutcome {
+    Hello(ForwardedServerHello),
+    /// The origin emitted a TLS alert record, which was already forwarded
+    /// verbatim to `client`. Strictly terminal: no ParallaX keys may be derived.
+    OriginAlertForwarded,
+}
+
+enum ClientHrrRetryOutcome {
+    Retry(Vec<u8>),
+    /// Client sent a non-matching/malformed post-HRR record (or duplicate CCS
+    /// or non-canonical alert). Forward `pending_to_fallback` verbatim to the
+    /// origin via fallback splice instead of closing without the origin's alert.
+    FallbackBytes(Vec<u8>),
+}
+
 pub async fn accept_authenticated(
     client: TcpStream,
     config: &ServerConfig,
@@ -1655,7 +1711,7 @@ pub async fn accept_authenticated(
     first_client_record: Vec<u8>,
     client_hello: AuthenticatedHello,
 ) -> Result<AuthenticatedHandshake, HandshakeServerError> {
-    accept_authenticated_with_origin(
+    match accept_authenticated_with_origin(
         client,
         config,
         psk,
@@ -1664,8 +1720,15 @@ pub async fn accept_authenticated(
         first_client_record,
         client_hello,
         None,
+        false,
     )
-    .await
+    .await?
+    {
+        AuthenticatedAcceptOutcome::Established(handshake) => Ok(handshake),
+        AuthenticatedAcceptOutcome::FallbackSplice { .. } => {
+            unreachable!("fallback splice handoff is disabled for direct accept_authenticated")
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1678,7 +1741,8 @@ async fn accept_authenticated_with_origin(
     first_client_record: Vec<u8>,
     client_hello: AuthenticatedHello,
     origin: Option<PredialedOrigin>,
-) -> Result<AuthenticatedHandshake, HandshakeServerError> {
+    splice_on_origin_reject: bool,
+) -> Result<AuthenticatedAcceptOutcome, HandshakeServerError> {
     // Dialing the fallback origin fails before we own it, so only `client` needs a
     // graceful FIN here (a bare `?`-drop with client RX queued would RST).
     let mut fallback =
@@ -1693,15 +1757,30 @@ async fn accept_authenticated_with_origin(
         };
     // From here both `client` and `fallback` are owned; every error must FIN BOTH
     // (never a bare drop → RST), even though the peer is already PSK-authenticated.
-    // Run the fallible forward-and-derive body in a closure and close both on Err.
+    // Always forward origin TLS alerts verbatim so mutating unauthenticated
+    // ClientHello cipher suites/extensions never produces a 0-byte silent close.
     let forward = async {
         tune_tcp_stream(&fallback)?;
-        let forwarded = read_forwarded_server_hello(&mut fallback, &mut client, false).await?;
+        let forwarded = read_forwarded_server_hello(&mut fallback, &mut client, true).await?;
         Ok::<_, HandshakeServerError>(forwarded)
     }
     .await;
     let forwarded = match forward {
-        Ok(forwarded) => forwarded,
+        Ok(ForwardedServerHelloOutcome::Hello(forwarded)) => forwarded,
+        Ok(ForwardedServerHelloOutcome::OriginAlertForwarded) => {
+            if splice_on_origin_reject {
+                return Ok(AuthenticatedAcceptOutcome::FallbackSplice {
+                    client,
+                    fallback,
+                    pending_to_fallback: Vec::new(),
+                });
+            }
+            tokio::join!(
+                graceful_close_tcp_stream(client),
+                graceful_close_tcp_stream(fallback),
+            );
+            return Err(ServerHelloError::NotHandshakeRecord.into());
+        }
         Err(err) => {
             tokio::join!(
                 graceful_close_tcp_stream(client),
@@ -1711,14 +1790,21 @@ async fn accept_authenticated_with_origin(
         }
     };
     if config.strict_tls13 && !forwarded.parsed.tls13_selected {
-        // Mirror the origin's ServerHello to the client, then close BOTH sockets the
-        // same drain->FIN way every other exit does so a strict-TLS1.3 reject is a
-        // FIN, never a RST. The origin (`fallback`) side matters too: dropping it bare
-        // with bytes still queued (e.g. the rest of its handshake flight) makes the
-        // kernel RST the origin, an asymmetry no other teardown produces — drain->FIN
-        // it like the client. Swallow a write error here: we tear the connection down
-        // regardless and must still FIN.
-        let _ = write_all_with_handshake_timeout(&mut client, &forwarded.raw_record).await;
+        // Mirror the origin's ServerHello to the client. In live server handling
+        // (`splice_on_origin_reject`), hand off to the fallback splice with NO
+        // ParallaX keys derived so the origin's full TLS 1.2 flight reaches a
+        // probe that mutated unauthenticated cipher suites; for direct
+        // `accept_authenticated`, drain->FIN both sockets and return Tls13Required.
+        let write_ok = write_all_with_handshake_timeout(&mut client, &forwarded.raw_record)
+            .await
+            .is_ok();
+        if splice_on_origin_reject && write_ok {
+            return Ok(AuthenticatedAcceptOutcome::FallbackSplice {
+                client,
+                fallback,
+                pending_to_fallback: Vec::new(),
+            });
+        }
         tokio::join!(
             graceful_close_tcp_stream(client),
             graceful_close_tcp_stream(fallback),
@@ -1729,28 +1815,58 @@ async fn accept_authenticated_with_origin(
     // round-trip when the origin requests a key-share retry) + derive the epoch-0
     // keys; on any error FIN both sockets rather than bare-dropping (post-auth,
     // but still no RST tell).
+    #[allow(clippy::large_enum_variant)]
+    enum FinishStep {
+        Established(ServerHello, SessionKeys),
+        FallbackSplice(Vec<u8>),
+    }
     let finish = async {
         write_all_with_handshake_timeout(&mut client, &forwarded.raw_record).await?;
         let (final_server_hello, context) = if forwarded.parsed.is_hello_retry_request() {
             let first_ch = parse_client_hello(&first_client_record)
                 .map_err(|_| ServerHelloError::RetryClientHelloInvalid)?;
-            let second_client_hello = forward_client_hrr_retry(
+            let second_client_hello = match forward_client_hrr_retry(
                 &mut client,
                 &mut fallback,
                 &first_ch,
                 &first_client_record,
+                splice_on_origin_reject,
             )
-            .await?;
+            .await?
+            {
+                ClientHrrRetryOutcome::Retry(record) => record,
+                ClientHrrRetryOutcome::FallbackBytes(pending) => {
+                    return Ok::<_, HandshakeServerError>(FinishStep::FallbackSplice(pending));
+                }
+            };
             let next_forwarded =
-                read_forwarded_server_hello(&mut fallback, &mut client, true).await?;
+                match read_forwarded_server_hello(&mut fallback, &mut client, true).await? {
+                    ForwardedServerHelloOutcome::Hello(next_forwarded) => next_forwarded,
+                    ForwardedServerHelloOutcome::OriginAlertForwarded => {
+                        if splice_on_origin_reject {
+                            return Ok(FinishStep::FallbackSplice(Vec::new()));
+                        }
+                        return Err(ServerHelloError::NotHandshakeRecord.into());
+                    }
+                };
             if config.strict_tls13 && !next_forwarded.parsed.tls13_selected {
-                let _ =
-                    write_all_with_handshake_timeout(&mut client, &next_forwarded.raw_record).await;
+                let write_ok =
+                    write_all_with_handshake_timeout(&mut client, &next_forwarded.raw_record)
+                        .await
+                        .is_ok();
+                if splice_on_origin_reject && write_ok {
+                    return Ok(FinishStep::FallbackSplice(Vec::new()));
+                }
                 return Err(HandshakeServerError::Tls13Required);
             }
             if next_forwarded.parsed.is_hello_retry_request() {
-                let _ =
-                    write_all_with_handshake_timeout(&mut client, &next_forwarded.raw_record).await;
+                let write_ok =
+                    write_all_with_handshake_timeout(&mut client, &next_forwarded.raw_record)
+                        .await
+                        .is_ok();
+                if splice_on_origin_reject && write_ok {
+                    return Ok(FinishStep::FallbackSplice(Vec::new()));
+                }
                 return Err(HandshakeServerError::ServerHello(
                     ServerHelloError::UnexpectedHelloRetryRequest,
                 ));
@@ -1768,11 +1884,18 @@ async fn accept_authenticated_with_origin(
             (forwarded.parsed, context)
         };
         let session_keys = derive_server_keys_from_shared(psk, &x25519_shared_secret, &context)?;
-        Ok::<_, HandshakeServerError>((final_server_hello, session_keys))
+        Ok::<_, HandshakeServerError>(FinishStep::Established(final_server_hello, session_keys))
     }
     .await;
     let (final_server_hello, session_keys) = match finish {
-        Ok(done) => done,
+        Ok(FinishStep::Established(hello, keys)) => (hello, keys),
+        Ok(FinishStep::FallbackSplice(pending_to_fallback)) => {
+            return Ok(AuthenticatedAcceptOutcome::FallbackSplice {
+                client,
+                fallback,
+                pending_to_fallback,
+            });
+        }
         Err(err) => {
             tokio::join!(
                 graceful_close_tcp_stream(client),
@@ -1783,14 +1906,16 @@ async fn accept_authenticated_with_origin(
     };
     session_keys.protect_secret_memory();
 
-    Ok(AuthenticatedHandshake {
-        client,
-        fallback,
-        client_hello,
-        server_hello: final_server_hello,
-        session_keys,
-        server_public_key,
-    })
+    Ok(AuthenticatedAcceptOutcome::Established(
+        AuthenticatedHandshake {
+            client,
+            fallback,
+            client_hello,
+            server_hello: final_server_hello,
+            session_keys,
+            server_public_key,
+        },
+    ))
 }
 
 pub async fn relay_fallback(
@@ -1901,25 +2026,37 @@ async fn forward_first_record_to_origin(
 /// is indistinguishable from a real origin under memory pressure. Cooperating
 /// peers (the overwhelming common case) close well within this window.
 const GRACEFUL_FIN_DRAIN_BUDGET: Duration = Duration::from_secs(2);
+/// Hard byte ceiling on the FIN-first lingering drain so an adversarial sender
+/// flooding data during teardown cannot pin CPU/bandwidth for the full wall-clock
+/// budget, while any normal peer's kernel RX buffer drains cleanly to EOF.
+const GRACEFUL_FIN_DRAIN_MAX_BYTES: usize = 256 * 1024;
 
 /// FIN-first graceful half-close of one direction. Sends our FIN (`shutdown`) on
 /// the write half FIRST, then reads-and-discards the peer's remaining bytes until
-/// it closes (`read` == 0) or the bounded budget elapses. Order matters: only by
-/// draining to the peer's EOF *after* we FIN does the receive queue reach empty at
-/// the final drop, making the close a clean FIN. A bare drop — or the old
+/// it closes (`read` == 0) or the bounded time/byte budget elapses. Order matters:
+/// only by draining to the peer's EOF *after* we FIN does the receive queue reach
+/// empty at the final drop, making the close a clean FIN. A bare drop — or the old
 /// drain-then-close under a fast sender — leaves queued bytes at close and the
 /// kernel emits a RST, the exact censor-observable tell a real origin never
 /// produces. (`shutdown(Read)` would NOT help: it neither flushes the receive
 /// queue nor suppresses the RST.)
 async fn graceful_fin_then_drain(read_half: &mut OwnedReadHalf, write_half: &mut OwnedWriteHalf) {
     let _ = write_half.shutdown().await;
-    let mut scratch = [0_u8; 16 * 1024];
+    // Heap-allocate teardown scratch so every caller's async Future state
+    // avoids embedding a multi-KiB array across `.await` points.
+    let mut scratch = vec![0_u8; 4096];
     let deadline = tokio::time::Instant::now() + GRACEFUL_FIN_DRAIN_BUDGET;
+    let mut drained = 0usize;
     loop {
         match tokio::time::timeout_at(deadline, read_half.read(&mut scratch)).await {
-            Ok(Ok(0)) => break,    // peer FIN: recv queue drained, clean close
-            Ok(Ok(_)) => continue, // discard and keep draining
-            _ => break,            // read error or budget elapsed
+            Ok(Ok(0)) => break, // peer FIN: recv queue drained, clean close
+            Ok(Ok(n)) => {
+                drained = drained.saturating_add(n);
+                if drained >= GRACEFUL_FIN_DRAIN_MAX_BYTES {
+                    break;
+                }
+            }
+            _ => break, // read error or budget elapsed
         }
     }
 }
@@ -1927,19 +2064,33 @@ async fn graceful_fin_then_drain(read_half: &mut OwnedReadHalf, write_half: &mut
 /// FIN-first graceful close of a whole `TcpStream` (by mutable ref, so callers can
 /// close on an error path without giving up ownership on the success path).
 /// `AsyncWriteExt::shutdown` on a `TcpStream` half-closes the write side (FIN);
-/// we then drain the peer to EOF (bounded) so the final drop carries no queued
-/// bytes and cannot RST. See [`graceful_fin_then_drain`].
+/// we then drain the peer to EOF (bounded in time and bytes) so the final drop
+/// carries no queued bytes and cannot RST. See [`graceful_fin_then_drain`].
 async fn graceful_fin_then_drain_stream(stream: &mut TcpStream) {
     let _ = stream.shutdown().await;
-    let mut scratch = [0_u8; 16 * 1024];
+    let mut scratch = vec![0_u8; 4096];
     let deadline = tokio::time::Instant::now() + GRACEFUL_FIN_DRAIN_BUDGET;
+    let mut drained = 0usize;
     loop {
         match tokio::time::timeout_at(deadline, stream.read(&mut scratch)).await {
             Ok(Ok(0)) => break,
-            Ok(Ok(_)) => continue,
+            Ok(Ok(n)) => {
+                drained = drained.saturating_add(n);
+                if drained >= GRACEFUL_FIN_DRAIN_MAX_BYTES {
+                    break;
+                }
+            }
             _ => break,
         }
     }
+}
+
+async fn graceful_close_client_halves(
+    client_records: BufferedTlsRecordReader<OwnedReadHalf>,
+    mut client_write: OwnedWriteHalf,
+) {
+    let mut client_read = client_records.into_inner().into_inner();
+    graceful_fin_then_drain(&mut client_read, &mut client_write).await;
 }
 
 /// Drains any ready receive bytes and then half-closes the write side so the
@@ -2104,6 +2255,14 @@ async fn relay_fallback_with_idle_timeout(
     relay_fallback_userspace_with_idle_timeout(client, fallback, idle_timeout).await
 }
 
+enum FallbackRelayEnd {
+    Graceful,
+    /// The camouflage origin itself sent an explicit TCP RST (`ECONNRESET`),
+    /// e.g. on non-TLS `http_garbage` probes. Propagate that TCP RST to the
+    /// client so ParallaX matches a direct connection to the bare origin.
+    OriginReset,
+}
+
 /// Userspace splice with only its client/origin socket pair. Shared by ordinary
 /// fallbacks that cannot use kernel splice and every cap-shed relay, whose fd
 /// reservation deliberately excludes the kernel path's extra descriptors.
@@ -2124,12 +2283,19 @@ async fn relay_fallback_userspace_with_idle_timeout(
     )
     .await;
 
-    // Whatever ended the relay -- the idle timeout, a clean half-close, or an
-    // I/O error mid-stream -- tear both directions down with a graceful FIN
-    // rather than letting the split halves drop. Dropping a socket that still
-    // holds unread bytes makes the kernel send a RST, an observable tell a real
-    // origin would not produce. Drain any ready bytes first so the close stays a
-    // FIN even if a stray record arrived right before teardown.
+    if matches!(outcome, Ok(FallbackRelayEnd::OriginReset)) {
+        // Propagate the origin's explicit TCP RST to the client (matching bare
+        // origin behavior on non-TLS garbage probes), while closing the origin
+        // halves cleanly.
+        let _ = socket2::SockRef::from(client_write.as_ref()).set_linger(Some(Duration::ZERO));
+        drop((client_read, client_write));
+        graceful_fin_then_drain(&mut fallback_read, &mut fallback_write).await;
+        return Ok(());
+    }
+
+    // For every other exit -- idle timeout, clean half-close/FIN, or a client
+    // error -- tear both directions down with a graceful FIN rather than letting
+    // split halves drop with unread RX (which would synthesize a spurious RST).
     graceful_close_fallback_halves(
         &mut client_read,
         &mut client_write,
@@ -2138,7 +2304,7 @@ async fn relay_fallback_userspace_with_idle_timeout(
     )
     .await;
 
-    outcome
+    outcome.map(|_| ())
 }
 
 async fn relay_fallback_userspace_loop(
@@ -2147,7 +2313,7 @@ async fn relay_fallback_userspace_loop(
     fallback_read: &mut OwnedReadHalf,
     fallback_write: &mut OwnedWriteHalf,
     idle_timeout: Duration,
-) -> Result<(), HandshakeServerError> {
+) -> Result<FallbackRelayEnd, HandshakeServerError> {
     let fallback_buffer_len = relay_read_buffer_len(max_plaintext_len(0));
     let mut client_buf = vec![0_u8; fallback_buffer_len];
     let mut fallback_buf = vec![0_u8; fallback_buffer_len];
@@ -2181,14 +2347,24 @@ async fn relay_fallback_userspace_loop(
                     // kernel splice path already polls the write fd against this
                     // idle bound; on elapse, break so the relay tears down.
                     match timeout(idle_timeout, fallback_write.write_all(&client_buf[..n])).await {
-                        Ok(result) => result?,
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset => {
+                            return Ok(FallbackRelayEnd::OriginReset);
+                        }
+                        Ok(Err(err)) => return Err(err.into()),
                         Err(_) => break,
                     }
                     idle_sleep.as_mut().reset(Instant::now() + idle_timeout);
                 }
             }
             read = fallback_read.read(&mut fallback_buf), if !fallback_closed => {
-                let n = read?;
+                let n = match read {
+                    Ok(n) => n,
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {
+                        return Ok(FallbackRelayEnd::OriginReset);
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 if n == 0 {
                     fallback_closed = true;
                     let _ = client_write.shutdown().await;
@@ -2204,7 +2380,7 @@ async fn relay_fallback_userspace_loop(
         }
     }
 
-    Ok(())
+    Ok(FallbackRelayEnd::Graceful)
 }
 
 async fn graceful_close_fallback_halves(
@@ -2250,7 +2426,7 @@ async fn read_forwarded_server_hello<
     fallback: &mut R,
     client: &mut W,
     forward_alerts: bool,
-) -> Result<ForwardedServerHello, HandshakeServerError> {
+) -> Result<ForwardedServerHelloOutcome, HandshakeServerError> {
     timeout(HANDSHAKE_TIMEOUT, async {
         let mut reassembly = ServerHelloReassembly::default();
         let mut ccs_records = 0;
@@ -2258,7 +2434,7 @@ async fn read_forwarded_server_hello<
             let record = read_record(fallback).await?;
             if forward_alerts && record[0] == TLS_CONTENT_ALERT {
                 let _ = client.write_all(&record).await;
-                return Err(ServerHelloError::NotHandshakeRecord.into());
+                return Ok(ForwardedServerHelloOutcome::OriginAlertForwarded);
             }
             if record[0] == 0x14 {
                 if reassembly.started() || !is_compat_change_cipher_spec(&record) {
@@ -2279,17 +2455,20 @@ async fn read_forwarded_server_hello<
             if !reassembly.started() {
                 if let Ok(parsed) = parse_server_hello(&record) {
                     if !parsed.tls13_selected {
-                        return Ok(ForwardedServerHello {
+                        return Ok(ForwardedServerHelloOutcome::Hello(ForwardedServerHello {
                             raw_record: record,
                             parsed,
-                        });
+                        }));
                     }
                 }
             }
             if reassembly.push_record(&record)? {
                 let raw_record = reassembly.into_records();
                 let parsed = parse_server_hello_records(&raw_record)?;
-                return Ok(ForwardedServerHello { raw_record, parsed });
+                return Ok(ForwardedServerHelloOutcome::Hello(ForwardedServerHello {
+                    raw_record,
+                    parsed,
+                }));
             }
         }
     })
@@ -2301,7 +2480,12 @@ async fn read_forwarded_server_hello<
 pub(crate) async fn read_forwarded_server_hello_for_test(
     fallback: &mut TcpStream,
 ) -> Result<ForwardedServerHello, HandshakeServerError> {
-    read_forwarded_server_hello(fallback, &mut tokio::io::sink(), false).await
+    match read_forwarded_server_hello(fallback, &mut tokio::io::sink(), false).await? {
+        ForwardedServerHelloOutcome::Hello(hello) => Ok(hello),
+        ForwardedServerHelloOutcome::OriginAlertForwarded => {
+            Err(ServerHelloError::NotHandshakeRecord.into())
+        }
+    }
 }
 
 async fn forward_client_hrr_retry(
@@ -2309,15 +2493,31 @@ async fn forward_client_hrr_retry(
     fallback: &mut TcpStream,
     first_ch: &crate::tls::client_hello::ClientHello,
     first_client_record: &[u8],
-) -> Result<Vec<u8>, HandshakeServerError> {
+    splice_on_invalid: bool,
+) -> Result<ClientHrrRetryOutcome, HandshakeServerError> {
     let compat_ccs = change_cipher_spec();
     let mut pending_ccs = false;
+    let fallback_bytes = |pending_ccs: bool, record: Vec<u8>| -> Vec<u8> {
+        if pending_ccs {
+            let mut combined = Vec::with_capacity(compat_ccs.len() + record.len());
+            combined.extend_from_slice(&compat_ccs);
+            combined.extend_from_slice(&record);
+            combined
+        } else {
+            record
+        }
+    };
     loop {
         let record = timeout(HANDSHAKE_TIMEOUT, read_record(client))
             .await
             .map_err(|_| HandshakeServerError::Timeout)??;
         if record.as_slice() == compat_ccs.as_slice() {
             if pending_ccs {
+                if splice_on_invalid {
+                    return Ok(ClientHrrRetryOutcome::FallbackBytes(fallback_bytes(
+                        true, record,
+                    )));
+                }
                 return Err(HandshakeServerError::ServerHello(
                     ServerHelloError::RetryClientHelloInvalid,
                 ));
@@ -2325,8 +2525,25 @@ async fn forward_client_hrr_retry(
             pending_ccs = true;
             continue;
         }
-        let header = parse_header(&record).map_err(ServerHelloError::Record)?;
+        let header = match parse_header(&record) {
+            Ok(header) => header,
+            Err(err) => {
+                if splice_on_invalid {
+                    return Ok(ClientHrrRetryOutcome::FallbackBytes(fallback_bytes(
+                        pending_ccs,
+                        record,
+                    )));
+                }
+                return Err(ServerHelloError::Record(err).into());
+            }
+        };
         if header.content_type == TLS_CONTENT_ALERT {
+            if splice_on_invalid {
+                return Ok(ClientHrrRetryOutcome::FallbackBytes(fallback_bytes(
+                    pending_ccs,
+                    record,
+                )));
+            }
             // Relay ONLY a canonical 2-byte fatal TLS 1.3 alert (`15 03 03 00 02 02 <desc>`)
             // to the origin before tearing down so an active-probing origin observes
             // Safari's exact alert response, while rejecting oversized/malformed 0x15
@@ -2342,8 +2559,18 @@ async fn forward_client_hrr_retry(
                 ServerHelloError::RetryClientHelloInvalid,
             ));
         }
-        let parsed_ch2 =
-            parse_client_hello(&record).map_err(|_| ServerHelloError::RetryClientHelloInvalid)?;
+        let parsed_ch2 = match parse_client_hello(&record) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                if splice_on_invalid {
+                    return Ok(ClientHrrRetryOutcome::FallbackBytes(fallback_bytes(
+                        pending_ccs,
+                        record,
+                    )));
+                }
+                return Err(ServerHelloError::RetryClientHelloInvalid.into());
+            }
+        };
         if !single_handshake_message_fills_record(&record)
             || parsed_ch2.record_len != record.len()
             || !parsed_ch2.tls13_supported
@@ -2352,6 +2579,12 @@ async fn forward_client_hrr_retry(
                 != first_client_record[first_ch.session_id_range.clone()]
             || parsed_ch2.sni != first_ch.sni
         {
+            if splice_on_invalid {
+                return Ok(ClientHrrRetryOutcome::FallbackBytes(fallback_bytes(
+                    pending_ccs,
+                    record,
+                )));
+            }
             return Err(HandshakeServerError::ServerHello(
                 ServerHelloError::RetryClientHelloInvalid,
             ));
@@ -2360,7 +2593,7 @@ async fn forward_client_hrr_retry(
             write_all_with_handshake_timeout(fallback, &compat_ccs).await?;
         }
         write_all_with_handshake_timeout(fallback, &record).await?;
-        return Ok(record);
+        return Ok(ClientHrrRetryOutcome::Retry(record));
     }
 }
 
@@ -2571,7 +2804,22 @@ async fn read_first_client_record_predialing(
     loop {
         if let Some(stream) = origin.as_mut() {
             if forwarded < prefix.len() {
-                write_all_with_handshake_timeout(stream, &prefix[forwarded..]).await?;
+                if write_all_with_handshake_timeout(stream, &prefix[forwarded..])
+                    .await
+                    .is_err()
+                {
+                    // The pre-dialed origin already closed or reset before accepting
+                    // more prefix bytes, possibly after writing a TLS alert into its
+                    // RX buffer. Hand off with `forwarded = prefix.len()` so
+                    // `relay_fallback` drains any pending origin reply or propagates
+                    // an origin TCP RST instead of discarding the alert / bare-dropping.
+                    let sent = prefix.len();
+                    return Ok(FirstReadWithOrigin {
+                        read: FirstClientRead::FallbackPrefix(prefix),
+                        predialed_origin: origin
+                            .map(|stream| PredialedOrigin::Forwarded(stream, sent)),
+                    });
+                }
                 forwarded = prefix.len();
             }
         }
@@ -2607,7 +2855,9 @@ async fn read_first_client_record_predialing(
             read = client.read(&mut scratch[..read_len]) => {
                 match read {
                     Ok(0) => {
-                        let spare = origin.map(|stream| PredialedOrigin::Forwarded(stream, forwarded));
+                        let spare = origin
+                            .map(|stream| PredialedOrigin::Forwarded(stream, forwarded))
+                            .or_else(|| (dial_started && !dial_done).then_some(PredialedOrigin::Pending(dial)));
                         return Ok(FirstReadWithOrigin { read: FirstClientRead::FallbackPrefix(prefix), predialed_origin: spare });
                     }
                     Ok(n) => {
@@ -2623,8 +2873,16 @@ async fn read_first_client_record_predialing(
                 }
             }
             read = async { origin.as_mut().expect("guarded origin").read(&mut origin_reply).await }, if origin.is_some() => {
-                let n = read?;
-                if n > 0 { write_all_with_handshake_timeout(client, &origin_reply[..n]).await?; }
+                let n = match read {
+                    Ok(n) => n,
+                    Err(err) => return Err(handle_predialed_origin_read_error(client, origin, err).await),
+                };
+                if n > 0 {
+                    if let Err(err) = write_all_with_handshake_timeout(client, &origin_reply[..n]).await {
+                        if let Some(stream) = origin { graceful_close_tcp_stream(stream).await; }
+                        return Err(err);
+                    }
+                }
                 // Origin alerts and FIN must reach a partial-hello probe without
                 // waiting for the rest of the claimed record or our local timer.
                 return Ok(FirstReadWithOrigin {
@@ -2640,6 +2898,28 @@ async fn read_first_client_record_predialing(
             _ = sleep_until(deadline) => {}
         }
     }
+}
+
+async fn handle_predialed_origin_read_error(
+    client: &mut TcpStream,
+    origin: Option<TcpStream>,
+    err: io::Error,
+) -> HandshakeServerError {
+    if err.kind() == io::ErrorKind::ConnectionReset {
+        // Propagate the origin's explicit TCP RST to the client.
+        let _ = socket2::SockRef::from(&*client).set_linger(Some(Duration::ZERO));
+        if let Some(stream) = origin {
+            graceful_close_tcp_stream(stream).await;
+        }
+    } else if let Some(stream) = origin {
+        tokio::join!(
+            graceful_fin_then_drain_stream(client),
+            graceful_close_tcp_stream(stream),
+        );
+    } else {
+        graceful_fin_then_drain_stream(client).await;
+    }
+    err.into()
 }
 
 async fn connect_tcp_with_timeout(addr: &str) -> Result<TcpStream, HandshakeServerError> {
@@ -2874,26 +3154,52 @@ async fn run_authenticated_data_mode(
                     Err(err) if err.kind() == io::ErrorKind::InvalidData => {
                         let (client_buffer, mut pending) = client_records.into_pending_parts();
                         pending.extend_from_slice(client_buffer.buffer());
-                        let client = client_buffer.into_inner().reunite(client_write)
+                        let mut client = client_buffer.into_inner().reunite(client_write)
                             .expect("paired client halves");
                         let (fallback_buffer, mut reply) = fallback_records.into_pending_parts();
                         reply.extend_from_slice(fallback_buffer.buffer());
-                        let mut client = client;
-                        if !reply.is_empty() {
-                            write_all_with_handshake_timeout(&mut client, &reply).await?;
-                        }
                         let fallback = fallback_buffer.into_inner().reunite(fallback_write)
                             .expect("paired origin halves");
-                        // The provisional replay reservation also owns admission.
-                        // Release it before transferring to the fallback pool.
+                        // Drop/zeroize epoch-0 session keys and codecs one-way before
+                        // splicing to the origin, and release provisional replay admission.
+                        drop(handshake.session_keys);
+                        drop(client_open);
+                        drop(server_seal);
                         drop(pending_replay.take());
-                        return relay_admitted_fallback(client, "", pending,
-                            Some(PredialedOrigin::Ready(fallback)), &mut admission).await;
+                        if !reply.is_empty() {
+                            if let Err(err) =
+                                write_all_with_handshake_timeout(&mut client, &reply).await
+                            {
+                                tokio::join!(
+                                    graceful_close_tcp_stream(client),
+                                    graceful_close_tcp_stream(fallback),
+                                );
+                                return Err(err);
+                            }
+                        }
+                        return Box::pin(relay_admitted_fallback(client, "", pending,
+                            Some(PredialedOrigin::Ready(fallback)), &mut admission)).await;
                     }
                     Err(err) if client_records.at_record_boundary() && is_clean_close(&err) => {
+                        graceful_close_pre_pq(
+                            client_records,
+                            client_write,
+                            fallback_records,
+                            fallback_write,
+                        )
+                        .await;
                         return Ok(());
                     }
-                    Err(err) => return Err(HandshakeServerError::Io(err)),
+                    Err(err) => {
+                        graceful_close_pre_pq(
+                            client_records,
+                            client_write,
+                            fallback_records,
+                            fallback_write,
+                        )
+                        .await;
+                        return Err(HandshakeServerError::Io(err));
+                    }
                 };
                 log_record_read(
                     cid,
@@ -3167,9 +3473,13 @@ async fn run_authenticated_data_mode(
                             Ok(result) => match result {
                                 Ok(()) => {}
                                 Err(err) if client_records.at_record_boundary() && is_clean_close(&err) => {
+                                    graceful_close_client_halves(client_records, client_write).await;
                                     return Ok(());
                                 }
-                                Err(err) => return Err(HandshakeServerError::Io(err)),
+                                Err(err) => {
+                                    graceful_close_client_halves(client_records, client_write).await;
+                                    return Err(HandshakeServerError::Io(err));
+                                }
                             },
                             Err(_) => {
                                 tracing::debug!(
@@ -3179,8 +3489,7 @@ async fn run_authenticated_data_mode(
                                 // Graceful drain->FIN on the client (the fallback
                                 // halves were already dropped above): avoid a RST
                                 // if the client left unread bytes buffered.
-                                let mut client_read = client_records.into_inner().into_inner();
-                                graceful_fin_then_drain(&mut client_read, &mut client_write).await;
+                                graceful_close_client_halves(client_records, client_write).await;
                                 return Ok(());
                             }
                         }
@@ -3191,7 +3500,16 @@ async fn run_authenticated_data_mode(
                             &client_record,
                         );
                         let mut first_payload_range =
-                            client_open.open_in_place_payload_range(&mut client_record)?;
+                            match client_open.open_in_place_payload_range(&mut client_record) {
+                                Ok(range) => range,
+                                Err(err) => {
+                                    // Post-handshake MITM bit-flip or invalid record:
+                                    // FIN-first drain so queued client RX never emits TCP RST.
+                                    graceful_close_client_halves(client_records, client_write)
+                                        .await;
+                                    return Err(err.into());
+                                }
+                            };
                         tracing::info!(
                             cid,
                             client_camouflage_records_before_pq,
@@ -3352,22 +3670,34 @@ async fn run_authenticated_data_mode(
                                     match ack_read {
                                         Ok(Ok(())) => {}
                                         Ok(Err(err)) if client_records.at_record_boundary() && is_clean_close(&err) => {
+                                            graceful_close_client_halves(client_records, client_write).await;
                                             return Ok(());
                                         }
-                                        Ok(Err(err)) => return Err(HandshakeServerError::Io(err)),
+                                        Ok(Err(err)) => {
+                                            graceful_close_client_halves(client_records, client_write).await;
+                                            return Err(HandshakeServerError::Io(err));
+                                        }
                                         Err(_) => {
                                             tracing::warn!(
                                                 cid,
                                                 "udp PX1P ack read timed out; releasing QUIC connection"
                                             );
+                                            graceful_close_client_halves(client_records, client_write).await;
                                             return Err(HandshakeServerError::Io(io::Error::new(
                                                 io::ErrorKind::TimedOut,
                                                 "udp PX1P ack read timed out",
                                             )));
                                         }
                                     }
-                                    let ack_range =
-                                        client_open.open_in_place_payload_range(&mut client_record)?;
+                                    let ack_range = match client_open
+                                        .open_in_place_payload_range(&mut client_record)
+                                    {
+                                        Ok(range) => range,
+                                        Err(err) => {
+                                            graceful_close_client_halves(client_records, client_write).await;
+                                            return Err(err.into());
+                                        }
+                                    };
                                     let ack_status =
                                         match UdpProbeAck::decode(&client_record[ack_range]) {
                                             Ok(ack) if ack.offer_id == offer_id => {
@@ -3493,9 +3823,14 @@ async fn run_authenticated_data_mode(
                                     Ok(()) => {}
                                     Err(err) if client_records.at_record_boundary() && is_clean_close(&err) => {
                                         drop_retained_quic(retained_quic.take());
+                                        graceful_close_client_halves(client_records, client_write).await;
                                         return Ok(());
                                     }
-                                    Err(err) => return Err(HandshakeServerError::Io(err)),
+                                    Err(err) => {
+                                        drop_retained_quic(retained_quic.take());
+                                        graceful_close_client_halves(client_records, client_write).await;
+                                        return Err(HandshakeServerError::Io(err));
+                                    }
                                 },
                                 Err(_) => {
                                     tracing::warn!(
@@ -3503,14 +3838,23 @@ async fn run_authenticated_data_mode(
                                         "udp real first-command read timed out; releasing QUIC"
                                     );
                                     drop_retained_quic(retained_quic.take());
+                                    graceful_close_client_halves(client_records, client_write).await;
                                     return Err(HandshakeServerError::Io(io::Error::new(
                                         io::ErrorKind::TimedOut,
                                         "udp real first-command read timed out",
                                     )));
                                 }
                             }
-                            first_payload_range =
-                                client_open.open_in_place_payload_range(&mut client_record)?;
+                            first_payload_range = match client_open
+                                .open_in_place_payload_range(&mut client_record)
+                            {
+                                Ok(range) => range,
+                                Err(err) => {
+                                    drop_retained_quic(retained_quic.take());
+                                    graceful_close_client_halves(client_records, client_write).await;
+                                    return Err(err.into());
+                                }
+                            };
                         }
 
                         let first_payload = &mut client_record[first_payload_range];
@@ -3519,7 +3863,14 @@ async fn run_authenticated_data_mode(
                             // Verified (the retained bidi the relay would use). The
                             // request just decoded is the TCP run's opener; the QUIC
                             // run sends its own request on the bidi.
-                            let request = SpeedTestRequest::decode(first_payload)?;
+                            let request = match SpeedTestRequest::decode(first_payload) {
+                                Ok(req) => req,
+                                Err(err) => {
+                                    drop_retained_quic(retained_quic.take());
+                                    graceful_close_client_halves(client_records, client_write).await;
+                                    return Err(err.into());
+                                }
+                            };
                             return run_authenticated_speed_test_mode(
                                 client_records,
                                 client_write,
@@ -3536,7 +3887,14 @@ async fn run_authenticated_data_mode(
                         }
 
                         if MuxFrame::has_magic(first_payload) {
-                            let first_frames = MuxFrame::decode_all(first_payload)?;
+                            let first_frames = match MuxFrame::decode_all(first_payload) {
+                                Ok(frames) => frames,
+                                Err(err) => {
+                                    drop_retained_quic(retained_quic.take());
+                                    graceful_close_client_halves(client_records, client_write).await;
+                                    return Err(err.into());
+                                }
+                            };
                             // Mux-over-QUIC fast plane: enter ONLY when we hold the
                             // retained QUIC connection AND the TCP first record is
                             // exactly the mux-mode signal — a single zero-stream Cover
@@ -3602,21 +3960,36 @@ async fn run_authenticated_data_mode(
                             .await;
                         }
 
-                        let (target_addr, target_source, initial_payload) =
-                            resolve_single_stream_connect_target(
-                                first_payload,
-                                fixed_data_target,
-                                retained_quic.is_none(),
-                            )?;
-                        let target =
-                            connect_outbound_target(&target_addr, target_source, nat64_prefixes).await?;
-                        tune_tcp_stream(&target)?;
-                        let (target_read, target_write) = write_initial_target_payload(
-                            target,
-                            initial_payload,
-                            MUX_TARGET_WRITE_TIMEOUT,
-                        )
-                        .await?;
+                        let connect_target = async {
+                            let (target_addr, target_source, initial_payload) =
+                                resolve_single_stream_connect_target(
+                                    first_payload,
+                                    fixed_data_target,
+                                    retained_quic.is_none(),
+                                )?;
+                            let target = connect_outbound_target(
+                                &target_addr,
+                                target_source,
+                                nat64_prefixes,
+                            )
+                            .await?;
+                            tune_tcp_stream(&target)?;
+                            write_initial_target_payload(
+                                target,
+                                initial_payload,
+                                MUX_TARGET_WRITE_TIMEOUT,
+                            )
+                            .await
+                        }
+                        .await;
+                        let (target_read, target_write) = match connect_target {
+                            Ok(halves) => halves,
+                            Err(err) => {
+                                drop_retained_quic(retained_quic.take());
+                                graceful_close_client_halves(client_records, client_write).await;
+                                return Err(err);
+                            }
+                        };
                         server_seal.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
                         return DataRelay {
                             client_records,
@@ -3634,17 +4007,64 @@ async fn run_authenticated_data_mode(
                         .run()
                         .await;
                     }
-                    Err(DataRecordError::Aead(_)) | Err(DataRecordError::NotApplicationData) => {
+                    Err(_err) => {
+                        // Any record that does not open as our epoch-0 PX1Q proof
+                        // (including AEAD mismatch, non-AppData TLS handshake/alert
+                        // records, or valid RFC 8446 records 16402..=16640B) belongs
+                        // to the camouflage TLS stream toward the fallback origin.
                         client_camouflage_records_before_pq += 1;
                         client_camouflage_bytes_before_pq += client_record.len();
                         if client_camouflage_records_before_pq > PRE_PQ_FALLBACK_FORWARD_RECORD_LIMIT
                         {
-                            // Same camouflage window as the fallback->client byte
-                            // cap below (that direction pauses; this one tears down). A
-                            // legitimate client emits only a handful of camouflage
-                            // records before its PQ rekey, so an unbounded
-                            // client->fallback stream is abuse. Drain->FIN both
-                            // halves (never a bare drop, which would RST) and stop.
+                            // A replayed/mutated uncommitted ClientHello driving >64
+                            // TLS records against the origin must NOT elicit an early
+                            // close distinguishing ParallaX from bare origin. Drop and
+                            // zeroize epoch-0 keys/codecs + release pending_replay, and
+                            // hand off one-way to the fallback splice if origin is open.
+                            if fallback_open {
+                                let (client_buffer, mut pending_tail) =
+                                    client_records.into_pending_parts();
+                                pending_tail.extend_from_slice(client_buffer.buffer());
+                                let mut pending = Vec::with_capacity(
+                                    client_record.len().saturating_add(pending_tail.len()),
+                                );
+                                pending.extend_from_slice(&client_record);
+                                pending.extend_from_slice(&pending_tail);
+                                let mut client = client_buffer
+                                    .into_inner()
+                                    .reunite(client_write)
+                                    .expect("paired client halves");
+                                let (fallback_buffer, mut reply) =
+                                    fallback_records.into_pending_parts();
+                                reply.extend_from_slice(fallback_buffer.buffer());
+                                let fallback = fallback_buffer
+                                    .into_inner()
+                                    .reunite(fallback_write)
+                                    .expect("paired origin halves");
+                                drop(handshake.session_keys);
+                                drop(client_open);
+                                drop(server_seal);
+                                drop(pending_replay.take());
+                                if !reply.is_empty() {
+                                    if let Err(err) =
+                                        write_all_with_handshake_timeout(&mut client, &reply).await
+                                    {
+                                        tokio::join!(
+                                            graceful_close_tcp_stream(client),
+                                            graceful_close_tcp_stream(fallback),
+                                        );
+                                        return Err(err);
+                                    }
+                                }
+                                return Box::pin(relay_admitted_fallback(
+                                    client,
+                                    "",
+                                    pending,
+                                    Some(PredialedOrigin::Ready(fallback)),
+                                    &mut admission,
+                                ))
+                                .await;
+                            }
                             tracing::debug!(
                                 cid,
                                 client_camouflage_records_before_pq,
@@ -3672,13 +4092,6 @@ async fn run_authenticated_data_mode(
                                 "forwarding client camouflage record before ParallaX PQ rekey"
                             );
                         }
-                        // Only forward to the origin while its half is still open.
-                        // If it already closed before PX1Q (handled on the
-                        // fallback->client arm), drop the client's remaining
-                        // camouflage tail: those bytes were destined for an origin
-                        // that has left, and the client sends its camouflage flight
-                        // fire-and-forget before PX1Q, so discarding them is inert.
-                        // The record cap above still bounds this direction.
                         if !fallback_open {
                             continue;
                         }
@@ -3690,12 +4103,6 @@ async fn run_authenticated_data_mode(
                         {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) if is_write_peer_close(&err) => {
-                                // The cover origin closed mid-camouflage, observed on
-                                // the write side. Same benign case as an origin FIN on
-                                // the read arm: stop forwarding to it and keep waiting
-                                // for the client's PX1Q rather than tearing the
-                                // authenticated handshake down. The client is still
-                                // live; we simply stop pumping the (now-absent) origin.
                                 let _ = err;
                                 tracing::debug!(
                                     cid,
@@ -3705,7 +4112,16 @@ async fn run_authenticated_data_mode(
                                 fallback_open = false;
                                 continue;
                             }
-                            Ok(Err(err)) => return Err(HandshakeServerError::Io(err)),
+                            Ok(Err(err)) => {
+                                graceful_close_pre_pq(
+                                    client_records,
+                                    client_write,
+                                    fallback_records,
+                                    fallback_write,
+                                )
+                                .await;
+                                return Err(HandshakeServerError::Io(err));
+                            }
                             Err(_) => {
                                 tracing::debug!(
                                     cid,
@@ -3722,7 +4138,6 @@ async fn run_authenticated_data_mode(
                             }
                         }
                     }
-                    Err(err) => return Err(HandshakeServerError::DataRecord(err)),
                 }
             }
             // D5: forward the origin's camouflage handshake to the client as a
@@ -3775,7 +4190,16 @@ async fn run_authenticated_data_mode(
                         fallback_open = false;
                         continue;
                     }
-                    Err(err) => return Err(HandshakeServerError::Io(err)),
+                    Err(err) => {
+                        graceful_close_pre_pq(
+                            client_records,
+                            client_write,
+                            fallback_records,
+                            fallback_write,
+                        )
+                        .await;
+                        return Err(HandshakeServerError::Io(err));
+                    }
                 };
                 let before = fallback_bytes_before_pq;
                 fallback_bytes_before_pq += n;
@@ -3826,7 +4250,16 @@ async fn run_authenticated_data_mode(
                         .await;
                         return Ok(());
                     }
-                    Ok(Err(err)) => return Err(HandshakeServerError::Io(err)),
+                    Ok(Err(err)) => {
+                        graceful_close_pre_pq(
+                            client_records,
+                            client_write,
+                            fallback_records,
+                            fallback_write,
+                        )
+                        .await;
+                        return Err(HandshakeServerError::Io(err));
+                    }
                     Err(_) => {
                         tracing::debug!(
                             cid,
@@ -4065,6 +4498,7 @@ fn is_denied_outbound_ip_with_nat64(ip: IpAddr, nat64_prefixes: &[Nat64Prefix]) 
                 || is_ipv6_documentation(ip)
                 || is_ipv6_teredo(ip)
                 || is_ipv6_6to4(ip)
+                || is_ipv6_special_non_global(ip)
             {
                 return true;
             }
@@ -4127,6 +4561,33 @@ fn is_ipv6_teredo(ip: Ipv6Addr) -> bool {
 
 fn is_ipv6_6to4(ip: Ipv6Addr) -> bool {
     ip.segments()[0] == 0x2002
+}
+
+/// Additional IANA Special-Purpose IPv6 prefixes that are not globally
+/// reachable (`Globally Reachable: False`), closing SSRF bypasses such as
+/// RFC 2765 SIIT IPv4-translated addresses (`::ffff:0:a.b.c.d`, which
+/// `Ipv6Addr::to_ipv4` does NOT decode).
+fn is_ipv6_special_non_global(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    // ::ffff:0:0:0/96 — RFC 2765 SIIT IPv4-translated
+    let is_siit_v4_translated =
+        s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0;
+    // 100::/64 — RFC 6666 Discard-Only
+    let is_discard_only = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+    // 2001:2::/48 — RFC 5180 Benchmarking (IPv6 twin of 198.18.0.0/15)
+    let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0;
+    // 2001:10::/28 (ORCHID, RFC 4843) & 2001:20::/28 (ORCHIDv2, RFC 7343)
+    let is_orchid = s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020);
+    // 3fff::/20 — RFC 9637 IPv6 Documentation
+    let is_rfc9637_doc = s[0] == 0x3fff && (s[1] & 0xf000) == 0;
+    // 5f00::/16 — RFC 9602 SRv6 SIDs
+    let is_srv6 = s[0] == 0x5f00;
+    is_siit_v4_translated
+        || is_discard_only
+        || is_benchmarking
+        || is_orchid
+        || is_rfc9637_doc
+        || is_srv6
 }
 
 /// NAT64 embedding prefixes that carry an IPv4 destination and would otherwise
@@ -4255,17 +4716,7 @@ async fn insert_replay_entry_blocking(
 ) -> Result<bool, HandshakeServerError> {
     let outcome = tokio::task::spawn_blocking(move || {
         let now = current_unix_timestamp()?;
-        // Recover from a poisoned lock rather than panicking the task: a prior
-        // panic while holding the cache lock must not take down every subsequent
-        // authenticated handshake. The cache invariants are restored on each
-        // insert, so proceeding on the recovered guard is safe.
-        let mut cache = replay_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match source {
-            Some(source) => cache.insert_new_outcome_for_source(entry, now, source),
-            None => cache.insert_new_outcome(entry, now),
-        }
+        ReplayCache::commit_shared(&replay_cache, entry, now, source)
     })
     .await??;
     Ok(match outcome {
@@ -5066,6 +5517,40 @@ impl ServerMuxStreamTx {
         Ok(())
     }
 
+    /// Queues a final non-empty `Data` frame and its trailing `Fin` back-to-back
+    /// without yielding between them when the channel holds at least 2 slots,
+    /// letting the writer pack both into a single outer TLS record (avoiding a
+    /// standalone `31B` `Fin` record). Falls back to sequential sends if the
+    /// queue capacity is 1.
+    async fn send_data_and_fin(&self, payload: Vec<u8>) -> Result<(), HandshakeServerError> {
+        if self.frames.max_capacity() >= 2 {
+            let mut permits = self
+                .frames
+                .reserve_many(2)
+                .await
+                .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
+            claim_mux_publication(&self.first_publication);
+            if let Some(data_permit) = permits.next() {
+                data_permit.send(MuxFrame {
+                    stream_id: self.stream_id,
+                    kind: MuxFrameKind::Data,
+                    payload,
+                });
+            }
+            if let Some(fin_permit) = permits.next() {
+                fin_permit.send(MuxFrame {
+                    stream_id: self.stream_id,
+                    kind: MuxFrameKind::Fin,
+                    payload: Vec::new(),
+                });
+            }
+            self.wake.notify_one();
+            return Ok(());
+        }
+        self.send(MuxFrameKind::Data, payload).await?;
+        self.send(MuxFrameKind::Fin, Vec::new()).await
+    }
+
     /// Resets this substream (empty-payload Reset, queued after its data).
     async fn reset(&self) -> Result<(), HandshakeServerError> {
         self.send(MuxFrameKind::Reset, Vec::new()).await
@@ -5493,7 +5978,7 @@ impl DataRelay {
             retained_quic,
             cid,
         } = self;
-        let target_buf = vec![0_u8; relay_read_buffer_len(chunk_size)];
+        let target_buf = Zeroizing::new(vec![0_u8; relay_read_buffer_len(chunk_size)]);
 
         // QUIC fast-plane path: the client (the bidi opener) ran the probe over an
         // HTTP/3 request bidi during establishment and committed its relay to that
@@ -5543,23 +6028,26 @@ impl DataRelay {
             // The relay legs wrap each record batch in an H3 DATA frame and strip
             // DATA headers on read. No accept_bi / trigger / SETTINGS read is needed
             // here — the probe established and rendezvoused the bidi already.
+            let mut quic_reader = H3DataFrameLegReader::buffered(relay_recv);
+            let mut quic_writer = H3DataFrameLegWriter(relay_send);
             let upload = server_upload_loop(
-                H3DataFrameLegReader::buffered(relay_recv),
+                &mut quic_reader,
                 target_write,
                 client_open,
                 activity.clone(),
                 cid,
                 idle_timeout,
             );
-            let download = server_download_loop(
+            let download = server_download_loop_with_idle_timeout(
                 target_read,
-                H3DataFrameLegWriter(relay_send),
+                &mut quic_writer,
                 server_seal,
                 target_buf,
                 timing,
                 cover,
                 activity.clone(),
                 cid,
+                idle_timeout,
             );
             // Application-level DONE handshake over the reliable TCP
             // control stream. quinn 0.11.9's `Connection::close` ABANDONS
@@ -5667,42 +6155,45 @@ impl DataRelay {
         // (either direction) reset the clock.
         let activity: RelayActivity = Arc::new(AtomicU64::new(relay_now_millis()));
         let idle_timeout = fallback_idle_timeout();
-        let upload = server_upload_loop(
-            TcpLegReader(client_records),
-            target_write,
-            client_open,
-            activity.clone(),
-            cid,
-            idle_timeout,
-        );
-        let download = server_download_loop(
-            target_read,
-            TcpLegWriter(client_write),
-            server_seal,
-            target_buf,
-            timing,
-            cover,
-            activity.clone(),
-            cid,
-        );
-
-        // TCP teardown is unchanged: TCP is reliable and FIN/EOF is a clean,
-        // fully-delivered close, so the returned per-direction codecs (the loops
-        // hand them back for the QUIC DONE handshake) are simply discarded here --
-        // no DONE handshake is needed on the TCP path. The relay is still bounded
-        // by main's idle backstop: if neither direction moves a real payload byte
-        // for `idle_timeout`, the watchdog fires and we tear the relay down so a
-        // silent-but-open target cannot pin the connection slot, both fds, and the
-        // per-source/global permits forever.
-        tokio::select! {
-            result = async {
-                tokio::try_join!(upload, download).map(|(_client_open, _server_seal)| ())
-            } => result,
-            _ = relay_idle_watchdog(activity, idle_timeout) => {
-                tracing::debug!(cid, "authenticated relay idle backstop reached; tearing down");
-                Ok(())
+        let mut client_reader = TcpLegReader(client_records);
+        let mut client_writer = TcpLegWriter(client_write);
+        let (result, idle_fired) = {
+            let upload = server_upload_loop(
+                &mut client_reader,
+                target_write,
+                client_open,
+                activity.clone(),
+                cid,
+                idle_timeout,
+            );
+            let download = server_download_loop_with_idle_timeout(
+                target_read,
+                &mut client_writer,
+                server_seal,
+                target_buf,
+                timing,
+                cover,
+                activity.clone(),
+                cid,
+                idle_timeout,
+            );
+            tokio::select! {
+                res = async {
+                    tokio::try_join!(upload, download).map(|(_client_open, _server_seal)| ())
+                } => (res, false),
+                _ = relay_idle_watchdog(activity, idle_timeout) => {
+                    tracing::debug!(cid, "authenticated relay idle backstop reached; tearing down");
+                    (Ok(()), true)
+                }
             }
+        };
+        if result.is_err() || idle_fired {
+            // Post-handshake MITM bit-flip, error, or idle teardown: send FIN
+            // first and drain bounded RX so unread bytes in the client socket
+            // never cause the kernel to emit a distinguishable TCP RST.
+            graceful_close_client_halves(client_reader.0, client_writer.0).await;
         }
+        result
     }
 }
 
@@ -5834,28 +6325,37 @@ async fn run_authenticated_mux_data_mode(
     let payload_pool = MuxPayloadPool::with_capacity(MuxFrame::max_payload_len(context.chunk_size))
         .allocating_eagerly(false);
     let activity: RelayActivity = Arc::new(AtomicU64::new(relay_now_millis()));
-    let reader = server_mux_client_reader_loop(
-        TcpLegReader(client_records),
-        client_open,
-        downlink,
-        first_frames,
-        context,
-        payload_pool.clone(),
-        activity.clone(),
-    );
-    let writer = server_mux_writer_loop(
-        TcpLegWriter(client_write),
-        server_seal,
-        scheduler,
-        context.cover,
-        context.cid,
-        payload_pool,
-        context.idle_timeout,
-        activity,
-        record_profile,
-    );
-    let ((), ()) = tokio::try_join!(reader, writer)?;
-    Ok(())
+    let mut client_reader = TcpLegReader(client_records);
+    let mut client_writer = TcpLegWriter(client_write);
+    let result = {
+        let reader = server_mux_client_reader_loop(
+            &mut client_reader,
+            client_open,
+            downlink,
+            first_frames,
+            context,
+            payload_pool.clone(),
+            activity.clone(),
+        );
+        let writer = server_mux_writer_loop(
+            &mut client_writer,
+            server_seal,
+            scheduler,
+            context.cover,
+            context.cid,
+            payload_pool,
+            context.idle_timeout,
+            activity,
+            record_profile,
+        );
+        tokio::try_join!(reader, writer).map(|((), ())| ())
+    };
+    if result.is_err() {
+        // Post-handshake MITM bit-flip, corrupted mux frame, or stalled-client
+        // shed: FIN-first bounded drain so queued client RX never emits TCP RST.
+        graceful_close_client_halves(client_reader.0, client_writer.0).await;
+    }
+    result
 }
 
 /// Whether the TCP first record is the mux-over-QUIC mode signal: exactly one
@@ -6256,29 +6756,32 @@ async fn serve_mux_quic_substream_inner(
     let idle_timeout = fallback_idle_timeout();
     let timing = TimingProfile::from_config(traffic);
     let cover = CoverTrafficProfile::from_config(traffic);
-    let target_buf = vec![0_u8; relay_read_buffer_len(chunk_size)];
+    let target_buf = Zeroizing::new(vec![0_u8; relay_read_buffer_len(chunk_size)]);
     let mut server_seal = server_seal;
     server_seal.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
 
     // Direction mapping mirrors the single-Connect QUIC relay: the bidi's recv is
     // client->server (upload to target), its send is server->client (download).
+    let mut client_reader = client_reader;
+    let mut quic_writer = H3DataFrameLegWriter(send);
     let upload = server_upload_loop(
-        client_reader,
+        &mut client_reader,
         target_write,
         client_open,
         activity.clone(),
         cid,
         idle_timeout,
     );
-    let download = server_download_loop(
+    let download = server_download_loop_with_idle_timeout(
         target_read,
-        H3DataFrameLegWriter(send),
+        &mut quic_writer,
         server_seal,
         target_buf,
         timing,
         cover,
         activity.clone(),
         cid,
+        idle_timeout,
     );
     let relay = async { tokio::try_join!(upload, download) };
     let outcome = tokio::select! {
@@ -6300,7 +6803,7 @@ async fn serve_mux_quic_substream_inner(
 }
 
 async fn server_mux_client_reader_loop<R>(
-    mut client_records: R,
+    client_records: &mut R,
     mut client_open: DataRecordCodec,
     downlink: ServerMuxDownlink,
     first_frames: Vec<MuxFrame>,
@@ -6312,11 +6815,11 @@ where
     R: LegReader,
 {
     let mut streams = ServerMuxStreams::new();
-    for frame in first_frames {
+    for mut frame in first_frames {
         if frame.kind != MuxFrameKind::Cover {
             bump_relay_activity(&activity);
         }
-        process_server_mux_frame(
+        let dispatch = process_server_mux_frame(
             MuxFrameRef {
                 stream_id: frame.stream_id,
                 kind: frame.kind,
@@ -6327,7 +6830,9 @@ where
             context,
             &payload_pool,
         )
-        .await?;
+        .await;
+        frame.payload.zeroize();
+        dispatch?;
     }
 
     // #1 (shrink the residency window): the relay plaintext buffers are wrapped in
@@ -6466,6 +6971,22 @@ async fn process_server_mux_frame(
             {
                 downlink.reset_unregistered(frame.stream_id).await?;
                 return Ok(());
+            }
+            if streams.live_count() < context.max_streams
+                && downlink.retained_queues() >= context.max_streams
+            {
+                // When a finished substream has already exited (`live_count < max_streams`)
+                // on normal Fin completion, its closed empty download queue may still be
+                // awaiting one writer poll to be reaped from `retained_queues`. Wake the
+                // writer and yield briefly ONLY when `live_count < max_streams` (never
+                // bypassing active or aborted-not-yet-finished tasks in `streams.tasks`).
+                downlink.wake.notify_one();
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                    if downlink.retained_queues() < context.max_streams {
+                        break;
+                    }
+                }
             }
             if streams.live_count() >= context.max_streams
                 || downlink.retained_queues() >= context.max_streams
@@ -6958,6 +7479,26 @@ mod mux_tail_proofs {
     }
 }
 
+/// Like `drain_ready_tcp_read`, but also reports whether a non-blocking
+/// `try_read` observed immediate `Ok(0)` EOF right after the ready payload.
+/// Used by `server_mux_target_reader_loop` to coalesce the final response
+/// payload with its `MuxFrameKind::Fin` into one outer TLS record.
+fn drain_ready_tcp_read_detecting_eof(
+    reader: &OwnedReadHalf,
+    buf: &mut [u8],
+    mut filled: usize,
+) -> io::Result<(usize, bool)> {
+    while filled < buf.len() {
+        match reader.try_read(&mut buf[filled..]) {
+            Ok(0) => return Ok((filled, true)),
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((filled, false))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn server_mux_target_reader_loop(
     mut target_read: OwnedReadHalf,
@@ -6975,7 +7516,7 @@ async fn server_mux_target_reader_loop(
             crate::tls::record::TlsRecordError::PayloadTooLarge(0).into(),
         ));
     }
-    let mut target_buf = vec![0_u8; relay_read_buffer_len(max_payload_len)];
+    let mut target_buf = Zeroizing::new(vec![0_u8; relay_read_buffer_len(max_payload_len)]);
     let mut rng = StdRng::from_entropy();
     let mut tail = payload_pool.take();
     let mut tail_deadline = None;
@@ -7013,25 +7554,63 @@ async fn server_mux_target_reader_loop(
             }
         };
         if n == 0 {
-            flush_server_mux_tail(&downlink, &payload_pool, &mut tail, &mut tail_deadline).await?;
-            downlink.send(MuxFrameKind::Fin, Vec::new()).await?;
+            if !tail.is_empty() {
+                let payload = std::mem::replace(&mut tail, payload_pool.take());
+                downlink.send_data_and_fin(payload).await?;
+            } else {
+                downlink.send(MuxFrameKind::Fin, Vec::new()).await?;
+            }
             payload_pool.put(tail);
             return Ok(());
         }
         let received_at = Instant::now();
         bump_relay_activity(&activity);
-        let n = match drain_ready_tcp_read(&target_read, &mut target_buf, n) {
-            Ok(n) => n,
-            Err(err) => {
-                // Drain of additional ready bytes failed: same prompt teardown as
-                // the primary read-error path above.
-                let _ = downlink.reset().await;
-                return Err(HandshakeServerError::Io(err));
-            }
-        };
+        let (n, eof_ready) =
+            match drain_ready_tcp_read_detecting_eof(&target_read, &mut target_buf, n) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    // Drain of additional ready bytes failed: same prompt teardown as
+                    // the primary read-error path above.
+                    let _ = downlink.reset().await;
+                    return Err(HandshakeServerError::Io(err));
+                }
+            };
         let delay = timing.sample_delay(&mut rng);
         if !delay.is_zero() {
             sleep(delay).await;
+        }
+        if eof_ready {
+            // Target already closed immediately after this payload: flush any
+            // buffered tail + full chunks and atomically pair the final payload
+            // chunk with `Fin` so the writer packs `Data + Fin` in one record.
+            let mut input = &target_buf[..n];
+            if !tail.is_empty() {
+                let take = mux_tail_append_len(tail.len(), input.len(), max_payload_len);
+                tail.extend_from_slice(&input[..take]);
+                input = &input[take..];
+                if input.is_empty() {
+                    let payload = std::mem::replace(&mut tail, payload_pool.take());
+                    downlink.send_data_and_fin(payload).await?;
+                    payload_pool.put(tail);
+                    return Ok(());
+                }
+                flush_server_mux_tail(&downlink, &payload_pool, &mut tail, &mut tail_deadline)
+                    .await?;
+            }
+            let mut chunks = input.chunks(max_payload_len).peekable();
+            while let Some(chunk) = chunks.next() {
+                if chunks.peek().is_none() {
+                    downlink
+                        .send_data_and_fin(payload_pool.take_filled(chunk))
+                        .await?;
+                } else {
+                    downlink
+                        .send(MuxFrameKind::Data, payload_pool.take_filled(chunk))
+                        .await?;
+                }
+            }
+            payload_pool.put(tail);
+            return Ok(());
         }
         // Let an opening reply or an isolated control-sized reply advance the
         // other direction promptly. Ready bytes still drain into one buffer.
@@ -7095,7 +7674,7 @@ async fn server_mux_target_reader_loop(
 /// testable without a 600s wait.
 #[allow(clippy::too_many_arguments)]
 async fn server_mux_writer_loop<W>(
-    mut client_write: W,
+    client_write: &mut W,
     mut server_seal: DataRecordCodec,
     mut downlink: ServerMuxScheduler,
     cover: CoverTrafficProfile,
@@ -7122,7 +7701,7 @@ where
             match timeout(
                 idle,
                 write_server_mux_frame(
-                    &mut client_write,
+                    client_write,
                     &mut server_seal,
                     MuxFrame {
                         stream_id: 0,
@@ -7170,7 +7749,7 @@ where
         }
 
         let waited = write_server_mux_frames_planned(
-            &mut client_write,
+            client_write,
             &mut server_seal,
             &mut batch,
             &mut rng,
@@ -8262,7 +8841,7 @@ impl Drop for TargetWriteAbortGuard {
 /// open the peer's DONE marker on the SAME receive-direction codec (sequence
 /// continues uninterrupted). TCP-path callers discard the returned codec.
 async fn server_upload_loop<R>(
-    mut client_records: R,
+    client_records: &mut R,
     mut guard: TargetWriteAbortGuard,
     mut client_open: DataRecordCodec,
     activity: RelayActivity,
@@ -8486,6 +9065,38 @@ async fn finish_server_download_leg<W: LegWriter>(
 /// `graceful_fin_then_drain`) turns that abrupt reset into a clean half-close on
 /// the error path too. (On the concrete TCP leg tokio's `OwnedWriteHalf` already
 /// FINs on drop, so there the explicit FIN just makes the send prompt/explicit.)
+/// Bounds every client-facing write on single-stream downloads by `idle_timeout`
+/// so a malicious client trickling 1-byte uploads (resetting shared `activity`)
+/// while holding TCP zero-window on download cannot pin the relay indefinitely.
+/// Kept outside `server_download_relay` so the static untimed-read ratchet's
+/// per-read window scan remains clean and exact.
+struct BoundedLegWriter<'a, W> {
+    inner: &'a mut W,
+    idle_timeout: Duration,
+}
+
+impl<W: LegWriter> LegWriter for BoundedLegWriter<'_, W> {
+    async fn write_records(&mut self, bytes: &[u8]) -> io::Result<()> {
+        timeout(self.idle_timeout, self.inner.write_records(bytes))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "server download client write timed out",
+                )
+            })?
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.inner.shutdown().await
+    }
+
+    fn requires_authenticated_eof(&self) -> bool {
+        self.inner.requires_authenticated_eof()
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn server_download_loop<W>(
     target_read: OwnedReadHalf,
@@ -8500,17 +9111,52 @@ async fn server_download_loop<W>(
 where
     W: LegWriter,
 {
-    let result = server_download_relay(
+    server_download_loop_with_idle_timeout(
         target_read,
         &mut client_write,
         server_seal,
-        target_buf,
+        Zeroizing::new(target_buf),
         timing,
         cover,
         activity,
         cid,
+        fallback_idle_timeout(),
     )
-    .await;
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn server_download_loop_with_idle_timeout<W>(
+    target_read: OwnedReadHalf,
+    client_write: &mut W,
+    server_seal: DataRecordCodec,
+    target_buf: Zeroizing<Vec<u8>>,
+    timing: TimingProfile,
+    cover: CoverTrafficProfile,
+    activity: RelayActivity,
+    cid: u64,
+    idle_timeout: Duration,
+) -> Result<DataRecordCodec, HandshakeServerError>
+where
+    W: LegWriter,
+{
+    let result = {
+        let mut bounded_write = BoundedLegWriter {
+            inner: client_write,
+            idle_timeout,
+        };
+        server_download_relay(
+            target_read,
+            &mut bounded_write,
+            server_seal,
+            target_buf,
+            timing,
+            cover,
+            activity,
+            cid,
+        )
+        .await
+    };
     if result.is_err() {
         // FIN the censor-facing write half before propagating so teardown is a
         // clean half-close, not an abrupt reset (see the fn doc). Best-effort:
@@ -8521,14 +9167,14 @@ where
 }
 
 /// The actual server->client relay body. Borrows the client-facing write half so
-/// [`server_download_loop`] retains ownership to FIN it on error; every clean-EOF
-/// path here still `shutdown()`s it directly (so the wrapper never double-FINs).
+/// [`server_download_loop_with_idle_timeout`] retains ownership to FIN it on
+/// error; every clean-EOF path here still `shutdown()`s it directly.
 #[allow(clippy::too_many_arguments)]
 async fn server_download_relay<W>(
     mut target_read: OwnedReadHalf,
     client_write: &mut W,
     mut server_seal: DataRecordCodec,
-    mut target_buf: Vec<u8>,
+    mut target_buf: Zeroizing<Vec<u8>>,
     timing: TimingProfile,
     cover: CoverTrafficProfile,
     activity: RelayActivity,
@@ -8544,65 +9190,48 @@ where
     // keeps draining the origin socket while `write_records` is throttled by
     // TCP_NOTSENT_LOWAT/cwnd.
     //
-    // Covertness gate: read-ahead is engaged ONLY while the source is saturating
-    // the whole read buffer (`drain_ready_tcp_read` filled it to capacity). When
-    // the source is saturated the serial path ALSO reads full buffer -> full
-    // buffer, so concurrently prefetching the next burst does not change the burst
-    // segmentation (hence not the record-size/count histogram): both paths chunk a
-    // full buffer into the same `ceil(cap/max_chunk)` records. A non-full burst
-    // (short flow, interactive traffic, the tail of a transfer) takes the serial
-    // write below and is NOT prefetched, so its segmentation is byte-for-byte the
-    // serial path's. This confines the pipeline to exactly the saturated-bulk case
-    // it targets, where it is segmentation-equivalent, and avoids the "prefetch
-    // drains the source earlier -> smaller, more numerous bursts" distribution
-    // drift a buffer-unconditional prefetch would introduce. The seal always runs
-    // to completion before the concurrent read, so the codec stays strictly
-    // sequential. Timing jitter (opt-in) keeps the original serial loop so its
-    // per-burst delay cadence is untouched.
+    // Align the read capacity down to an exact multiple of `max_chunk_len`
+    // (e.g. `16 * 16383 = 262,128` rather than `262,144`) so saturated reads
+    // emit exact `16401B` full records with zero periodic `34B` runt remainder.
+    // On non-saturated multi-record bulk reads (e.g. 64 KiB / 128 KiB kernel
+    // socket chunks), flush the aligned full-record prefix first and check
+    // non-blocking `drain_ready_tcp_read` for the next bulk burst before flushing
+    // the tiny tail (0ms delay if the target stopped sending or hit EOF).
     if !cover.is_enabled() && !timing.is_enabled() {
-        let cap = target_buf.len();
-        // Spare buffers for the pipeline, allocated lazily on the first full-buffer
-        // burst: a short flow that never saturates the buffer never pays the extra
-        // ~256 KiB read buffer + seal scratch.
-        let mut spare_buf: Option<Vec<u8>> = None;
+        let max_chunk_len = server_seal.max_plaintext_len().max(1);
+        let cap = if target_buf.len() > max_chunk_len {
+            (target_buf.len() / max_chunk_len) * max_chunk_len
+        } else {
+            target_buf.len()
+        };
+        let mut spare_buf: Option<Zeroizing<Vec<u8>>> = None;
         let mut spare_scratch: Option<RelaySealScratch> = None;
 
         // Prime: read the first burst.
-        let mut n = target_read.read(&mut target_buf).await?;
+        let mut n = target_read.read(&mut target_buf[..cap]).await?;
         if n == 0 {
             finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
             return Ok(server_seal);
         }
         bump_relay_activity(&activity);
-        n = drain_ready_tcp_read(&target_read, &mut target_buf, n)?;
+        n = drain_ready_tcp_read(&target_read, &mut target_buf[..cap], n)?;
 
         loop {
-            // Seal the current burst into `seal_scratch` (sequential; codec state
-            // advances here, never inside the concurrent read below).
-            seal_server_data_records_chunked(
-                &mut server_seal,
-                &target_buf[..n],
-                &mut rng,
-                &mut seal_scratch,
-                RelayWriteLog::new(cid, "server->client", "server-download-writer"),
-            )?;
-
             if n == cap {
+                seal_server_data_records_chunked(
+                    &mut server_seal,
+                    &target_buf[..n],
+                    &mut rng,
+                    &mut seal_scratch,
+                    RelayWriteLog::new(cid, "server->client", "server-download-writer"),
+                )?;
                 #[cfg(test)]
                 DOWNLOAD_READ_AHEAD_ENGAGED.fetch_add(1, Ordering::Relaxed);
-                // Saturated bulk: overlap the flush of this batch with reading the
-                // next burst into the spare buffer (lazily allocated). The borrows
-                // are disjoint (write: `client_write` + `seal_scratch.records_buf`;
-                // read: `target_read` + `spare`), so neither aliases the codec. The
-                // helper finishes the write before surfacing any read result; only a
-                // write that completes FIRST with an error cancels the still-pending
-                // read, matching the serial path's "write error before next read"
-                // order (a read error never cancels the in-flight write).
-                let spare = spare_buf.get_or_insert_with(|| vec![0_u8; cap]);
+                let spare = spare_buf.get_or_insert_with(|| Zeroizing::new(vec![0_u8; cap]));
                 let next_n = write_batch_with_read_ahead(
                     &mut *client_write,
                     seal_scratch.records_buf.as_slice(),
-                    target_read.read(spare),
+                    target_read.read(&mut spare[..cap]),
                 )
                 .await?;
                 if next_n == 0 {
@@ -8610,29 +9239,90 @@ where
                     return Ok(server_seal);
                 }
                 bump_relay_activity(&activity);
-                let next_n = drain_ready_tcp_read(&target_read, spare, next_n)?;
+                let next_n = drain_ready_tcp_read(&target_read, &mut spare[..cap], next_n)?;
 
-                // Swap: the just-read spare becomes the current burst; the
-                // just-written scratch becomes the spare seal buffer.
                 let scratch_slot = spare_scratch
                     .get_or_insert_with(|| RelaySealScratch::with_payload_capacity(cap));
                 std::mem::swap(&mut target_buf, spare_buf.as_mut().unwrap());
                 std::mem::swap(&mut seal_scratch, scratch_slot);
                 n = next_n;
             } else {
-                // Non-saturated burst: write serially (no prefetch), so this burst's
-                // segmentation is identical to the pure serial loop. Then read the
-                // next burst serially too.
-                client_write
-                    .write_records(seal_scratch.records_buf.as_slice())
-                    .await?;
-                let next_n = target_read.read(&mut target_buf).await?;
-                if next_n == 0 {
-                    finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
-                    return Ok(server_seal);
+                // Non-saturated burst: if multiple full records arrived with a
+                // small sub-record tail (e.g. 65536 = 4*16383 + 4 or 131072 =
+                // 8*16383 + 8), seal/write the aligned full records first, try
+                // non-blocking `drain_ready_tcp_read` (0us), and if still
+                // pending hold the tail for at most 1ms on the next read so
+                // bulk socket chunks never emit clockwork 22B/26B runts while
+                // interactive (< max_chunk_len) replies pay 0ms and keep-alive
+                // responses flush promptly.
+                let full_len = (n / max_chunk_len) * max_chunk_len;
+                let rem = n - full_len;
+                let mut pending = 0usize;
+                if full_len > 0 && rem > 0 {
+                    seal_server_data_records_chunked(
+                        &mut server_seal,
+                        &target_buf[..full_len],
+                        &mut rng,
+                        &mut seal_scratch,
+                        RelayWriteLog::new(cid, "server->client", "server-download-writer"),
+                    )?;
+                    client_write
+                        .write_records(seal_scratch.records_buf.as_slice())
+                        .await?;
+                    target_buf.copy_within(full_len..n, 0);
+                    let carried = drain_ready_tcp_read(&target_read, &mut target_buf[..cap], rem)?;
+                    if carried > rem {
+                        bump_relay_activity(&activity);
+                        n = carried;
+                        continue;
+                    }
+                    pending = rem;
+                } else {
+                    seal_server_data_records_chunked(
+                        &mut server_seal,
+                        &target_buf[..n],
+                        &mut rng,
+                        &mut seal_scratch,
+                        RelayWriteLog::new(cid, "server->client", "server-download-writer"),
+                    )?;
+                    client_write
+                        .write_records(seal_scratch.records_buf.as_slice())
+                        .await?;
                 }
+                let next_read = tokio::select! {
+                    biased;
+                    read = target_read.read(&mut target_buf[pending..cap]) => Some(read),
+                    _ = sleep(Duration::from_millis(1)), if pending > 0 => None,
+                };
+                let next_n = match next_read {
+                    Some(Ok(0)) => {
+                        if pending > 0 {
+                            seal_server_data_records_chunked(
+                                &mut server_seal,
+                                &target_buf[..pending],
+                                &mut rng,
+                                &mut seal_scratch,
+                                RelayWriteLog::new(cid, "server->client", "server-download-writer"),
+                            )?;
+                            client_write
+                                .write_records(seal_scratch.records_buf.as_slice())
+                                .await?;
+                        }
+                        finish_server_download_leg(client_write, &mut server_seal, &mut rng)
+                            .await?;
+                        return Ok(server_seal);
+                    }
+                    Some(Ok(read_n)) => read_n,
+                    Some(Err(err)) => return Err(err.into()),
+                    None => {
+                        // 1ms carry window elapsed without more bytes: flush the
+                        // pending tail immediately so keep-alive responses never stall.
+                        n = pending;
+                        continue;
+                    }
+                };
                 bump_relay_activity(&activity);
-                n = drain_ready_tcp_read(&target_read, &mut target_buf, next_n)?;
+                n = drain_ready_tcp_read(&target_read, &mut target_buf[..cap], pending + next_n)?;
             }
         }
     }
@@ -9082,9 +9772,16 @@ mod tests {
         let mut writer = writer.unwrap().0;
         writer.write_all(&wire).await.unwrap();
         drop(writer);
-        let forwarded = read_forwarded_server_hello(&mut reader, &mut tokio::io::sink(), false)
-            .await
-            .unwrap();
+        let forwarded =
+            match read_forwarded_server_hello(&mut reader, &mut tokio::io::sink(), false)
+                .await
+                .unwrap()
+            {
+                ForwardedServerHelloOutcome::Hello(hello) => hello,
+                ForwardedServerHelloOutcome::OriginAlertForwarded => {
+                    panic!("expected ServerHello, not origin alert")
+                }
+            };
         assert_eq!(forwarded.raw_record, wire);
         assert_eq!(forwarded.parsed.random, [0x44; 32]);
         assert!(forwarded.parsed.tls13_selected);
@@ -9363,11 +10060,12 @@ mod tests {
         drop((stream, downlink));
         let start = Instant::now();
         let idle = Duration::from_millis(100);
+        let mut slow_writer = SlowWriter {
+            progress: progress.clone(),
+            activity: activity.clone(),
+        };
         let result = server_mux_writer_loop(
-            SlowWriter {
-                progress: progress.clone(),
-                activity: activity.clone(),
-            },
+            &mut slow_writer,
             mux_record_test_codec((0, 0)),
             scheduler,
             CoverTrafficProfile::from_config(TrafficConfig::default()),
@@ -9942,17 +10640,21 @@ mod tests {
             let bulk = downlink.register(1).await.unwrap();
             let small = downlink.register(3).await.unwrap();
             small.send(MuxFrameKind::Data, Vec::new()).await.unwrap();
-            let writer = tokio::spawn(server_mux_writer_loop(
-                TcpLegWriter(server_write),
-                mux_record_test_codec((0, 0)),
-                scheduler,
-                CoverTrafficProfile::from_config(TrafficConfig::default()),
-                1,
-                MuxPayloadPool::with_capacity(16370),
-                Duration::from_secs(2),
-                Arc::new(AtomicU64::new(relay_now_millis())),
-                profile,
-            ));
+            let writer = tokio::spawn(async move {
+                let mut writer = TcpLegWriter(server_write);
+                server_mux_writer_loop(
+                    &mut writer,
+                    mux_record_test_codec((0, 0)),
+                    scheduler,
+                    CoverTrafficProfile::from_config(TrafficConfig::default()),
+                    1,
+                    MuxPayloadPool::with_capacity(16370),
+                    Duration::from_secs(2),
+                    Arc::new(AtomicU64::new(relay_now_millis())),
+                    profile,
+                )
+                .await
+            });
             let mut opener = mux_record_test_codec((0, 0));
             let wire = timeout(Duration::from_secs(1), read_record(&mut client))
                 .await
@@ -10038,10 +10740,11 @@ mod tests {
             }
         });
         drop(downlink);
+        let mut writer = TcpLegWriter(server_write);
         let result = timeout(
             Duration::from_secs(5),
             server_mux_writer_loop(
-                TcpLegWriter(server_write),
+                &mut writer,
                 mux_record_test_codec((0, 0)),
                 scheduler,
                 CoverTrafficProfile::from_config(TrafficConfig::default()),
@@ -10384,7 +11087,7 @@ mod tests {
         cache
             .lock()
             .unwrap()
-            .release_pending(&entry.transcript_fingerprint);
+            .release_pending(&entry.nonce, &entry.transcript_fingerprint);
         let alert = [0x15, 3, 3, 0, 2, 2, 50];
         origin.write_all(&alert).await.unwrap();
         let mut reply = [0; 7];
@@ -10526,7 +11229,7 @@ mod tests {
                         let mut cache = cache.lock().unwrap();
                         let unseen = cache.reserve_pending(&entry, entry.timestamp);
                         if unseen {
-                            cache.release_pending(&entry.transcript_fingerprint);
+                            cache.release_pending(&entry.nonce, &entry.transcript_fingerprint);
                         }
                         !unseen
                     };
@@ -12639,27 +13342,39 @@ mod tests {
             let stream = downlink.register(1).await.unwrap();
             let payload_pool = MuxPayloadPool::with_capacity(1024);
             let (mut peer_write, reader_io) = tokio::io::duplex(4096);
-            let reader = tokio::spawn(server_mux_client_reader_loop(
-                TcpLegReader::buffered(reader_io),
-                codec(),
-                downlink,
-                Vec::new(),
-                context,
-                payload_pool.clone(),
-                activity.clone(),
-            ));
+            let reader_codec = codec();
+            let writer_codec = codec();
+            let reader_pool = payload_pool.clone();
+            let reader_activity = activity.clone();
+            let reader = tokio::spawn(async move {
+                let mut client_records = TcpLegReader::buffered(reader_io);
+                server_mux_client_reader_loop(
+                    &mut client_records,
+                    reader_codec,
+                    downlink,
+                    Vec::new(),
+                    context,
+                    reader_pool,
+                    reader_activity,
+                )
+                .await
+            });
             let (written_tx, mut written_rx) = mpsc::channel(4);
-            let writer = tokio::spawn(server_mux_writer_loop(
-                RecordingWriter(written_tx),
-                codec(),
-                scheduler,
-                context.cover,
-                1,
-                payload_pool,
-                idle,
-                activity,
-                TcpMuxRecordProfile::Off,
-            ));
+            let writer = tokio::spawn(async move {
+                let mut writer = RecordingWriter(written_tx);
+                server_mux_writer_loop(
+                    &mut writer,
+                    writer_codec,
+                    scheduler,
+                    context.cover,
+                    1,
+                    payload_pool,
+                    idle,
+                    activity,
+                    TcpMuxRecordProfile::Off,
+                )
+                .await
+            });
             let mut peer_seal = codec();
             tokio::task::yield_now().await;
             let rounds = if kind == MuxFrameKind::Cover { 1 } else { 5 };
@@ -14345,17 +15060,21 @@ mod tests {
 
         let (downlink, scheduler) = server_mux_downlink(4);
         let stream = downlink.register(1).await.unwrap();
-        let writer = tokio::spawn(server_mux_writer_loop(
-            sink.clone(),
-            codec,
-            scheduler,
-            cover,
-            7,
-            payload_pool,
-            Duration::from_secs(5),
-            Arc::new(AtomicU64::new(relay_now_millis())),
-            TcpMuxRecordProfile::Off,
-        ));
+        let mut sink_writer = sink.clone();
+        let writer = tokio::spawn(async move {
+            server_mux_writer_loop(
+                &mut sink_writer,
+                codec,
+                scheduler,
+                cover,
+                7,
+                payload_pool,
+                Duration::from_secs(5),
+                Arc::new(AtomicU64::new(relay_now_millis())),
+                TcpMuxRecordProfile::Off,
+            )
+            .await
+        });
         stream
             .send(MuxFrameKind::Data, b"payload".to_vec())
             .await
@@ -17579,10 +18298,11 @@ mod tests {
         );
         let idle = Duration::from_millis(50);
 
+        let mut stalled_writer = StalledWriter;
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             server_mux_writer_loop(
-                StalledWriter,
+                &mut stalled_writer,
                 codec,
                 scheduler,
                 cover,
@@ -18420,8 +19140,9 @@ mod tests {
         client_tx.write_all(&rec).await.unwrap();
         drop(client_tx); // bare TCP FIN without authenticated EOF record
 
+        let mut client_reader = TcpLegReader::buffered(client_rx);
         let res = server_upload_loop(
-            TcpLegReader::buffered(client_rx),
+            &mut client_reader,
             TargetWriteAbortGuard::new(target_write),
             make_codec(),
             Arc::new(AtomicU64::new(0)),
@@ -18464,8 +19185,9 @@ mod tests {
         silent_tx.write_all(&rec2).await.unwrap();
 
         {
+            let mut silent_reader = TcpLegReader::buffered(silent_rx);
             let upload_fut = server_upload_loop(
-                TcpLegReader::buffered(silent_rx),
+                &mut silent_reader,
                 TargetWriteAbortGuard::new(cancel_write),
                 make_codec(),
                 Arc::new(AtomicU64::new(0)),
@@ -18523,5 +19245,841 @@ mod tests {
             "popping terminal Reset must release retained_queues immediately even while stream_tx is alive"
         );
         drop(stream_tx);
+    }
+
+    #[tokio::test]
+    async fn mutated_captured_client_hello_origin_alert_and_tls12_splice_transparently() {
+        // Case A: origin answers a mutated authenticated ClientHello with a TLS
+        // Fatal Alert (e.g. handshake_failure). ParallaX must deliver the exact
+        // alert bytes + FIN and release pending_replay (never swallow it).
+        {
+            let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_addr = origin_listener.local_addr().unwrap();
+            let alert = [0x15_u8, 0x03, 0x03, 0x00, 0x02, 0x02, 40];
+            let origin_task = tokio::spawn(async move {
+                let (mut origin, _) = origin_listener.accept().await.unwrap();
+                let _ch = read_record(&mut origin).await.unwrap();
+                origin.write_all(&alert).await.unwrap();
+                origin.shutdown().await.unwrap();
+            });
+
+            let server_keys = X25519KeyPair::generate();
+            let server_identity_keys = identity::keypair();
+            let client_keys = X25519KeyPair::generate();
+            let dir = tempfile::tempdir().unwrap();
+            let config = authenticated_server_config(
+                origin_addr,
+                &server_keys,
+                &server_identity_keys,
+                dir.path().join("alert-splice.cache"),
+            );
+            let (parallax_addr, server_task) =
+                spawn_authenticated_server(config, TrafficConfig::default()).await;
+
+            let mut client = TcpStream::connect(parallax_addr).await.unwrap();
+            let auth_key =
+                *derive_client_auth_key(PSK, &client_keys.private, &server_keys.public).unwrap();
+            let ch = masked_authed_client_hello(
+                &server_keys.private,
+                &client_keys.public,
+                &[0x44; 32],
+                "example.com",
+                &auth_key,
+                current_unix_timestamp().unwrap(),
+            );
+            client.write_all(&ch).await.unwrap();
+            let mut reply = Vec::new();
+            timeout(Duration::from_secs(5), client.read_to_end(&mut reply))
+                .await
+                .expect("alert splice must finish promptly")
+                .expect("alert splice must close cleanly with FIN");
+            assert_eq!(reply, alert, "origin TLS alert must reach client verbatim");
+            drop(client);
+            origin_task.await.unwrap();
+            server_task.await.unwrap();
+        }
+
+        // Case B: origin answers a mutated authenticated ClientHello with a TLS 1.2
+        // ServerHello + Certificate + ServerHelloDone flight under strict_tls13=true.
+        // Live handle_connection must splice the ENTIRE TLS 1.2 flight transparently.
+        {
+            let tls12_sh = server_hello_fixture_with_tls12_selected();
+            let trailing_flight = vec![0x16_u8, 0x03, 0x03, 0x00, 0x04, 0x0e, 0x00, 0x00, 0x00];
+            let mut expected = tls12_sh.clone();
+            expected.extend_from_slice(&trailing_flight);
+
+            let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_addr = origin_listener.local_addr().unwrap();
+            let origin_expected = expected.clone();
+            let origin_task = tokio::spawn(async move {
+                let (mut origin, _) = origin_listener.accept().await.unwrap();
+                let _ch = read_record(&mut origin).await.unwrap();
+                origin.write_all(&origin_expected).await.unwrap();
+                origin.shutdown().await.unwrap();
+            });
+
+            let server_keys = X25519KeyPair::generate();
+            let server_identity_keys = identity::keypair();
+            let client_keys = X25519KeyPair::generate();
+            let dir = tempfile::tempdir().unwrap();
+            let config = authenticated_server_config(
+                origin_addr,
+                &server_keys,
+                &server_identity_keys,
+                dir.path().join("tls12-splice.cache"),
+            );
+            assert!(config.strict_tls13);
+            let (parallax_addr, server_task) =
+                spawn_authenticated_server(config, TrafficConfig::default()).await;
+
+            let mut client = TcpStream::connect(parallax_addr).await.unwrap();
+            let auth_key =
+                *derive_client_auth_key(PSK, &client_keys.private, &server_keys.public).unwrap();
+            let ch = masked_authed_client_hello(
+                &server_keys.private,
+                &client_keys.public,
+                &[0x45; 32],
+                "example.com",
+                &auth_key,
+                current_unix_timestamp().unwrap(),
+            );
+            client.write_all(&ch).await.unwrap();
+            let mut reply = Vec::new();
+            timeout(Duration::from_secs(5), client.read_to_end(&mut reply))
+                .await
+                .expect("TLS 1.2 fallback splice must finish promptly")
+                .expect("TLS 1.2 fallback splice must close cleanly with FIN");
+            assert_eq!(
+                reply, expected,
+                "strict_tls13 live handle_connection must splice full TLS 1.2 origin flight"
+            );
+            drop(client);
+            origin_task.await.unwrap();
+            server_task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_relay_propagates_origin_tcp_rst_on_non_tls_probe() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let (mut origin, _) = origin_listener.accept().await.unwrap();
+            let mut req = [0_u8; 26];
+            origin.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"GET / HTTP/1.1\r\nHost: x\r\n\r");
+            // Mirror OpenSSL closing non-TLS garbage with TCP RST.
+            let _ = socket2::SockRef::from(&origin).set_linger(Some(Duration::ZERO));
+            drop(origin);
+        });
+
+        let server_keys = X25519KeyPair::generate();
+        let server_identity_keys = identity::keypair();
+        let dir = tempfile::tempdir().unwrap();
+        let config = authenticated_server_config(
+            origin_addr,
+            &server_keys,
+            &server_identity_keys,
+            dir.path().join("rst-prop.cache"),
+        );
+        let (parallax_addr, server_task) =
+            spawn_authenticated_server(config, TrafficConfig::default()).await;
+
+        let mut client = TcpStream::connect(parallax_addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r")
+            .await
+            .unwrap();
+        let mut buf = [0_u8; 64];
+        let res = timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("origin RST must propagate promptly");
+        assert!(
+            matches!(res, Err(ref err) if err.kind() == io::ErrorKind::ConnectionReset),
+            "fallback relay must propagate origin TCP RST (not convert to FIN); got {res:?}"
+        );
+        origin_task.await.unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn predialed_slowloris_origin_alert_is_not_discarded_on_origin_write_error() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let alert = [0x15_u8, 0x03, 0x03, 0x00, 0x02, 0x02, 50];
+        let origin_task = tokio::spawn(async move {
+            let (mut origin, _) = origin_listener.accept().await.unwrap();
+            let mut partial = [0_u8; 7];
+            origin.read_exact(&mut partial).await.unwrap();
+            origin.write_all(&alert).await.unwrap();
+            origin.shutdown().await.unwrap();
+        });
+
+        let server_keys = X25519KeyPair::generate();
+        let server_identity_keys = identity::keypair();
+        let dir = tempfile::tempdir().unwrap();
+        let config = authenticated_server_config(
+            origin_addr,
+            &server_keys,
+            &server_identity_keys,
+            dir.path().join("slowloris-alert.cache"),
+        );
+        let (parallax_addr, server_task) =
+            spawn_authenticated_server(config, TrafficConfig::default()).await;
+
+        let mut client = TcpStream::connect(parallax_addr).await.unwrap();
+        // Send a 7-byte partial TLS ClientHello claiming 200 bytes total so pre-dial starts.
+        client
+            .write_all(&[0x16, 0x03, 0x01, 0x00, 200, 0x01, 0x00])
+            .await
+            .unwrap();
+        let mut got = [0_u8; 7];
+        timeout(Duration::from_secs(5), client.read_exact(&mut got))
+            .await
+            .expect("origin alert must reach slowloris probe")
+            .unwrap();
+        assert_eq!(got, alert);
+        drop(client);
+        origin_task.await.unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_pq_excess_camouflage_records_hands_off_to_fallback_splice() {
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, client) = tokio::join!(
+            TcpStream::connect(client_listener.local_addr().unwrap()),
+            client_listener.accept()
+        );
+        let mut peer = peer.unwrap();
+        let client = client.unwrap().0;
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (fallback, origin) = tokio::join!(
+            TcpStream::connect(origin_listener.local_addr().unwrap()),
+            origin_listener.accept()
+        );
+        let fallback = fallback.unwrap();
+        let mut origin = origin.unwrap().0;
+
+        let cache = Arc::new(Mutex::new(ReplayCache::new(8)));
+        let now = current_unix_timestamp().unwrap();
+        let entry = ReplayEntry {
+            timestamp: now,
+            nonce: [0x91; 8],
+            transcript_fingerprint: [0x92; 32],
+        };
+        assert!(cache.lock().unwrap().reserve_pending(&entry, now));
+        let keys = expand_epoch_keys([9; 32], 0, [10; 32], [11; 32]).unwrap();
+        let identity_keys = identity::keypair();
+        let identity_secret = Arc::new(crate::process_hardening::MaskedSecret::new(
+            &identity_keys.secret,
+        ));
+        let handshake = AuthenticatedHandshake {
+            client,
+            fallback,
+            client_hello: AuthenticatedHello {
+                sni: "example.com".into(),
+                x25519_key_share: [2; 32],
+                timestamp: entry.timestamp,
+                nonce: entry.nonce,
+                transcript_fingerprint: entry.transcript_fingerprint,
+            },
+            server_hello: ServerHello {
+                record_len: 0,
+                random: [0; 32],
+                session_id_range: 0..0,
+                tls13_selected: true,
+            },
+            session_keys: keys,
+            server_public_key: [6; 32],
+        };
+        let pending = PendingReplayEntry {
+            cache: Arc::clone(&cache),
+            entry: entry.clone(),
+            source: None,
+            reserved: true,
+            admission: None,
+        };
+        let server_task = tokio::spawn(async move {
+            run_authenticated_data_mode(
+                handshake,
+                None,
+                &[],
+                identity_secret,
+                PqMode::Legacy,
+                DataAeadPolicy::Auto,
+                PSK,
+                TrafficConfig::default(),
+                &UdpConfig::default(),
+                Some(pending),
+                77,
+                None,
+                None,
+            )
+            .await
+        });
+
+        let count = PRE_PQ_FALLBACK_FORWARD_RECORD_LIMIT + 2;
+        let single_rec = [0x17_u8, 0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef];
+        let all_recs = single_rec.repeat(count);
+        let origin_echo = tokio::spawn(async move {
+            let mut got = vec![0_u8; all_recs.len()];
+            origin.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, all_recs);
+            origin.write_all(b"origin-survived-cap").await.unwrap();
+            origin.shutdown().await.unwrap();
+        });
+
+        peer.write_all(&single_rec.repeat(count)).await.unwrap();
+        let mut reply = Vec::new();
+        timeout(Duration::from_secs(5), peer.read_to_end(&mut reply))
+            .await
+            .expect("fallback handoff must forward origin reply after >64 camouflage records")
+            .unwrap();
+        assert_eq!(reply, b"origin-survived-cap");
+        assert!(
+            cache.lock().unwrap().reserve_pending(&entry, now),
+            "pending replay reservation must be released upon pre-PQ fallback handoff"
+        );
+        cache
+            .lock()
+            .unwrap()
+            .release_pending(&entry.nonce, &entry.transcript_fingerprint);
+        peer.shutdown().await.unwrap();
+        origin_echo.await.unwrap();
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_handshake_mitm_bitflip_closes_with_fin_not_rst() {
+        use crate::crypto::session::{AeadCodec, KEY_LEN, NONCE_LEN};
+        let make_codec = |aad: &'static [u8]| {
+            DataRecordCodec::new(
+                AeadCodec::new([0x33; KEY_LEN], [0x44; NONCE_LEN]),
+                PaddingProfile::new(0, 0).unwrap(),
+                aad,
+            )
+        };
+
+        // 1. Single-stream DataRelay::run: send a corrupted record followed by queued
+        //    unread bytes -> server MUST close with graceful FIN (Ok(0)), NOT TCP RST!
+        {
+            let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (peer, server_side) = tokio::join!(
+                TcpStream::connect(client_listener.local_addr().unwrap()),
+                client_listener.accept()
+            );
+            let mut peer = peer.unwrap();
+            let (client_read, client_write) = server_side.unwrap().0.into_split();
+
+            let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (target_conn, _target_peer) = tokio::join!(
+                TcpStream::connect(target_listener.local_addr().unwrap()),
+                target_listener.accept()
+            );
+            let (target_read, target_write) = target_conn.unwrap().into_split();
+
+            let relay_task = tokio::spawn(async move {
+                DataRelay {
+                    client_records: BufferedTlsRecordReader::new(tokio::io::BufReader::new(
+                        client_read,
+                    )),
+                    client_write,
+                    target_read,
+                    target_write: TargetWriteAbortGuard::new(target_write),
+                    client_open: make_codec(CLIENT_TO_SERVER_AAD),
+                    server_seal: make_codec(SERVER_TO_CLIENT_AAD),
+                    timing: TimingProfile::from_config(TrafficConfig::default()),
+                    cover: CoverTrafficProfile::from_config(TrafficConfig::default()),
+                    chunk_size: max_plaintext_len(0),
+                    retained_quic: None,
+                    cid: 81,
+                }
+                .run()
+                .await
+            });
+
+            let mut client_seal = make_codec(CLIENT_TO_SERVER_AAD);
+            let mut rng = StdRng::seed_from_u64(0xB17F);
+            let mut rec1 = client_seal.seal(b"hello-world", &mut rng).unwrap();
+            let last = rec1.len() - 1;
+            rec1[last] ^= 0x01; // MITM bit-flip
+            let rec2 = client_seal.seal(b"trailing-queued-rx", &mut rng).unwrap();
+            peer.write_all(&rec1).await.unwrap();
+            peer.write_all(&rec2).await.unwrap();
+
+            let mut buf = [0_u8; 64];
+            let read_res = timeout(Duration::from_secs(5), peer.read(&mut buf))
+                .await
+                .expect("MITM bit-flip teardown must finish promptly");
+            assert!(
+                matches!(read_res, Ok(0)),
+                "single-stream MITM bit-flip must close with clean FIN (Ok(0)), not RST; got {read_res:?}"
+            );
+            peer.shutdown().await.unwrap();
+            assert!(relay_task.await.unwrap().is_err());
+        }
+
+        // 2. Mux run_authenticated_mux_data_mode: same MITM bit-flip + queued RX -> FIN!
+        {
+            let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (peer, server_side) = tokio::join!(
+                TcpStream::connect(client_listener.local_addr().unwrap()),
+                client_listener.accept()
+            );
+            let mut peer = peer.unwrap();
+            let (client_read, client_write) = server_side.unwrap().0.into_split();
+
+            let relay_task = tokio::spawn(async move {
+                run_authenticated_mux_data_mode(
+                    BufferedTlsRecordReader::new(tokio::io::BufReader::new(client_read)),
+                    client_write,
+                    make_codec(CLIENT_TO_SERVER_AAD),
+                    make_codec(SERVER_TO_CLIENT_AAD),
+                    Vec::new(),
+                    ServerMuxContext {
+                        fixed_data_target: None,
+                        nat64_prefixes: &[],
+                        timing: TimingProfile::from_config(TrafficConfig::default()),
+                        cover: CoverTrafficProfile::from_config(TrafficConfig::default()),
+                        chunk_size: max_plaintext_len(0),
+                        max_streams: 8,
+                        admission: None,
+                        cid: 82,
+                        target_write_timeout: Duration::from_secs(2),
+                        idle_timeout: Duration::from_secs(5),
+                    },
+                    TcpMuxRecordProfile::Off,
+                )
+                .await
+            });
+
+            let mut client_seal = make_codec(CLIENT_TO_SERVER_AAD);
+            let mut rng = StdRng::seed_from_u64(0xB180);
+            let mut rec1 = client_seal.seal(b"mux-frame-payload", &mut rng).unwrap();
+            let last = rec1.len() - 1;
+            rec1[last] ^= 0x80; // MITM bit-flip
+            let rec2 = client_seal.seal(b"trailing-mux-rx", &mut rng).unwrap();
+            peer.write_all(&rec1).await.unwrap();
+            peer.write_all(&rec2).await.unwrap();
+
+            let mut buf = [0_u8; 64];
+            let read_res = timeout(Duration::from_secs(5), peer.read(&mut buf))
+                .await
+                .expect("mux MITM bit-flip teardown must finish promptly");
+            assert!(
+                matches!(read_res, Ok(0)),
+                "mux MITM bit-flip must close with clean FIN (Ok(0)), not RST; got {read_res:?}"
+            );
+            peer.shutdown().await.unwrap();
+            assert!(relay_task.await.unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn single_stream_download_write_timeout_sheds_stalled_client() {
+        use crate::crypto::session::{AeadCodec, KEY_LEN, NONCE_LEN};
+        struct ForeverStalledWriter;
+        impl LegWriter for ForeverStalledWriter {
+            async fn write_records(&mut self, _bytes: &[u8]) -> io::Result<()> {
+                std::future::pending::<io::Result<()>>().await
+            }
+            async fn shutdown(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn requires_authenticated_eof(&self) -> bool {
+                true
+            }
+        }
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (target_conn, origin) = tokio::join!(
+            TcpStream::connect(target_listener.local_addr().unwrap()),
+            target_listener.accept()
+        );
+        let (target_read, _unused_write) = target_conn.unwrap().into_split();
+        let mut origin = origin.unwrap().0;
+        origin.write_all(b"download-payload").await.unwrap();
+
+        let codec = DataRecordCodec::new(
+            AeadCodec::new([0x55; KEY_LEN], [0x66; NONCE_LEN]),
+            PaddingProfile::new(0, 0).unwrap(),
+            SERVER_TO_CLIENT_AAD,
+        );
+        let mut writer = ForeverStalledWriter;
+        let res = timeout(
+            Duration::from_secs(2),
+            server_download_loop_with_idle_timeout(
+                target_read,
+                &mut writer,
+                codec,
+                Zeroizing::new(vec![0_u8; max_plaintext_len(0)]),
+                TimingProfile::from_config(TrafficConfig::default()),
+                CoverTrafficProfile::from_config(TrafficConfig::default()),
+                Arc::new(AtomicU64::new(relay_now_millis())),
+                83,
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("stalled single-stream download writer must be shed within idle_timeout");
+        assert!(
+            matches!(res, Err(HandshakeServerError::Io(ref err)) if err.kind() == io::ErrorKind::TimedOut),
+            "expected TimedOut error from stalled client writer, got {:?}",
+            res.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn server_download_aligned_cap_and_bulk_tail_carry_eliminates_periodic_runts() {
+        use crate::crypto::session::{AeadCodec, KEY_LEN, NONCE_LEN};
+        let make_codec = || {
+            DataRecordCodec::new(
+                AeadCodec::new([0x71; KEY_LEN], [0x82; NONCE_LEN]),
+                PaddingProfile::new(0, 0).unwrap(),
+                SERVER_TO_CLIENT_AAD,
+            )
+        };
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (target_conn, origin) = tokio::join!(
+            TcpStream::connect(target_listener.local_addr().unwrap()),
+            target_listener.accept()
+        );
+        let (target_read, _unused_write) = target_conn.unwrap().into_split();
+        let mut origin = origin.unwrap().0;
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client_conn, client_peer) = tokio::join!(
+            TcpStream::connect(client_listener.local_addr().unwrap()),
+            client_listener.accept()
+        );
+        let (_unused_read, client_write) = client_conn.unwrap().into_split();
+        let client_peer = client_peer.unwrap().0;
+
+        // 10 * 65536 = 655360 = 40 * 16383 + 40 bytes (previously emitted periodic 22B/26B/34B runts).
+        let payload: Vec<u8> = (0..(10 * 65_536))
+            .map(|i| ((i * 73 + 19) & 0xff) as u8)
+            .collect();
+        let payload_send = payload.clone();
+        let origin_task = tokio::spawn(async move {
+            for chunk in payload_send.chunks(65_536) {
+                origin.write_all(chunk).await.unwrap();
+            }
+            origin.shutdown().await.unwrap();
+        });
+
+        let collector = tokio::spawn(async move {
+            let mut reader = TcpLegReader::buffered(client_peer);
+            let mut open = make_codec();
+            let mut rec = Vec::new();
+            let mut data_record_payload_lens = Vec::new();
+            let mut assembled = Vec::new();
+            loop {
+                reader.read_record_into(&mut rec).await.unwrap();
+                let wire_payload_len = rec.len() - TLS_HEADER_LEN;
+                match open.open_in_place_payload_range_or_eof(&mut rec).unwrap() {
+                    crate::protocol::data::OpenedRecord::Data(range) => {
+                        data_record_payload_lens.push(wire_payload_len);
+                        assembled.extend_from_slice(&rec[range]);
+                    }
+                    crate::protocol::data::OpenedRecord::Eof => break,
+                }
+            }
+            (assembled, data_record_payload_lens)
+        });
+
+        let mut writer = TcpLegWriter(client_write);
+        let dl = server_download_loop_with_idle_timeout(
+            target_read,
+            &mut writer,
+            make_codec(),
+            Zeroizing::new(vec![0_u8; 256 * 1024]),
+            TimingProfile::from_config(TrafficConfig::default()),
+            CoverTrafficProfile::from_config(TrafficConfig::default()),
+            Arc::new(AtomicU64::new(relay_now_millis())),
+            84,
+            Duration::from_secs(10),
+        );
+
+        let (dl_res, origin_res, collected) = timeout(Duration::from_secs(10), async {
+            tokio::join!(dl, origin_task, collector)
+        })
+        .await
+        .unwrap();
+        dl_res.unwrap();
+        origin_res.unwrap();
+        let (assembled, lens) = collected.unwrap();
+        assert_eq!(assembled, payload, "bulk download must stay byte-exact");
+        // Every non-final record must be an exact full 16401B record (no periodic 22B/26B/34B runts).
+        assert!(lens.len() >= 40);
+        let non_final_runts = lens[..lens.len() - 1]
+            .iter()
+            .filter(|&&len| len < 64)
+            .count();
+        assert_eq!(
+            non_final_runts, 0,
+            "aligned cap + bulk tail carry must not emit periodic sub-64B runts; lens={lens:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_mux_target_reader_coalesces_final_data_and_fin_into_one_record() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (target_conn, origin) = tokio::join!(
+            TcpStream::connect(target_listener.local_addr().unwrap()),
+            target_listener.accept()
+        );
+        let (target_read, _unused_write) = target_conn.unwrap().into_split();
+        let mut origin = origin.unwrap().0;
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\nhi")
+            .await
+            .unwrap();
+        origin.shutdown().await.unwrap();
+
+        let (client_side, server_side) = mux_record_test_carrier().await;
+        let (_, server_write) = server_side.into_split();
+        let (downlink, scheduler) = server_mux_downlink(4);
+        let stream_tx = downlink.register(7).await.unwrap();
+        let payload_pool =
+            MuxPayloadPool::with_capacity(MuxFrame::max_payload_len(max_plaintext_len(0)));
+        let activity = Arc::new(AtomicU64::new(relay_now_millis()));
+
+        let reader_task = tokio::spawn(server_mux_target_reader_loop(
+            target_read,
+            stream_tx,
+            7,
+            TimingProfile::from_config(TrafficConfig::default()),
+            max_plaintext_len(0),
+            85,
+            payload_pool.clone(),
+            activity.clone(),
+        ));
+        drop(downlink);
+
+        let writer_task = tokio::spawn(async move {
+            let mut writer = TcpLegWriter(server_write);
+            server_mux_writer_loop(
+                &mut writer,
+                mux_record_test_codec((0, 0)),
+                scheduler,
+                CoverTrafficProfile::from_config(TrafficConfig::default()),
+                85,
+                payload_pool,
+                Duration::from_secs(5),
+                activity,
+                TcpMuxRecordProfile::Off,
+            )
+            .await
+        });
+
+        let mut client = client_side;
+        let mut opener = mux_record_test_codec((0, 0));
+        let mut records = Vec::new();
+        while let Ok(wire) = read_record(&mut client).await {
+            let pt = opener.open(&wire).unwrap();
+            records.push(MuxFrame::decode_all(&pt).unwrap());
+        }
+        reader_task.await.unwrap().unwrap();
+        writer_task.await.unwrap().unwrap();
+
+        assert_eq!(
+            records.len(),
+            1,
+            "final Data + Fin must coalesce into a single outer TLS record (no standalone 31B Fin); got {records:?}"
+        );
+        assert_eq!(
+            records[0],
+            vec![
+                mux_data(7, b"HTTP/1.1 200 OK\r\n\r\nhi"),
+                MuxFrame {
+                    stream_id: 7,
+                    kind: MuxFrameKind::Fin,
+                    payload: Vec::new(),
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn outbound_ssrf_policy_denies_siit_and_special_non_global_ipv6() {
+        for denied in [
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:10.0.0.1",
+            "100::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "3fff::1",
+            "5f00::1",
+        ] {
+            let ip: IpAddr = denied.parse().unwrap();
+            assert!(
+                is_denied_outbound_ip(ip),
+                "expected non-global/SIIT IPv6 address {denied} to be denied"
+            );
+        }
+        for allowed in ["2606:4700:4700::1111", "64:ff9b::8.8.8.8"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                !is_denied_outbound_ip(ip),
+                "expected public IPv6 address {allowed} to remain allowed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_open_after_finished_stream_reaps_closed_retained_queue_at_max_streams() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_task = tokio::spawn(async move {
+            // Stream 1 echoes "one" and closes cleanly (Fin).
+            let (mut s1, _) = target_listener.accept().await.unwrap();
+            let mut req1 = [0_u8; 3];
+            s1.read_exact(&mut req1).await.unwrap();
+            assert_eq!(&req1, b"one");
+            s1.write_all(b"111").await.unwrap();
+            s1.shutdown().await.unwrap();
+            // Stream 2 arrives right after client sends Fin(1)+Open(2) at max_streams=1!
+            let (mut s2, _) = target_listener.accept().await.unwrap();
+            let mut req2 = [0_u8; 4];
+            s2.read_exact(&mut req2).await.unwrap();
+            assert_eq!(&req2, b"ping");
+            s2.write_all(b"pong").await.unwrap();
+            s2.shutdown().await.unwrap();
+        });
+
+        let (mut client_side, server_side) = mux_record_test_carrier().await;
+        let (server_read, server_write) = server_side.into_split();
+        let target_str = target_addr.to_string();
+        let server_task = tokio::spawn(async move {
+            run_authenticated_mux_data_mode(
+                BufferedTlsRecordReader::new(tokio::io::BufReader::new(server_read)),
+                server_write,
+                mux_record_test_codec((0, 0)),
+                mux_record_test_codec((0, 0)),
+                Vec::new(),
+                ServerMuxContext {
+                    fixed_data_target: Some(target_str.as_str()),
+                    nat64_prefixes: &[],
+                    timing: TimingProfile::from_config(TrafficConfig::default()),
+                    cover: CoverTrafficProfile::from_config(TrafficConfig::default()),
+                    chunk_size: max_plaintext_len(0),
+                    max_streams: 1,
+                    admission: None,
+                    cid: 86,
+                    target_write_timeout: Duration::from_secs(2),
+                    idle_timeout: Duration::from_secs(5),
+                },
+                TcpMuxRecordProfile::Off,
+            )
+            .await
+        });
+
+        let mut seal = mux_record_test_codec((0, 0));
+        let mut open = mux_record_test_codec((0, 0));
+        let mut rng = StdRng::seed_from_u64(0x9986);
+
+        let req1 = ConnectRequest {
+            host: target_addr.ip().to_string(),
+            port: target_addr.port(),
+            initial_payload: b"one".to_vec(),
+        }
+        .encode()
+        .unwrap();
+        let mut open1 = MuxFrame {
+            stream_id: 1,
+            kind: MuxFrameKind::Open,
+            payload: req1,
+        }
+        .encode()
+        .unwrap();
+        open1.extend_from_slice(
+            &MuxFrame {
+                stream_id: 1,
+                kind: MuxFrameKind::Fin,
+                payload: Vec::new(),
+            }
+            .encode()
+            .unwrap(),
+        );
+        client_side
+            .write_all(&seal.seal(&open1, &mut rng).unwrap())
+            .await
+            .unwrap();
+
+        // Wait until stream 1's response + Fin arrives (so stream 1 task finishes cleanly).
+        let mut got1 = Vec::new();
+        let mut fin1 = false;
+        timeout(Duration::from_secs(5), async {
+            while !fin1 {
+                let wire = read_record(&mut client_side).await.unwrap();
+                let pt = open.open(&wire).unwrap();
+                for frame in MuxFrame::decode_all(&pt).unwrap() {
+                    if frame.stream_id == 1 {
+                        match frame.kind {
+                            MuxFrameKind::Data => got1.extend_from_slice(&frame.payload),
+                            MuxFrameKind::Fin => fin1 = true,
+                            other => panic!("unexpected stream 1 frame {other:?}"),
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got1, b"111");
+
+        // Immediately open stream 2 at max_streams = 1 without waiting!
+        let req2 = ConnectRequest {
+            host: target_addr.ip().to_string(),
+            port: target_addr.port(),
+            initial_payload: b"ping".to_vec(),
+        }
+        .encode()
+        .unwrap();
+        let open2 = MuxFrame {
+            stream_id: 2,
+            kind: MuxFrameKind::Open,
+            payload: req2,
+        }
+        .encode()
+        .unwrap();
+        client_side
+            .write_all(&seal.seal(&open2, &mut rng).unwrap())
+            .await
+            .unwrap();
+
+        let mut got_pong = Vec::new();
+        let mut got_fin = false;
+        timeout(Duration::from_secs(5), async {
+            while !got_fin {
+                let wire = read_record(&mut client_side).await.unwrap();
+                let pt = open.open(&wire).unwrap();
+                for frame in MuxFrame::decode_all(&pt).unwrap() {
+                    if frame.stream_id == 2 {
+                        match frame.kind {
+                            MuxFrameKind::Data => got_pong.extend_from_slice(&frame.payload),
+                            MuxFrameKind::Fin => got_fin = true,
+                            MuxFrameKind::Reset => {
+                                panic!(
+                                    "stream 2 must NOT be spuriously reset after finished stream 1"
+                                )
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("stream 2 must succeed promptly after stream 1 finished");
+        assert_eq!(got_pong, b"pong");
+        client_side.shutdown().await.unwrap();
+        target_task.await.unwrap();
+        server_task.await.unwrap().unwrap();
     }
 }

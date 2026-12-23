@@ -5,6 +5,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     net::IpAddr,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -115,12 +116,225 @@ struct AuthJournalState {
 }
 
 #[derive(Debug)]
+struct JournalIoState {
+    auth_journal: Option<AuthJournalState>,
+    /// One-shot injected failure consumed by the next header commit in
+    /// authenticated journal appends (tests only).
+    #[cfg(test)]
+    fail_header_commit: Option<HeaderCommitFailure>,
+    #[cfg(all(test, unix))]
+    fail_directory_sync: Option<DirectorySyncFailure>,
+    /// One-shot pause inside synchronous group-commit persistence while holding
+    /// ONLY the journal I/O lock (NOT the outer `Mutex<ReplayCache>`), so tests
+    /// can deterministically assert burst concurrency and durability ordering.
+    #[cfg(test)]
+    pause_sync_persist_once: Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+}
+
+impl JournalIoState {
+    fn new(
+        auth_journal: Option<AuthJournalState>,
+        #[cfg(all(test, unix))] fail_directory_sync: Option<DirectorySyncFailure>,
+    ) -> Self {
+        Self {
+            auth_journal,
+            #[cfg(test)]
+            fail_header_commit: None,
+            #[cfg(all(test, unix))]
+            fail_directory_sync,
+            #[cfg(test)]
+            pause_sync_persist_once: None,
+        }
+    }
+
+    fn compact_authenticated_entries(
+        &mut self,
+        path: &Path,
+        mac_key: &CacheMacKey,
+        entries: &VecDeque<ReplayEntry>,
+    ) -> Result<(), ReplayCacheError> {
+        let (raw, journal) = serialize_authenticated_journal(entries, mac_key);
+        // A rename or its directory sync can fail after replacing the file.
+        // The caller may then roll back its tentative entry, so an old
+        // count/tail must never be reused for a later append. Retry by rewrite.
+        self.auth_journal = None;
+        let tmp = cache_tmp_path(path);
+        write_cache_file(&tmp, raw.as_bytes())?;
+        fs::rename(tmp, path)?;
+        // Make the rename itself durable so a crash right after compaction/heal
+        // cannot leave the directory entry pointing at the pre-rename state.
+        fsync_parent_dir(
+            path,
+            #[cfg(all(test, unix))]
+            self.fail_directory_sync.take(),
+        )?;
+        self.auth_journal = Some(journal);
+        Ok(())
+    }
+
+    /// Appends a non-empty batch of MAC-chained entries to an existing committed
+    /// v4 journal using the exact two-phase crash-atomic protocol:
+    ///   Phase 1: write all entry lines + `sync_data()` (truncate on error).
+    ///   Phase 2: write one inactive-slot header advertising `count + entries.len()`
+    ///            and the final `tail_mac` + `sync_data()` (never truncate on error).
+    ///
+    /// Returns `Ok(true)` if the on-disk file was externally truncated to 0 bytes
+    /// (caller must compact from memory instead), or `Ok(false)` once durable.
+    fn append_authenticated_batch(
+        &mut self,
+        path: &Path,
+        mac_key: &CacheMacKey,
+        entries: &[ReplayEntry],
+    ) -> Result<bool, ReplayCacheError> {
+        let Some(journal) = self.auth_journal else {
+            return Ok(true);
+        };
+        if journal.count == 0 || entries.is_empty() {
+            return Ok(true);
+        }
+
+        let next_generation = journal.generation.saturating_add(1);
+        let mut next_count = journal.count;
+        let mut next_tail_mac = journal.tail_mac;
+        let mut batch_lines = String::with_capacity(entries.len().saturating_mul(160));
+        for entry in entries {
+            next_count = next_count.saturating_add(1);
+            let (line, entry_mac) =
+                encode_authenticated_journal_entry(mac_key, next_count, entry, &next_tail_mac);
+            batch_lines.push_str(&line);
+            next_tail_mac = entry_mac;
+        }
+        let next_header =
+            authenticated_journal_header(mac_key, next_generation, next_count, &next_tail_mac);
+        // Commit the new header into the currently-INACTIVE slot: the slot holding
+        // the committed generation is never written, so a crash (or torn write)
+        // during this commit can only damage the slot that was already stale — the
+        // last committed header always survives intact (crash-atomic, issue #143
+        // L11) and the loader falls back to it via the generation ordering.
+        let target_slot = (journal.active_slot + 1) % AUTH_JOURNAL_HEADER_SLOTS;
+        let header_offset = (target_slot * AUTH_JOURNAL_HEADER_LEN) as u64;
+
+        let mut file = open_cache_file_for_append(path)?;
+        if file.metadata()?.len() == 0 {
+            // count >= 1 is guaranteed here, so a 0-length file is an
+            // externally-truncated journal: signal caller to rewrite cleanly
+            // via tmp-file + rename rather than appending onto a missing header.
+            return Ok(true);
+        }
+        let committed_len = file.seek(SeekFrom::End(0))?;
+        // Phase 1 — append all batch entries and make them durable BEFORE the
+        // header that will advertise them. On failure, truncating back to
+        // `committed_len` is safe and correct because no header byte has been
+        // written yet.
+        let append_entries = |file: &mut fs::File| -> io::Result<()> {
+            file.write_all(batch_lines.as_bytes())?;
+            file.sync_data()
+        };
+        if let Err(err) = append_entries(&mut file) {
+            if file.set_len(committed_len).is_ok() {
+                let _ = file.sync_data();
+            } else {
+                // The rollback itself failed, so the tail may keep partial
+                // orphan bytes and appending after it would desync the entry
+                // chain. Drop the in-memory journal state so the next persist
+                // rewrites cleanly via atomic compaction.
+                self.auth_journal = None;
+            }
+            return Err(err.into());
+        }
+
+        #[cfg(test)]
+        let injected_failure = self.fail_header_commit.take();
+        // Phase 2 — commit the new header into the inactive slot. From here on
+        // the appended entries must NEVER be truncated.
+        let commit_header = |file: &mut fs::File| -> io::Result<()> {
+            #[cfg(test)]
+            if matches!(injected_failure, Some(HeaderCommitFailure::BeforeWrite)) {
+                return Err(io::Error::other("injected header-commit failure"));
+            }
+            file.seek(SeekFrom::Start(header_offset))?;
+            file.write_all(next_header.as_bytes())?;
+            file.sync_data()?;
+            #[cfg(test)]
+            if matches!(
+                injected_failure,
+                Some(HeaderCommitFailure::AfterDurableWrite)
+            ) {
+                return Err(io::Error::other(
+                    "injected header-commit failure (write landed)",
+                ));
+            }
+            Ok(())
+        };
+        if let Err(err) = commit_header(&mut file) {
+            // Whether the commit landed is unknown, so the in-memory
+            // generation/count/tail no longer reliably describe the file. Drop
+            // them so the next persist reconciles disk to memory via atomic
+            // compaction.
+            self.auth_journal = None;
+            return Err(err.into());
+        }
+        self.auth_journal = Some(AuthJournalState {
+            generation: next_generation,
+            count: next_count,
+            tail_mac: next_tail_mac,
+            active_slot: target_slot,
+        });
+        Ok(false)
+    }
+}
+
+struct PendingSyncCommit {
+    entry: ReplayEntry,
+    done: std::sync::mpsc::SyncSender<Result<(), (io::ErrorKind, String)>>,
+}
+
+impl fmt::Debug for PendingSyncCommit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSyncCommit")
+            .field("entry", &self.entry)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Default)]
+struct GroupCommitQueue {
+    waiting: Vec<PendingSyncCommit>,
+    leader_active: bool,
+}
+
+#[derive(Debug)]
+struct SyncReplayCoordinator {
+    journal: Mutex<JournalIoState>,
+    queue: Mutex<GroupCommitQueue>,
+}
+
+impl SyncReplayCoordinator {
+    fn new(
+        auth_journal: Option<AuthJournalState>,
+        #[cfg(all(test, unix))] fail_directory_sync: Option<DirectorySyncFailure>,
+    ) -> Self {
+        Self {
+            journal: Mutex::new(JournalIoState::new(
+                auth_journal,
+                #[cfg(all(test, unix))]
+                fail_directory_sync,
+            )),
+            queue: Mutex::new(GroupCommitQueue::default()),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct ReplayCache {
     capacity: usize,
     window_secs: u64,
     path: Option<PathBuf>,
     mac_key: Option<CacheMacKey>,
-    auth_journal: Option<AuthJournalState>,
+    sync_io: Arc<SyncReplayCoordinator>,
     order: VecDeque<ReplayEntry>,
     /// Minimum retained timestamp, independent of arrival order. No entry can
     /// expire before this timestamp plus the current `window_secs`.
@@ -136,14 +350,19 @@ pub struct ReplayCache {
     /// entry ahead of the still-queued ones.
     pending_persist: VecDeque<ReplayEntry>,
     pending_transcripts: HashSet<[u8; 32]>,
+    /// Nonces currently reserved by in-flight pre-PQ handshakes. Mirrors
+    /// `pending_transcripts` so flipping unauthenticated ClientHello bytes
+    /// (padding/GREASE/extensions) cannot spawn multiple concurrent pre-PQ
+    /// sessions sharing the same authenticated nonce.
+    pending_nonces: HashSet<[u8; 8]>,
+    /// Nonces staged into `order`/`nonces`/`transcripts` by [`Self::commit_shared`]
+    /// whose synchronous disk `fsync` is still in-flight. Excluded from any
+    /// concurrent compaction snapshot of an earlier batch, and consulted during
+    /// exact per-batch rollback so concurrent staging or pruning never corrupts
+    /// unrelated entries.
+    uncommitted_nonces: HashSet<[u8; 8]>,
     source_commits: HashMap<IpAddr, usize>,
     nonce_sources: HashMap<[u8; 8], IpAddr>,
-    /// One-shot injected failure consumed by the next header commit in
-    /// [`Self::persist_authenticated_entry`] (tests only).
-    #[cfg(test)]
-    fail_header_commit: Option<HeaderCommitFailure>,
-    #[cfg(all(test, unix))]
-    fail_directory_sync: Option<DirectorySyncFailure>,
     #[cfg(test)]
     prune_scanned_entries: usize,
     #[cfg(test)]
@@ -200,7 +419,11 @@ impl ReplayCache {
             window_secs: DEFAULT_REPLAY_WINDOW_SECS,
             path: None,
             mac_key: None,
-            auth_journal: None,
+            sync_io: Arc::new(SyncReplayCoordinator::new(
+                None,
+                #[cfg(all(test, unix))]
+                None,
+            )),
             order: VecDeque::with_capacity(capacity),
             oldest_timestamp: None,
             encoded_entries: VecDeque::with_capacity(capacity),
@@ -208,12 +431,10 @@ impl ReplayCache {
             transcripts: HashSet::with_capacity(capacity),
             pending_persist: VecDeque::new(),
             pending_transcripts: HashSet::new(),
+            pending_nonces: HashSet::new(),
+            uncommitted_nonces: HashSet::new(),
             source_commits: HashMap::new(),
             nonce_sources: HashMap::new(),
-            #[cfg(test)]
-            fail_header_commit: None,
-            #[cfg(all(test, unix))]
-            fail_directory_sync: None,
             #[cfg(test)]
             prune_scanned_entries: 0,
             #[cfg(test)]
@@ -230,6 +451,19 @@ impl ReplayCache {
         resume: std::sync::mpsc::Receiver<()>,
     ) {
         self.pause_persist_once = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pause_sync_persist_once(
+        &mut self,
+        entered: std::sync::mpsc::SyncSender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        self.sync_io
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pause_sync_persist_once = Some((entered, resume));
     }
 
     #[cfg(test)]
@@ -254,7 +488,47 @@ impl ReplayCache {
 
     #[cfg(test)]
     pub(crate) fn fail_next_header_commit_before_write_for_test(&mut self) {
-        self.fail_header_commit = Some(HeaderCommitFailure::BeforeWrite);
+        self.sync_io
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fail_header_commit = Some(HeaderCommitFailure::BeforeWrite);
+    }
+
+    #[cfg(test)]
+    fn auth_journal_state(&self) -> Option<AuthJournalState> {
+        self.sync_io
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .auth_journal
+    }
+
+    #[cfg(test)]
+    fn set_auth_journal_state(&mut self, state: Option<AuthJournalState>) {
+        self.sync_io
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .auth_journal = state;
+    }
+
+    #[cfg(test)]
+    fn set_fail_header_commit(&mut self, failure: Option<HeaderCommitFailure>) {
+        self.sync_io
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fail_header_commit = failure;
+    }
+
+    #[cfg(all(test, unix))]
+    fn set_fail_directory_sync(&mut self, failure: Option<DirectorySyncFailure>) {
+        self.sync_io
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fail_directory_sync = failure;
     }
 
     /// Overrides the PAST/retention window (default [`DEFAULT_REPLAY_WINDOW_SECS`]).
@@ -283,7 +557,7 @@ impl ReplayCache {
             return Ok(cache);
         }
 
-        let raw = read_cache_file(&path)?;
+        let raw = read_cache_file(&path, max_cache_file_bytes(capacity))?;
         for line in raw.lines().filter(|line| !line.trim().is_empty()) {
             let entry = parse_entry(line)?;
             cache.insert_loaded(entry);
@@ -341,14 +615,16 @@ impl ReplayCache {
         let mut cache = Self {
             path: Some(path.clone()),
             mac_key: Some(mac_key),
-            auth_journal: Some(AuthJournalState {
-                generation: 0,
-                count: 0,
-                tail_mac: [0_u8; 32],
-                active_slot: 0,
-            }),
-            #[cfg(all(test, unix))]
-            fail_directory_sync,
+            sync_io: Arc::new(SyncReplayCoordinator::new(
+                Some(AuthJournalState {
+                    generation: 0,
+                    count: 0,
+                    tail_mac: [0_u8; 32],
+                    active_slot: 0,
+                }),
+                #[cfg(all(test, unix))]
+                fail_directory_sync,
+            )),
             ..Self::new(capacity)
         }
         .with_window_secs(window_secs);
@@ -356,7 +632,7 @@ impl ReplayCache {
             return Ok(cache);
         }
 
-        let raw = read_cache_file(&path)?;
+        let raw = read_cache_file(&path, max_cache_file_bytes(capacity))?;
         // A crash during the FIRST append can materialize a 0-byte (or, via a
         // partial write, whitespace-only) file before the empty header is written
         // and synced. Treat that the same as "no file": a fresh, empty, loadable
@@ -370,7 +646,12 @@ impl ReplayCache {
         let mac_key_owned = cache.mac_key.clone().expect("authenticated cache has key");
         let (entries, journal, needs_rewrite) =
             parse_authenticated_journal_entries(&raw, &mac_key_owned)?;
-        cache.auth_journal = Some(journal);
+        cache
+            .sync_io
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .auth_journal = Some(journal);
         for entry in entries {
             cache.insert_loaded(entry);
         }
@@ -393,21 +674,332 @@ impl ReplayCache {
 
     /// Reserve a fresh, unseen hello only for the lifetime of its in-flight
     /// handshake. Probers cannot burn a journal entry without the data proof.
+    /// Tracks BOTH `pending_transcripts` AND `pending_nonces` so mutating
+    /// unauthenticated ClientHello bytes (padding/GREASE/extensions) cannot
+    /// spawn concurrent pre-PQ sessions sharing the same authenticated nonce.
     pub(crate) fn reserve_pending(&mut self, entry: &ReplayEntry, now: u64) -> bool {
         self.prune_expired(now);
         if self.pending_transcripts.len() >= self.capacity.max(1) {
             return false;
         }
-        self.is_fresh(entry.timestamp, now)
+        if !(self.is_fresh(entry.timestamp, now)
             && !self.nonces.contains(&entry.nonce)
             && !self.transcripts.contains(&entry.transcript_fingerprint)
-            && self
-                .pending_transcripts
-                .insert(entry.transcript_fingerprint)
+            && !self.pending_nonces.contains(&entry.nonce))
+        {
+            return false;
+        }
+        if !self
+            .pending_transcripts
+            .insert(entry.transcript_fingerprint)
+        {
+            return false;
+        }
+        self.pending_nonces.insert(entry.nonce);
+        true
     }
 
-    pub(crate) fn release_pending(&mut self, transcript: &[u8; 32]) {
+    pub(crate) fn release_pending(&mut self, nonce: &[u8; 8], transcript: &[u8; 32]) {
         self.pending_transcripts.remove(transcript);
+        self.pending_nonces.remove(nonce);
+    }
+
+    fn stage_insert_for_source(
+        &mut self,
+        entry: ReplayEntry,
+        now: u64,
+        source: IpAddr,
+    ) -> ReplayInsertOutcome {
+        self.prune_expired(now);
+        if self.capacity > 0
+            && self
+                .source_commits
+                .get(&source)
+                .is_some_and(|count| *count >= (self.capacity / 4).max(1))
+        {
+            return ReplayInsertOutcome::CacheFull;
+        }
+        let nonce = entry.nonce;
+        let outcome = self.stage_insert(entry, now);
+        if outcome == ReplayInsertOutcome::Inserted && self.capacity > 0 {
+            *self.source_commits.entry(source).or_default() += 1;
+            self.nonce_sources.insert(nonce, source);
+        }
+        outcome
+    }
+
+    /// Reverses ONLY the exact failed staged batch from in-memory state.
+    /// Unlike `pop_pushed_entry`, this is safe under concurrent staging where
+    /// newer batches have pushed entries after the failed batch.
+    fn rollback_staged_batch(&mut self, failed_nonces: &HashSet<[u8; 8]>) {
+        let mut to_remove = HashSet::new();
+        for nonce in failed_nonces {
+            if self.uncommitted_nonces.remove(nonce) {
+                to_remove.insert(*nonce);
+            }
+        }
+        if to_remove.is_empty() {
+            return;
+        }
+        self.order.retain(|entry| {
+            if to_remove.contains(&entry.nonce) {
+                self.nonces.remove(&entry.nonce);
+                self.transcripts.remove(&entry.transcript_fingerprint);
+                if let Some(source) = self.nonce_sources.remove(&entry.nonce) {
+                    if let Some(count) = self.source_commits.get_mut(&source) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.source_commits.remove(&source);
+                        }
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.oldest_timestamp = self.order.iter().map(|entry| entry.timestamp).min();
+        if self.path.is_some() && self.mac_key.is_none() {
+            self.encoded_entries.clear();
+            self.encoded_entries
+                .extend(self.order.iter().map(encode_plain_entry));
+        }
+    }
+
+    /// Builds a snapshot of all entries committed so far plus `batch_nonces`,
+    /// excluding entries belonging to later uncommitted batches still waiting
+    /// for their own `fsync`.
+    fn compaction_snapshot(&self, batch_nonces: &HashSet<[u8; 8]>) -> VecDeque<ReplayEntry> {
+        self.order
+            .iter()
+            .filter(|entry| {
+                !self.uncommitted_nonces.contains(&entry.nonce)
+                    || batch_nonces.contains(&entry.nonce)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Stages `entry` under `cache` (holding `cache` only for microseconds so
+    /// incoming `try_lock()` reservations never hit `WouldBlock` during disk I/O),
+    /// then synchronously persists the batch via group-commit under the decoupled
+    /// journal I/O lock before returning.
+    ///
+    /// - Never holds `cache`, `sync_io.queue`, and `sync_io.journal` simultaneously
+    ///   (ABBA deadlock impossible).
+    /// - Never returns `Ok(ReplayInsertOutcome::Inserted)` until an `fsync`
+    ///   covering this caller's own entry has completed on disk.
+    /// - On disk I/O error, rolls back ONLY the failed batch (including
+    ///   `source_commits`/`nonce_sources`/`oldest_timestamp`) and delivers `Err`
+    ///   to every waiter in that batch.
+    pub(crate) fn commit_shared(
+        cache: &Mutex<ReplayCache>,
+        entry: ReplayEntry,
+        now: u64,
+        source: Option<IpAddr>,
+    ) -> Result<ReplayInsertOutcome, ReplayCacheError> {
+        let (sync_io, path, mac_key, capacity) = {
+            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.capacity == 0 {
+                return Ok(ReplayInsertOutcome::Inserted);
+            }
+            if !guard.pending_persist.is_empty() {
+                return match source {
+                    Some(src) => guard.insert_new_outcome_for_source(entry, now, src),
+                    None => guard.insert_new_outcome(entry, now),
+                };
+            }
+            let outcome = match source {
+                Some(src) => guard.stage_insert_for_source(entry.clone(), now, src),
+                None => guard.stage_insert(entry.clone(), now),
+            };
+            if outcome != ReplayInsertOutcome::Inserted {
+                return Ok(outcome);
+            }
+            let Some(path) = guard.path.clone() else {
+                return Ok(ReplayInsertOutcome::Inserted);
+            };
+            guard.uncommitted_nonces.insert(entry.nonce);
+            (
+                Arc::clone(&guard.sync_io),
+                path,
+                guard.mac_key.clone(),
+                guard.capacity,
+            )
+        };
+
+        let (done_tx, done_rx) =
+            std::sync::mpsc::sync_channel::<Result<(), (io::ErrorKind, String)>>(1);
+        let first_batch = {
+            let mut queue = sync_io.queue.lock().unwrap_or_else(|p| p.into_inner());
+            queue.waiting.push(PendingSyncCommit {
+                entry,
+                done: done_tx,
+            });
+            if queue.leader_active {
+                None
+            } else {
+                queue.leader_active = true;
+                Some(std::mem::take(&mut queue.waiting))
+            }
+        };
+
+        if let Some(mut batch) = first_batch {
+            struct LeaderGuard<'a> {
+                sync_io: &'a SyncReplayCoordinator,
+                active: bool,
+            }
+            impl Drop for LeaderGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.active {
+                        return;
+                    }
+                    let mut queue = self.sync_io.queue.lock().unwrap_or_else(|p| p.into_inner());
+                    queue.leader_active = false;
+                    for item in queue.waiting.drain(..) {
+                        let _ = item.done.send(Err((
+                            io::ErrorKind::Other,
+                            "replay cache sync leader aborted".to_owned(),
+                        )));
+                    }
+                }
+            }
+            let mut leader_guard = LeaderGuard {
+                sync_io: &sync_io,
+                active: true,
+            };
+
+            loop {
+                let batch_entries: Vec<ReplayEntry> =
+                    batch.iter().map(|item| item.entry.clone()).collect();
+                let batch_nonces: HashSet<[u8; 8]> =
+                    batch_entries.iter().map(|e| e.nonce).collect();
+
+                let persist_result = Self::persist_shared_batch(
+                    cache,
+                    &sync_io,
+                    &path,
+                    mac_key.as_ref(),
+                    capacity,
+                    &batch_entries,
+                    &batch_nonces,
+                );
+
+                {
+                    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                    match &persist_result {
+                        Ok(()) => {
+                            for nonce in &batch_nonces {
+                                guard.uncommitted_nonces.remove(nonce);
+                            }
+                        }
+                        Err(_) => {
+                            guard.rollback_staged_batch(&batch_nonces);
+                        }
+                    }
+                }
+
+                let notify_result: Result<(), (io::ErrorKind, String)> = match persist_result {
+                    Ok(()) => Ok(()),
+                    Err(ReplayCacheError::Io(err)) => Err((err.kind(), err.to_string())),
+                    Err(other) => Err((io::ErrorKind::Other, other.to_string())),
+                };
+                for item in batch.drain(..) {
+                    let _ = item.done.send(notify_result.clone());
+                }
+
+                let next_batch = {
+                    let mut queue = sync_io.queue.lock().unwrap_or_else(|p| p.into_inner());
+                    if queue.waiting.is_empty() {
+                        queue.leader_active = false;
+                        leader_guard.active = false;
+                        None
+                    } else {
+                        Some(std::mem::take(&mut queue.waiting))
+                    }
+                };
+                match next_batch {
+                    Some(next) => batch = next,
+                    None => break,
+                }
+            }
+        }
+
+        match done_rx.recv() {
+            Ok(Ok(())) => Ok(ReplayInsertOutcome::Inserted),
+            Ok(Err((kind, msg))) => Err(ReplayCacheError::Io(io::Error::new(kind, msg))),
+            Err(_) => Err(ReplayCacheError::Io(io::Error::other(
+                "replay cache sync commit waiter disconnected",
+            ))),
+        }
+    }
+
+    fn persist_shared_batch(
+        cache: &Mutex<ReplayCache>,
+        sync_io: &SyncReplayCoordinator,
+        path: &Path,
+        mac_key: Option<&CacheMacKey>,
+        capacity: usize,
+        batch_entries: &[ReplayEntry],
+        batch_nonces: &HashSet<[u8; 8]>,
+    ) -> Result<(), ReplayCacheError> {
+        let Some(mac_key) = mac_key else {
+            let snapshot = {
+                let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                guard.compaction_snapshot(batch_nonces)
+            };
+            let encoded: VecDeque<String> = snapshot.iter().map(encode_plain_entry).collect();
+            let _journal = sync_io.journal.lock().unwrap_or_else(|p| p.into_inner());
+            let body = serialize_cached_entries(&encoded);
+            let tmp = cache_tmp_path(path);
+            write_cache_file(&tmp, body.as_bytes())?;
+            fs::rename(tmp, path)?;
+            return Ok(());
+        };
+
+        let stale_threshold = capacity.max(1024) as u64;
+        let current_journal = {
+            let journal = sync_io.journal.lock().unwrap_or_else(|p| p.into_inner());
+            journal.auth_journal
+        };
+        let mut needs_compaction = match current_journal {
+            None => true,
+            Some(j) if j.count == 0 => true,
+            Some(j) if j.count > stale_threshold => {
+                let active_len = {
+                    let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.order.len() as u64
+                };
+                j.count.saturating_sub(active_len) > stale_threshold
+            }
+            Some(_) => false,
+        };
+
+        if !needs_compaction {
+            let mut journal = sync_io.journal.lock().unwrap_or_else(|p| p.into_inner());
+            #[cfg(test)]
+            if let Some((entered, resume)) = journal.pause_sync_persist_once.take() {
+                let _ = entered.send(());
+                let _ = resume.recv();
+            }
+            needs_compaction = journal.append_authenticated_batch(path, mac_key, batch_entries)?;
+        }
+
+        if needs_compaction {
+            let snapshot = {
+                let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                guard.compaction_snapshot(batch_nonces)
+            };
+            let mut journal = sync_io.journal.lock().unwrap_or_else(|p| p.into_inner());
+            #[cfg(test)]
+            if let Some((entered, resume)) = journal.pause_sync_persist_once.take() {
+                let _ = entered.send(());
+                let _ = resume.recv();
+            }
+            journal.compact_authenticated_entries(path, mac_key, &snapshot)?;
+        }
+
+        Ok(())
     }
 
     /// A single source may consume at most one quarter of the live replay
@@ -520,7 +1112,11 @@ impl ReplayCache {
             window_secs: self.window_secs,
             path: None,
             mac_key: None,
-            auth_journal: None,
+            sync_io: Arc::new(SyncReplayCoordinator::new(
+                None,
+                #[cfg(all(test, unix))]
+                None,
+            )),
             order: self.order.clone(),
             oldest_timestamp: self.oldest_timestamp,
             encoded_entries: VecDeque::new(),
@@ -528,12 +1124,10 @@ impl ReplayCache {
             transcripts: self.transcripts.clone(),
             pending_persist: VecDeque::new(),
             pending_transcripts: HashSet::new(),
+            pending_nonces: HashSet::new(),
+            uncommitted_nonces: HashSet::new(),
             source_commits: HashMap::new(),
             nonce_sources: HashMap::new(),
-            #[cfg(test)]
-            fail_header_commit: None,
-            #[cfg(all(test, unix))]
-            fail_directory_sync: None,
             #[cfg(test)]
             prune_scanned_entries: 0,
             #[cfg(test)]
@@ -737,6 +1331,8 @@ impl ReplayCache {
                 .extend(self.order.iter().map(encode_plain_entry));
         }
         self.pending_persist.retain(is_unexpired);
+        self.uncommitted_nonces
+            .retain(|nonce| self.nonces.contains(nonce));
         // The authenticated count/tail still describe the committed on-disk
         // chain, including expired lines, until its next atomic compaction.
     }
@@ -782,135 +1378,29 @@ impl ReplayCache {
         mac_key: &CacheMacKey,
         entry: Option<ReplayEntry>,
     ) -> Result<bool, ReplayCacheError> {
-        let Some(journal) = self.auth_journal else {
-            self.compact_authenticated_journal(path, mac_key)?;
+        let mut journal_io = self
+            .sync_io
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(journal) = journal_io.auth_journal else {
+            journal_io.compact_authenticated_entries(path, mac_key, &self.order)?;
             return Ok(true);
         };
-        // count==0 means no committed header exists yet (fresh file, or a 0-byte/
-        // whitespace-only file left by a crash before the empty header was synced).
-        // Route the first insert through the atomic tmp-file+rename clean write so
-        // any stale prefix bytes are discarded instead of being half-overwritten by
-        // the header-slot commit below (the in-memory order already holds the
-        // just-inserted entry, so this persists it as a clean count=1 journal).
-        if journal.count == 0 {
-            self.compact_authenticated_journal(path, mac_key)?;
-            return Ok(true);
-        }
-        if self.should_compact_authenticated_journal(journal) {
-            self.compact_authenticated_journal(path, mac_key)?;
+        if journal.count == 0 || self.should_compact_authenticated_journal(journal) {
+            journal_io.compact_authenticated_entries(path, mac_key, &self.order)?;
             return Ok(true);
         }
         let Some(entry) = entry else {
-            self.compact_authenticated_journal(path, mac_key)?;
+            journal_io.compact_authenticated_entries(path, mac_key, &self.order)?;
             return Ok(true);
         };
-
-        let next_generation = journal.generation.saturating_add(1);
-        let next_count = journal.count.saturating_add(1);
-        let (line, next_tail_mac) =
-            encode_authenticated_journal_entry(mac_key, next_count, &entry, &journal.tail_mac);
-        let next_header =
-            authenticated_journal_header(mac_key, next_generation, next_count, &next_tail_mac);
-        // Commit the new header into the currently-INACTIVE slot: the slot holding
-        // the committed generation is never written, so a crash (or torn write)
-        // during this commit can only damage the slot that was already stale — the
-        // last committed header always survives intact (crash-atomic, issue #143
-        // L11) and the loader falls back to it via the generation ordering.
-        let target_slot = (journal.active_slot + 1) % AUTH_JOURNAL_HEADER_SLOTS;
-        let header_offset = (target_slot * AUTH_JOURNAL_HEADER_LEN) as u64;
-
-        let mut file = open_cache_file_for_append(path)?;
-        if file.metadata()?.len() == 0 {
-            // count >= 1 is guaranteed here (the count == 0 case returned via compact
-            // above), so a 0-length file is an externally-truncated journal: rewrite
-            // it cleanly via tmp-file + rename rather than appending onto a missing
-            // header.
-            drop(file);
-            self.compact_authenticated_journal(path, mac_key)?;
+        let needs_compact =
+            journal_io.append_authenticated_batch(path, mac_key, std::slice::from_ref(&entry))?;
+        if needs_compact {
+            journal_io.compact_authenticated_entries(path, mac_key, &self.order)?;
             return Ok(true);
         }
-        let committed_len = file.seek(SeekFrom::End(0))?;
-        // The entry APPEND and the HEADER COMMIT are separate failure domains
-        // with opposite rollback rules; sharing one error path let a failed
-        // header commit truncate an entry that a fully-landed (MAC-valid,
-        // higher-generation) slot could already advertise — a valid header whose
-        // body was removed, which fails every later load as a "truncated
-        // journal" (fail-closed, by design of the truncation detector).
-        //
-        // Phase 1 — append the entry and make it durable BEFORE the header that
-        // will advertise it (without this ordering a reordered/partial writeback
-        // could persist a count=N+1 header while entry N+1 is absent — the same
-        // unloadable state). On failure, truncating back to `committed_len` is
-        // safe and correct: no header byte has been written yet, so the
-        // still-active old header remains authoritative and the file returns to
-        // exactly its last committed state (a 0-length file already returned via
-        // compact above).
-        let append_entry = |file: &mut fs::File| -> io::Result<()> {
-            file.write_all(line.as_bytes())?;
-            file.sync_data()
-        };
-        if let Err(err) = append_entry(&mut file) {
-            if file.set_len(committed_len).is_ok() {
-                let _ = file.sync_data();
-            } else {
-                // The rollback itself failed, so the tail may keep a partial
-                // orphan line and appending after it would desync the entry
-                // chain. Drop the in-memory journal state: the next persist
-                // routes through the atomic tmp-file + rename compaction, which
-                // rewrites the whole file no matter what the tail holds.
-                self.auth_journal = None;
-            }
-            return Err(err.into());
-        }
-
-        #[cfg(test)]
-        let injected_failure = self.fail_header_commit.take();
-        // Phase 2 — commit the new header into the inactive slot. From here on
-        // the appended entry must NEVER be truncated: a failed write/sync may
-        // still have landed any prefix of the slot — or all of it, with only the
-        // error report surviving — so a MAC-valid generation-N+1 header
-        // advertising count N+1 can exist on disk, and removing the body it
-        // advertises would wedge every later load. Leaving the entry in place is
-        // consistent in both outcomes: if the new header landed, the entry is
-        // simply committed; if it tore or never landed, the old slot wins slot
-        // selection on load and the entry is dropped as an uncommitted tail and
-        // healed by the rewrite.
-        let commit_header = |file: &mut fs::File| -> io::Result<()> {
-            #[cfg(test)]
-            if matches!(injected_failure, Some(HeaderCommitFailure::BeforeWrite)) {
-                return Err(io::Error::other("injected header-commit failure"));
-            }
-            file.seek(SeekFrom::Start(header_offset))?;
-            file.write_all(next_header.as_bytes())?;
-            file.sync_data()?;
-            #[cfg(test)]
-            if matches!(
-                injected_failure,
-                Some(HeaderCommitFailure::AfterDurableWrite)
-            ) {
-                return Err(io::Error::other(
-                    "injected header-commit failure (write landed)",
-                ));
-            }
-            Ok(())
-        };
-        if let Err(err) = commit_header(&mut file) {
-            // Whether the commit landed is unknown, so the in-memory
-            // generation/count/tail no longer reliably describe the file. Drop
-            // them: the next persist compacts (atomic tmp-file + rename rewrite
-            // from the in-memory entries), reconciling the file to memory
-            // regardless of which state the failed commit left behind —
-            // including re-dropping an entry the caller rolls back from memory
-            // but whose commit actually landed.
-            self.auth_journal = None;
-            return Err(err.into());
-        }
-        self.auth_journal = Some(AuthJournalState {
-            generation: next_generation,
-            count: next_count,
-            tail_mac: next_tail_mac,
-            active_slot: target_slot,
-        });
         Ok(false)
     }
 
@@ -926,23 +1416,12 @@ impl ReplayCache {
         path: &Path,
         mac_key: &CacheMacKey,
     ) -> Result<(), ReplayCacheError> {
-        let (raw, journal) = serialize_authenticated_journal(&self.order, mac_key);
-        // A rename or its directory sync can fail after replacing the file.
-        // The caller may then roll back its tentative entry, so an old
-        // count/tail must never be reused for a later append. Retry by rewrite.
-        self.auth_journal = None;
-        let tmp = cache_tmp_path(path);
-        write_cache_file(&tmp, raw.as_bytes())?;
-        fs::rename(tmp, path)?;
-        // Make the rename itself durable so a crash right after compaction/heal
-        // cannot leave the directory entry pointing at the pre-rename state.
-        fsync_parent_dir(
-            path,
-            #[cfg(all(test, unix))]
-            self.fail_directory_sync.take(),
-        )?;
-        self.auth_journal = Some(journal);
-        Ok(())
+        let mut journal_io = self
+            .sync_io
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        journal_io.compact_authenticated_entries(path, mac_key, &self.order)
     }
 }
 
@@ -959,17 +1438,32 @@ fn cache_tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Upper bound on a replay journal file read at startup so a corrupted or
+/// planted multi-gigabyte file cannot exhaust memory before MAC verification.
+fn max_cache_file_bytes(capacity: usize) -> usize {
+    capacity
+        .max(1024)
+        .saturating_mul(4)
+        .saturating_mul(256)
+        .max(32 * 1024 * 1024)
+}
+
 /// Read the replay-cache journal, refusing to follow a symlinked final path
 /// component on unix (`O_NOFOLLOW`), matching the project's secret-file discipline
-/// (`config::read_secret_config_file`, the cache write helpers' 0600). The journal
-/// is MAC-authenticated so a swapped file already fails verification, but reading
-/// through a symlink an attacker planted is exactly the path-vs-read race that
-/// discipline closes everywhere else; the read path should not be the one exception.
-fn read_cache_file(path: &Path) -> io::Result<String> {
-    let mut file = open_regular_file(path)?;
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)?;
-    Ok(raw)
+/// (`config::read_secret_config_file`, the cache write helpers' 0600). Bounded to
+/// `max_bytes` so an oversized/planted file fails closed instead of OOMing.
+fn read_cache_file(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let file = open_regular_file(path)?;
+    let mut raw = Vec::new();
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut raw)?;
+    if raw.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("replay cache file exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    String::from_utf8(raw).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 fn open_cache_file_for_append(path: &Path) -> io::Result<fs::File> {
@@ -994,7 +1488,9 @@ fn write_cache_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY);
     }
     let mut file = options.open(path)?;
     file.write_all(contents)?;
@@ -1640,10 +2136,10 @@ mod tests {
         assert!(!cache.reserve_pending(&entry, 221));
         assert!(cache.reserve_pending(&entry, 100));
         assert!(!cache.reserve_pending(&entry, 100));
-        cache.release_pending(&entry.transcript_fingerprint);
+        cache.release_pending(&entry.nonce, &entry.transcript_fingerprint);
         assert!(cache.reserve_pending(&entry, 100));
         assert!(cache.insert_new(entry.clone(), 100).unwrap());
-        cache.release_pending(&entry.transcript_fingerprint);
+        cache.release_pending(&entry.nonce, &entry.transcript_fingerprint);
         assert!(!cache.reserve_pending(&entry, 100));
     }
     use super::*;
@@ -1662,14 +2158,17 @@ mod tests {
                 transcript_fingerprint: [2; 32],
             };
             let mut cache = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
-            cache.fail_directory_sync = Some(failure);
+            cache.set_fail_directory_sync(Some(failure));
 
             assert!(matches!(
                 cache.insert_new_outcome(entry.clone(), now),
                 Err(ReplayCacheError::Io(_))
             ));
             assert!(cache.order.is_empty(), "immediate insert must roll back");
-            assert!(cache.auth_journal.is_none(), "rename outcome is uncertain");
+            assert!(
+                cache.auth_journal_state().is_none(),
+                "rename outcome is uncertain"
+            );
             assert!(path.exists(), "fault occurs after the actual rename");
 
             assert!(cache.insert_new(entry.clone(), now).unwrap());
@@ -1693,21 +2192,21 @@ mod tests {
             };
             let mut cache = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
             assert!(cache.insert_new(entry(1), now).unwrap());
-            assert_eq!(cache.auth_journal.unwrap().count, 1);
+            assert_eq!(cache.auth_journal_state().unwrap().count, 1);
             // Exercise the existing real compaction route for an externally
             // truncated journal, while its old count/tail remain in memory.
             fs::write(&path, []).unwrap();
-            cache.fail_directory_sync = Some(failure);
+            cache.set_fail_directory_sync(Some(failure));
             assert!(matches!(
                 cache.insert_new_outcome(entry(2), now),
                 Err(ReplayCacheError::Io(_))
             ));
             assert_eq!(cache.order.len(), 1);
             assert!(
-                cache.auth_journal.is_none(),
+                cache.auth_journal_state().is_none(),
                 "old count/tail cannot be reused"
             );
-            let raw = read_cache_file(&path).unwrap();
+            let raw = read_cache_file(&path, max_cache_file_bytes(8)).unwrap();
             let mac_key = cache.mac_key.as_ref().unwrap();
             let (renamed_entries, _, _) =
                 parse_authenticated_journal_entries(&raw, mac_key).unwrap();
@@ -1770,13 +2269,13 @@ mod tests {
                     ReplayInsertOutcome::Inserted
                 );
             }
-            cache.fail_directory_sync = Some(failure);
+            cache.set_fail_directory_sync(Some(failure));
             assert!(matches!(
                 cache.persist_pending(),
                 Err(ReplayCacheError::Io(_))
             ));
             assert_eq!(cache.pending_persist.len(), 2);
-            assert!(cache.auth_journal.is_none());
+            assert!(cache.auth_journal_state().is_none());
             assert_eq!(
                 cache.insert_new_outcome_deferred(entries[0].clone(), now),
                 ReplayInsertOutcome::Replayed
@@ -1785,7 +2284,10 @@ mod tests {
             cache.persist_pending().unwrap();
             assert!(cache.pending_persist.is_empty());
             assert_eq!(
-                read_cache_file(&path).unwrap().lines().count(),
+                read_cache_file(&path, max_cache_file_bytes(8))
+                    .unwrap()
+                    .lines()
+                    .count(),
                 AUTH_JOURNAL_HEADER_SLOTS + 2
             );
             let mut reloaded = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
@@ -1839,7 +2341,7 @@ mod tests {
         let now = current_unix_timestamp().unwrap();
         let mut cache = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
         assert!(matches!(
-            cache.auth_journal,
+            cache.auth_journal_state(),
             Some(AuthJournalState {
                 count: 0,
                 generation: 0,
@@ -1857,7 +2359,7 @@ mod tests {
             )
             .unwrap());
         assert!(matches!(
-            cache.auth_journal,
+            cache.auth_journal_state(),
             Some(AuthJournalState { count: 1, .. })
         ));
         assert!(fs::read_to_string(&path)
@@ -1865,7 +2367,7 @@ mod tests {
             .starts_with(AUTH_JOURNAL_VERSION));
         let reloaded = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
         assert_eq!(reloaded.order.len(), 1);
-        assert_eq!(reloaded.auth_journal.unwrap().count, 1);
+        assert_eq!(reloaded.auth_journal_state().unwrap().count, 1);
     }
 
     #[test]
@@ -1883,12 +2385,12 @@ mod tests {
         let mut cache = ReplayCache::new(8);
         cache.path = Some(path.clone());
         cache.mac_key = Some(mac_key.clone());
-        cache.auth_journal = Some(AuthJournalState {
+        cache.set_auth_journal_state(Some(AuthJournalState {
             generation: 0,
             count: 0,
             tail_mac: [0; 32],
             active_slot: 0,
-        });
+        }));
         cache.insert_loaded(entry.clone());
         fs::write(&path, b"leftover incomplete header").unwrap();
 
@@ -1925,7 +2427,7 @@ mod tests {
         let entry = |index: usize| entries[index - 1].clone();
         let mut cache = ReplayCache::load_or_create_authenticated(&path, 8, psk).unwrap();
         assert!(cache.insert_new(entry(1), now).unwrap());
-        assert_eq!(cache.auth_journal.unwrap().count, 1);
+        assert_eq!(cache.auth_journal_state().unwrap().count, 1);
 
         cache.insert_loaded(entry(2));
         assert!(
@@ -1934,7 +2436,7 @@ mod tests {
                 .unwrap(),
             "a nonempty authenticated journal must append, not compact"
         );
-        assert_eq!(cache.auth_journal.unwrap().count, 2);
+        assert_eq!(cache.auth_journal_state().unwrap().count, 2);
 
         // External truncation must be healed by a fresh atomic rewrite even
         // though the in-memory committed header still advertises count=2.
@@ -2309,7 +2811,7 @@ mod tests {
         let mut cache = ReplayCache::load_or_create_authenticated(&path, 2, key).unwrap();
         let recorded = entry(now, 1);
         assert!(cache.insert_new(recorded.clone(), now).unwrap());
-        cache.fail_header_commit = Some(HeaderCommitFailure::BeforeWrite);
+        cache.set_fail_header_commit(Some(HeaderCommitFailure::BeforeWrite));
         assert!(matches!(
             cache.insert_new_outcome(entry(now - DEFAULT_REPLAY_WINDOW_SECS, 2), now),
             Err(ReplayCacheError::Io(_))
@@ -2458,7 +2960,7 @@ mod tests {
             let mut cache = ReplayCache::load_or_create_authenticated(&path, 2, key).unwrap();
             assert!(cache.insert_new(fresh.clone(), now - 1).unwrap());
             assert!(cache.insert_new(expired, now - 1).unwrap());
-            cache.fail_header_commit = Some(failure);
+            cache.set_fail_header_commit(Some(failure));
             assert!(matches!(
                 cache.insert_new_outcome(next.clone(), now),
                 Err(ReplayCacheError::Io(_))
@@ -2507,7 +3009,7 @@ mod tests {
         );
         assert_eq!(cache.pending_persist, VecDeque::from([next.clone()]));
         cache.persist_pending().unwrap();
-        assert_eq!(cache.auth_journal.unwrap().count, 2);
+        assert_eq!(cache.auth_journal_state().unwrap().count, 2);
         drop(cache);
         let mut reloaded = ReplayCache::load_or_create_authenticated(&path, 2, key).unwrap();
         assert_eq!(
@@ -3208,7 +3710,7 @@ mod tests {
         assert!(cache.insert_new(first.clone(), now).unwrap());
         let committed_len = fs::metadata(&path).unwrap().len();
 
-        cache.fail_header_commit = Some(HeaderCommitFailure::AfterDurableWrite);
+        cache.set_fail_header_commit(Some(HeaderCommitFailure::AfterDurableWrite));
         assert!(matches!(
             cache.insert_new_outcome(second.clone(), now),
             Err(ReplayCacheError::Io(_))
@@ -3270,7 +3772,7 @@ mod tests {
         assert!(cache.insert_new(first.clone(), now).unwrap());
         let committed_raw = fs::read(&path).unwrap();
 
-        cache.fail_header_commit = Some(HeaderCommitFailure::BeforeWrite);
+        cache.set_fail_header_commit(Some(HeaderCommitFailure::BeforeWrite));
         assert!(matches!(
             cache.insert_new_outcome(second.clone(), now),
             Err(ReplayCacheError::Io(_))
@@ -3685,5 +4187,251 @@ mod tests {
             parse_entry(&format!("100 {bad_nonce} {transcript_hex}")),
             Err(ReplayCacheError::MalformedHex)
         ));
+    }
+
+    #[test]
+    fn reserve_pending_blocks_same_nonce_with_mutated_transcript_fingerprint() {
+        let mut cache = ReplayCache::new(16);
+        let original = ReplayEntry {
+            timestamp: 1_000,
+            nonce: [0x55; 8],
+            transcript_fingerprint: [0x11; 32],
+        };
+        let mutated_padding = ReplayEntry {
+            timestamp: 1_000,
+            nonce: [0x55; 8],
+            transcript_fingerprint: [0x22; 32],
+        };
+        assert!(cache.reserve_pending(&original, 1_000));
+        assert!(
+            !cache.reserve_pending(&mutated_padding, 1_000),
+            "mutating unauthenticated ClientHello bytes must not allow concurrent nonce reuse"
+        );
+        cache.release_pending(&original.nonce, &original.transcript_fingerprint);
+        assert!(
+            cache.reserve_pending(&mutated_padding, 1_000),
+            "releasing the pending entry must clear pending_nonces cleanly"
+        );
+    }
+
+    #[test]
+    fn commit_shared_group_commit_eliminates_wouldblock_and_enforces_sync_durability() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group-commit.cache");
+        let key = b"0123456789abcdef0123456789abcdef";
+        let now = current_unix_timestamp().unwrap();
+        let make = |id: u8| ReplayEntry {
+            timestamp: now,
+            nonce: [id; 8],
+            transcript_fingerprint: [id.wrapping_add(0x40); 32],
+        };
+
+        let mut raw_cache = ReplayCache::load_or_create_authenticated(&path, 16, key).unwrap();
+        // Seed one entry so the subsequent batch takes the v4 append fast path.
+        assert!(raw_cache.insert_new(make(1), now).unwrap());
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        raw_cache.set_pause_sync_persist_once(entered_tx, resume_rx);
+        let cache = Arc::new(Mutex::new(raw_cache));
+
+        // Thread 1 becomes the group-commit leader and pauses inside the journal I/O lock.
+        let c1 = Arc::clone(&cache);
+        let e2 = make(2);
+        let (done1_tx, done1_rx) = std::sync::mpsc::sync_channel(1);
+        let t1 = std::thread::spawn(move || {
+            let res = ReplayCache::commit_shared(&c1, e2, now, None);
+            let _ = done1_tx.send(res);
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("leader must enter paused disk persist");
+
+        // While leader is mid-fsync, incoming handle_connection try_lock() MUST NOT hit WouldBlock!
+        {
+            let mut guard = cache
+                .try_lock()
+                .expect("try_lock must succeed with zero WouldBlock during active fsync");
+            let probe = make(99);
+            assert!(guard.reserve_pending(&probe, now));
+            guard.release_pending(&probe.nonce, &probe.transcript_fingerprint);
+        }
+
+        // Threads 2 & 3 stage concurrently and wait in Batch 2 for their own durable fsync.
+        let c2 = Arc::clone(&cache);
+        let e3 = make(3);
+        let (done2_tx, done2_rx) = std::sync::mpsc::sync_channel(1);
+        let t2 = std::thread::spawn(move || {
+            let res = ReplayCache::commit_shared(&c2, e3, now, None);
+            let _ = done2_tx.send(res);
+        });
+        let c3 = Arc::clone(&cache);
+        let e4 = make(4);
+        let (done3_tx, done3_rx) = std::sync::mpsc::sync_channel(1);
+        let t3 = std::thread::spawn(move || {
+            let res = ReplayCache::commit_shared(&c3, e4, now, None);
+            let _ = done3_tx.send(res);
+        });
+
+        // Wait until both followers have staged into memory (proving they didn't block on cache lock).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let staged = {
+                let guard = cache.lock().unwrap();
+                guard.contains_nonce(&make(3).nonce) && guard.contains_nonce(&make(4).nonce)
+            };
+            if staged {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "concurrent followers must stage in memory while leader fsyncs"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Synchronous durability gate: NO caller may return before its fsync finishes!
+        assert!(
+            done1_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "leader must not return before fsync finishes"
+        );
+        assert!(
+            done2_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "follower 2 must not return before its batch fsync finishes"
+        );
+        assert!(
+            done3_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "follower 3 must not return before its batch fsync finishes"
+        );
+
+        // Resume disk persistence; all 3 threads must finish with Inserted and survive reload.
+        resume_tx.send(()).unwrap();
+        assert_eq!(
+            done1_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            ReplayInsertOutcome::Inserted
+        );
+        assert_eq!(
+            done2_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            ReplayInsertOutcome::Inserted
+        );
+        assert_eq!(
+            done3_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            ReplayInsertOutcome::Inserted
+        );
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+
+        let mut reloaded = ReplayCache::load_or_create_authenticated(&path, 16, key).unwrap();
+        for id in 1..=4 {
+            assert_eq!(
+                reloaded.insert_new_outcome(make(id), now).unwrap(),
+                ReplayInsertOutcome::Replayed,
+                "entry {id} must survive restart after group-commit"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_shared_rolls_back_only_failed_batch_and_preserves_concurrent_batch_and_source_quota()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group-commit-rollback.cache");
+        let key = b"0123456789abcdef0123456789abcdef";
+        let now = current_unix_timestamp().unwrap();
+        let make = |id: u8| ReplayEntry {
+            timestamp: now,
+            nonce: [id; 8],
+            transcript_fingerprint: [id.wrapping_add(0x80); 32],
+        };
+        let src_a: IpAddr = "198.51.100.1".parse().unwrap();
+        let src_b: IpAddr = "198.51.100.2".parse().unwrap();
+
+        let mut raw_cache = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
+        assert!(raw_cache.insert_new(make(1), now).unwrap());
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        raw_cache.set_pause_sync_persist_once(entered_tx, resume_rx);
+        raw_cache.set_fail_header_commit(Some(HeaderCommitFailure::BeforeWrite));
+        let cache = Arc::new(Mutex::new(raw_cache));
+
+        // Batch 1 (entry 2 from src_a) will fail its header commit.
+        let c1 = Arc::clone(&cache);
+        let e2 = make(2);
+        let t1 = std::thread::spawn(move || ReplayCache::commit_shared(&c1, e2, now, Some(src_a)));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("batch 1 must pause inside persist");
+
+        // While Batch 1 is paused, Batch 2 (entry 3 from src_b) stages concurrently.
+        let c2 = Arc::clone(&cache);
+        let e3 = make(3);
+        let t2 = std::thread::spawn(move || ReplayCache::commit_shared(&c2, e3, now, Some(src_b)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cache.lock().unwrap().contains_nonce(&make(3).nonce) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        resume_tx.send(()).unwrap();
+        assert!(
+            matches!(t1.join().unwrap(), Err(ReplayCacheError::Io(_))),
+            "failed batch 1 must return Io error"
+        );
+        assert_eq!(
+            t2.join().unwrap().unwrap(),
+            ReplayInsertOutcome::Inserted,
+            "batch 2 must heal via compaction and succeed"
+        );
+
+        // Batch 1's entry & source quota were rolled back; Batch 2 remained committed.
+        {
+            let guard = cache.lock().unwrap();
+            assert!(!guard.contains_nonce(&make(2).nonce));
+            assert!(guard.contains_nonce(&make(3).nonce));
+            assert_eq!(guard.source_commits.get(&src_a).copied().unwrap_or(0), 0);
+            assert_eq!(guard.source_commits.get(&src_b).copied().unwrap_or(0), 1);
+            assert!(guard.uncommitted_nonces.is_empty());
+        }
+
+        // Reloading from disk reflects exact committed set {1, 3} and allows retry of {2}.
+        let mut reloaded = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
+        assert_eq!(
+            reloaded.insert_new_outcome(make(1), now).unwrap(),
+            ReplayInsertOutcome::Replayed
+        );
+        assert_eq!(
+            reloaded.insert_new_outcome(make(3), now).unwrap(),
+            ReplayInsertOutcome::Replayed
+        );
+        assert_eq!(
+            reloaded.insert_new_outcome(make(2), now).unwrap(),
+            ReplayInsertOutcome::Inserted
+        );
+    }
+
+    #[test]
+    fn read_cache_file_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.cache");
+        fs::write(&path, vec![b'a'; 1025]).unwrap();
+        let err = read_cache_file(&path, 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

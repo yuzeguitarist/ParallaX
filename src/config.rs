@@ -324,6 +324,14 @@ pub struct SecretRef {
     sealed: Option<String>,
 }
 
+impl Drop for SecretSource {
+    fn drop(&mut self) {
+        if let Self::Inline(secret) = self {
+            zeroize::Zeroize::zeroize(secret);
+        }
+    }
+}
+
 impl fmt::Debug for SecretSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Never render secret bytes through Debug — only the shape.
@@ -557,14 +565,35 @@ fn resolve_file_secret(
     match fragment {
         None => Ok(Zeroizing::new(text.trim().to_owned())),
         Some(key) => {
-            let table: toml::Table = toml::from_str(text.as_str())
+            let mut table: toml::Table = toml::from_str(text.as_str())
                 .map_err(|_| ConfigError::InvalidSecretSource { field })?;
-            let value = table
+            let result = table
                 .get(key)
                 .and_then(toml::Value::as_str)
-                .ok_or(ConfigError::InvalidSecretSource { field })?;
-            Ok(Zeroizing::new(value.to_owned()))
+                .map(|value| Zeroizing::new(value.to_owned()))
+                .ok_or(ConfigError::InvalidSecretSource { field });
+            zeroize_toml_table(&mut table);
+            result
         }
+    }
+}
+
+fn zeroize_toml_value(value: &mut toml::Value) {
+    match value {
+        toml::Value::String(s) => zeroize::Zeroize::zeroize(s),
+        toml::Value::Array(items) => {
+            for item in items {
+                zeroize_toml_value(item);
+            }
+        }
+        toml::Value::Table(table) => zeroize_toml_table(table),
+        _ => {}
+    }
+}
+
+fn zeroize_toml_table(table: &mut toml::Table) {
+    for (_key, value) in table.iter_mut() {
+        zeroize_toml_value(value);
     }
 }
 
@@ -2250,17 +2279,26 @@ fn require_host_port(field: &'static str, value: &str) -> Result<(), ConfigError
 /// runtime resolution) or is a normal public address. Split out from the warning so
 /// the classification is unit-testable. Covers loopback, private, link-local (which
 /// includes the cloud metadata endpoint 169.254.169.254), and unspecified.
+fn is_internal_ipv4_literal(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip == std::net::Ipv4Addr::new(168, 63, 129, 16) // Azure WireServer
+        || (octets[0] == 100 && (64..=127).contains(&octets[1])) // CGNAT RFC 6598
+}
+
 fn outbound_literal_internal_ip(value: &str) -> Option<std::net::IpAddr> {
     let (host, _port) = value.rsplit_once(':')?;
     let host = host.strip_prefix('[').unwrap_or(host);
     let host = host.strip_suffix(']').unwrap_or(host);
     let ip = host.parse::<std::net::IpAddr>().ok()?;
     let internal = match ip {
-        std::net::IpAddr::V4(ip) => {
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
-        }
+        std::net::IpAddr::V4(ip) => is_internal_ipv4_literal(ip),
         std::net::IpAddr::V6(ip) => {
-            ip.is_loopback()
+            ip.to_ipv4().is_some_and(is_internal_ipv4_literal)
+                || ip.is_loopback()
                 || ip.is_unspecified()
                 || (ip.segments()[0] & 0xffc0) == 0xfe80 // unicast link-local
                 || (ip.segments()[0] & 0xfe00) == 0xfc00 // unique-local
@@ -4960,5 +4998,56 @@ server_identity_public_key = "{identity}"
             Config::load_for_check(&cfg_path),
             Err(ConfigError::PskTooLong { max }) if max == MAX_PSK_LEN
         ));
+    }
+
+    #[test]
+    fn outbound_literal_internal_ip_flags_ipv4_mapped_cgnat_and_azure_wireserver() {
+        for internal in [
+            "[::ffff:127.0.0.1]:443",
+            "[::ffff:169.254.169.254]:443",
+            "[::ffff:10.0.0.1]:443",
+            "100.64.0.1:443",
+            "100.127.255.254:443",
+            "168.63.129.16:443",
+            "[::ffff:168.63.129.16]:443",
+        ] {
+            assert!(
+                outbound_literal_internal_ip(internal).is_some(),
+                "expected {internal} to be flagged as internal/special"
+            );
+        }
+        for public in [
+            "[::ffff:1.1.1.1]:443",
+            "100.63.255.254:443",
+            "100.128.0.1:443",
+            "1.1.1.1:443",
+        ] {
+            assert!(
+                outbound_literal_internal_ip(public).is_none(),
+                "expected public literal {public} not to be flagged"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_file_secret_toml_fragment_and_inline_secret_source_drop_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("secrets.toml");
+        fs::write(
+            &sidecar,
+            "psk = \"dGVzdC1wc2s=\"\nother = \"unused-secret\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let resolved = resolve_file_secret(dir.path(), "secrets.toml#psk", "crypto.psk").unwrap();
+        assert_eq!(resolved.as_str(), "dGVzdC1wc2s=");
+
+        let inline = SecretSource::Inline(String::from("sensitive-inline-secret"));
+        assert!(inline.is_inline_secret());
+        drop(inline);
     }
 }
