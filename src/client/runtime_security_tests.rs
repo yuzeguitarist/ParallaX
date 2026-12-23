@@ -411,6 +411,7 @@ async fn mux_reader_resets_unfinished_streams_on_record_aligned_carrier_eof() {
             outcome_tx: fin_tx,
             epoch: None,
             cancel_rx: None,
+            upload_abort_tx: None,
         }))
         .await
         .unwrap();
@@ -421,6 +422,7 @@ async fn mux_reader_resets_unfinished_streams_on_record_aligned_carrier_eof() {
             outcome_tx: inflight_tx,
             epoch: None,
             cancel_rx: None,
+            upload_abort_tx: None,
         }))
         .await
         .unwrap();
