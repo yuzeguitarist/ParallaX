@@ -14,7 +14,7 @@ This file is the contract between this crate and its embedders. The Apple client
 builds against it; `scripts/check-apple.sh` and `tests/embed_contract.rs` keep
 it true.
 
-## 1. API (version 11)
+## 1. API (version 12)
 
 ```rust
 use parallax::embed::{Client, ClientOptions, ClientProfile, MemoryProfile, Target};
@@ -45,7 +45,7 @@ let profile = ClientProfile::from_toml_str_with_absolute_key(&client_toml, &key_
 
 | Item | Contract |
 | --- | --- |
-| `API_VERSION: u32` | `11`. See §9. |
+| `API_VERSION: u32` | `12`. See §9. |
 | `ClientProfile::from_toml_str(&str)` | Parses a Standard or Fortress client profile. The regular PSK must be inline and decode to 32–4096 bytes. `file`/`env`/`sealed` references for it are rejected (`ConfigError::EmbeddedSecretReference`). `client.listen` may be omitted. `client.pq_mode` defaults to `standard` and accepts `fortress`. The aliases `legacy` and `frodo` map to those tiers. The server must use the same tier. Accessors are `server_addr()`, `sni()`, `max_concurrent_streams()`, `pq_mode()` (the tier, as `PqMode`), and `data_aead()` (the cipher pin, as `DataAeadPolicy`). `Debug` never renders secrets. |
 | `ClientProfile::from_toml_str_with_absolute_key(toml: &str, key_toml: &str)` | Parses an Absolute client profile (`absolute` or `high`) and the separately provisioned in-memory package produced by `plx import-absolute-key`. `toml` contains the inline 32-byte regular PSK and may omit `crypto.absolute_key` or keep the file-reference placeholder from `plx init`. `key_toml` contains the `entropy_source = "physical-trng"` declaration and the base64 `absolute_key` entry. The parser reads only the two supplied strings and performs no filesystem I/O. It rejects a package supplied for another tier, an unmarked package, and weak or identical inputs. The declaration records the operator's assertion about the source. |
 | `ClientOptions` | `memory: MemoryProfile` (§4) and `cert_verifier: Option<Arc<dyn ServerCertVerifier>>` (§5). Builders: `with_memory`, `with_cert_verifier`. `#[non_exhaustive]`. |
@@ -265,6 +265,7 @@ mismatch. The Apple client does this at compile time.
 | 9 | `traffic.tls_in_tls_shaping` (default `true`) shapes only the 2–3 outer data records carrying an inner TLS handshake (`ClientHello`, `ServerHello+Cert`, `ClientFinished`) via the existing self-describing record padding trailer, leaving non-TLS traffic and post-handshake bulk `16401`-byte records unpadded and wire-compatible with older peers. |
 | 10 | `LocalWriter::direct` and `DirectWriter` let the relay hand download bytes to the host without its queue. `warm_up` moves the cryptography library's setup off the first session build. `ClientProfile::pq_mode` and `data_aead` report the profile's tier and cipher pin. `Constrained` opens and seals records in place, and its memory bounds fall to 4 KiB per idle stream, 132 KiB per busy stream, and 257 KiB per session. An Absolute profile that keeps a secret outside the file reports `EmbeddedSecretReference` before asking for its key. Session bounds count sealed records whole, and `Standard`'s also the crypto pool's copies (~6.2 MiB). |
 | 11 | Standard and Fortress profiles reject PSKs over 4096 decoded bytes. A TCP mux resets unfinished downloads on carrier EOF or idle timeout. A failed or stalled local shutdown on that path calls `LocalWriter::abort` and fails the relay. The mux wire format is unchanged. |
+| 12 | Migrated the Safari camouflage module and `ClientRuntimeError` variant to Safari 27 (`src/tls/safari27.rs`, `ClientRuntimeError::Safari27Tls(Safari27TlsError)`, `Version/27.3` HTTP/2 UA, `IPHONEOS_DEPLOYMENT_TARGET=27.0`). Added pre-`OPEN` dead-session single retry on TCP/QUIC/`open_udp`, lossless post-AEAD TCP-mux reverse feedback under `tls_in_tls_shaping`, and bounded `CryptoPool` worker fan-out (`up to 4`). |
 
 ## 10. Known limits
 

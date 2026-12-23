@@ -835,11 +835,11 @@ impl BulkFeedbackCadence {
     const MAX_THRESHOLD_BYTES: usize = 256 * 1024;
     const DATA_RECORD_WIRE_OVERHEAD: usize = 18; // 2B pad-len trailer + 16B AEAD tag
 
-    /// Observed Safari 27/27 C2S H2 small control record payload lengths
+    /// Observed Safari 27 C2S H2 small control record payload lengths
     /// (`safari27_tcp_records.tsv` / `safari27_tcp_bigpost_records.tsv`).
     const SAFARI_C2S_FEEDBACK_TARGETS: [usize; 8] = [30, 30, 30, 44, 44, 47, 53, 98];
 
-    /// Observed Safari 27/27 S2C H2 `WINDOW_UPDATE` / control record payload
+    /// Observed Safari 27 S2C H2 `WINDOW_UPDATE` / control record payload
     /// lengths during bulk uploads (`safari27_tcp_bigpost_records.tsv`).
     const SAFARI_S2C_FEEDBACK_TARGETS: [usize; 9] = [26, 26, 30, 30, 30, 43, 56, 56, 108];
 
