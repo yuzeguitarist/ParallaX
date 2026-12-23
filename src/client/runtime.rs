@@ -43,14 +43,14 @@ use crate::{
         ServerKeyExchange, UdpAssociateRequest, UdpAssociateStatus,
     },
     protocol::data::{
-        max_plaintext_len, relay_read_buffer_len, should_parallelize_aead, DataRecordCodec,
-        DataRecordError, SealedRecord, QUIC_RELAY_DONE_MARKER, RELAY_IDLE_CLOSE_CODE,
+        max_plaintext_len, relay_read_buffer_len, DataRecordCodec, DataRecordError, SealedRecord,
+        QUIC_RELAY_DONE_MARKER, RELAY_IDLE_CLOSE_CODE,
     },
     tls::{
         record::{log_record_read, TlsRecordError, TlsRecordReader},
         safari26::{Safari26TlsCamouflage, Safari26TlsError, ServerCertVerifier},
     },
-    traffic::CoverTrafficProfile,
+    traffic::{BulkFeedbackCadence, CoverTrafficProfile},
     transport::{
         leg::{
             write_batch_with_read_ahead, H3DataFrameLegReader, H3DataFrameLegWriter, LegReader,
@@ -284,9 +284,24 @@ impl ClientRelayLimits {
             .map_or(0, |records| records.max(1) * max_payload_chunk_len)
     }
 
-    /// [`should_parallelize_aead`] gated on this profile allowing fan-out.
-    fn parallel(&self, record_count: usize, total_bytes: usize) -> bool {
-        self.parallel_aead && should_parallelize_aead(record_count, total_bytes)
+    /// Cipher-aware parallel seal predicate gated on this profile allowing fan-out.
+    fn parallel_seal(
+        &self,
+        codec: &DataRecordCodec,
+        record_count: usize,
+        total_bytes: usize,
+    ) -> bool {
+        self.parallel_aead && codec.should_parallelize_seal(record_count, total_bytes)
+    }
+
+    /// Cipher-aware parallel open predicate gated on this profile allowing fan-out.
+    fn parallel_open(
+        &self,
+        codec: &DataRecordCodec,
+        record_count: usize,
+        total_bytes: usize,
+    ) -> bool {
+        self.parallel_aead && codec.should_parallelize_open(record_count, total_bytes)
     }
 }
 
@@ -1013,15 +1028,47 @@ struct MuxCarrierHealth {
     /// wait then proves life — and a write that never drains is the writer's
     /// stall bound to catch.
     write_in_flight: AtomicBool,
+    /// Whether byte-triggered reverse empty-plaintext H2-like bulk feedback is
+    /// active on this TCP mux carrier.
+    bulk_feedback_enabled: bool,
+    /// Lock-free pending flag set by `client_mux_reader_loop` when received
+    /// authenticated `Data` payload bytes cross a jittered threshold; cleared
+    /// by `client_mux_writer_loop` on any real write or after emitting one
+    /// empty-plaintext reverse record (zero queue pressure, zero deadlock).
+    bulk_feedback_pending: AtomicBool,
+    bulk_feedback_wake: Notify,
 }
 
 impl MuxCarrierHealth {
     fn new() -> Self {
+        Self::with_bulk_feedback(false)
+    }
+
+    fn with_bulk_feedback(bulk_feedback_enabled: bool) -> Self {
         Self {
             relay_activity: Arc::new(AtomicU64::new(relay_now_millis())),
             last_alive_ms: AtomicU64::new(relay_now_millis()),
             suspect: AtomicBool::new(false),
             write_in_flight: AtomicBool::new(false),
+            bulk_feedback_enabled,
+            bulk_feedback_pending: AtomicBool::new(false),
+            bulk_feedback_wake: Notify::new(),
+        }
+    }
+
+    fn request_bulk_feedback(&self) {
+        if self.bulk_feedback_enabled && !self.bulk_feedback_pending.swap(true, Ordering::AcqRel) {
+            self.bulk_feedback_wake.notify_one();
+        }
+    }
+
+    fn take_bulk_feedback(&self) -> bool {
+        self.bulk_feedback_enabled && self.bulk_feedback_pending.swap(false, Ordering::AcqRel)
+    }
+
+    fn clear_bulk_feedback(&self) {
+        if self.bulk_feedback_enabled {
+            self.bulk_feedback_pending.store(false, Ordering::Release);
         }
     }
 
@@ -2233,7 +2280,9 @@ impl ClientMuxPool {
             limits.payload_pool_buffers,
         )
         .allocating_eagerly(limits.eager_payloads);
-        let health = Arc::new(MuxCarrierHealth::new());
+        let health = Arc::new(MuxCarrierHealth::with_bulk_feedback(
+            self.traffic.tls_in_tls_shaping,
+        ));
         let cover = CoverTrafficProfile::from_config(self.traffic);
         let reader = client_mux_reader_loop(
             SessionLegReader::new(server_read, limits.window_records),
@@ -5476,7 +5525,7 @@ where
             let payload_bytes =
                 batch_records.len() - record_count * crate::tls::record::TLS_HEADER_LEN;
             let opened = if require_auth_eof {
-                if limits.parallel(record_count, payload_bytes) {
+                if limits.parallel_open(&open_from_server, record_count, payload_bytes) {
                     open_from_server.open_concat_records_parallel_or_eof(
                         parallel::global(),
                         &batch_records,
@@ -5486,7 +5535,7 @@ where
                     open_from_server
                         .open_concat_records_or_eof(&mut batch_records, &mut batch_plaintext)
                 }
-            } else if limits.parallel(record_count, payload_bytes) {
+            } else if limits.parallel_open(&open_from_server, record_count, payload_bytes) {
                 open_from_server
                     .open_concat_records_parallel(
                         parallel::global(),
@@ -5954,6 +6003,8 @@ where
     let mut batch_records = Vec::new();
     let mut batch_plaintext = Vec::new();
     let mut deferred_read_error: Option<io::Error> = None;
+    let mut feedback_rng = StdRng::from_entropy();
+    let mut bulk_feedback = BulkFeedbackCadence::new(&mut feedback_rng);
     let mut local_writes: HashMap<u32, ClientDownloadStream> = HashMap::new();
     let mut half_closed_uploads: HashMap<u32, oneshot::Sender<()>> = HashMap::new();
     let mut unanswered_opens: HashMap<u32, u64> = HashMap::new();
@@ -6131,7 +6182,7 @@ where
                         batch_plaintext.clear();
                         let payload_bytes =
                             batch_records.len() - record_count * crate::tls::record::TLS_HEADER_LEN;
-                        if limits.parallel(record_count, payload_bytes) {
+                        if limits.parallel_open(&open_from_server, record_count, payload_bytes) {
                             open_from_server
                                 .open_concat_records_parallel(
                                     parallel::global(),
@@ -6152,6 +6203,14 @@ where
                     let (frame, used) = MuxFrame::decode_ref_prefix(frames)?;
                     if frame.kind != MuxFrameKind::Cover {
                         bump_client_relay_activity(&health.relay_activity);
+                    }
+                    if health.bulk_feedback_enabled
+                        && frame.kind == MuxFrameKind::Data
+                        && !frame.payload.is_empty()
+                        && bulk_feedback
+                            .observe_payload_bytes(frame.payload.len(), &mut feedback_rng)
+                    {
+                        health.request_bulk_feedback();
                     }
                     unanswered_opens.remove(&frame.stream_id);
                     dispatch_client_mux_frame(
@@ -6383,12 +6442,33 @@ where
         RelaySealScratch::default()
     };
     let mut rng = StdRng::from_entropy();
+    let mut sent_first_frame = false;
     if !cover.is_enabled() {
         loop {
-            let Some(frame) = frame_rx.recv().await else {
+            let frame = tokio::select! {
+                biased;
+                frame = frame_rx.recv() => frame,
+                _ = health.bulk_feedback_wake.notified(), if sent_first_frame && health.bulk_feedback_enabled => {
+                    if health.take_bulk_feedback() {
+                        write_client_mux_bulk_feedback(
+                            &mut server_write,
+                            &mut seal_to_server,
+                            &mut rng,
+                            &mut seal_scratch,
+                            &health,
+                            stall,
+                            cid,
+                        )
+                        .await?;
+                    }
+                    continue;
+                }
+            };
+            let Some(frame) = frame else {
                 let _ = server_write.shutdown().await;
                 return Ok(());
             };
+            health.clear_bulk_feedback();
             bounded_client_mux_write(
                 write_client_mux_frames_batched(
                     &mut server_write,
@@ -6408,6 +6488,7 @@ where
                 cid,
             )
             .await?;
+            sent_first_frame = true;
             bump_client_relay_activity(&health.relay_activity);
         }
     }
@@ -6416,30 +6497,13 @@ where
 
     loop {
         tokio::select! {
-            _ = &mut cover_sleep, if cover.is_enabled() => {
-                bounded_client_mux_write(
-                    write_client_mux_frame(
-                        &mut server_write,
-                        &mut seal_to_server,
-                        MuxFrame { stream_id: 0, kind: MuxFrameKind::Cover, payload: Vec::new() },
-                        &mut rng,
-                        &mut seal_scratch,
-                        cid,
-                        "client-mux-cover-writer",
-                        limits.parallel_aead,
-                    ),
-                    stall,
-                    &health,
-                    cid,
-                )
-                .await?;
-                cover_sleep.as_mut().reset(Instant::now() + cover.sample_interval(&mut rng));
-            }
+            biased;
             frame = frame_rx.recv() => {
                 let Some(frame) = frame else {
                     let _ = server_write.shutdown().await;
                     return Ok(());
                 };
+                health.clear_bulk_feedback();
                 bounded_client_mux_write(
                     write_client_mux_frames_batched(
                         &mut server_write,
@@ -6459,10 +6523,89 @@ where
                     cid,
                 )
                 .await?;
+                sent_first_frame = true;
                 bump_client_relay_activity(&health.relay_activity);
+            }
+            _ = &mut cover_sleep, if cover.is_enabled() => {
+                health.clear_bulk_feedback();
+                bounded_client_mux_write(
+                    write_client_mux_frame(
+                        &mut server_write,
+                        &mut seal_to_server,
+                        MuxFrame { stream_id: 0, kind: MuxFrameKind::Cover, payload: Vec::new() },
+                        &mut rng,
+                        &mut seal_scratch,
+                        cid,
+                        "client-mux-cover-writer",
+                        limits.parallel_aead,
+                    ),
+                    stall,
+                    &health,
+                    cid,
+                )
+                .await?;
+                sent_first_frame = true;
+                cover_sleep.as_mut().reset(Instant::now() + cover.sample_interval(&mut rng));
+            }
+            _ = health.bulk_feedback_wake.notified(), if sent_first_frame && health.bulk_feedback_enabled => {
+                if health.take_bulk_feedback() {
+                    write_client_mux_bulk_feedback(
+                        &mut server_write,
+                        &mut seal_to_server,
+                        &mut rng,
+                        &mut seal_scratch,
+                        &health,
+                        stall,
+                        cid,
+                    )
+                    .await?;
+                }
             }
         }
     }
+}
+
+/// Emits one decode-transparent empty-plaintext outer TLS record sized to an
+/// observed Safari H2 reverse-control bucket. Never bumps `relay_activity`.
+async fn write_client_mux_bulk_feedback<W, R>(
+    writer: &mut W,
+    codec: &mut DataRecordCodec,
+    rng: &mut R,
+    scratch: &mut RelaySealScratch,
+    health: &MuxCarrierHealth,
+    stall: Duration,
+    cid: u64,
+) -> Result<(), ClientRuntimeError>
+where
+    W: LegWriter,
+    R: rand::Rng + rand::RngCore + rand::CryptoRng + ?Sized,
+{
+    let pad_len = BulkFeedbackCadence::sample_empty_record_pad(true, rng);
+    scratch.records_buf.clear();
+    codec
+        .seal_into_exact_padded(&[], pad_len, rng, &mut scratch.records_buf)
+        .map_err(ClientHandshakeError::from)?;
+    log_outer_write(
+        cid,
+        "client->server",
+        "client-mux-bulk-feedback",
+        0,
+        scratch.records_buf.as_slice(),
+    );
+    bounded_client_mux_write(
+        async {
+            writer
+                .write_records(scratch.records_buf.as_slice())
+                .await
+                .map_err(ClientRuntimeError::from)
+        },
+        stall,
+        health,
+        cid,
+    )
+    .await?;
+    scratch.records_buf.clear();
+    Ok(())
 }
 
 /// Bounds one client->server mux write by `stall` (the carrier is dead if it
@@ -6625,10 +6768,11 @@ where
     // Phase B: seal every record with unchanged boundaries and sequence
     // order; only the bulk path pays the crypto-pool dispatch cost.
     scratch.records_buf.clear();
-    if batch
-        .limits
-        .parallel(scratch.record_lens.len(), scratch.plaintext_buf.len())
-    {
+    if batch.limits.parallel_seal(
+        codec,
+        scratch.record_lens.len(),
+        scratch.plaintext_buf.len(),
+    ) {
         codec
             .seal_records_into_parallel(
                 parallel::global(),
@@ -6827,7 +6971,7 @@ where
         // written exactly once (no re-seal/resume relies on byte-identity). Small
         // batches stay on the low-latency serial path.
         let record_count = payload.len().div_ceil(max_chunk_len).max(1);
-        if parallel_aead && should_parallelize_aead(record_count, payload.len()) {
+        if parallel_aead && codec.should_parallelize_seal(record_count, payload.len()) {
             codec
                 .seal_chunks_into_parallel(
                     parallel::global(),
@@ -14980,6 +15124,115 @@ mod tests {
         fallback_task.abort();
         target_task.abort();
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn client_mux_bulk_feedback_is_post_open_safari_sized_and_never_bumps_activity() {
+        struct DuplexLegWriter(tokio::io::DuplexStream);
+        impl LegWriter for DuplexLegWriter {
+            async fn write_records(&mut self, bytes: &[u8]) -> io::Result<()> {
+                self.0.write_all(bytes).await
+            }
+            async fn shutdown(&mut self) -> io::Result<()> {
+                self.0.shutdown().await
+            }
+        }
+
+        let (c2s_client, mut c2s_server) = duplex(128 * 1024);
+        let (frame_tx, frame_rx) = mpsc::channel(8);
+        let health = Arc::new(MuxCarrierHealth::with_bulk_feedback(true));
+        let mut seal = DataRecordCodec::new(
+            crate::crypto::session::AeadCodec::new([0x11; 32], [0x22; 12]),
+            crate::traffic::PaddingProfile::new(0, 0).unwrap(),
+            crate::protocol::data::CLIENT_TO_SERVER_AAD,
+        );
+        seal.set_tls_in_tls_shaping(true);
+        let mut server_open = DataRecordCodec::new(
+            crate::crypto::session::AeadCodec::new([0x11; 32], [0x22; 12]),
+            crate::traffic::PaddingProfile::new(0, 0).unwrap(),
+            crate::protocol::data::CLIENT_TO_SERVER_AAD,
+        );
+
+        let writer = tokio::spawn(client_mux_writer_loop(
+            DuplexLegWriter(c2s_client),
+            seal,
+            frame_rx,
+            CoverTrafficProfile::from_config(TrafficConfig::default()),
+            999,
+            MuxPayloadPool::new(16 * 1024, 4),
+            Arc::clone(&health),
+            Duration::from_secs(5),
+            ClientRelayLimits::STANDARD,
+        ));
+
+        // 1) Pre-record-#0 feedback request MUST NOT emit anything before Open!
+        health.request_bulk_feedback();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let mut probe = [0u8; 64];
+        assert!(
+            timeout(Duration::from_millis(15), c2s_server.read(&mut probe))
+                .await
+                .is_err(),
+            "bulk feedback must never emit before record #0 identifies the mux session"
+        );
+
+        // 2) Send record #0 (Open), which clears the stale pre-open request.
+        frame_tx
+            .send(MuxFrame {
+                stream_id: 1,
+                kind: MuxFrameKind::Open,
+                payload: ConnectRequest {
+                    host: "example.com".to_owned(),
+                    port: 443,
+                    initial_payload: Vec::new(),
+                }
+                .encode()
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        let mut reader = TlsRecordReader::new(c2s_server);
+        let first_rec = reader.read_record().await.unwrap();
+        let first_pt = server_open.open(&first_rec).unwrap();
+        let (first_frame, _) = MuxFrame::decode_ref_prefix(&first_pt).unwrap();
+        assert_eq!(first_frame.kind, MuxFrameKind::Open);
+
+        // 3) Freeze activity clock far in the past, trigger feedback, and verify:
+        //    (a) emitted record is exact Safari C2S H2 control size ({30,44,47,53,98}),
+        //    (b) decrypts cleanly to empty plaintext (&[]), and
+        //    (c) relay_activity is NOT bumped!
+        health.relay_activity.store(1234, Ordering::SeqCst);
+        health.request_bulk_feedback();
+        let fb_rec = timeout(Duration::from_secs(2), reader.read_record())
+            .await
+            .unwrap()
+            .unwrap();
+        let fb_payload_len = fb_rec.len() - crate::tls::record::TLS_HEADER_LEN;
+        assert!(
+            [30, 44, 47, 53, 98].contains(&fb_payload_len),
+            "unexpected C2S feedback payload len {fb_payload_len}"
+        );
+        let fb_pt = server_open.open(&fb_rec).unwrap();
+        assert!(
+            fb_pt.is_empty(),
+            "feedback record must carry empty plaintext"
+        );
+        assert_eq!(
+            health.relay_activity.load(Ordering::SeqCst),
+            1234,
+            "bulk feedback must never bump relay_activity"
+        );
+
+        // 4) Zero idle emission when no further requests arrive.
+        assert!(
+            timeout(Duration::from_millis(25), reader.read_record())
+                .await
+                .is_err(),
+            "idle mux session must emit zero feedback records"
+        );
+
+        drop(frame_tx);
+        writer.await.unwrap().unwrap();
     }
 }
 

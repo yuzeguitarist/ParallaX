@@ -388,6 +388,10 @@ impl DataRecordCodec {
         };
     }
 
+    pub fn tls_in_tls_shaping_enabled(&self) -> bool {
+        self.tls_in_tls_shaper.is_some()
+    }
+
     /// Inform an active client-side shaper that a single-stream CONNECT's 0-RTT
     /// `initial_payload` already carried an inner TLS ClientHello.
     pub fn note_initial_inner_tls_client_hello(&mut self) {

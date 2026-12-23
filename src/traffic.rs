@@ -815,6 +815,80 @@ impl TlsInTlsShaper {
     }
 }
 
+/// Byte-triggered reverse-channel cadence for TCP mux bulk transfers.
+///
+/// Real Safari HTTP/2 bulk transfers interleave tiny reverse-direction
+/// `WINDOW_UPDATE` / control records (`26..=108B`) on the idle opposite leg
+/// while receiving data, preventing 300+ consecutive unidirectional records.
+/// Counting ONLY post-AEAD-open, non-empty `MuxFrameKind::Data` payload bytes
+/// guarantees zero idle traffic, zero unauthenticated trigger, and zero
+/// ping-pong amplification; CSPRNG-jittered byte thresholds avoid any fixed
+/// period.
+#[derive(Debug, Clone)]
+pub struct BulkFeedbackCadence {
+    received_bytes: usize,
+    next_threshold: usize,
+}
+
+impl BulkFeedbackCadence {
+    const MIN_THRESHOLD_BYTES: usize = 64 * 1024;
+    const MAX_THRESHOLD_BYTES: usize = 256 * 1024;
+    const DATA_RECORD_WIRE_OVERHEAD: usize = 18; // 2B pad-len trailer + 16B AEAD tag
+
+    /// Observed Safari 26/27 C2S H2 small control record payload lengths
+    /// (`safari26_tcp_records.tsv` / `safari26_tcp_bigpost_records.tsv`).
+    const SAFARI_C2S_FEEDBACK_TARGETS: [usize; 8] = [30, 30, 30, 44, 44, 47, 53, 98];
+
+    /// Observed Safari 26/27 S2C H2 `WINDOW_UPDATE` / control record payload
+    /// lengths during bulk uploads (`safari26_tcp_bigpost_records.tsv`).
+    const SAFARI_S2C_FEEDBACK_TARGETS: [usize; 9] = [26, 26, 30, 30, 30, 43, 56, 56, 108];
+
+    pub fn new<R: Rng + ?Sized>(rng: &mut R) -> Self {
+        Self {
+            received_bytes: 0,
+            next_threshold: Self::sample_threshold(rng),
+        }
+    }
+
+    fn sample_threshold<R: Rng + ?Sized>(rng: &mut R) -> usize {
+        rng.gen_range(Self::MIN_THRESHOLD_BYTES..=Self::MAX_THRESHOLD_BYTES)
+    }
+
+    /// Observe `payload_bytes` of authenticated non-empty `MuxFrameKind::Data`
+    /// payload. Returns `true` when the jittered byte threshold is crossed and
+    /// resets the accumulator with a fresh threshold.
+    pub fn observe_payload_bytes<R: Rng + ?Sized>(
+        &mut self,
+        payload_bytes: usize,
+        rng: &mut R,
+    ) -> bool {
+        if payload_bytes == 0 {
+            return false;
+        }
+        self.received_bytes = self.received_bytes.saturating_add(payload_bytes);
+        if self.received_bytes >= self.next_threshold {
+            self.received_bytes = 0;
+            self.next_threshold = Self::sample_threshold(rng);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sample exact pad bytes for a decode-transparent empty-plaintext (`&[]`)
+    /// outer TLS record so its encrypted payload length (`18 + pad`) lands
+    /// directly on an observed Safari H2 reverse-control size.
+    pub fn sample_empty_record_pad<R: Rng + ?Sized>(client_to_server: bool, rng: &mut R) -> usize {
+        let targets: &[usize] = if client_to_server {
+            &Self::SAFARI_C2S_FEEDBACK_TARGETS
+        } else {
+            &Self::SAFARI_S2C_FEEDBACK_TARGETS
+        };
+        let target = targets[rng.gen_range(0..targets.len())];
+        target.saturating_sub(Self::DATA_RECORD_WIRE_OVERHEAD)
+    }
+}
+
 /// Formal proofs (Kani) over the padding parser. Compiled ONLY under `cargo
 /// kani` (which sets `cfg(kani)`); absent from a normal build/test.
 #[cfg(kani)]
@@ -1389,6 +1463,60 @@ mod tests {
         let profile = PaddingProfile::new(0, 0).unwrap();
         let mut rng = StdRng::seed_from_u64(808);
         assert_eq!(profile.sample_eof_pad_len(&mut rng), 1);
+    }
+
+    #[test]
+    fn bulk_feedback_cadence_ignores_zero_and_hits_safari_h2_control_sizes() {
+        let mut rng = StdRng::seed_from_u64(0xB01C);
+        let mut cadence = BulkFeedbackCadence::new(&mut rng);
+        for _ in 0..1_000 {
+            assert!(!cadence.observe_payload_bytes(0, &mut rng));
+        }
+        let mut intervals = Vec::new();
+        let mut since_last = 0usize;
+        for _ in 0..2_000 {
+            let step = 16_370;
+            since_last += step;
+            if cadence.observe_payload_bytes(step, &mut rng) {
+                assert!(
+                    (64 * 1024..=256 * 1024 + step).contains(&since_last),
+                    "trigger interval {since_last} out of jittered range"
+                );
+                intervals.push(since_last);
+                since_last = 0;
+            }
+        }
+        assert!(intervals.len() >= 100);
+        let unique: std::collections::BTreeSet<usize> = intervals.iter().copied().collect();
+        assert!(
+            unique.len() >= 5,
+            "byte cadence must be jittered, not fixed-period: {unique:?}"
+        );
+
+        let c2s_expected = [30usize, 44, 47, 53, 98];
+        let s2c_expected = [26usize, 30, 43, 56, 108];
+        let mut c2s_seen = std::collections::BTreeSet::new();
+        let mut s2c_seen = std::collections::BTreeSet::new();
+        for _ in 0..256 {
+            let c2s_pad = BulkFeedbackCadence::sample_empty_record_pad(true, &mut rng);
+            let s2c_pad = BulkFeedbackCadence::sample_empty_record_pad(false, &mut rng);
+            let c2s_wire = 18 + c2s_pad;
+            let s2c_wire = 18 + s2c_pad;
+            assert!(
+                c2s_expected.contains(&c2s_wire),
+                "unexpected C2S {c2s_wire}"
+            );
+            assert!(
+                s2c_expected.contains(&s2c_wire),
+                "unexpected S2C {s2c_wire}"
+            );
+            assert!(c2s_pad < usize::from(PaddingProfile::EOF_SENTINEL_TRAILER));
+            assert!(s2c_pad < usize::from(PaddingProfile::EOF_SENTINEL_TRAILER));
+            c2s_seen.insert(c2s_wire);
+            s2c_seen.insert(s2c_wire);
+        }
+        assert_eq!(c2s_seen.len(), c2s_expected.len());
+        assert_eq!(s2c_seen.len(), s2c_expected.len());
     }
 
     #[test]

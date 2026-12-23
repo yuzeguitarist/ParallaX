@@ -129,7 +129,7 @@ buffers in the OS, and the host's own halves are accounted for separately.
 | One stream at full speed, both directions | 928 KiB | 132 KiB |
 | One mux session (shared by its streams) | ~6.2 MiB | 257 KiB |
 | Idle sessions kept | 2 | 1 |
-| Crypto pool threads | one per core | none |
+| Crypto pool threads | up to 4 | none |
 
 `Constrained` shrinks the local read buffer to 4 KiB (16 KiB with
 `traffic.max_delay_ms` set, which turns off the hold that joins short reads into

@@ -1391,6 +1391,36 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
         !tp.iter().any(|(id, _)| *id == 0x20),
         "max_datagram_frame_size (0x20) must be ABSENT (Safari sends no datagrams)"
     );
+
+    // 5) key_share (0x0033): X25519MLKEM768's trailing 32-byte X25519 key must
+    //    be independent of the standalone X25519 key share (no key reuse tell).
+    let ks_body = extension_body(&record, 0x0033).expect("key_share (0x33) present");
+    assert!(ks_body.len() >= 2, "key_share list length prefix present");
+    let ks_total = u16::from_be_bytes([ks_body[0], ks_body[1]]) as usize;
+    assert_eq!(ks_total + 2, ks_body.len(), "key_share length exact");
+    let mut pos = 2;
+    let mut hybrid_share: Option<&[u8]> = None;
+    let mut x25519_share: Option<&[u8]> = None;
+    while pos < ks_body.len() {
+        let group = u16::from_be_bytes([ks_body[pos], ks_body[pos + 1]]);
+        let len = u16::from_be_bytes([ks_body[pos + 2], ks_body[pos + 3]]) as usize;
+        let share = &ks_body[pos + 4..pos + 4 + len];
+        match group {
+            0x11ec => hybrid_share = Some(share),
+            0x001d => x25519_share = Some(share),
+            _ => {}
+        }
+        pos += 4 + len;
+    }
+    let hybrid_share = hybrid_share.expect("QUIC key_share includes X25519MLKEM768 (0x11ec)");
+    let x25519_share = x25519_share.expect("QUIC key_share includes standalone X25519 (0x001d)");
+    assert_eq!(hybrid_share.len(), 1216, "X25519MLKEM768 share is 1216B");
+    assert_eq!(x25519_share.len(), 32, "X25519 share is 32B");
+    assert_ne!(
+        &hybrid_share[1184..1216],
+        x25519_share,
+        "QUIC X25519MLKEM768 trailing X25519 key must be independent from standalone 0x001d"
+    );
 }
 
 /// JA4-QUIC fingerprint oracle for the UDP leg.
