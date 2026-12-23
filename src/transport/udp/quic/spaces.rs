@@ -172,6 +172,11 @@ impl ReceivedPackets {
         }
     }
 
+    /// Number of disjoint received packet-number ranges currently tracked.
+    pub fn range_count(&self) -> usize {
+        self.ranges.len()
+    }
+
     /// Build an ACK frame acknowledging everything recorded so far, with the given
     /// raw (already exponent-scaled) `ack_delay`. Returns `None` if nothing has
     /// been received. Ranges are emitted in the descending order the wire wants.

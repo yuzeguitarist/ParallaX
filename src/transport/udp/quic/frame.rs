@@ -178,6 +178,80 @@ pub enum Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// Exact wire length in bytes of this frame, or `None` if any field violates
+    /// the QUIC varint range / ACK invariants (so callers can fall back to the
+    /// validating encoder path without altering panic behavior).
+    pub fn encoded_len(&self) -> Option<usize> {
+        #[inline]
+        fn vsz(v: u64) -> Option<usize> {
+            (v <= varint::MAX).then(|| varint::size(v))
+        }
+        match self {
+            Frame::Padding(n) => Some(*n),
+            Frame::Ping | Frame::HandshakeDone => Some(1),
+            Frame::Ack(ack) => ack_encoded_len(ack),
+            Frame::ResetStream {
+                id,
+                error_code,
+                final_size,
+            } => 1usize
+                .checked_add(vsz(*id)?)?
+                .checked_add(vsz(*error_code)?)?
+                .checked_add(vsz(*final_size)?),
+            Frame::StopSending { id, error_code } => 1usize
+                .checked_add(vsz(*id)?)?
+                .checked_add(vsz(*error_code)?),
+            Frame::Crypto { offset, data } => 1usize
+                .checked_add(vsz(*offset)?)?
+                .checked_add(vsz(data.len() as u64)?)?
+                .checked_add(data.len()),
+            Frame::NewToken { token } => 1usize
+                .checked_add(vsz(token.len() as u64)?)?
+                .checked_add(token.len()),
+            Frame::Stream {
+                id, offset, data, ..
+            } => {
+                let mut len = 1usize.checked_add(vsz(*id)?)?;
+                if *offset != 0 {
+                    len = len.checked_add(vsz(*offset)?)?;
+                }
+                len.checked_add(vsz(data.len() as u64)?)?
+                    .checked_add(data.len())
+            }
+            Frame::MaxData(v) | Frame::DataBlocked(v) | Frame::RetireConnectionId(v) => {
+                1usize.checked_add(vsz(*v)?)
+            }
+            Frame::MaxStreamData { id, max } => {
+                1usize.checked_add(vsz(*id)?)?.checked_add(vsz(*max)?)
+            }
+            Frame::MaxStreams { max, .. } => 1usize.checked_add(vsz(*max)?),
+            Frame::StreamDataBlocked { id, limit } => {
+                1usize.checked_add(vsz(*id)?)?.checked_add(vsz(*limit)?)
+            }
+            Frame::StreamsBlocked { limit, .. } => 1usize.checked_add(vsz(*limit)?),
+            Frame::NewConnectionId {
+                seq,
+                retire_prior_to,
+                cid,
+                reset_token,
+            } => 1usize
+                .checked_add(vsz(*seq)?)?
+                .checked_add(vsz(*retire_prior_to)?)?
+                .checked_add(1)?
+                .checked_add(cid.len())?
+                .checked_add(reset_token.len()),
+            Frame::PathChallenge(_) | Frame::PathResponse(_) => Some(9),
+            Frame::Close(c) => {
+                let mut len = 1usize.checked_add(vsz(c.error_code)?)?;
+                if !c.application {
+                    len = len.checked_add(vsz(c.frame_type)?)?;
+                }
+                len.checked_add(vsz(c.reason.len() as u64)?)?
+                    .checked_add(c.reason.len())
+            }
+        }
+    }
+
     /// Append this frame's wire encoding to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
@@ -315,6 +389,42 @@ impl Frame<'_> {
             Frame::HandshakeDone => varint::encode(FT_HANDSHAKE_DONE, out),
         }
     }
+}
+
+impl Ack {
+    /// Exact wire length in bytes of this ACK frame, or `None` if any field is
+    /// outside the QUIC varint range or violates ACK range ordering.
+    pub fn encoded_len(&self) -> Option<usize> {
+        ack_encoded_len(self)
+    }
+}
+
+fn ack_encoded_len(ack: &Ack) -> Option<usize> {
+    #[inline]
+    fn vsz(v: u64) -> Option<usize> {
+        (v <= varint::MAX).then(|| varint::size(v))
+    }
+    let &(first_low, first_high) = ack.ranges.first()?;
+    let first_range = first_high.checked_sub(first_low)?;
+    let mut len = 1usize
+        .checked_add(vsz(first_high)?)?
+        .checked_add(vsz(ack.delay)?)?
+        .checked_add(vsz((ack.ranges.len() - 1) as u64)?)?
+        .checked_add(vsz(first_range)?)?;
+    let mut prev_smallest = first_low;
+    for &(low, high) in &ack.ranges[1..] {
+        let gap = prev_smallest.checked_sub(high)?.checked_sub(2)?;
+        let range = high.checked_sub(low)?;
+        len = len.checked_add(vsz(gap)?)?.checked_add(vsz(range)?)?;
+        prev_smallest = low;
+    }
+    if let Some(e) = ack.ecn {
+        len = len
+            .checked_add(vsz(e.ect0)?)?
+            .checked_add(vsz(e.ect1)?)?
+            .checked_add(vsz(e.ce)?)?;
+    }
+    Some(len)
 }
 
 fn encode_ack(ack: &Ack, out: &mut Vec<u8>) {

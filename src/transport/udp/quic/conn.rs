@@ -316,31 +316,31 @@ pub fn seal_packet(keys: &DirectionalKeys, mut header: Header, frames: &[Frame])
     let tag_len = keys.packet.tag_len();
     let pn = header.packet_number();
     let pn_len = header.pn_len();
-    let stream_len = match (&header, frames) {
-        (
-            Header::Short { pn_len: 1..=4, .. },
-            [Frame::Stream {
-                id, offset, data, ..
-            }],
-        ) => Some(
-            1 + super::varint::size(*id)
-                + if *offset == 0 {
-                    0
-                } else {
-                    super::varint::size(*offset)
-                }
-                + super::varint::size(data.len() as u64)
-                + data.len(),
-        ),
-        _ => None,
+    let direct_payload_len = if (1..=4).contains(&pn_len) {
+        frames
+            .iter()
+            .try_fold(0usize, |acc, f| acc.checked_add(f.encoded_len()?))
+            .filter(|&payload_len| match &header {
+                Header::Long { .. } => pn_len
+                    .checked_add(payload_len)
+                    .and_then(|n| n.checked_add(tag_len))
+                    .is_some_and(|n| (n as u64) <= super::varint::MAX),
+                Header::Short { .. } => true,
+            })
+    } else {
+        None
     };
-    let (mut pkt, pn_offset, body) = if let Some(payload_len) = stream_len {
-        // The bulk path can encode directly into the final allocation. Keep the
-        // same capacity as the staged encoder, including room for the tag.
+    let (mut pkt, pn_offset, body) = if let Some(payload_len) = direct_payload_len {
+        if let Header::Long { length, .. } = &mut header {
+            *length = (pn_len + payload_len + tag_len) as u64;
+        }
         let mut pkt = Vec::with_capacity(pn_len + payload_len + tag_len + 32);
         let pn_offset = header.encode(&mut pkt);
         let body = pkt.len();
-        frames[0].encode(&mut pkt);
+        for frame in frames {
+            frame.encode(&mut pkt);
+        }
+        debug_assert_eq!(pkt.len() - body, payload_len);
         (pkt, pn_offset, body)
     } else {
         let mut payload = Vec::new();
@@ -763,7 +763,7 @@ struct Space {
     /// QUIC stack reports this; hard-coding 0 was a passive tell.
     largest_recv_time: Option<Instant>,
     /// CRYPTO byte ranges to RESEND (lost packets) before any fresh CRYPTO.
-    retransmit_crypto: Vec<(u64, u64)>,
+    retransmit_crypto: VecDeque<(u64, u64)>,
     /// Earliest armed time-threshold loss deadline (RFC 9002 §6.1.2), if any.
     loss_time: Option<Instant>,
     /// When this space last sent an ack-eliciting packet (RFC 9002 §6.2.1
@@ -797,7 +797,7 @@ struct Stream {
     /// Peer's MAX_STREAM_DATA limit: we MUST NOT send past this absolute offset.
     send_max: u64,
     /// Lost `(offset, len, fin)` ranges to resend before fresh bytes.
-    retransmit: Vec<(u64, u64, bool)>,
+    retransmit: VecDeque<(u64, u64, bool)>,
     /// Start offsets of this stream's STREAM ranges currently tracked in the DATA
     /// space's `sent_content` (in flight, awaiting ACK), as a multiset
     /// `offset -> count`. Kept in lockstep with `sent_content` by
@@ -1020,6 +1020,18 @@ fn drain_contiguous(
     freed
 }
 
+/// Readiness events recorded by [`Connection`] for the async endpoint driver so
+/// it wakes only the specific streams/waiters whose state actually changed,
+/// avoiding connection-wide waker thundering herds on mux-over-QUIC.
+#[derive(Default)]
+pub(super) struct WakeEvents {
+    pub(super) read_streams: Vec<u64>,
+    pub(super) write_streams: Vec<u64>,
+    pub(super) wake_all_writes: bool,
+    pub(super) conn_event: bool,
+    pub(super) wake_all: bool,
+}
+
 /// A hand-rolled QUIC v1 connection (client or server), carried to handshake
 /// completion. Role-generic over a [`TlsSession`].
 pub struct Connection {
@@ -1192,6 +1204,12 @@ pub struct Connection {
     send_buffered_total: usize,
     /// A grown connection window owes the peer a MAX_DATA update.
     need_max_data: bool,
+    /// Number of streams with `need_max_stream_data == true` (O(1) hot-path check).
+    streams_needing_max_data: usize,
+    /// Number of streams with `reset.is_some() && !reset_sent` (O(1) hot-path check).
+    streams_needing_reset: usize,
+    /// Pending handle wakeup notifications drained by the async endpoint driver.
+    wake_events: WakeEvents,
     /// Whether the peer's transport-parameter flow-control limits have been applied.
     peer_flow_applied: bool,
     /// The peer's initial MAX_STREAM_DATA limits, by stream kind (RFC 9000 §18.2),
@@ -1318,6 +1336,9 @@ impl Connection {
             receive_memory: ReceiveReservation::default(),
             send_buffered_total: 0,
             need_max_data: false,
+            streams_needing_max_data: 0,
+            streams_needing_reset: 0,
+            wake_events: WakeEvents::default(),
             peer_flow_applied: false,
             peer_msd_bidi_local: 0,
             peer_msd_bidi_remote: 0,
@@ -1433,6 +1454,12 @@ impl Connection {
         self.tls.take_session_ticket(now_ms)
     }
 
+    /// Install a pre-parsed ECDSA P-256 signing key (server only) so accepted
+    /// connections reuse the endpoint's parsed key instead of re-parsing PKCS#8.
+    pub(super) fn set_signing_key(&mut self, key: Arc<aws_lc_rs::signature::EcdsaKeyPair>) {
+        self.tls.set_signing_key(key);
+    }
+
     /// Install the cross-connection 0-RTT anti-replay guard (server only). Set right
     /// after construction, before any datagram is processed.
     pub fn set_zero_rtt_replay_guard(&mut self, guard: Arc<dyn ZeroRttGuard>) {
@@ -1491,6 +1518,28 @@ impl Connection {
         self.tls.accepted_early_data()
     }
 
+    /// Drain accumulated readiness notifications for the async endpoint driver.
+    pub(super) fn take_wake_events(&mut self) -> WakeEvents {
+        std::mem::take(&mut self.wake_events)
+    }
+
+    fn note_read_ready(&mut self, id: u64) {
+        if !self.wake_events.read_streams.contains(&id) {
+            self.wake_events.read_streams.push(id);
+        }
+    }
+
+    fn note_write_ready(&mut self, id: u64) {
+        if !self.wake_events.write_streams.contains(&id) {
+            self.wake_events.write_streams.push(id);
+        }
+    }
+
+    fn note_closed(&mut self) {
+        self.wake_events.conn_event = true;
+        self.wake_events.wake_all = true;
+    }
+
     /// Close the connection with an application error code + reason (RFC 9000
     /// §19.19): an APPLICATION_CLOSE is queued for transmission. Idempotent.
     pub fn close(&mut self, error_code: u64, reason: &[u8]) {
@@ -1500,6 +1549,7 @@ impl Connection {
         self.closed = Some(CloseReason::LocalApp(error_code, reason.to_vec()));
         self.close_pending = Some((error_code, None, reason.to_vec()));
         self.clear_ack_schedules();
+        self.note_closed();
     }
 
     /// Retire the carrier locally when its authenticated TCP control leg fails.
@@ -1510,6 +1560,7 @@ impl Connection {
         self.closed = Some(CloseReason::LocalApp(0, b"relay control failed".to_vec()));
         self.clear_ack_schedules();
         self.close_time = Some(now);
+        self.note_closed();
         true
     }
 
@@ -1525,6 +1576,7 @@ impl Connection {
         ));
         self.close_pending = Some((error_code, Some(frame_type), reason.to_vec()));
         self.clear_ack_schedules();
+        self.note_closed();
     }
 
     /// Why the connection closed, if it has (local close, peer close, or idle).
@@ -1869,6 +1921,7 @@ impl Connection {
     pub fn finish_stream(&mut self, id: u64) {
         if let Some(s) = self.streams.get_mut(&id) {
             s.fin = true;
+            self.note_write_ready(id);
         }
     }
 
@@ -1876,18 +1929,33 @@ impl Connection {
     /// stop sending its data and emit RESET_STREAM.
     pub fn reset_stream(&mut self, id: u64, error_code: u64) {
         self.create_local_stream(id);
+        let was_conn_full = self.send_buffered_total >= CONN_SEND_BUFFER;
+        let mut woke_all = false;
+        let mut reset_now = false;
         if let Some(s) = self.streams.get_mut(&id) {
             if s.reset.is_none() {
                 s.reset = Some(error_code);
+                if !s.reset_sent {
+                    self.streams_needing_reset += 1;
+                }
                 s.retransmit.clear();
-                self.send_buffered_total -= s.send.len();
+                let freed = s.send.len();
+                self.send_buffered_total -= freed;
                 s.send = VecDeque::new();
                 s.relay_send_since = None;
                 s.send_base = s.send_off;
-                if let Some(windows) = &mut self.large_stream_windows {
-                    windows.release_send(id);
-                }
+                let released_wide = self
+                    .large_stream_windows
+                    .as_mut()
+                    .is_some_and(|windows| windows.release_send(id));
+                woke_all = (was_conn_full && freed > 0) || released_wide;
+                reset_now = true;
             }
+        }
+        if woke_all {
+            self.wake_events.wake_all_writes = true;
+        } else if reset_now {
+            self.note_write_ready(id);
         }
     }
 
@@ -1919,7 +1987,10 @@ impl Connection {
                 s.stop_sending = true;
                 // A RESET_STREAM already packetized carried no STOP_SENDING: send
                 // the combined pair again.
-                s.reset_sent = false;
+                if s.reset_sent {
+                    s.reset_sent = false;
+                    self.streams_needing_reset += 1;
+                }
                 s.reset_acked = false;
                 s.cancel_after = cancel_after;
             }
@@ -1965,8 +2036,9 @@ impl Connection {
         s.recv_max = s.recv_consumed + window;
         // Renew credit every 256 KiB. Most of the window can stay in flight
         // while the update crosses a high-RTT path.
-        if s.recv_max - s.recv_max_sent >= STREAM_RECV_WINDOW / 8 {
+        if s.recv_max - s.recv_max_sent >= STREAM_RECV_WINDOW / 8 && !s.need_max_stream_data {
             s.need_max_stream_data = true;
+            self.streams_needing_max_data += 1;
         }
         if s.recv_reset.is_none() && s.recv_fin.is_some_and(|fin| s.recv_off >= fin) {
             s.recv_released = true;
@@ -2041,14 +2113,29 @@ impl Connection {
         {
             return;
         }
+        let was_conn_full = self.send_buffered_total >= CONN_SEND_BUFFER;
+        let mut freed = 0usize;
         if let Some(s) = self.streams.remove(&id) {
-            self.send_buffered_total -= s.send.len();
+            freed = s.send.len();
+            self.send_buffered_total -= freed;
+            if s.need_max_stream_data {
+                self.streams_needing_max_data -= 1;
+            }
+            if s.reset.is_some() && !s.reset_sent {
+                self.streams_needing_reset -= 1;
+            }
         }
+        let mut released_wide = false;
         if let Some(windows) = &mut self.large_stream_windows {
-            windows.release_send(id);
+            released_wide = windows.release_send(id);
             if windows.receive_stream == Some(id) {
                 windows.receive_stream = None;
             }
+        }
+        if (was_conn_full && freed > 0) || released_wide {
+            self.wake_events.wake_all_writes = true;
+        } else if freed > 0 {
+            self.note_write_ready(id);
         }
         self.accept_bidi.retain(|&queued| queued != id);
         self.accept_uni.retain(|&queued| queued != id);
@@ -2227,6 +2314,7 @@ impl Connection {
     fn retire_data_connection(&mut self, reason: &[u8]) {
         if self.closed.is_none() {
             self.closed = Some(CloseReason::LocalApp(0, reason.to_vec()));
+            self.note_closed();
         }
         self.close_pending = None;
         self.clear_ack_schedules();
@@ -2582,6 +2670,13 @@ impl Connection {
                 {
                     continue;
                 }
+                // RFC 9000 §13.2.1: when a confirmed 1-RTT STREAM packet will be
+                // emitted in this same poll_transmit_inner call, piggyback the ACK
+                // onto that packet instead of emitting an extra standalone 22–34B
+                // pure-ACK datagram.
+                if space == SPACE_DATA && self.can_piggyback_data_ack(now) {
+                    continue;
+                }
                 let ack = self.build_ack_packet(space, now);
                 if space == SPACE_INITIAL && self.discard_initial_after_ack {
                     self.discard_initial_after_ack = false;
@@ -2620,7 +2715,7 @@ impl Connection {
                         || sp.crypto_send_off < sp.crypto_send.len())
                 {
                     let initial_bytes =
-                        self.spaces[SPACE_INITIAL].retransmit_crypto.first().map_or(
+                        self.spaces[SPACE_INITIAL].retransmit_crypto.front().map_or(
                             self.spaces[SPACE_INITIAL].crypto_send.len()
                                 - self.spaces[SPACE_INITIAL].crypto_send_off,
                             |(_, len)| *len as usize,
@@ -2884,6 +2979,7 @@ impl Connection {
             self.closed = Some(CloseReason::IdleTimeout);
             self.clear_ack_schedules();
             self.close_time = Some(now);
+            self.note_closed();
             return;
         }
         // Time-threshold losses first (RFC 9002 §6.1.2).
@@ -2973,12 +3069,12 @@ impl Connection {
     /// and re-arm HANDSHAKE_DONE if the packet carried it.
     fn requeue(&mut self, space: usize, content: SentContent) {
         for range in content.crypto {
-            self.spaces[space].retransmit_crypto.push(range);
+            self.spaces[space].retransmit_crypto.push_back(range);
         }
         for (id, offset, len, fin) in content.stream {
             if let Some(s) = self.streams.get_mut(&id) {
                 if s.reset.is_none() {
-                    s.retransmit.push((offset, len, fin));
+                    s.retransmit.push_back((offset, len, fin));
                 }
             }
             self.retire_stream(id);
@@ -2992,13 +3088,17 @@ impl Connection {
         }
         for id in content.max_stream_data {
             if let Some(s) = self.streams.get_mut(&id) {
-                s.need_max_stream_data = true;
+                if !s.need_max_stream_data {
+                    s.need_max_stream_data = true;
+                    self.streams_needing_max_data += 1;
+                }
             }
         }
         for id in content.reset {
             if let Some(s) = self.streams.get_mut(&id) {
-                if !s.reset_acked {
+                if !s.reset_acked && s.reset.is_some() && s.reset_sent {
                     s.reset_sent = false;
+                    self.streams_needing_reset += 1;
                 }
             }
         }
@@ -3120,11 +3220,44 @@ impl Connection {
         self.last_send_time = Some(now);
     }
 
-    /// Build a packet carrying only an ACK frame for `space` (non-ack-eliciting),
-    /// clearing the space's pending-ACK flag.
-    fn build_ack_packet(&mut self, space: usize, now: Instant) -> Vec<u8> {
-        let pn = self.allocate_packet_number(space);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+    /// Encode packet number length per RFC 9000 §17.1 relative to this space's
+    /// largest acknowledged packet number (1 byte in steady state instead of
+    /// growing monotonically to 2–4 bytes forever).
+    fn encoded_pn_len(&self, space: usize, pn: u64) -> usize {
+        packet::encode_packet_number(pn, self.spaces[space].sent.largest_acked()).1
+    }
+
+    /// Whether `poll_transmit_inner` is guaranteed to immediately invoke
+    /// `build_stream_packet` in this call and can piggyback the pending 1-RTT ACK
+    /// without delaying it behind congestion control, pacing, or higher-priority
+    /// control frames.
+    fn can_piggyback_data_ack(&self, now: Instant) -> bool {
+        if !self.handshake_confirmed
+            || self.spaces[SPACE_DATA].keys.is_none()
+            || self.handshake_done_pending
+            || self.flow_update_pending()
+            || self.next_stream_to_reset().is_some()
+        {
+            return false;
+        }
+        let ranges = self.spaces[SPACE_DATA].recv.range_count();
+        if ranges == 0 || ranges > 4 {
+            return false;
+        }
+        if self.spaces.iter().any(|sp| {
+            sp.keys.is_some()
+                && (!sp.retransmit_crypto.is_empty() || sp.crypto_send_off < sp.crypto_send.len())
+        }) {
+            return false;
+        }
+        let probing = self.probe_pending > 0;
+        let congestion_ok =
+            probing || self.bytes_in_flight() + self.pmtud.current_mtu() as u64 <= self.cc.window();
+        let pacing_ok = probing || self.pacer.can_send(now);
+        congestion_ok && pacing_ok && self.next_stream_to_send().is_some()
+    }
+
+    fn build_ack_frame(&self, space: usize, now: Instant) -> Option<Ack> {
         // ack_delay (RFC 9000 §19.3): how long the ACK was held since the LARGEST
         // acknowledged packet was received (§13.2.5) and
         // encoded as the raw value (microseconds >> ack_delay_exponent). The peer
@@ -3143,10 +3276,7 @@ impl Connection {
         } else {
             0
         };
-        let mut ack = self.spaces[space]
-            .recv
-            .to_ack(ack_delay_raw)
-            .expect("ack_pending is only set after receiving an ack-eliciting packet");
+        let mut ack = self.spaces[space].recv.to_ack(ack_delay_raw)?;
         // Echo the received ECN counts as ACK_ECN (RFC 9000 §13.4.2) so the peer can
         // validate its ECN marking. Only when this space has actually seen ECN — a
         // space on an ECN-stripping path sends a plain ACK, matching the path.
@@ -3158,6 +3288,26 @@ impl Connection {
                 ce: recv_ecn.ce,
             });
         }
+        Some(ack)
+    }
+
+    fn clear_ack_pending(&mut self, space: usize) {
+        self.spaces[space].ack_pending = false;
+        self.spaces[space].ack_eliciting_count = 0;
+        self.spaces[space].ack_deadline = None;
+        if space == SPACE_DATA {
+            self.key_phase.update_ack_pending = false;
+        }
+    }
+
+    /// Build a packet carrying only an ACK frame for `space` (non-ack-eliciting),
+    /// clearing the space's pending-ACK flag.
+    fn build_ack_packet(&mut self, space: usize, now: Instant) -> Vec<u8> {
+        let pn = self.allocate_packet_number(space);
+        let pn_len = self.encoded_pn_len(space, pn);
+        let ack = self
+            .build_ack_frame(space, now)
+            .expect("ack_pending is only set after receiving an ack-eliciting packet");
         let header = self.make_header(space, pn, pn_len);
         let datagram = {
             let keys = self.spaces[space].keys.as_ref().unwrap();
@@ -3166,22 +3316,15 @@ impl Connection {
             // ACK-only one included (Safari: ACK + PADDING to 1200).
             if space == SPACE_INITIAL && self.side == Side::Client {
                 let pn_offset = header.pn_offset();
-                let mut payload = Vec::new();
-                ack.encode(&mut payload);
-                let pad = MIN_INITIAL_DATAGRAM.saturating_sub(
-                    pn_offset + pn_len + payload.len() + keys.local.packet.tag_len(),
-                );
+                let ack_len = ack.encoded_len().unwrap_or(0);
+                let pad = MIN_INITIAL_DATAGRAM
+                    .saturating_sub(pn_offset + pn_len + ack_len + keys.local.packet.tag_len());
                 seal_packet(&keys.local, header, &[ack, Frame::Padding(pad)])
             } else {
                 seal_packet(&keys.local, header, &[ack])
             }
         };
-        self.spaces[space].ack_pending = false;
-        self.spaces[space].ack_eliciting_count = 0;
-        self.spaces[space].ack_deadline = None;
-        if space == SPACE_DATA {
-            self.key_phase.update_ack_pending = false;
-        }
+        self.clear_ack_pending(space);
         self.record_sent(
             space,
             pn,
@@ -3310,7 +3453,7 @@ impl Connection {
         reason: &[u8],
     ) -> usize {
         let pn = self.spaces[space].send.peek();
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(space, pn);
         let header = self.make_header(space, pn, pn_len);
         let close = Self::close_frame(space, code, frame_type, reason);
         if close.reason.len() > self.pmtud.current_mtu() {
@@ -3352,7 +3495,7 @@ impl Connection {
             return None;
         }
         let pn = self.allocate_packet_number(space);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(space, pn);
         let header = self.make_header(space, pn, pn_len);
         let close = Self::close_frame(space, code, frame_type, &reason);
         let datagram = {
@@ -3388,7 +3531,7 @@ impl Connection {
         now: Instant,
     ) -> Vec<u8> {
         let pn = self.allocate_packet_number(SPACE_DATA);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(SPACE_DATA, pn);
         let header = self.make_header(SPACE_DATA, pn, pn_len);
         let datagram = {
             let keys = self.spaces[SPACE_DATA].keys.as_ref().unwrap();
@@ -3412,7 +3555,7 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn test_handshake_packet(&mut self, offset: u64, data: &[u8]) -> Vec<u8> {
         let pn = self.allocate_packet_number(SPACE_HANDSHAKE);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(SPACE_HANDSHAKE, pn);
         let header = self.make_header(SPACE_HANDSHAKE, pn, pn_len);
         let keys = self.spaces[SPACE_HANDSHAKE].keys.as_ref().unwrap();
         seal_packet(
@@ -3478,7 +3621,7 @@ impl Connection {
     /// state machine if this one is lost, so there is nothing to requeue.
     fn build_mtu_probe_packet(&mut self, probe_size: usize, now: Instant) -> Vec<u8> {
         let pn = self.allocate_packet_number(SPACE_DATA);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(SPACE_DATA, pn);
         let header = self.make_header(SPACE_DATA, pn, pn_len);
         let pn_offset = header.pn_offset();
         let tag_len = self.spaces[SPACE_DATA]
@@ -3515,17 +3658,18 @@ impl Connection {
     }
 
     /// Whether receive windows or stream concurrency credit owe a peer update.
-    fn flow_update_pending(&self) -> bool {
+    pub(super) fn flow_update_pending(&self) -> bool {
         self.need_max_data
-            || self.need_max_streams.iter().any(|pending| *pending)
-            || self.streams.values().any(|s| s.need_max_stream_data)
+            || self.need_max_streams[0]
+            || self.need_max_streams[1]
+            || self.streams_needing_max_data > 0
     }
 
     /// Build pending MAX_DATA, MAX_STREAM_DATA, and MAX_STREAMS updates, recording
     /// them so lost grants are re-armed (RFC 9000 §19.9–19.11).
     fn build_flow_update_packet(&mut self, now: Instant) -> Vec<u8> {
         let pn = self.allocate_packet_number(SPACE_DATA);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(SPACE_DATA, pn);
         let header = self.make_header(SPACE_DATA, pn, pn_len);
 
         let mut frames: Vec<Frame> = Vec::new();
@@ -3555,13 +3699,7 @@ impl Connection {
             content.max_stream_data.push(id);
         }
         // Pad to the header-protection sample size if the frames are tiny.
-        let probe_len: usize = {
-            let mut p = Vec::new();
-            for f in &frames {
-                f.encode(&mut p);
-            }
-            p.len()
-        };
+        let probe_len: usize = frames.iter().filter_map(Frame::encoded_len).sum();
         if probe_len < 4 {
             frames.push(Frame::Padding(4 - probe_len));
         }
@@ -3580,7 +3718,10 @@ impl Connection {
         for (id, max) in grown {
             if let Some(s) = self.streams.get_mut(&id) {
                 s.recv_max_sent = max;
-                s.need_max_stream_data = false;
+                if s.need_max_stream_data {
+                    s.need_max_stream_data = false;
+                    self.streams_needing_max_data -= 1;
+                }
             }
         }
         self.record_sent(SPACE_DATA, pn, datagram.len(), true, content, now);
@@ -3595,7 +3736,7 @@ impl Connection {
         min_size: usize,
     ) -> Vec<u8> {
         let pn = self.allocate_packet_number(space);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(space, pn);
         let tag_len = self.spaces[space]
             .keys
             .as_ref()
@@ -3623,7 +3764,7 @@ impl Connection {
             }
         };
         let (offset, end, is_retransmit) =
-            if let Some(&(off, len)) = self.spaces[space].retransmit_crypto.first() {
+            if let Some(&(off, len)) = self.spaces[space].retransmit_crypto.front() {
                 (
                     off as usize,
                     off as usize + (len as usize).min(crypto_budget(off as usize)),
@@ -3641,20 +3782,18 @@ impl Connection {
                 offset: offset as u64,
                 data: &self.spaces[space].crypto_send[offset..end],
             };
-            let mut payload = Vec::new();
-            crypto.encode(&mut payload);
-            let frames = if min_size != 0 {
-                let pad = min_size.saturating_sub(pn_offset + pn_len + payload.len() + tag_len);
+            let keys = self.spaces[space].keys.as_ref().unwrap();
+            if min_size != 0 {
+                let crypto_len = crypto.encoded_len().unwrap_or(0);
+                let pad = min_size.saturating_sub(pn_offset + pn_len + crypto_len + tag_len);
                 if pad > 0 {
-                    vec![crypto, Frame::Padding(pad)]
+                    seal_packet(&keys.local, header, &[crypto, Frame::Padding(pad)])
                 } else {
-                    vec![crypto]
+                    seal_packet(&keys.local, header, &[crypto])
                 }
             } else {
-                vec![crypto]
-            };
-            let keys = self.spaces[space].keys.as_ref().unwrap();
-            seal_packet(&keys.local, header, &frames)
+                seal_packet(&keys.local, header, &[crypto])
+            }
         };
 
         let content = SentContent {
@@ -3668,7 +3807,7 @@ impl Connection {
             let (off, len) = self.spaces[space].retransmit_crypto[0];
             let sent = (end - offset) as u64;
             if sent == len {
-                self.spaces[space].retransmit_crypto.remove(0);
+                self.spaces[space].retransmit_crypto.pop_front();
             } else {
                 self.spaces[space].retransmit_crypto[0] = (off + sent, len - sent);
             }
@@ -3725,6 +3864,9 @@ impl Connection {
 
     /// The id of the next stream that owes a RESET_STREAM, if any.
     fn next_stream_to_reset(&self) -> Option<u64> {
+        if self.streams_needing_reset == 0 {
+            return None;
+        }
         self.streams
             .iter()
             .find(|(&id, s)| {
@@ -3740,7 +3882,7 @@ impl Connection {
     /// recording it for loss re-arm.
     fn build_reset_packet(&mut self, id: u64, now: Instant) -> Vec<u8> {
         let pn = self.allocate_packet_number(SPACE_DATA);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(SPACE_DATA, pn);
         let header = self.make_header(SPACE_DATA, pn, pn_len);
         let s = &self.streams[&id];
         let error_code = s.reset.unwrap_or(0);
@@ -3763,7 +3905,10 @@ impl Connection {
             }
         };
         if let Some(s) = self.streams.get_mut(&id) {
-            s.reset_sent = true;
+            if s.reset.is_some() && !s.reset_sent {
+                s.reset_sent = true;
+                self.streams_needing_reset -= 1;
+            }
         }
         let content = SentContent {
             reset: vec![id],
@@ -3778,7 +3923,7 @@ impl Connection {
     /// bit when the final byte is reached).
     fn build_stream_packet(&mut self, id: u64, now: Instant) -> Vec<u8> {
         let pn = self.allocate_packet_number(SPACE_DATA);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(SPACE_DATA, pn);
         let tag_len = self.spaces[SPACE_DATA]
             .keys
             .as_ref()
@@ -3790,18 +3935,41 @@ impl Connection {
         let pn_offset = header.pn_offset();
 
         let s = &self.streams[&id];
-        let offset = s.retransmit.first().map_or(s.send_off, |range| range.0);
+        let offset = s.retransmit.front().map_or(s.send_off, |range| range.0);
         let data = s.send_slice(offset);
-        let frame_hdr = 1 + super::varint::size(id) + super::varint::size(offset) + 2;
+        let frame_hdr = 1
+            + super::varint::size(id)
+            + if offset == 0 {
+                0
+            } else {
+                super::varint::size(offset)
+            }
+            + 2;
+        // RFC 9000 §13.2.1: piggyback a compact pending 1-RTT ACK onto this
+        // outgoing STREAM packet whenever it fits cleanly within the current
+        // path MTU, eliminating redundant standalone 22–34B ACK datagrams during
+        // interactive / bidirectional traffic while keeping bulk senders untouched.
+        let piggyback_ack = if self.spaces[SPACE_DATA].ack_pending
+            && (1..=4).contains(&self.spaces[SPACE_DATA].recv.range_count())
+        {
+            self.build_ack_frame(SPACE_DATA, now).and_then(|ack| {
+                let ack_len = ack.encoded_len()?;
+                let overhead = pn_offset + pn_len + tag_len + frame_hdr + ack_len;
+                (ack_len <= 64 && overhead < self.pmtud.current_mtu()).then_some((ack, ack_len))
+            })
+        } else {
+            None
+        };
+        let ack_len = piggyback_ack.as_ref().map_or(0, |&(_, len)| len);
         // A lost range may have been sent before a PMTU blackhole reset, so size
         // retransmissions and fresh data against the current validated MTU.
         let budget = self
             .pmtud
             .current_mtu()
-            .saturating_sub(pn_offset + pn_len + tag_len + frame_hdr)
+            .saturating_sub(pn_offset + pn_len + tag_len + frame_hdr + ack_len)
             .max(1)
             .min(data.len());
-        let (end, fin, is_retransmit) = if let Some(&(_, len, fin)) = s.retransmit.first() {
+        let (end, fin, is_retransmit) = if let Some(&(_, len, fin)) = s.retransmit.front() {
             let chunk = len.min(budget as u64);
             (offset + chunk, fin && chunk == len, true)
         } else {
@@ -3816,6 +3984,7 @@ impl Connection {
             (end, fin, false)
         };
 
+        let carried_ack = piggyback_ack.is_some();
         let datagram = {
             let frame = Frame::Stream {
                 id,
@@ -3824,8 +3993,15 @@ impl Connection {
                 data: &data[..(end - offset) as usize],
             };
             let keys = self.spaces[SPACE_DATA].keys.as_ref().unwrap();
-            seal_packet(&keys.local, header, &[frame])
+            if let Some((ack, _)) = piggyback_ack {
+                seal_packet(&keys.local, header, &[frame, Frame::Ack(ack)])
+            } else {
+                seal_packet(&keys.local, header, &[frame])
+            }
         };
+        if carried_ack {
+            self.clear_ack_pending(SPACE_DATA);
+        }
 
         let content = SentContent {
             crypto: Vec::new(),
@@ -3839,7 +4015,7 @@ impl Connection {
             let (_, len, range_fin) = s.retransmit[0];
             let sent = end - offset;
             if sent == len {
-                s.retransmit.remove(0);
+                s.retransmit.pop_front();
             } else {
                 s.retransmit[0] = (end, len - sent, range_fin);
             }
@@ -3882,7 +4058,7 @@ impl Connection {
     /// buffered in the stream and are retransmitted in 1-RTT.
     fn build_zero_rtt_stream_packet(&mut self, id: u64, now: Instant) -> Vec<u8> {
         let pn = self.allocate_packet_number(SPACE_DATA);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(SPACE_DATA, pn);
         let tag_len = self
             .zero_rtt_keys
             .as_ref()
@@ -3894,9 +4070,9 @@ impl Connection {
         let pn_offset = header.pn_offset();
 
         let s = &self.streams[&id];
-        let offset = s.retransmit.first().map_or(s.send_off, |range| range.0);
+        let offset = s.retransmit.front().map_or(s.send_off, |range| range.0);
         let data = s.send_slice(offset);
-        let (end, fin, is_retransmit) = if let Some(&(_, len, fin)) = s.retransmit.first() {
+        let (end, fin, is_retransmit) = if let Some(&(_, len, fin)) = s.retransmit.front() {
             let chunk = len.min(data.len() as u64);
             (offset + chunk, fin && chunk == len, true)
         } else {
@@ -3939,7 +4115,7 @@ impl Connection {
             let (_, len, range_fin) = s.retransmit[0];
             let sent = end - offset;
             if sent == len {
-                s.retransmit.remove(0);
+                s.retransmit.pop_front();
             } else {
                 s.retransmit[0] = (end, len - sent, range_fin);
             }
@@ -3976,6 +4152,19 @@ impl Connection {
         ecn: EcnCodepoint,
         now: Instant,
     ) -> Result<(), QuicTlsError> {
+        let mut buf = datagram.to_vec();
+        self.handle_datagram_ecn_in_place(&mut buf, ecn, now)
+    }
+
+    /// Like [`Self::handle_datagram_ecn`] but decrypts directly in place inside
+    /// `buf`, avoiding a per-datagram heap allocation and copy on the receive hot
+    /// path for locally-admitted connections.
+    pub(super) fn handle_datagram_ecn_in_place(
+        &mut self,
+        buf: &mut [u8],
+        ecn: EcnCodepoint,
+        now: Instant,
+    ) -> Result<(), QuicTlsError> {
         // NB: the idle timer (last_recv_time) is refreshed inside process_packet
         // only AFTER a packet AEAD-opens (RFC 9000 §10.1: "received and processed"),
         // so an off-path attacker cannot pin the connection open with garbage UDP.
@@ -3984,9 +4173,8 @@ impl Connection {
         // unvalidated, every byte of every datagram attributed to the connection —
         // decryptable or not — grows the 3x send budget enforced in poll_transmit.
         if !self.peer_addr_validated {
-            self.anti_amp_recv = self.anti_amp_recv.saturating_add(datagram.len() as u64);
+            self.anti_amp_recv = self.anti_amp_recv.saturating_add(buf.len() as u64);
         }
-        let mut buf = datagram.to_vec();
         let mut pos = 0;
         while pos < buf.len() {
             // Boundary of the current packet, read from its plaintext long header
@@ -4202,6 +4390,7 @@ impl Connection {
 
         // The packet buffer is independent of the connection, so frames can
         // borrow it while the TLS and stream state are updated.
+        let was_handshaking = self.tls.is_handshaking();
         let payload = &pkt[range];
         // A packet is ack-eliciting (RFC 9002 §2) if it carries any frame other
         // than ACK / PADDING / CONNECTION_CLOSE — such a packet schedules an ACK.
@@ -4325,6 +4514,7 @@ impl Connection {
                             CloseReason::PeerTransport(c.error_code, c.frame_type, reason)
                         });
                         self.close_time = Some(now);
+                        self.note_closed();
                     }
                 }
                 // PING and every other relay-relevant frame are ack-eliciting but
@@ -4350,6 +4540,9 @@ impl Connection {
         self.pump_write();
         self.apply_authenticated_peer_ack_params()?;
         self.maybe_queue_handshake_done();
+        if was_handshaking && !self.tls.is_handshaking() {
+            self.wake_events.conn_event = true;
+        }
         Ok(())
     }
 
@@ -4420,6 +4613,11 @@ impl Connection {
         let mut any_ack_eliciting = false;
         let mut acked_bytes = 0u64;
         let mut probe_acked = false;
+        let mut large_data_acked = false;
+        // Only an acked DATA packet at the grown MTU proves the path still carries
+        // it (a small PING/control ACK must never clear a black-hole streak).
+        let full_size_floor = (self.pmtud.current_mtu().saturating_sub(1) as u64)
+            .max(super::pmtud::BASE_MTU as u64 + 1);
         // Streams with newly-acked bytes: their fully-acked send-buffer prefixes are
         // compacted below, once loss detection has requeued anything declared lost.
         let mut acked_streams: Vec<u64> = Vec::new();
@@ -4462,15 +4660,18 @@ impl Connection {
             // DATA space). A full-size data ack also clears the black-hole streak.
             if space == SPACE_DATA && self.mtu_probe_pn == Some(*pn) {
                 probe_acked = true;
+            } else if space == SPACE_DATA && sp.size >= full_size_floor {
+                large_data_acked = true;
             }
         }
         if probe_acked {
             self.mtu_probe_pn = None;
             self.pmtud.on_probe_acked();
-        } else if space == SPACE_DATA && !newly.is_empty() {
-            // Any ordinary DATA ack at the current MTU proves the path still carries it.
+        } else if large_data_acked {
+            // An ordinary DATA ack at the grown MTU proves the path still carries it.
             self.pmtud.on_full_size_acked();
         }
+        let was_long_rtt = self.large_stream_windows.is_some() && self.has_long_rtt();
         if let (Some(sent_at), true) = (largest_time, any_ack_eliciting) {
             // The peer controls the incoming exponent/bound. Before confirmation
             // RFC 9002 §5.3 does not clamp to max_ack_delay; min_rtt still bounds
@@ -4484,6 +4685,9 @@ impl Connection {
             );
             self.rtt
                 .update(ack_delay, now.saturating_duration_since(sent_at));
+            if self.large_stream_windows.is_some() && !was_long_rtt && self.has_long_rtt() {
+                self.wake_events.wake_all_writes = true;
+            }
         }
         // Feed the congestion controller: grow on newly-acked bytes + (for BBR) a
         // delivery-rate sample = (delivered since the largest packet was sent) /
@@ -4613,9 +4817,11 @@ impl Connection {
         if reclaim == 0 {
             return;
         }
+        let was_conn_full = self.send_buffered_total >= CONN_SEND_BUFFER;
         s.send.drain(..reclaim);
         self.send_buffered_total -= reclaim;
         s.send_base = low;
+        let mut released_wide = false;
         if s.send.is_empty() {
             s.relay_send_since = None;
             if self
@@ -4626,7 +4832,13 @@ impl Connection {
                 // Return the wide allocation before another live stream can take
                 // the slot. Sustained bulk can reuse it while bytes remain queued.
                 s.send = VecDeque::new();
+                released_wide = true;
             }
+        }
+        if was_conn_full || released_wide {
+            self.wake_events.wake_all_writes = true;
+        } else {
+            self.note_write_ready(id);
         }
     }
 
@@ -4643,7 +4855,7 @@ impl Connection {
         _now: Instant,
     ) -> bool {
         let mut any_congestion_loss = false;
-        for (pn, _) in lost {
+        for (pn, sp) in lost {
             // A lost MTU probe: drive the search down, do NOT count it as congestion
             // and do NOT requeue (the probe carries no retransmittable content; a fresh
             // probe is issued by the state machine).
@@ -4661,10 +4873,10 @@ impl Connection {
                 if space == SPACE_DATA {
                     self.unindex_sent_stream_ranges(&content);
                 }
-                // A full-size DATA loss feeds the black-hole detector (sustained such
-                // losses at a grown MTU reset the path to BASE so the transfer
-                // self-heals). Ordinary loss below the threshold is ignored there.
-                if space == SPACE_DATA {
+                // Only losses of packets larger than BASE_MTU feed the black-hole
+                // detector: losing small control/stream packets must not collapse
+                // a healthy grown MTU back to BASE.
+                if space == SPACE_DATA && sp.size > super::pmtud::BASE_MTU as u64 {
                     self.pmtud.on_full_size_loss();
                 }
                 self.requeue(space, content);
@@ -4915,9 +5127,16 @@ impl Connection {
             s.recv_pending_bytes -= fragment.len();
             freed += fragment_charge(fragment.len());
         }
+        let became_readable = s.recv.len() > before || s.recv_fin == Some(s.recv_off);
         self.recv_pending_total -= freed;
         self.receive_memory
             .release(reserved + freed - (readable_charge(s.recv.len()) - readable_charge(before)));
+        if became_readable {
+            self.note_read_ready(id);
+            if !self.accept_bidi.is_empty() && self.accept_bidi.contains(&id) {
+                self.wake_events.conn_event = true;
+            }
+        }
         Ok(())
     }
 
@@ -5031,6 +5250,10 @@ impl Connection {
             // stays put) and the connection can never receive again.
             self.credit_connection_window(credit);
         }
+        self.note_read_ready(id);
+        if !self.accept_bidi.is_empty() && self.accept_bidi.contains(&id) {
+            self.wake_events.conn_event = true;
+        }
         self.retire_stream(id);
         Ok(())
     }
@@ -5127,6 +5350,7 @@ impl Connection {
             self.streams.insert(opened_id, s);
             if kind_uni {
                 self.accept_uni.push_back(opened_id);
+                self.wake_events.conn_event = true;
             } else {
                 self.accept_bidi.push_back(opened_id);
             }
@@ -11563,7 +11787,10 @@ mod tests {
         assert!(client.spaces[SPACE_DATA].sent_content.is_empty());
         assert_eq!(client.spaces[SPACE_DATA].sent.in_flight(), 0);
         assert_eq!(client.streams[&id].send_off, send_off);
-        assert_eq!(client.streams[&id].retransmit, vec![(0, 13, false)]);
+        assert_eq!(
+            client.streams[&id].retransmit,
+            VecDeque::from([(0, 13, false)])
+        );
         assert!(client.poll_transmit(now).is_none());
     }
 
@@ -12559,5 +12786,164 @@ mod tests {
             client.take_session_ticket(1_000).is_none(),
             "forged Initial NewSessionTicket must never be cached"
         );
+    }
+
+    #[test]
+    fn pmtud_small_ack_does_not_clear_blackhole_and_small_loss_does_not_collapse_mtu() {
+        let mut now = Instant::now();
+        let (mut client, mut server) = connected_pair();
+        drive_acked_at(&mut client, &mut server, &mut now);
+
+        while client.pmtud.next_probe_size().is_some() {
+            client.pmtud.on_probe_acked();
+        }
+        let base = super::super::pmtud::BASE_MTU;
+        let grown = client.current_mtu();
+        assert!(grown > base);
+
+        // Part 1: Losing 2 full-size packets, then ACKing a small <= BASE_MTU PING,
+        // then losing 2 more full-size packets must still accumulate 4 blackhole
+        // losses and collapse MTU back to BASE_MTU (the small PING ACK must NOT
+        // clear `blackhole_losses`).
+        let payload = vec![0x6b; 6000];
+        client.send_stream(RELAY_STREAM_ID, &payload);
+        for _ in 0..2 {
+            let dg = client.build_stream_packet(RELAY_STREAM_ID, now);
+            assert!(dg.len() > base);
+        }
+        now += Duration::from_millis(10);
+        let ping1 = client.build_ping_packet(now);
+        assert!(ping1.len() <= base);
+        server.handle_datagram(&ping1, now).unwrap();
+        let ack1 = server.build_ack_packet(SPACE_DATA, now);
+        client.handle_datagram(&ack1, now).unwrap();
+        now += Duration::from_secs(1);
+        client.handle_timeout(now);
+        assert_eq!(
+            client.current_mtu(),
+            grown,
+            "2 full-size losses are below the 4-loss blackhole threshold"
+        );
+
+        for _ in 0..2 {
+            let dg = client.build_stream_packet(RELAY_STREAM_ID, now);
+            assert!(dg.len() > base);
+        }
+        now += Duration::from_millis(10);
+        let ping2 = client.build_ping_packet(now);
+        assert!(ping2.len() <= base);
+        server.handle_datagram(&ping2, now).unwrap();
+        let ack2 = server.build_ack_packet(SPACE_DATA, now);
+        client.handle_datagram(&ack2, now).unwrap();
+        now += Duration::from_secs(1);
+        client.handle_timeout(now);
+        assert_eq!(
+            client.current_mtu(),
+            base,
+            "small PING ACK between full-size losses must not mask a path MTU blackhole"
+        );
+
+        // Part 2: Re-grow MTU, then lose 6 small <= BASE_MTU packets — small losses
+        // must never spuriously collapse a validated grown MTU.
+        while client.pmtud.next_probe_size().is_some() {
+            client.pmtud.on_probe_acked();
+        }
+        assert_eq!(client.current_mtu(), grown);
+        for _ in 0..6 {
+            let lost_ping = client.build_ping_packet(now);
+            assert!(lost_ping.len() <= base);
+        }
+        now += Duration::from_millis(10);
+        let delivered_ping = client.build_ping_packet(now);
+        server.handle_datagram(&delivered_ping, now).unwrap();
+        let ack3 = server.build_ack_packet(SPACE_DATA, now);
+        client.handle_datagram(&ack3, now).unwrap();
+        now += Duration::from_secs(1);
+        client.handle_timeout(now);
+        assert_eq!(
+            client.current_mtu(),
+            grown,
+            "losing small <= BASE_MTU packets must never trigger MTU blackhole collapse"
+        );
+    }
+
+    #[test]
+    fn steady_state_packet_numbers_stay_one_byte_after_128_packets() {
+        let mut now = Instant::now();
+        let (mut client, mut server) = connected_pair();
+        drive_acked_at(&mut client, &mut server, &mut now);
+
+        let id = client.open_bi();
+        for batch in 0..32u32 {
+            for _ in 0..6 {
+                client.send_stream(id, &[batch as u8; 16]);
+                let dg = client.build_stream_packet(id, now);
+                server.handle_datagram(&dg, now).unwrap();
+            }
+            let ack = server.build_ack_packet(SPACE_DATA, now);
+            client.handle_datagram(&ack, now).unwrap();
+            now += Duration::from_millis(1);
+        }
+
+        let next_pn = client.spaces[SPACE_DATA].send.peek();
+        assert!(next_pn > 190, "expected pn > 190, got {next_pn}");
+        assert_eq!(
+            client.encoded_pn_len(SPACE_DATA, next_pn),
+            1,
+            "RFC 9000 §17.1: PN length must stay 1 byte when largest_acked tracks closely"
+        );
+        client.send_stream(id, b"after-190");
+        client.finish_stream(id);
+        let dg = client.build_stream_packet(id, now);
+        server.handle_datagram(&dg, now).unwrap();
+        assert!(server.stream_recv_finished(id));
+    }
+
+    #[test]
+    fn one_rtt_stream_packet_piggybacks_pending_ack_and_clears_schedule() {
+        let mut now = Instant::now();
+        let (mut client, mut server) = connected_pair();
+        drive_acked_at(&mut client, &mut server, &mut now);
+
+        // Client sends 1 ack-eliciting STREAM packet -> server has a pending
+        // delayed ACK (`ack_eliciting_count == 1`, deadline = now + 25ms).
+        let id = client.open_bi();
+        client.send_stream(id, b"ping-req");
+        let req = client.poll_transmit(now).expect("client emits request");
+        server.handle_datagram(&req, now).unwrap();
+        assert!(server.spaces[SPACE_DATA].ack_pending);
+        assert_eq!(server.spaces[SPACE_DATA].ack_eliciting_count, 1);
+
+        // Server immediately replies on the same stream: the single outgoing
+        // datagram must carry BOTH the STREAM response and the piggybacked ACK,
+        // clearing the delayed-ACK schedule so no trailing pure ACK is emitted.
+        server.send_stream(id, b"pong-resp");
+        let resp = server.poll_transmit(now).expect("server emits response");
+        assert!(!server.spaces[SPACE_DATA].ack_pending);
+        assert!(server.spaces[SPACE_DATA].ack_deadline.is_none());
+        assert!(
+            server.poll_transmit(now + MAX_ACK_DELAY).is_none(),
+            "no redundant standalone ACK after piggybacking"
+        );
+
+        let keys = &client.spaces[SPACE_DATA].keys.as_ref().unwrap().remote;
+        let largest = client.spaces[SPACE_DATA].recv.largest();
+        let mut copy = resp.clone();
+        let (_, range) = open_packet(keys, &mut copy, client.scid.len(), largest).unwrap();
+        let mut saw_stream = false;
+        let mut saw_ack = false;
+        for frame in Iter::new(&copy[range]) {
+            match frame.unwrap() {
+                Frame::Stream { id: sid, data, .. } if sid == id && data == b"pong-resp" => {
+                    saw_stream = true
+                }
+                Frame::Ack(_) => saw_ack = true,
+                _ => {}
+            }
+        }
+        assert!(saw_stream, "piggybacked packet must carry STREAM");
+        assert!(saw_ack, "piggybacked packet must carry ACK");
+        client.handle_datagram(&resp, now).unwrap();
+        assert_eq!(client.read_stream(id), b"pong-resp");
     }
 }

@@ -104,21 +104,10 @@ pub async fn bind_client_endpoint_accept_any(
 /// Resolve once the connection has closed (peer close, local close, or idle
 /// timeout), the hand-rolled analogue of quinn's `Connection::closed()`.
 ///
-/// The hand-rolled [`Connection`] exposes the close state synchronously
-/// ([`Connection::is_closed`]) rather than as a future, so this polls it on a
-/// short interval. Both call sites (the fast-plane teardown DONE handshakes in
-/// the client/server runtimes) `select!` it against a reliable TCP record read
-/// and wrap the whole thing in a generous wall-clock backstop, so the poll
-/// interval only bounds how promptly the `closed()` arm wins after the peer
-/// actually closes — never correctness.
+/// Event-driven via [`Connection::closed`] (wakes immediately on close with
+/// zero polling latency).
 pub(crate) async fn conn_closed(conn: &crate::transport::udp::quic::endpoint::Connection) {
-    use std::time::Duration;
-    loop {
-        if conn.is_closed() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    conn.closed().await;
 }
 
 #[cfg(test)]

@@ -111,8 +111,10 @@ pub struct ClientHandshake {
     config: Arc<ClientConfig>,
     server_name: String,
 
-    // Client key-exchange material.
+    // Client key-exchange material: independent X25519 keypairs for the hybrid
+    // `X25519MLKEM768` share (also bound to the auth marker) and standalone `X25519`.
     x25519: X25519KeyPair,
+    standalone_x25519: X25519KeyPair,
     mlkem_secret: Zeroizing<Vec<u8>>,
 
     // Outbound sequencing.
@@ -223,6 +225,7 @@ impl ClientHandshake {
         }
 
         let x25519 = X25519KeyPair::generate();
+        let standalone_x25519 = X25519KeyPair::generate();
         let mlkem_dk = DecapsulationKey::generate(&ML_KEM_768)
             .map_err(|_| QuicTlsError::Crypto("ML-KEM-768 keygen".into()))?;
         let mlkem_public = mlkem_dk
@@ -297,6 +300,7 @@ impl ClientHandshake {
                 server_name,
                 alpn_protocols: &config.alpn_protocols,
                 x25519_public: &x25519.public,
+                standalone_x25519_public: &standalone_x25519.public,
                 mlkem768_public: &mlkem_public,
                 transport_params: &transport_params,
                 grease,
@@ -321,6 +325,7 @@ impl ClientHandshake {
                 server_name,
                 alpn_protocols: &config.alpn_protocols,
                 x25519_public: &x25519.public,
+                standalone_x25519_public: &standalone_x25519.public,
                 mlkem768_public: &mlkem_public,
                 transport_params: &transport_params,
                 grease,
@@ -335,6 +340,7 @@ impl ClientHandshake {
             config,
             server_name: server_name.to_owned(),
             x25519,
+            standalone_x25519,
             mlkem_secret,
             client_hello,
             client_hello_sent: false,
@@ -845,6 +851,7 @@ impl ClientHandshake {
         let (schedule, keys) =
             KeySchedule::after_server_hello(suite, psk, &shared_secret, &transcript_hash)?;
         self.x25519.private.zeroize();
+        self.standalone_x25519.private.zeroize();
         self.mlkem_secret.zeroize();
         self.retry_key = None;
         self.resumption_psk = None;
@@ -893,8 +900,10 @@ impl ClientHandshake {
                 }
                 let mut server_public = [0_u8; X25519_KEY_LEN];
                 server_public.copy_from_slice(share);
-                let shared =
-                    Zeroizing::new(x25519_shared_secret(&self.x25519.private, &server_public));
+                let shared = Zeroizing::new(x25519_shared_secret(
+                    &self.standalone_x25519.private,
+                    &server_public,
+                ));
                 reject_degenerate_x25519(&shared)?;
                 Ok(Zeroizing::new(shared.to_vec()))
             }
@@ -1755,12 +1764,22 @@ mod tests {
         let mut hello = Vec::new();
         client.write_handshake(&mut hello);
         assert!(client.x25519.private.iter().any(|byte| *byte != 0));
+        assert!(client
+            .standalone_x25519
+            .private
+            .iter()
+            .any(|byte| *byte != 0));
         assert!(!client.mlkem_secret.is_empty());
         server.read_handshake(&hello).unwrap();
         let mut server_hello = Vec::new();
         server.write_handshake(&mut server_hello);
         client.read_handshake(&server_hello).unwrap();
         assert!(client.x25519.private.iter().all(|byte| *byte == 0));
+        assert!(client
+            .standalone_x25519
+            .private
+            .iter()
+            .all(|byte| *byte == 0));
         assert!(client.mlkem_secret.is_empty());
         assert!(client.resumption_master_secret().is_err());
     }
@@ -1848,6 +1867,11 @@ mod tests {
             assert_eq!(resumed.psk_accepted, accept_psk);
             assert!(resumed.resumption_psk.is_none());
             assert!(resumed.x25519.private.iter().all(|byte| *byte == 0));
+            assert!(resumed
+                .standalone_x25519
+                .private
+                .iter()
+                .all(|byte| *byte == 0));
             assert!(resumed.mlkem_secret.is_empty());
             resumed
                 .read_handshake(&drain(|bytes| server.write_handshake(bytes)))
@@ -1860,9 +1884,9 @@ mod tests {
         }
     }
 
-    /// Extract the client's X25519 key_share (group 0x001d) from a ClientHello
-    /// handshake message — used by the marker test to recompute the server-side ECDH.
-    fn x25519_key_share(ch: &[u8]) -> [u8; 32] {
+    /// Extract the client's hybrid (`0x11ec[-32:]`) and standalone (`0x001d`)
+    /// X25519 key shares from a ClientHello handshake message.
+    fn x25519_key_shares(ch: &[u8]) -> ([u8; 32], [u8; 32]) {
         let mut p = 38usize; // msg type(1) + len(3) + legacy_version(2) + random(32)
         let sid = ch[p] as usize;
         p += 1 + sid;
@@ -1871,6 +1895,8 @@ mod tests {
         let comp = ch[p] as usize;
         p += 1 + comp;
         p += 2; // extensions total length
+        let mut hybrid = None;
+        let mut standalone = None;
         while p + 4 <= ch.len() {
             let et = u16::from_be_bytes([ch[p], ch[p + 1]]);
             let el = u16::from_be_bytes([ch[p + 2], ch[p + 3]]) as usize;
@@ -1880,23 +1906,32 @@ mod tests {
                 while q + 4 <= data.len() {
                     let group = u16::from_be_bytes([data[q], data[q + 1]]);
                     let kl = u16::from_be_bytes([data[q + 2], data[q + 3]]) as usize;
-                    if group == 0x001d && kl == 32 {
+                    if group == GROUP_X25519_MLKEM768 && kl >= 32 {
+                        let mut k = [0u8; 32];
+                        k.copy_from_slice(&data[q + 4 + kl - 32..q + 4 + kl]);
+                        hybrid = Some(k);
+                    } else if group == GROUP_X25519 && kl == 32 {
                         let mut k = [0u8; 32];
                         k.copy_from_slice(&data[q + 4..q + 4 + 32]);
-                        return k;
+                        standalone = Some(k);
                     }
                     q += 4 + kl;
                 }
             }
             p += 4 + el;
         }
-        panic!("no x25519 key_share in ClientHello");
+        (
+            hybrid.expect("no hybrid x25519 key_share in ClientHello"),
+            standalone.expect("no standalone x25519 key_share in ClientHello"),
+        )
     }
 
     /// With a marker config the client hides a valid auth marker in
     /// `ClientHello.random` that the server recovers from the same PSK + the static
     /// private key matching the configured public, recomputing the ECDH from the
-    /// client's on-wire X25519 share. A no-marker client's random does NOT verify.
+    /// client's on-wire hybrid X25519 share. A no-marker client's random does NOT
+    /// verify, and the hybrid (`0x11ec[-32:]`) and standalone (`0x001d`) shares are
+    /// independent keypairs (matching real Safari).
     #[test]
     fn marker_config_emits_a_verifiable_clienthello_random() {
         use crate::crypto::quic_marker;
@@ -1925,7 +1960,11 @@ mod tests {
 
         let mut client_random = [0u8; 32];
         client_random.copy_from_slice(&out[6..38]);
-        let client_share = x25519_key_share(&out);
+        let (client_share, standalone_share) = x25519_key_shares(&out);
+        assert_ne!(
+            client_share, standalone_share,
+            "hybrid 0x11ec[-32:] and standalone 0x001d must use independent X25519 keys"
+        );
         let ss = x25519_shared_secret(&server_kp.private, &client_share);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1943,7 +1982,8 @@ mod tests {
         cold.write_handshake(&mut cold_out);
         let mut cold_random = [0u8; 32];
         cold_random.copy_from_slice(&cold_out[6..38]);
-        let cold_share = x25519_key_share(&cold_out);
+        let (cold_share, cold_standalone) = x25519_key_shares(&cold_out);
+        assert_ne!(cold_share, cold_standalone);
         let cold_ss = x25519_shared_secret(&server_kp.private, &cold_share);
         assert!(
             quic_marker::open(
@@ -3365,5 +3405,36 @@ mod tests {
             .take_session_ticket(1_000)
             .expect("genuine 1-RTT NewSessionTicket must be accepted");
         assert_eq!(stored.ticket, vec![0xbb; 32]);
+    }
+
+    #[test]
+    fn standalone_x25519_selection_uses_independent_keypair() {
+        let mut client = ClientHandshake::new(
+            Arc::new(ClientConfig::new(
+                Arc::new(super::super::AcceptAnyServerCert),
+                vec![b"h3".to_vec()],
+            )),
+            QUIC_VERSION_V1,
+            "example.com",
+            vec![0x0f, 0x00],
+            &[],
+        )
+        .unwrap();
+        let mut ch = Vec::new();
+        client.write_handshake(&mut ch);
+        let (hybrid_pub, standalone_pub) = x25519_key_shares(&ch);
+        assert_ne!(
+            hybrid_pub, standalone_pub,
+            "0x11ec[-32:] and 0x001d must carry independent ephemeral X25519 keys"
+        );
+
+        let server_x = X25519KeyPair::generate();
+        let derived = client
+            .compute_shared_secret(GROUP_X25519, &server_x.public)
+            .expect("standalone X25519 key agreement must succeed");
+        let expected_standalone = x25519_shared_secret(&server_x.private, &standalone_pub);
+        let wrong_hybrid = x25519_shared_secret(&server_x.private, &hybrid_pub);
+        assert_eq!(derived.as_slice(), expected_standalone.as_slice());
+        assert_ne!(derived.as_slice(), wrong_hybrid.as_slice());
     }
 }

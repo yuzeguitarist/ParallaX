@@ -187,7 +187,7 @@ pub use handshake::fuzz;
 mod handshake;
 
 pub(crate) use schedule::initial_keys;
-pub(crate) use server::ServerHandshake;
+pub(crate) use server::{parse_server_signing_key, ServerHandshake};
 #[cfg(test)]
 pub(crate) use ticket::derive_stek;
 pub use ticket::ClientTicket;
@@ -248,6 +248,9 @@ pub(crate) trait TlsSession: Send {
     fn take_session_ticket(&mut self, _now_ms: u64) -> Option<ClientTicket> {
         None
     }
+    /// Install a pre-parsed server ECDSA P-256 signing key (server only; client
+    /// default is a no-op). Avoids re-parsing PKCS#8 on every accepted connection.
+    fn set_signing_key(&mut self, _key: Arc<aws_lc_rs::signature::EcdsaKeyPair>) {}
     /// Install the cross-connection 0-RTT anti-replay guard (server only; the client
     /// default is a no-op).
     fn set_zero_rtt_guard(&mut self, _guard: Arc<dyn ZeroRttGuard>) {}
@@ -338,6 +341,9 @@ impl TlsSession for ServerHandshake {
         context: &[u8],
     ) -> Result<(), QuicTlsError> {
         ServerHandshake::export_keying_material(self, out, label, context)
+    }
+    fn set_signing_key(&mut self, key: Arc<aws_lc_rs::signature::EcdsaKeyPair>) {
+        ServerHandshake::set_signing_key(self, key)
     }
     fn set_zero_rtt_guard(&mut self, guard: Arc<dyn ZeroRttGuard>) {
         ServerHandshake::set_zero_rtt_guard(self, guard)

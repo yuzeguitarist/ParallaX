@@ -452,13 +452,12 @@ struct ConnShared {
     /// Nudge the driver after a handle queues outbound work (a write / open / FIN).
     wake: Arc<Notify>,
     dirty: Arc<Mutex<HashSet<SocketAddr>>>,
-    /// Wakers of `RecvStream::poll_read` calls blocked for data, woken by the
-    /// driver after each event. (Async handles use `event` instead.)
-    read_wakers: Mutex<Vec<Waker>>,
-    /// Wakers of `SendStream::poll_write` calls blocked on send-buffer capacity
-    /// (backpressure), woken by the driver after each event (ACK progress
-    /// reclaims buffer space).
-    write_wakers: Mutex<Vec<Waker>>,
+    /// Per-stream wakers of `RecvStream::poll_read` calls blocked for data, woken
+    /// selectively when that stream receives data/FIN/reset or on close.
+    read_wakers: Mutex<HashMap<u64, Waker>>,
+    /// Per-stream wakers of `SendStream::poll_write` calls blocked on send-buffer
+    /// capacity (backpressure), woken selectively as ACK progress reclaims space.
+    write_wakers: Mutex<HashMap<u64, Waker>>,
     /// Set once the connection has been pushed to the accept queue (server only).
     accept_taken: std::sync::atomic::AtomicBool,
 }
@@ -483,32 +482,92 @@ impl ConnShared {
             .send_if_modified(|failed| !std::mem::replace(failed, true));
     }
 
-    /// Register a `poll_read` waker (deduplicated). Called while holding the core
-    /// lock so the driver cannot deliver + wake between the read-check and here.
-    fn register_read_waker(&self, w: &Waker) {
-        let mut wakers = self.read_wakers.lock().unwrap();
-        if !wakers.iter().any(|e| e.will_wake(w)) {
-            wakers.push(w.clone());
+    /// Register a `poll_read` waker for stream `id`. Called while holding the
+    /// core lock so the driver cannot deliver + wake between the read-check and here.
+    fn register_read_waker(&self, id: u64, w: &Waker) {
+        self.read_wakers.lock().unwrap().insert(id, w.clone());
+    }
+
+    /// Drop any parked `poll_read` waker for stream `id` when its handle drops.
+    fn remove_read_waker(&self, id: u64) {
+        self.read_wakers.lock().unwrap().remove(&id);
+    }
+
+    /// Register a `poll_write` waker for stream `id`. Called while holding the
+    /// core lock so the driver cannot ack + wake between the capacity check and here.
+    fn register_write_waker(&self, id: u64, w: &Waker) {
+        self.write_wakers.lock().unwrap().insert(id, w.clone());
+    }
+
+    /// Wake only the streams and async waiters whose state changed in `wakes`.
+    fn dispatch_wakes(&self, wakes: super::conn::WakeEvents) {
+        if wakes.wake_all {
+            self.wake_handles();
+            return;
+        }
+        if wakes.conn_event {
+            self.event.notify_waiters();
+        }
+        if !wakes.read_streams.is_empty() {
+            let to_wake: Vec<Waker> = {
+                let mut wakers = self.read_wakers.lock().unwrap();
+                wakes
+                    .read_streams
+                    .iter()
+                    .filter_map(|id| wakers.remove(id))
+                    .collect()
+            };
+            for w in to_wake {
+                w.wake();
+            }
+        }
+        if wakes.wake_all_writes {
+            let to_wake: Vec<Waker> = self
+                .write_wakers
+                .lock()
+                .unwrap()
+                .drain()
+                .map(|(_, w)| w)
+                .collect();
+            for w in to_wake {
+                w.wake();
+            }
+        } else if !wakes.write_streams.is_empty() {
+            let to_wake: Vec<Waker> = {
+                let mut wakers = self.write_wakers.lock().unwrap();
+                wakes
+                    .write_streams
+                    .iter()
+                    .filter_map(|id| wakers.remove(id))
+                    .collect()
+            };
+            for w in to_wake {
+                w.wake();
+            }
         }
     }
 
-    /// Register a `poll_write` waker (deduplicated). Called while holding the core
-    /// lock so the driver cannot ack + wake between the capacity check and here.
-    fn register_write_waker(&self, w: &Waker) {
-        let mut wakers = self.write_wakers.lock().unwrap();
-        if !wakers.iter().any(|e| e.will_wake(w)) {
-            wakers.push(w.clone());
-        }
-    }
-
-    /// Wake every blocked reader, writer + async waiter (called by the driver
-    /// after events).
+    /// Wake every blocked reader, writer + async waiter (used on connection close).
     fn wake_handles(&self) {
         self.event.notify_waiters();
-        for w in std::mem::take(&mut *self.read_wakers.lock().unwrap()) {
+        let read: Vec<Waker> = self
+            .read_wakers
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, w)| w)
+            .collect();
+        for w in read {
             w.wake();
         }
-        for w in std::mem::take(&mut *self.write_wakers.lock().unwrap()) {
+        let write: Vec<Waker> = self
+            .write_wakers
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, w)| w)
+            .collect();
+        for w in write {
             w.wake();
         }
     }
@@ -589,6 +648,9 @@ impl Endpoint {
         let (close_tx, close_rx) = mpsc::unbounded_channel();
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
         let (marker_persists_tx, marker_persists_rx) = mpsc::unbounded_channel();
+        let server_signing_key = server
+            .as_ref()
+            .and_then(|c| crate::tls::quic::parse_server_signing_key(&c.signing_key_pkcs8));
         let driver = Driver {
             socket: socket.clone(),
             wake: wake.clone(),
@@ -608,6 +670,7 @@ impl Endpoint {
             initial_budget: (Instant::now(), 256),
             receive_budget: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             server,
+            server_signing_key,
             accept_tx,
             connect_rx,
             close_rx,
@@ -799,6 +862,13 @@ impl Endpoint {
 struct PendingInitial {
     shared: Arc<ConnShared>,
     datagrams: Vec<Vec<u8>>,
+    /// Follow-up datagrams (e.g. 0-RTT early data) received while the flight is
+    /// in `Driver::persisting` waiting for durable marker commit. Never fed into
+    /// `core` until `authorize_client_hello()` succeeds; discarded with `shared`
+    /// if persistence fails (the raw copies live in `datagrams` for splice).
+    deferred_datagrams: Vec<(Vec<u8>, super::conn::EcnCodepoint)>,
+    /// Cumulative payload bytes stored in `datagrams`, bounding per-entry memory.
+    datagram_bytes: usize,
     /// First-arrival time of this flight, fixed at creation. Drives the
     /// [`PENDING_DECIDE_DELAY`] decision deadline so an undecided flight is spliced
     /// to the origin rather than held silently (an active-probing tell).
@@ -845,6 +915,8 @@ struct Driver {
     initial_budget: (Instant, usize),
     receive_budget: Arc<std::sync::atomic::AtomicUsize>,
     server: Option<Arc<ServerConfig>>,
+    /// Pre-parsed server ECDSA P-256 signing key shared across accepted connections.
+    server_signing_key: Option<Arc<aws_lc_rs::signature::EcdsaKeyPair>>,
     accept_tx: mpsc::UnboundedSender<Arc<ConnShared>>,
     connect_rx: mpsc::UnboundedReceiver<ConnectRequest>,
     close_rx: mpsc::UnboundedReceiver<(u64, Vec<u8>)>,
@@ -913,10 +985,12 @@ impl Driver {
                                 let chunks = total.div_ceil(seg).max(1) as u64;
                                 super::offload::record_gro_read(chunks);
                             }
-                            // `on_datagram` applies the configured limit to local
-                            // parsing. The origin relay receives the whole datagram.
-                            for chunk in buf[..total].chunks(seg) {
-                                self.on_datagram(chunk, peer, ecn);
+                            // `on_datagram_in_place` decrypts active local connections
+                            // directly in `buf` without a per-datagram heap copy;
+                            // unknown/pending/persisting/spliced flows fall through to
+                            // `on_datagram` with `chunk` untouched for verbatim splice.
+                            for chunk in buf[..total].chunks_mut(seg) {
+                                self.on_datagram_in_place(chunk, peer, ecn);
                             }
                         }
                         Err(_) => continue,
@@ -980,7 +1054,9 @@ impl Driver {
                 if was_open && core.relay_path_stalled() {
                     c.signal_relay_failure();
                 }
+                let wakes = core.take_wake_events();
                 drop(core);
+                c.dispatch_wakes(wakes);
                 self.dirty.lock().unwrap().insert(peer);
             }
         }
@@ -1008,6 +1084,30 @@ impl Driver {
         }
     }
 
+    /// Zero-copy receive hot path for already-admitted local connections: decrypts
+    /// directly inside the driver's reusable socket buffer without allocating a
+    /// per-datagram `Vec`. Any other flow (unknown, spliced, pending, persisting)
+    /// delegates untouched to [`Self::on_datagram`].
+    fn on_datagram_in_place(&mut self, data: &mut [u8], peer: SocketAddr, ecn: u8) {
+        if let Some(c) = self.conns.get(&peer) {
+            if data.len() > self.recv_cap() {
+                return;
+            }
+            let now = Instant::now();
+            let ecn = super::conn::EcnCodepoint::from_bits(ecn);
+            self.dirty.lock().unwrap().insert(peer);
+            let mut core = c.core.lock().unwrap();
+            if let Err(error) = core.handle_datagram_ecn_in_place(data, ecn, now) {
+                close_datagram_error(&mut core, error);
+            }
+            let wakes = core.take_wake_events();
+            drop(core);
+            c.dispatch_wakes(wakes);
+            return;
+        }
+        self.on_datagram(data, peer, ecn);
+    }
+
     fn on_datagram(&mut self, data: &[u8], peer: SocketAddr, ecn: u8) {
         let now = Instant::now();
         let ecn = super::conn::EcnCodepoint::from_bits(ecn);
@@ -1032,8 +1132,9 @@ impl Driver {
                 // including a server that has not received client Finished yet.
                 close_datagram_error(&mut core, error);
             }
+            let wakes = core.take_wake_events();
             drop(core);
-            c.wake_handles();
+            c.dispatch_wakes(wakes);
             return;
         }
         // A new Initial can carry a genuine marker even if a spoofed datagram
@@ -1070,11 +1171,12 @@ impl Driver {
             return;
         }
         if self.persisting.contains_key(&peer) {
-            let at_cap = self
-                .persisting
-                .get(&peer)
-                .is_some_and(|(_, p)| p.datagrams.len() >= MAX_PENDING_INITIALS);
-            if oversize || at_cap {
+            let max_bytes = MAX_PENDING_INITIALS.saturating_mul(self.recv_cap());
+            let over_budget = self.persisting.get(&peer).is_some_and(|(_, p)| {
+                p.datagrams.len() >= MAX_PENDING_INITIALS
+                    || p.datagram_bytes.saturating_add(data.len()) > max_bytes
+            });
+            if oversize || over_budget {
                 let (_, mut p) = self.persisting.remove(&peer).expect("persisting entry");
                 decrement(&mut self.pending_sources, source_key(peer));
                 decrement(&mut self.source_counts, source_key(peer));
@@ -1085,11 +1187,15 @@ impl Driver {
                 return;
             }
             if let Some((_, p)) = self.persisting.get_mut(&peer) {
-                let mut core = p.shared.core.lock().unwrap();
-                if let Err(error) = core.handle_datagram_ecn(data, ecn, now) {
-                    close_datagram_error(&mut core, error);
-                }
-                p.datagrams.push(data.to_vec());
+                // Queue follow-up datagrams (such as 0-RTT early data) without
+                // feeding `core` before durable commit + `authorize_client_hello()`
+                // installs 0-RTT keys; zero bytes leave while persisting, and a
+                // persist failure splices `p.datagrams` verbatim without ever
+                // touching `core`.
+                let copy = data.to_vec();
+                p.datagram_bytes = p.datagram_bytes.saturating_add(copy.len());
+                p.datagrams.push(copy.clone());
+                p.deferred_datagrams.push((copy, ecn));
             }
             return;
         }
@@ -1172,6 +1278,9 @@ impl Driver {
             cfg.zero_rtt.as_ref().map(|z| z.stek.clone()),
         ) {
             Ok(mut core) => {
+                if let Some(key) = &self.server_signing_key {
+                    core.set_signing_key(key.clone());
+                }
                 core.set_receive_budget(self.receive_budget.clone());
                 // Install the shared single-use 0-RTT anti-replay guard so a replayed
                 // ticket on any connection is rejected (falls back to 1-RTT). Paired
@@ -1202,8 +1311,8 @@ impl Driver {
             relay_failure: watch::Sender::new(false),
             wake: self.wake.clone(),
             dirty: self.dirty.clone(),
-            read_wakers: Mutex::new(Vec::new()),
-            write_wakers: Mutex::new(Vec::new()),
+            read_wakers: Mutex::new(HashMap::new()),
+            write_wakers: Mutex::new(HashMap::new()),
             accept_taken: std::sync::atomic::AtomicBool::new(false),
         });
         let initial_result = shared
@@ -1237,7 +1346,9 @@ impl Driver {
             peer,
             PendingInitial {
                 shared,
+                datagram_bytes: data.len(),
                 datagrams: vec![data.to_vec()],
+                deferred_datagrams: Vec::new(),
                 created: now,
             },
         );
@@ -1260,6 +1371,7 @@ impl Driver {
             if let Err(error) = core.handle_datagram_ecn(data, ecn, now) {
                 close_datagram_error(&mut core, error);
             }
+            p.datagram_bytes = p.datagram_bytes.saturating_add(data.len());
             p.datagrams.push(data.to_vec());
         }
         self.decide_pending(peer, now);
@@ -1368,13 +1480,23 @@ impl Driver {
     fn promote_pending(&mut self, peer: SocketAddr, p: PendingInitial) {
         // Promote intact: the buffered server flight flushes on the run loop's
         // next `flush()`, right after this decision completes.
-        let result = p.shared.core.lock().unwrap().authorize_client_hello();
-        if result.is_err() {
-            p.shared
-                .core
-                .lock()
-                .unwrap()
-                .close_transport(0x100 + 80, 0x06, b"handshake failed");
+        let now = Instant::now();
+        {
+            let mut core = p.shared.core.lock().unwrap();
+            let result = core.authorize_client_hello();
+            if result.is_err() {
+                core.close_transport(0x100 + 80, 0x06, b"handshake failed");
+            } else {
+                // Replay any follow-up datagrams (such as 0-RTT early data) that
+                // arrived while durable marker persistence was in flight, now that
+                // `authorize_client_hello()` has installed the 0-RTT keys.
+                for (mut dg, ecn) in p.deferred_datagrams {
+                    if let Err(error) = core.handle_datagram_ecn_in_place(&mut dg, ecn, now) {
+                        close_datagram_error(&mut core, error);
+                        break;
+                    }
+                }
+            }
         }
         self.remove_splice(peer);
         self.conns.insert(peer, p.shared);
@@ -1552,8 +1674,8 @@ impl Driver {
             relay_failure: watch::Sender::new(false),
             wake: self.wake.clone(),
             dirty: self.dirty.clone(),
-            read_wakers: Mutex::new(Vec::new()),
-            write_wakers: Mutex::new(Vec::new()),
+            read_wakers: Mutex::new(HashMap::new()),
+            write_wakers: Mutex::new(HashMap::new()),
             accept_taken: std::sync::atomic::AtomicBool::new(false),
         });
         self.conns.insert(req.addr, shared.clone());
@@ -1570,7 +1692,7 @@ impl Driver {
             let Some(c) = self.conns.get(&peer).cloned() else {
                 continue;
             };
-            {
+            let wakes = {
                 let mut core = c.core.lock().unwrap();
                 while let Some(dg) = core.poll_transmit(now) {
                     out.push((dg, c.peer));
@@ -1597,8 +1719,9 @@ impl Driver {
                         self.deadlines.remove(&(old, peer));
                     }
                 }
-            }
-            c.wake_handles();
+                core.take_wake_events()
+            };
+            c.dispatch_wakes(wakes);
         }
         self.send_batch(out).await;
     }
@@ -1818,12 +1941,27 @@ impl Connection {
 
     /// Close the connection with an application error code + reason (RFC 9000 §10.2).
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
-        self.shared
-            .core
-            .lock()
-            .unwrap()
-            .close(error_code.into_inner(), reason);
+        let wakes = {
+            let mut core = self.shared.core.lock().unwrap();
+            core.close(error_code.into_inner(), reason);
+            core.take_wake_events()
+        };
+        self.shared.dispatch_wakes(wakes);
         self.shared.nudge();
+    }
+
+    /// Await connection close (peer close, local close, or idle timeout).
+    /// Event-driven via `event.notified()` + `enable()` (zero polling latency).
+    pub async fn closed(&self) {
+        loop {
+            let notified = self.shared.event.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.shared.is_closed() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Why the connection ended, if it has (peer close, local close, or idle).
@@ -1857,22 +1995,24 @@ impl Connection {
     /// the relay writer, so the peer sees a prompt reset rather than waiting on the
     /// connection idle-timeout. A no-op if the stream is already closed/finished.
     pub fn reset_stream(&self, id: u64, error_code: VarInt) {
-        self.shared
-            .core
-            .lock()
-            .unwrap()
-            .reset_stream(id, error_code.into_inner());
+        let wakes = {
+            let mut core = self.shared.core.lock().unwrap();
+            core.reset_stream(id, error_code.into_inner());
+            core.take_wake_events()
+        };
+        self.shared.dispatch_wakes(wakes);
         self.shared.nudge();
     }
 
     /// End both halves of a relay bidi, including a request canceled before
     /// its first bytes went out. The peer can then replenish its stream credit.
     pub(crate) fn abort_stream(&self, id: u64, error_code: VarInt) {
-        self.shared
-            .core
-            .lock()
-            .unwrap()
-            .abort_stream(id, error_code.into_inner());
+        let wakes = {
+            let mut core = self.shared.core.lock().unwrap();
+            core.abort_stream(id, error_code.into_inner());
+            core.take_wake_events()
+        };
+        self.shared.dispatch_wakes(wakes);
         self.shared.nudge();
     }
 
@@ -1922,11 +2062,14 @@ impl Connection {
 
     /// Wake all business relays if the carrier's parked TCP control leg fails.
     pub(crate) fn close_for_relay_control_failure(&self) {
-        let mut core = self.shared.core.lock().unwrap();
-        let closed = core.close_for_relay_control_failure(Instant::now());
-        // The peer's QUIC close can precede TCP EOF while a relay is on local I/O.
-        self.shared.signal_relay_failure();
-        drop(core);
+        let (closed, wakes) = {
+            let mut core = self.shared.core.lock().unwrap();
+            let closed = core.close_for_relay_control_failure(Instant::now());
+            // The peer's QUIC close can precede TCP EOF while a relay is on local I/O.
+            self.shared.signal_relay_failure();
+            (closed, core.take_wake_events())
+        };
+        self.shared.dispatch_wakes(wakes);
         if closed {
             self.shared.nudge();
         }
@@ -1934,10 +2077,13 @@ impl Connection {
 
     /// Retire the carrier after a network change and wake its business relays.
     pub(crate) fn retire_relay(&self) {
-        let mut core = self.shared.core.lock().unwrap();
-        core.close(0, b"client-retire");
-        self.shared.signal_relay_failure();
-        drop(core);
+        let wakes = {
+            let mut core = self.shared.core.lock().unwrap();
+            core.close(0, b"client-retire");
+            self.shared.signal_relay_failure();
+            core.take_wake_events()
+        };
+        self.shared.dispatch_wakes(wakes);
         self.shared.nudge();
     }
 
@@ -2035,17 +2181,23 @@ impl SendStream {
 
     /// Mark the stream finished: a FIN follows the buffered bytes (RFC 9000 §3.3).
     pub fn finish(&mut self) {
-        self.shared.core.lock().unwrap().finish_stream(self.id);
+        let wakes = {
+            let mut core = self.shared.core.lock().unwrap();
+            core.finish_stream(self.id);
+            core.take_wake_events()
+        };
+        self.shared.dispatch_wakes(wakes);
         self.shared.nudge();
     }
 
     /// Abruptly reset the send half with `error_code` (RFC 9000 §19.4).
     pub fn reset(&mut self, error_code: VarInt) {
-        self.shared
-            .core
-            .lock()
-            .unwrap()
-            .reset_stream(self.id, error_code.into_inner());
+        let wakes = {
+            let mut core = self.shared.core.lock().unwrap();
+            core.reset_stream(self.id, error_code.into_inner());
+            core.take_wake_events()
+        };
+        self.shared.dispatch_wakes(wakes);
         self.shared.nudge();
     }
 }
@@ -2080,7 +2232,7 @@ impl AsyncWrite for SendStream {
         // wake between the capacity check and registration (lost-wakeup avoidance).
         let capacity = core.stream_send_capacity(self.id);
         if capacity == 0 && !data.is_empty() {
-            self.shared.register_write_waker(cx.waker());
+            self.shared.register_write_waker(self.id, cx.waker());
             return Poll::Pending;
         }
         let n = data.len().min(capacity);
@@ -2096,7 +2248,12 @@ impl AsyncWrite for SendStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.shared.core.lock().unwrap().finish_stream(self.id);
+        let wakes = {
+            let mut core = self.shared.core.lock().unwrap();
+            core.finish_stream(self.id);
+            core.take_wake_events()
+        };
+        self.shared.dispatch_wakes(wakes);
         self.shared.nudge();
         Poll::Ready(Ok(()))
     }
@@ -2143,16 +2300,20 @@ impl Drop for RecvStream {
     /// Left uncredited those bytes stay charged to the connection window forever and
     /// a handful of rejected substreams wedge the session shut.
     fn drop(&mut self) {
+        self.shared.remove_read_waker(self.id);
         // A poisoned lock means some other task panicked mid-update; skip rather
         // than panic again while unwinding.
         let Ok(mut core) = self.shared.core.lock() else {
             return;
         };
         core.discard_stream_recv(self.id);
+        let should_nudge = core.flow_update_pending();
         drop(core);
-        // The credit may have re-armed a MAX_DATA grant; wake the driver to flush it
-        // (a blocked sender transmits nothing, so nothing else would).
-        self.shared.nudge();
+        // Wake the driver only when discarding actually armed a flow/stream credit
+        // grant (a blocked sender transmits nothing, so nothing else would).
+        if should_nudge {
+            self.shared.nudge();
+        }
     }
 }
 
@@ -2168,6 +2329,14 @@ impl AsyncRead for RecvStream {
             let n = (me.pending.len() - me.pos).min(buf.remaining());
             buf.put_slice(&me.pending[me.pos..me.pos + n]);
             me.pos += n;
+            if me.pos == me.pending.len() {
+                me.pos = 0;
+                if me.pending.capacity() > 64 * 1024 {
+                    me.pending = Vec::new();
+                } else {
+                    me.pending.clear();
+                }
+            }
             return Poll::Ready(Ok(()));
         }
         // Pull fresh in-order bytes from the core. Register the waker while holding
@@ -2176,25 +2345,34 @@ impl AsyncRead for RecvStream {
         let mut core = me.shared.core.lock().unwrap();
         let data = core.read_stream(me.id);
         if !data.is_empty() {
-            drop(core);
             // Consuming bytes grows the receive windows, so `read_stream` may have
-            // re-armed a MAX_DATA / MAX_STREAM_DATA grant. Nudge the driver to flush
-            // it promptly: under sustained backpressure the blocked sender transmits
-            // nothing, so without this nudge the receiver's driver would never wake
-            // to emit the grant and the transfer would stall until the idle timeout.
-            me.shared.nudge();
-            me.pending = data;
-            me.pos = 0;
-            let n = me.pending.len().min(buf.remaining());
-            buf.put_slice(&me.pending[..n]);
-            me.pos = n;
+            // re-armed a MAX_DATA / MAX_STREAM_DATA / MAX_STREAMS grant. Nudge the
+            // driver ONLY when a grant is actually pending — nudging on every read
+            // chunk wakes the single driver task unnecessarily and contends on its
+            // dirty/core locks.
+            let should_nudge = core.flow_update_pending();
+            drop(core);
+            if should_nudge {
+                me.shared.nudge();
+            }
+            if data.len() <= buf.remaining() {
+                buf.put_slice(&data);
+            } else {
+                let n = buf.remaining();
+                buf.put_slice(&data[..n]);
+                me.pending = data;
+                me.pos = n;
+            }
             return Poll::Ready(Ok(()));
         }
         if let Some(code) = me.reset.or_else(|| core.stream_reset(me.id)) {
             me.reset = Some(code);
             core.discard_stream_recv(me.id);
+            let should_nudge = core.flow_update_pending();
             drop(core);
-            me.shared.nudge();
+            if should_nudge {
+                me.shared.nudge();
+            }
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 format!("stream reset by peer (code {code})"),
@@ -2212,7 +2390,7 @@ impl AsyncRead for RecvStream {
                 "connection closed before stream completed",
             )));
         }
-        me.shared.register_read_waker(cx.waker());
+        me.shared.register_read_waker(me.id, cx.waker());
         Poll::Pending
     }
 }
@@ -2234,6 +2412,9 @@ mod tests {
         let (_, close_rx) = mpsc::unbounded_channel();
         let (accept_tx, _) = mpsc::unbounded_channel();
         let (marker_persists_tx, marker_persists_rx) = mpsc::unbounded_channel();
+        let server_signing_key = server
+            .as_ref()
+            .and_then(|c| crate::tls::quic::parse_server_signing_key(&c.signing_key_pkcs8));
         Driver {
             socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
             wake: Arc::new(Notify::new()),
@@ -2244,6 +2425,7 @@ mod tests {
             persisting: HashMap::new(),
             next_persist_id: 0,
             server,
+            server_signing_key,
             dirty: Arc::new(Mutex::new(HashSet::new())),
             deadlines: BTreeSet::new(),
             conn_deadlines: HashMap::new(),
@@ -3657,6 +3839,7 @@ mod tests {
             persisting: HashMap::new(),
             next_persist_id: 0,
             server: None,
+            server_signing_key: None,
             dirty: Arc::new(Mutex::new(HashSet::new())),
             deadlines: BTreeSet::new(),
             conn_deadlines: HashMap::new(),
@@ -4826,13 +5009,15 @@ mod tests {
                 relay_failure: watch::Sender::new(false),
                 wake: driver.wake.clone(),
                 dirty: driver.dirty.clone(),
-                read_wakers: Mutex::new(Vec::new()),
-                write_wakers: Mutex::new(Vec::new()),
+                read_wakers: Mutex::new(HashMap::new()),
+                write_wakers: Mutex::new(HashMap::new()),
                 accept_taken: std::sync::atomic::AtomicBool::new(false),
             });
             PendingInitial {
                 shared,
+                datagram_bytes: MIN_INITIAL_DATAGRAM,
                 datagrams: vec![vec![0xc0; MIN_INITIAL_DATAGRAM]],
+                deferred_datagrams: Vec::new(),
                 created: Instant::now(),
             }
         };
@@ -4873,6 +5058,443 @@ mod tests {
         assert!(
             driver.persisting.get(&peer).is_some_and(|(id, _)| *id == 2),
             "stale gen-1 failure must not splice gen-2"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisting_0rtt_queues_early_data_until_commit_and_splices_without_mutating_on_fail() {
+        use crate::crypto::replay::ReplayCache;
+        use crate::crypto::session::X25519KeyPair;
+        use crate::tls::quic::QuicMarkerConfig;
+        use crate::transport::udp::marker_replay::MarkerReplayGuard;
+        use crate::transport::udp::zero_rtt::test_replay_guard;
+        use zeroize::Zeroizing;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_key = b"endpoint-0rtt-marker-replay-key!";
+        let stek = Zeroizing::new([0x77u8; 32]);
+        let server_kp = X25519KeyPair::generate();
+        let psk = Zeroizing::new(b"parallax-0rtt-persisting-test-pk".to_vec());
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+
+        // Step 1: Cold-start handshake to obtain a valid 0-RTT resumption ticket.
+        let ticket = {
+            let mut cfg = Arc::try_unwrap(server_config_marker(
+                origin_addr,
+                psk.clone(),
+                server_kp.private,
+            ))
+            .ok()
+            .expect("unique config");
+            cfg.zero_rtt = Some(ZeroRttKeys {
+                stek: stek.clone(),
+                guard: test_replay_guard(),
+            });
+            let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), Arc::new(cfg))
+                .await
+                .unwrap();
+            let server_addr = server.local_addr().unwrap();
+            let client_cfg = Arc::new(
+                ClientConfig::new(Arc::new(AcceptAnyServerCert), vec![b"h3".to_vec()]).with_marker(
+                    QuicMarkerConfig {
+                        psk: psk.clone(),
+                        server_static_public: server_kp.public,
+                    },
+                ),
+            );
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            client.set_default_client_config(client_cfg);
+            let (c_res, s_res) =
+                tokio::join!(client.connect(server_addr, "example.com"), server.accept());
+            let c_conn = c_res.expect("cold handshake client");
+            let _s_conn = s_res.expect("cold handshake server");
+            let mut got = None;
+            for _ in 0..50 {
+                if let Some(t) = c_conn.take_session_ticket(1_000_000) {
+                    got = Some(t);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            got.expect("cold handshake must issue a 0-RTT resumption ticket")
+        };
+
+        // Step 2: Persist succeeds — 0-RTT early data arriving while marker
+        // persistence is paused must emit ZERO wire bytes before commit and be
+        // delivered immediately once persistence commits (no PTO retransmit!).
+        {
+            let path = dir.path().join("0rtt-persist-ok.cache");
+            let mut cache =
+                ReplayCache::load_or_create_authenticated_with_window(&path, 64, cache_key, 3600)
+                    .unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            cache.set_pause_persist_once(entered_tx, resume_rx);
+
+            let mut cfg = Arc::try_unwrap(server_config_marker(
+                origin_addr,
+                psk.clone(),
+                server_kp.private,
+            ))
+            .ok()
+            .expect("unique config");
+            cfg.marker_replay_guard = Some(Arc::new(MarkerReplayGuard::new(cache)));
+            cfg.zero_rtt = Some(ZeroRttKeys {
+                stek: stek.clone(),
+                guard: test_replay_guard(),
+            });
+            let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), Arc::new(cfg))
+                .await
+                .unwrap();
+            let server_addr = server.local_addr().unwrap();
+
+            let raw_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client_cfg = Arc::new(
+                ClientConfig::new(Arc::new(AcceptAnyServerCert), vec![b"h3".to_vec()]).with_marker(
+                    QuicMarkerConfig {
+                        psk: psk.clone(),
+                        server_static_public: server_kp.public,
+                    },
+                ),
+            );
+            let mut core = Core::new_client_resumption(
+                client_cfg,
+                "example.com",
+                random_cid(),
+                ConnectionId::new(&[]),
+                &ticket,
+                1_001_000,
+            )
+            .unwrap();
+            let stream_id = core.open_bi();
+            core.send_stream(stream_id, b"hello-0rtt-during-persist");
+            core.finish_stream(stream_id);
+
+            let now = Instant::now();
+            let mut initial_and_0rtt = Vec::new();
+            while let Some(dg) = core.poll_transmit(now) {
+                initial_and_0rtt.push(dg);
+            }
+            assert!(
+                initial_and_0rtt.len() >= 2,
+                "resumption flight must include Initial and 0-RTT datagrams"
+            );
+            // Send Initials first so the server enters `persisting`.
+            let split = initial_and_0rtt.len() - 1;
+            for dg in &initial_and_0rtt[..split] {
+                raw_client.send_to(dg, server_addr).await.unwrap();
+            }
+            tokio::task::spawn_blocking(move || {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("server must enter marker persistence")
+            })
+            .await
+            .unwrap();
+
+            // Now send the 0-RTT early-data datagram WHILE persistence is paused!
+            raw_client
+                .send_to(&initial_and_0rtt[split], server_addr)
+                .await
+                .unwrap();
+
+            // Assert ZERO server bytes leave while paused.
+            let mut wire_buf = [0u8; 2048];
+            let mut origin_buf = [0u8; 2048];
+            tokio::select! {
+                res = raw_client.recv_from(&mut wire_buf) => {
+                    panic!("server must emit zero bytes while persisting, got {res:?}");
+                }
+                res = origin.recv_from(&mut origin_buf) => {
+                    panic!("server must not splice while persisting, got {res:?}");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+            }
+
+            // Release persistence and drive the handshake on raw_client WITHOUT
+            // retransmitting the 0-RTT datagram — server MUST deliver the early
+            // data purely from its deferred queue!
+            let _ = resume_tx.send(());
+            let drive_client = async {
+                let mut buf = vec![0u8; 4096];
+                while core.is_handshaking() {
+                    let (n, _) = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        raw_client.recv_from(&mut buf),
+                    )
+                    .await
+                    .expect("server flight after commit")
+                    .unwrap();
+                    let t = Instant::now();
+                    core.handle_datagram(&buf[..n], t).unwrap();
+                    while let Some(out) = core.poll_transmit(t) {
+                        raw_client.send_to(&out, server_addr).await.unwrap();
+                    }
+                }
+            };
+            let accept_and_read = async {
+                let s_conn = tokio::time::timeout(Duration::from_secs(3), server.accept())
+                    .await
+                    .expect("server accept")
+                    .expect("accepted connection");
+                let (_, mut recv) =
+                    tokio::time::timeout(Duration::from_secs(3), s_conn.accept_bi())
+                        .await
+                        .expect("0-RTT stream accepted")
+                        .expect("open stream");
+                let mut data = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut recv, &mut data)
+                    .await
+                    .unwrap();
+                data
+            };
+            let ((), received) = tokio::join!(drive_client, accept_and_read);
+            assert_eq!(
+                received, b"hello-0rtt-during-persist",
+                "deferred 0-RTT datagram must be replayed on commit without waiting for PTO"
+            );
+        }
+
+        // Step 3: Persist fails — queued 0-RTT datagram must NOT be replayed into
+        // `core`, ZERO bytes go to client, and the Initial flight splices to origin.
+        {
+            let path = dir.path().join("0rtt-persist-fail.cache");
+            let mut cache =
+                ReplayCache::load_or_create_authenticated_with_window(&path, 64, cache_key, 3600)
+                    .unwrap();
+            cache.fail_next_persists_for_test(1);
+
+            let mut cfg = Arc::try_unwrap(server_config_marker(
+                origin_addr,
+                psk.clone(),
+                server_kp.private,
+            ))
+            .ok()
+            .expect("unique config");
+            cfg.marker_replay_guard = Some(Arc::new(MarkerReplayGuard::new(cache)));
+            cfg.zero_rtt = Some(ZeroRttKeys {
+                stek,
+                guard: test_replay_guard(),
+            });
+            let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), Arc::new(cfg))
+                .await
+                .unwrap();
+            let server_addr = server.local_addr().unwrap();
+
+            let raw_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client_cfg = Arc::new(
+                ClientConfig::new(Arc::new(AcceptAnyServerCert), vec![b"h3".to_vec()]).with_marker(
+                    QuicMarkerConfig {
+                        psk,
+                        server_static_public: server_kp.public,
+                    },
+                ),
+            );
+            let mut core = Core::new_client_resumption(
+                client_cfg,
+                "example.com",
+                random_cid(),
+                ConnectionId::new(&[]),
+                &ticket,
+                1_002_000,
+            )
+            .unwrap();
+            let stream_id = core.open_bi();
+            core.send_stream(stream_id, b"must-not-deliver-on-persist-fail");
+            core.finish_stream(stream_id);
+            let now = Instant::now();
+            while let Some(dg) = core.poll_transmit(now) {
+                raw_client.send_to(&dg, server_addr).await.unwrap();
+            }
+
+            let mut origin_buf = [0u8; 2048];
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(2), origin.recv_from(&mut origin_buf))
+                    .await
+                    .expect("failed persist must splice Initial flight to origin")
+                    .unwrap();
+            assert!(n >= MIN_INITIAL_DATAGRAM);
+
+            let mut wire_buf = [0u8; 2048];
+            tokio::select! {
+                res = raw_client.recv_from(&mut wire_buf) => {
+                    panic!("failed persist must not emit local server response, got {res:?}");
+                }
+                _ = server.accept() => {
+                    panic!("failed persist must never accept a local connection");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_closed_wakes_immediately_without_polling_delay() {
+        use crate::transport::udp::test_support::loopback_pair;
+
+        let (_se, _ce, client, server) = loopback_pair().await;
+        let waiter = tokio::spawn(async move {
+            let start = Instant::now();
+            server.closed().await;
+            start.elapsed()
+        });
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        client.close(VarInt::from_u32(0), b"bye");
+        let elapsed = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("closed() waiter must resolve")
+            .unwrap();
+        assert!(
+            elapsed < Duration::from_millis(40),
+            "event-driven closed() must resolve promptly without 50ms polling (took {elapsed:?})"
+        );
+    }
+
+    /// End-to-end async QUIC loopback benchmark covering single-stream bulk
+    /// throughput, 16-stream concurrent mux throughput, and cold handshake
+    /// latency. Run in release mode with `--ignored --nocapture --test-threads=1`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "async QUIC loopback benchmark; run manually in release mode"]
+    async fn async_loopback_throughput_and_mux_benchmark() {
+        use crate::transport::udp::test_support::loopback_pair;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const BULK_BYTES: usize = if cfg!(debug_assertions) {
+            256 * 1024
+        } else {
+            4 * 1024 * 1024
+        };
+        const MUX_STREAMS: usize = 16;
+        const MUX_BYTES_PER_STREAM: usize = if cfg!(debug_assertions) {
+            16 * 1024
+        } else {
+            256 * 1024
+        };
+        const SAMPLES: usize = 5;
+
+        // 1. Cold handshake latency (5 samples, 1 warmup, distinct client port per
+        //    handshake so each connection starts cold rather than colliding with the
+        //    prior 4-tuple's RFC 9000 §10.2 3*PTO drain window).
+        let mut hs_ms = Vec::with_capacity(SAMPLES);
+        let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), server_config())
+            .await
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let cfg = client_config();
+        for sample in 0..=SAMPLES {
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            client.set_default_client_config(cfg.clone());
+            let t0 = Instant::now();
+            let (c, s) = tokio::join!(client.connect(addr, "example.com"), server.accept());
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let c = c.unwrap();
+            let s = s.unwrap();
+            c.close(VarInt::from_u32(0), b"");
+            s.closed().await;
+            if sample != 0 {
+                hs_ms.push(elapsed_ms);
+            }
+        }
+        hs_ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "async QUIC cold handshake: samples_ms={hs_ms:?}, median={:.3} ms",
+            hs_ms[SAMPLES / 2]
+        );
+
+        // 2. Single-stream bulk throughput.
+        let mut bulk_mib_s = Vec::with_capacity(SAMPLES);
+        let payload = vec![0x5au8; BULK_BYTES];
+        for sample in 0..=SAMPLES {
+            let (_se, _ce, c, s) = loopback_pair().await;
+            let t0 = Instant::now();
+            let writer = async {
+                let (mut send, _recv) = c.open_bi();
+                send.write_all(&payload).await.unwrap();
+                send.finish();
+            };
+            let reader = async {
+                let (_send, mut recv) = s.accept_bi().await.unwrap();
+                let mut total = 0usize;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = recv.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                assert_eq!(total, BULK_BYTES);
+            };
+            tokio::join!(writer, reader);
+            let mib_s = (BULK_BYTES as f64 / (1024.0 * 1024.0)) / t0.elapsed().as_secs_f64();
+            if sample != 0 {
+                bulk_mib_s.push(mib_s);
+            }
+        }
+        bulk_mib_s.sort_by(f64::total_cmp);
+        eprintln!(
+            "async QUIC 1-stream bulk ({} KiB): samples_mib_s={bulk_mib_s:?}, median={:.1} MiB/s",
+            BULK_BYTES / 1024,
+            bulk_mib_s[SAMPLES / 2]
+        );
+
+        // 3. 16-stream concurrent mux throughput (exercises per-stream wakers + O(1) scheduling).
+        let mut mux_mib_s = Vec::with_capacity(SAMPLES);
+        let chunk = Arc::new(vec![0xa5u8; MUX_BYTES_PER_STREAM]);
+        let total_mux_bytes = MUX_STREAMS * MUX_BYTES_PER_STREAM;
+        for sample in 0..=SAMPLES {
+            let (_se, _ce, c, s) = loopback_pair().await;
+            let t0 = Instant::now();
+            let mut writers = Vec::with_capacity(MUX_STREAMS);
+            for _ in 0..MUX_STREAMS {
+                let c = c.clone();
+                let chunk = chunk.clone();
+                writers.push(tokio::spawn(async move {
+                    let (mut send, _recv) = c.open_bi();
+                    send.write_all(&chunk).await.unwrap();
+                    send.finish();
+                }));
+            }
+            let accept_task = tokio::spawn(async move {
+                let mut readers = Vec::with_capacity(MUX_STREAMS);
+                for _ in 0..MUX_STREAMS {
+                    let (_send, mut recv) = s.accept_bi().await.unwrap();
+                    readers.push(tokio::spawn(async move {
+                        let mut total = 0usize;
+                        let mut buf = vec![0u8; 32 * 1024];
+                        loop {
+                            let n = recv.read(&mut buf).await.unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            total += n;
+                        }
+                        assert_eq!(total, MUX_BYTES_PER_STREAM);
+                    }));
+                }
+                for r in readers {
+                    r.await.unwrap();
+                }
+            });
+            for w in writers {
+                w.await.unwrap();
+            }
+            accept_task.await.unwrap();
+            let mib_s = (total_mux_bytes as f64 / (1024.0 * 1024.0)) / t0.elapsed().as_secs_f64();
+            if sample != 0 {
+                mux_mib_s.push(mib_s);
+            }
+        }
+        mux_mib_s.sort_by(f64::total_cmp);
+        eprintln!(
+            "async QUIC 16-stream mux ({} KiB total): samples_mib_s={mux_mib_s:?}, median={:.1} MiB/s",
+            total_mux_bytes / 1024,
+            mux_mib_s[SAMPLES / 2]
         );
     }
 }

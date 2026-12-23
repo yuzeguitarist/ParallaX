@@ -246,8 +246,14 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloSummary, QuicTlsError> {
             }
             EXT_SUPPORTED_VERSIONS => {
                 let mut vr = Reader::new(ext_data);
-                if vr
-                    .vec_u8()?
+                let versions = vr.vec_u8()?;
+                if vr.remaining() != 0 || versions.is_empty() || versions.len() % 2 != 0 {
+                    return Err(QuicTlsError::alert(
+                        ALERT_DECODE_ERROR,
+                        "malformed supported_versions extension",
+                    ));
+                }
+                if versions
                     .as_chunks::<2>()
                     .0
                     .iter()
@@ -266,20 +272,63 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloSummary, QuicTlsError> {
                 }
             }
             EXT_PRE_SHARED_KEY => {
+                // RFC 8446 §4.2.11: pre_shared_key MUST be the last extension in
+                // the ClientHello; binder verification truncates from the tail of
+                // the message assuming binders are at the end.
+                if er.remaining() != 0 {
+                    return Err(QuicTlsError::alert(
+                        ALERT_ILLEGAL_PARAMETER,
+                        "pre_shared_key must be the last extension",
+                    ));
+                }
                 // OfferedPsks { identities<7..>, binders<33..> } (RFC 8446 §4.2.11.1).
-                // ParallaX offers exactly one identity + one binder; take the first.
+                // ParallaX offers exactly one identity + one binder; take the first,
+                // while validating full framing and equal entry counts.
                 let mut pr = Reader::new(ext_data);
                 let identities = pr.vec_u16()?;
                 let binders_blob = pr.vec_u16()?;
+                if pr.remaining() != 0 || identities.is_empty() || binders_blob.is_empty() {
+                    return Err(QuicTlsError::alert(
+                        ALERT_DECODE_ERROR,
+                        "malformed pre_shared_key extension",
+                    ));
+                }
                 let mut ir = Reader::new(identities);
                 let id = ir.vec_u16()?; // PskIdentity.identity (the opaque ticket)
                 ir.take(4)?; // obfuscated_ticket_age (unused server-side)
-                psk_identity = Some(id.to_vec());
+                let mut id_count = 1usize;
+                while ir.remaining() > 0 {
+                    let _ = ir.vec_u16()?;
+                    ir.take(4)?;
+                    id_count += 1;
+                }
                 let mut br = Reader::new(binders_blob);
-                psk_binder = Some(br.vec_u8()?.to_vec()); // first PskBinderEntry
+                let first_binder = br.vec_u8()?; // first PskBinderEntry
+                let mut binder_count = 1usize;
+                while br.remaining() > 0 {
+                    let _ = br.vec_u8()?;
+                    binder_count += 1;
+                }
+                if id_count != binder_count {
+                    return Err(QuicTlsError::alert(
+                        ALERT_ILLEGAL_PARAMETER,
+                        "pre_shared_key identities and binders count mismatch",
+                    ));
+                }
+                psk_identity = Some(id.to_vec());
+                psk_binder = Some(first_binder.to_vec());
                 psk_binders_wire_len = Some(binders_blob.len());
             }
-            EXT_EARLY_DATA => offers_early_data = true,
+            EXT_EARLY_DATA => {
+                // RFC 8446 §4.2.10: early_data in ClientHello carries an empty body.
+                if !ext_data.is_empty() {
+                    return Err(QuicTlsError::alert(
+                        ALERT_DECODE_ERROR,
+                        "non-empty early_data extension in ClientHello",
+                    ));
+                }
+                offers_early_data = true;
+            }
             _ => {}
         }
     }
@@ -534,6 +583,16 @@ enum ServerState {
     Complete,
 }
 
+/// Pre-parse a server ECDSA P-256 PKCS#8 signing key once at endpoint bind so
+/// accepted connections share it via `Arc` instead of re-parsing ASN.1 on every
+/// handshake. Returns `None` if `pkcs8` is invalid (the handshake preserves the
+/// existing lazy parse-error path on full handshakes).
+pub(crate) fn parse_server_signing_key(pkcs8: &[u8]) -> Option<Arc<EcdsaKeyPair>> {
+    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8)
+        .ok()
+        .map(Arc::new)
+}
+
 /// Clean-room server half of the QUIC TLS 1.3 handshake (the mirror of
 /// [`super::handshake::ClientHandshake`]). It ingests the ClientHello, builds the
 /// full server flight, derives the Handshake + 1-RTT keys via the shared
@@ -542,7 +601,7 @@ pub struct ServerHandshake {
     alpn_protocols: Vec<Vec<u8>>,
     cert_chain: Arc<Vec<Vec<u8>>>,
     signing_key_pkcs8: Zeroizing<Vec<u8>>,
-    signing_key: Option<EcdsaKeyPair>,
+    signing_key: Option<Arc<EcdsaKeyPair>>,
     transport_params: Vec<u8>,
     suite: CipherSuite,
     schedule: Option<KeySchedule>,
@@ -594,7 +653,7 @@ pub struct ServerHandshake {
     /// a valid + fresh one whose SNI is authorized. Set during ClientHello processing
     /// when `marker_key` is set.
     marker_result: Option<crate::crypto::quic_marker::Marker>,
-    deferred_client_hello: Option<Vec<u8>>,
+    deferred_client_hello: Option<(Vec<u8>, ClientHelloSummary)>,
 }
 
 impl ServerHandshake {
@@ -640,6 +699,11 @@ impl ServerHandshake {
             marker_result: None,
             deferred_client_hello: None,
         })
+    }
+
+    /// Install a pre-parsed ECDSA P-256 signing key shared across connections.
+    pub(crate) fn set_signing_key(&mut self, key: Arc<EcdsaKeyPair>) {
+        self.signing_key = Some(key);
     }
 
     /// Install the cross-connection 0-RTT anti-replay guard. Must be set before the
@@ -694,11 +758,10 @@ impl ServerHandshake {
                 "ClientHello marker not authorized".into(),
             ));
         }
-        let message = self
+        let (message, summary) = self
             .deferred_client_hello
             .take()
             .expect("deferred ClientHello");
-        let summary = parse_client_hello(&message[4..])?;
         self.continue_client_hello(&message, summary)?;
         self.state = ServerState::ExpectClientFinished;
         Ok(())
@@ -1006,7 +1069,7 @@ impl ServerHandshake {
         if self.marker_key.is_some() {
             // The endpoint must check first-sighting freshness before any hybrid
             // KEX, signing, or single-use ticket consumption takes place.
-            self.deferred_client_hello = Some(message.to_vec());
+            self.deferred_client_hello = Some((message.to_vec(), summary));
             self.state = ServerState::AwaitMarkerAuthorization;
             return Ok(());
         }
@@ -1096,13 +1159,13 @@ impl ServerHandshake {
             let hash_cert = self.suite.digest(&self.transcript);
             let content = certificate_verify_content(&hash_cert);
             if self.signing_key.is_none() {
-                self.signing_key = Some(
+                self.signing_key = Some(Arc::new(
                     EcdsaKeyPair::from_pkcs8(
                         &ECDSA_P256_SHA256_ASN1_SIGNING,
                         &self.signing_key_pkcs8,
                     )
                     .map_err(|_| QuicTlsError::Crypto("server ECDSA P-256 signing key".into()))?,
-                );
+                ));
             }
             let signature = self
                 .signing_key
@@ -2744,5 +2807,101 @@ pub(super) mod tests {
                 .unwrap_err();
             assert_eq!(err.alert_description(), Some(ALERT_UNEXPECTED_MESSAGE));
         }
+    }
+
+    fn build_minimal_client_hello_body(extra_exts: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x0303u16.to_be_bytes()); // legacy_version
+        body.extend_from_slice(&[0x11; 32]); // random
+        body.push(0); // legacy_session_id
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&TLS_AES_128_GCM_SHA256.to_be_bytes());
+        body.extend_from_slice(&[1, 0]); // compression
+        let mut exts = Vec::new();
+        // supported_versions = [0x0304]
+        let sv = [2u8, 0x03, 0x04];
+        exts.extend_from_slice(&EXT_SUPPORTED_VERSIONS.to_be_bytes());
+        exts.extend_from_slice(&(sv.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sv);
+        // key_share = 0x11ec (1216 bytes)
+        let mut ks = Vec::new();
+        let entry_len = 2 + 2 + MLKEM768_PUBLIC_KEY_LEN + X25519_LEN;
+        ks.extend_from_slice(&(entry_len as u16).to_be_bytes());
+        ks.extend_from_slice(&GROUP_X25519MLKEM768.to_be_bytes());
+        ks.extend_from_slice(&((MLKEM768_PUBLIC_KEY_LEN + X25519_LEN) as u16).to_be_bytes());
+        ks.resize(ks.len() + MLKEM768_PUBLIC_KEY_LEN + X25519_LEN, 0x22);
+        exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
+        exts.extend_from_slice(&(ks.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&ks);
+        // quic_transport_parameters
+        let tp = [0x0f, 0x00];
+        exts.extend_from_slice(&EXT_QUIC_TRANSPORT_PARAMETERS.to_be_bytes());
+        exts.extend_from_slice(&(tp.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&tp);
+        for &(et, data) in extra_exts {
+            exts.extend_from_slice(&et.to_be_bytes());
+            exts.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            exts.extend_from_slice(data);
+        }
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        body
+    }
+
+    #[test]
+    fn parse_client_hello_enforces_rfc8446_psk_and_early_data_strictness() {
+        // Valid PSK body: 1 identity (4B id + 4B age) + 1 binder (4B).
+        let valid_psk: Vec<u8> = vec![
+            0, 10, 0, 4, 1, 2, 3, 4, 0, 0, 0, 1, // identities
+            0, 5, 4, 9, 9, 9, 9, // binders
+        ];
+        // Valid PSK as last extension succeeds.
+        assert!(parse_client_hello(&build_minimal_client_hello_body(&[(
+            EXT_PRE_SHARED_KEY,
+            &valid_psk,
+        )]))
+        .is_ok());
+
+        // RFC 8446 §4.2.11: pre_shared_key NOT last -> illegal_parameter.
+        let err = parse_client_hello(&build_minimal_client_hello_body(&[
+            (EXT_PRE_SHARED_KEY, &valid_psk),
+            (0x0012, &[]),
+        ]))
+        .err()
+        .expect("non-last PSK must fail");
+        assert_eq!(err.alert_description(), Some(ALERT_ILLEGAL_PARAMETER));
+
+        // Trailing bytes inside pre_shared_key -> decode_error.
+        let mut trailing_psk = valid_psk.clone();
+        trailing_psk.push(0x00);
+        let err = parse_client_hello(&build_minimal_client_hello_body(&[(
+            EXT_PRE_SHARED_KEY,
+            &trailing_psk,
+        )]))
+        .err()
+        .expect("trailing PSK bytes must fail");
+        assert_eq!(err.alert_description(), Some(ALERT_DECODE_ERROR));
+
+        // Identities / binders count mismatch (1 identity, 2 binders) -> illegal_parameter.
+        let mismatched_psk: Vec<u8> = vec![
+            0, 10, 0, 4, 1, 2, 3, 4, 0, 0, 0, 1, // 1 identity
+            0, 10, 4, 9, 9, 9, 9, 4, 8, 8, 8, 8, // 2 binders
+        ];
+        let err = parse_client_hello(&build_minimal_client_hello_body(&[(
+            EXT_PRE_SHARED_KEY,
+            &mismatched_psk,
+        )]))
+        .err()
+        .expect("mismatched PSK counts must fail");
+        assert_eq!(err.alert_description(), Some(ALERT_ILLEGAL_PARAMETER));
+
+        // RFC 8446 §4.2.10: non-empty early_data in ClientHello -> decode_error.
+        let err = parse_client_hello(&build_minimal_client_hello_body(&[(
+            EXT_EARLY_DATA,
+            &[0, 0, 0, 1],
+        )]))
+        .err()
+        .expect("non-empty early_data must fail");
+        assert_eq!(err.alert_description(), Some(ALERT_DECODE_ERROR));
     }
 }

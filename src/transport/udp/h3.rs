@@ -241,11 +241,12 @@ async fn read_varint_from_stream(recv: &mut RecvStream) -> Result<u64, io::Error
     let len = 1usize << (first[0] >> 6);
     let mut value = u64::from(first[0] & 0x3f);
     if len > 1 {
-        let mut rest = vec![0u8; len - 1];
-        recv.read_exact(&mut rest)
+        let mut rest = [0u8; 7];
+        let tail = &mut rest[..len - 1];
+        recv.read_exact(tail)
             .await
             .map_err(|err| io::Error::new(io::ErrorKind::UnexpectedEof, err.to_string()))?;
-        for b in rest {
+        for &b in tail.iter() {
             value = (value << 8) | u64::from(b);
         }
     }

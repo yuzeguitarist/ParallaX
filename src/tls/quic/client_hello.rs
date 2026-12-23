@@ -16,7 +16,7 @@
 use crate::tls::safari_shape::{
     key_share_extension, safari_quic_cipher_suites, signature_algorithms_extension,
     supported_groups_extension, supported_versions_extension_h3, GreaseSet,
-    MLKEM768_PUBLIC_KEY_LEN,
+    MLKEM768_PUBLIC_KEY_LEN, X25519_KEY_LEN,
 };
 
 use super::schedule::psk_binder;
@@ -60,9 +60,13 @@ pub(crate) struct ClientHelloParams<'a> {
     pub server_name: &'a str,
     /// Offered ALPN protocols (`[b"h3"]` for the QUIC carrier).
     pub alpn_protocols: &'a [Vec<u8>],
-    /// The client's X25519 public key (the classical half of the hybrid + the
-    /// standalone X25519 key_share).
+    /// The client's hybrid X25519 public key (the trailing 32 bytes of the
+    /// `X25519MLKEM768` share, also bound into the QUIC auth-marker ECDH).
     pub x25519_public: &'a [u8; 32],
+    /// Independent X25519 public key for the standalone `0x001d` share. Real
+    /// Safari generates separate ephemeral X25519 keypairs for `0x11ec` and
+    /// `0x001d`; reusing one keypair across both shares is a 100%-TPR DPI tell.
+    pub standalone_x25519_public: &'a [u8; 32],
     /// The client's ML-KEM-768 encapsulation (public) key (1184 bytes).
     pub mlkem768_public: &'a [u8],
     /// The opaque QUIC transport-parameters blob for extension `0x39`.
@@ -118,10 +122,11 @@ pub(crate) fn build_client_hello(params: &ClientHelloParams) -> Result<Vec<u8>, 
     push_ext(
         &mut ext,
         EXT_KEY_SHARE,
-        &key_share_extension(
+        &quic_key_share_extension(
             params.grease.group,
             params.mlkem768_public,
             params.x25519_public,
+            params.standalone_x25519_public,
         ),
     )?;
     push_ext(&mut ext, EXT_PSK_KEY_EXCHANGE_MODES, &[1, 1])?;
@@ -174,6 +179,29 @@ pub(crate) fn build_client_hello(params: &ClientHelloParams) -> Result<Vec<u8>, 
         msg[start..].copy_from_slice(&binder);
     }
     Ok(msg)
+}
+
+/// `key_share` extension body in Safari H3 wire order: GREASE(1B zero),
+/// `X25519MLKEM768` (`mlkem768_public || hybrid_x25519_public`), then standalone
+/// `X25519` (`standalone_x25519_public`). Separate ephemeral X25519 shares match
+/// real Safari wire captures; reusing `safari_shape::key_share_extension` keeps
+/// the shared wire layout single-sourced while patching the trailing `0x001d`
+/// share with its independent keypair.
+fn quic_key_share_extension(
+    grease_group: u16,
+    mlkem768_public: &[u8],
+    hybrid_x25519_public: &[u8; 32],
+    standalone_x25519_public: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = key_share_extension(grease_group, mlkem768_public, hybrid_x25519_public);
+    let standalone_offset = out.len() - X25519_KEY_LEN;
+    debug_assert_eq!(
+        &out[standalone_offset - 4..standalone_offset],
+        &[0x00, 0x1d, 0x00, 0x20],
+        "standalone X25519 share must sit at the tail of safari_shape::key_share_extension"
+    );
+    out[standalone_offset..].copy_from_slice(standalone_x25519_public);
+    out
 }
 
 /// `server_name` extension body: a single host_name SNI entry.
@@ -313,6 +341,7 @@ mod tests {
     fn sample_client_hello() -> Vec<u8> {
         let grease = GreaseSet::from_seed([1, 2, 3, 4, 5, 6]);
         let x25519 = [0x11_u8; 32];
+        let standalone_x25519 = [0x66_u8; 32];
         let mlkem = vec![0x22_u8; MLKEM768_PUBLIC_KEY_LEN];
         let tp = vec![0x04, 0x04, 0x80, 0x10, 0x00, 0x00];
         let random = [0x33_u8; 32];
@@ -320,6 +349,7 @@ mod tests {
             server_name: "example.com",
             alpn_protocols: &[b"h3".to_vec()],
             x25519_public: &x25519,
+            standalone_x25519_public: &standalone_x25519,
             mlkem768_public: &mlkem,
             transport_params: &tp,
             grease,
@@ -411,6 +441,25 @@ mod tests {
             .map(u16::from_be_bytes)
             .collect();
         assert_eq!(schemes.iter().filter(|&&s| s == 0x0805).count(), 2);
+
+        // key_share carries distinct hybrid and standalone X25519 public keys.
+        let ks = &order.iter().find(|(t, _)| *t == 0x0033).unwrap().1;
+        let mut p = 2usize;
+        let mut hybrid_x25519 = None;
+        let mut standalone_x25519 = None;
+        while p + 4 <= ks.len() {
+            let group = read_u16(ks, p);
+            let klen = read_u16(ks, p + 2) as usize;
+            let body = &ks[p + 4..p + 4 + klen];
+            if group == crate::tls::safari_shape::GROUP_X25519_MLKEM768 {
+                hybrid_x25519 = Some(&body[MLKEM768_PUBLIC_KEY_LEN..]);
+            } else if group == crate::tls::safari_shape::GROUP_X25519 {
+                standalone_x25519 = Some(body);
+            }
+            p += 4 + klen;
+        }
+        assert_eq!(hybrid_x25519, Some(&[0x11_u8; 32][..]));
+        assert_eq!(standalone_x25519, Some(&[0x66_u8; 32][..]));
     }
 
     #[test]
@@ -419,6 +468,7 @@ mod tests {
 
         let grease = GreaseSet::from_seed([9, 8, 7, 6, 5, 4]);
         let x25519 = [0x11_u8; 32];
+        let standalone_x25519 = [0x66_u8; 32];
         let mlkem = vec![0x22_u8; MLKEM768_PUBLIC_KEY_LEN];
         let tp = vec![0x04, 0x04, 0x80, 0x10, 0x00, 0x00];
         let random = [0x44_u8; 32];
@@ -432,6 +482,7 @@ mod tests {
             server_name: "example.com",
             alpn_protocols: &[b"h3".to_vec()],
             x25519_public: &x25519,
+            standalone_x25519_public: &standalone_x25519,
             mlkem768_public: &mlkem,
             transport_params: &tp,
             grease,
