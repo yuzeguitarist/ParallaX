@@ -15,7 +15,7 @@ if [[ "${1:-}" == "--no-loopback" ]]; then
   run_loopback=0
 fi
 
-export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-27.0}"
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
 
 targets=(aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin)
 installed="$(rustup target list --installed 2>/dev/null || true)"

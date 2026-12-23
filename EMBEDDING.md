@@ -228,7 +228,7 @@ scripts/check-apple.sh
 ```
 
 1. `cargo check --locked --lib` for `aarch64-apple-ios`, `aarch64-apple-ios-sim`
-   and `aarch64-apple-darwin` with `IPHONEOS_DEPLOYMENT_TARGET=27.0`.
+   and `aarch64-apple-darwin` with `IPHONEOS_DEPLOYMENT_TARGET=26.0`.
 2. `tests/embed_contract.rs`, including the loopback tests (`--ignored`).
 3. A grep guard: the embedding modules contain none of the process-global APIs
    in §3.
@@ -265,7 +265,7 @@ mismatch. The Apple client does this at compile time.
 | 9 | `traffic.tls_in_tls_shaping` (default `true`) shapes only the 2–3 outer data records carrying an inner TLS handshake (`ClientHello`, `ServerHello+Cert`, `ClientFinished`) via the existing self-describing record padding trailer, leaving non-TLS traffic and post-handshake bulk `16401`-byte records unpadded and wire-compatible with older peers. |
 | 10 | `LocalWriter::direct` and `DirectWriter` let the relay hand download bytes to the host without its queue. `warm_up` moves the cryptography library's setup off the first session build. `ClientProfile::pq_mode` and `data_aead` report the profile's tier and cipher pin. `Constrained` opens and seals records in place, and its memory bounds fall to 4 KiB per idle stream, 132 KiB per busy stream, and 257 KiB per session. An Absolute profile that keeps a secret outside the file reports `EmbeddedSecretReference` before asking for its key. Session bounds count sealed records whole, and `Standard`'s also the crypto pool's copies (~6.2 MiB). |
 | 11 | Standard and Fortress profiles reject PSKs over 4096 decoded bytes. A TCP mux resets unfinished downloads on carrier EOF or idle timeout. A failed or stalled local shutdown on that path calls `LocalWriter::abort` and fails the relay. The mux wire format is unchanged. |
-| 12 | Migrated the Safari camouflage module and `ClientRuntimeError` variant to Safari 27 (`src/tls/safari27.rs`, `ClientRuntimeError::Safari27Tls(Safari27TlsError)`, `Version/27.3` HTTP/2 UA, `IPHONEOS_DEPLOYMENT_TARGET=27.0`). Added pre-`OPEN` dead-session single retry on TCP/QUIC/`open_udp`, lossless post-AEAD TCP-mux reverse feedback under `tls_in_tls_shaping`, and bounded `CryptoPool` worker fan-out (`up to 4`). |
+| 12 | Migrated the Safari camouflage module and `ClientRuntimeError` variant to Safari 27 (`src/tls/safari27.rs`, `ClientRuntimeError::Safari27Tls(Safari27TlsError)`, `Version/27.3` HTTP/2 UA). Added pre-`OPEN` dead-session single retry on TCP/QUIC/`open_udp`, lossless post-AEAD TCP-mux reverse feedback under `tls_in_tls_shaping`, and bounded `CryptoPool` worker fan-out (`up to 4`). |
 
 ## 10. Known limits
 
