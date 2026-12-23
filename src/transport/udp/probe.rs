@@ -10,7 +10,7 @@
 //! window means treat the UDP leg as unreachable and stay on TCP.
 //!
 //! The PRODUCTION round-trip rides an HTTP/3 **request bidi** stream (RFC 9114):
-//! the client writes a HEADERS frame (Safari-26 request fields, method GET)
+//! the client writes a HEADERS frame (Safari-27 request fields, method GET)
 //! followed by a DATA frame carrying an opaque PSK-authenticated challenge; the server
 //! replies with a `:status 200` HEADERS frame and a DATA frame whose body is the
 //! `PXp2 + HMAC` response. For single-Connect relay and speed runs, that retained
@@ -223,7 +223,7 @@ pub async fn serve_probe(
 // Same exporter-bound auth as the uni probe above (token derivation +
 // `probe_response` HMAC are UNCHANGED): only the carrier moves from a bare uni
 // round-trip to an HTTP/3 request bidi stream. The client writes a HEADERS frame
-// (Safari-26 request fields for `authority`, method GET) followed by a DATA frame
+// (Safari-27 request fields for `authority`, method GET) followed by a DATA frame
 // whose body is the same opaque authenticated request; the server replies with a
 // `:status 200` HEADERS frame and a DATA frame whose body is the SAME
 // `PXp2 + HMAC` response bytes. After a Verified exchange the SAME bidi stream
@@ -348,7 +348,7 @@ async fn probe_client_write_request(
     authority: &str,
     request: &[u8],
 ) -> Result<(), ProbeError> {
-    use crate::fingerprint::http3::{encode_frame, safari26_headers_frame, FRAME_TYPE_DATA};
+    use crate::fingerprint::http3::{encode_frame, safari27_headers_frame, FRAME_TYPE_DATA};
 
     // TODO(h3-request-semantics): the HEADERS use method GET (Safari's opening
     // request shape), but we then send a client->server DATA frame (the probe
@@ -361,7 +361,7 @@ async fn probe_client_write_request(
     // that legitimately carries an upload body (or a request/response pattern with
     // no client body). Gated behind the same QUIC enable decision.
     let headers =
-        safari26_headers_frame(authority).map_err(|err| ProbeError::Send(err.to_string()))?;
+        safari27_headers_frame(authority).map_err(|err| ProbeError::Send(err.to_string()))?;
     let data =
         encode_frame(FRAME_TYPE_DATA, request).map_err(|err| ProbeError::Send(err.to_string()))?;
     let mut out = headers;
@@ -687,7 +687,7 @@ mod tests {
 
     /// Wire-structure oracle (application layer): the client's probe request on the
     /// H3 request bidi must be a HEADERS frame whose QPACK field section decodes to
-    /// EXACTLY Safari-26's request fields (method GET, `:authority` = the camouflage
+    /// EXACTLY Safari-27's request fields (method GET, `:authority` = the camouflage
     /// SNI), followed by a DATA frame carrying the opaque probe request. The
     /// server's reply must be a `:status 200` HEADERS frame + a DATA frame. This
     /// asserts the H3 framing the censor would observe matches Safari ground truth.
@@ -697,9 +697,9 @@ mod tests {
     /// encrypted QUIC packets a censor sees) requires in-process 1-RTT decryption
     /// and is deferred to a dedicated parity slice.
     #[tokio::test]
-    async fn bidi_probe_headers_match_safari26_ground_truth() {
+    async fn bidi_probe_headers_match_safari27_ground_truth() {
         use crate::fingerprint::http3::{
-            decode_field_section, safari26_request_fields, FRAME_TYPE_DATA, FRAME_TYPE_HEADERS,
+            decode_field_section, safari27_request_fields, FRAME_TYPE_DATA, FRAME_TYPE_HEADERS,
         };
 
         let (_server_endpoint, _client_endpoint, client_conn, server_conn) = loopback_pair().await;
@@ -709,7 +709,7 @@ mod tests {
         // so the client's round-trip completes.
         let server = async {
             let (mut send, mut recv) = server_conn.accept_bi().await.expect("accept_bi");
-            // First frame: HEADERS decoding to Safari-26 request fields.
+            // First frame: HEADERS decoding to Safari-27 request fields.
             let (htype, hpayload) = super::super::h3::read_one_h3_frame(&mut recv, 4096)
                 .await
                 .expect("read client HEADERS");
@@ -720,8 +720,8 @@ mod tests {
             let fields = decode_field_section(&hpayload).expect("decode client HEADERS");
             assert_eq!(
                 fields,
-                safari26_request_fields(AUTHORITY),
-                "client probe HEADERS must equal Safari-26 request fields",
+                safari27_request_fields(AUTHORITY),
+                "client probe HEADERS must equal Safari-27 request fields",
             );
             // Second frame: DATA carrying the opaque probe request.
             let (dtype, dpayload) = super::super::h3::read_one_h3_frame(&mut recv, 4096)

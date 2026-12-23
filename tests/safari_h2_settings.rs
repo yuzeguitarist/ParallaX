@@ -6,7 +6,7 @@ use std::{io::Cursor, sync::Arc, time::Duration};
 use parallax::{
     crypto::session::X25519KeyPair,
     fingerprint::http2::{Http2Fingerprint, Http2FrameHeader},
-    tls::safari26::Safari26TlsCamouflage,
+    tls::safari27::Safari27TlsCamouflage,
 };
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -151,7 +151,7 @@ async fn exercise_origin(
         if key_update {
             server.refresh_traffic_keys().unwrap();
         }
-        let settings = Http2Fingerprint::safari26().settings_frame().unwrap();
+        let settings = Http2Fingerprint::safari27().settings_frame().unwrap();
         std::io::Write::write_all(&mut server.writer(), &settings.repeat(2)).unwrap();
         flush_tls(&mut server, &mut stream).await;
 
@@ -206,7 +206,7 @@ async fn exercise_origin(
     });
 
     let server_keys = X25519KeyPair::generate();
-    let session = Safari26TlsCamouflage
+    let session = Safari27TlsCamouflage
         .start(
             "example.com".to_owned(),
             b"0123456789abcdef0123456789abcdef",
@@ -264,7 +264,7 @@ async fn exercise_bad_application_record(config: Arc<rustls::ServerConfig>) {
         }
     });
     let keys = X25519KeyPair::generate();
-    let session = Safari26TlsCamouflage
+    let session = Safari27TlsCamouflage
         .start(
             "example.com".to_owned(),
             b"0123456789abcdef0123456789abcdef",
@@ -274,7 +274,7 @@ async fn exercise_bad_application_record(config: Arc<rustls::ServerConfig>) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     assert!(matches!(
         session.complete(&mut stream).await,
-        Err(parallax::tls::safari26::Safari26TlsError::Aead)
+        Err(parallax::tls::safari27::Safari27TlsError::Aead)
     ));
     origin.await.unwrap();
 }

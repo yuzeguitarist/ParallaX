@@ -58,7 +58,7 @@ const DATA_RECORD_WIRE_OVERHEAD: usize = 2 + 16;
 /// uniform mass. A uniform comb of exact sizes is itself a cross-connection
 /// classifier signal; a real browser's request-size histogram is continuous and
 /// right-skewed, which the weighted center + jitter approximates. Every center is a
-/// measured Safari-26 H2 record size — a subset of `traffic::OBSERVED_PACKET_TARGETS`,
+/// measured Safari-27 H2 record size — a subset of `traffic::OBSERVED_PACKET_TARGETS`,
 /// the same provenance as `PQ_FLIGHT_RECORD_TARGETS` — spread across the realistic
 /// CONNECT range so the choice dominates the size. The largest center plus the
 /// jitter ceiling stays under the measured max (1500) / a typical MSS, so a shaped
@@ -87,11 +87,11 @@ pub const PQ_HANDSHAKE_CHUNK_MIN_PLAINTEXT: usize = 256;
 pub const PQ_HANDSHAKE_CHUNK_MAX_PLAINTEXT: usize = 1024;
 
 /// Browser-modeled record-size targets for the PQ handshake flight (PAR-35 star2),
-/// drawn from real Safari-26 H2 captures: `286..=1459` from
-/// `traffic::OBSERVED_PACKET_TARGETS` / `safari26_tcp_records.tsv`, `3448` from
-/// the S2C opening TLS record in `safari26_tcp_records.tsv` (frame 199), and
-/// `1203, 2382, 2911` from the Safari-26 opening response bursts in
-/// `safari26_traffic_pattern_capture_2026-06.json`. Real TLS 1.3 page responses
+/// drawn from real Safari-27 H2 captures: `286..=1459` from
+/// `traffic::OBSERVED_PACKET_TARGETS` / `safari27_tcp_records.tsv`, `3448` from
+/// the S2C opening TLS record in `safari27_tcp_records.tsv` (frame 199), and
+/// `1203, 2382, 2911` from the Safari-27 opening response bursts in
+/// `safari27_traffic_pattern_capture_2026-06.json`. Real TLS 1.3 page responses
 /// span 300 B..3.5 KiB records rather than shattering a ~4.6 KiB identity proof
 /// into 10–14 sub-MSS records; keeping the smallest center (`286`) strictly
 /// above `PQ_FLIGHT_RECORD_MIN + SHAPED_RECORD_SIZE_JITTER` (`144 + 96 = 240`)

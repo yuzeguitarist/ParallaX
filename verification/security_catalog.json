@@ -434,7 +434,7 @@
         {"suite": "protocol_e2e", "file": "tests/protocol_e2e.rs", "name": "binary_missing_origin_intermediate_is_rejected_before_target_dial"},
         {"suite": "protocol_e2e", "file": "tests/protocol_e2e.rs", "name": "binary_valid_intermediate_origin_chain_roundtrips"}
       ],
-      "analyses": ["src/tls/safari26.rs", "src/tls/quic/verify.rs", "src/transport/udp/mod.rs"],
+      "analyses": ["src/tls/safari27.rs", "src/tls/quic/verify.rs", "src/transport/udp/mod.rs"],
       "limitations": ["QUIC intentionally accepts its cover certificate and relies on session exporter/PQ identity binding; these web-PKI chain claims concern the TCP origin verifier. Certificate revocation is a separate unsupported policy boundary."],
       "external_requirements": []
     },
@@ -446,7 +446,7 @@
       "claim": "The current TCP web-PKI verification call supplies no CRL/OCSP revocation information; this inventory records that absence rather than treating ordinary chain validation as revocation checking.",
       "protocol_contracts": ["tls-trust"],
       "tests": [],
-      "analyses": ["src/tls/safari26.rs", "src/tls/quic/verify.rs", "src/transport/udp/mod.rs"],
+      "analyses": ["src/tls/safari27.rs", "src/tls/quic/verify.rs", "src/transport/udp/mod.rs"],
       "limitations": ["CRL/OCSP revocation enforcement and freshness/fail-open policy are not implemented. QUIC's cover-certificate acceptance also supplies no independent revocation guarantee."],
       "external_requirements": ["Revocation support needs an explicit trust/revocation source, freshness and failure policy, privacy/network-access design and revoked/stale/unavailable-source tests before an enforcement claim."]
     },

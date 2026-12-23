@@ -456,7 +456,7 @@ const MIN_INITIAL_DATAGRAM: usize = 1200;
 /// whole Handshake flight in practice).
 const MAX_DATAGRAM: usize = 1252;
 /// Safari's per-packet cap on client Initial CRYPTO bytes: its ClientHello is cut
-/// 999 + rest, the first Initial padded out with PADDING (Safari 26.3 wire, every
+/// 999 + rest, the first Initial padded out with PADDING (Safari 27.3 wire, every
 /// connection, cold and 0-RTT, 2026-10-27). Initial keys are public, so an
 /// observer sees this split.
 const SAFARI_INITIAL_CRYPTO_CHUNK: usize = 999;

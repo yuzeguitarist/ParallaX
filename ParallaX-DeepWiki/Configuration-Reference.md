@@ -146,7 +146,7 @@ Validation only runs when `enabled = true`: `probe_timeout_ms` must be non-zero,
 `max_udp_payload_bytes` (if set) must fall in `1200..=65527`, `cc = "brutal"`
 requires the two Brutal bandwidths (unless `ignore_client_bandwidth`), and
 `masque_front` (if set) must be non-empty. The
-QUIC client already emits a Safari-26 H3-shaped ClientHello by default, but the
+QUIC client already emits a Safari-27 H3-shaped ClientHello by default, but the
 fast plane stays off by default and is not yet a production-ready operator mode,
 so enabling it is for throughput experimentation, not censorship-resistant
 production use.

@@ -23,7 +23,7 @@ path = ".."
 # --- Targets -----------------------------------------------------------------
 # All targets take raw &[u8] (attacker-influenced bytes). cargo-fuzz compiles
 # the parallax crate with `--cfg fuzzing`, which is what makes the
-# `tls::safari26::fuzz` / `client::socks::fuzz` re-export modules visible.
+# `tls::safari27::fuzz` / `client::socks::fuzz` re-export modules visible.
 
 [[bin]]
 name = "tls_client_hello"

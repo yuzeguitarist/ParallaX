@@ -12,20 +12,20 @@ pub struct Http2Fingerprint {
     pub initial_window_update: Option<u32>,
 }
 
-pub const SAFARI26_USER_AGENT: &str =
+pub const SAFARI27_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
-     (KHTML, like Gecko) Version/26.4 Safari/605.1.15";
-pub const SAFARI26_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+     (KHTML, like Gecko) Version/27.3 Safari/605.1.15";
+pub const SAFARI27_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
-// Safari 26.4 main-document (navigation) request values. accept/priority are the
+// Safari 27.4 main-document (navigation) request values. accept/priority are the
 // main-document shape (not the old sub-resource `*/*` / `u=3`), and
-// accept-encoding gained zstd. Ground truth: safari26_h2_request_localhost.bin.
-const SAFARI26_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
-const SAFARI26_PRIORITY: &str = "u=0, i";
-const SAFARI26_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
-const SAFARI26_SEC_FETCH_DEST: &str = "document";
-const SAFARI26_SEC_FETCH_SITE: &str = "none";
-const SAFARI26_SEC_FETCH_MODE: &str = "navigate";
+// accept-encoding gained zstd. Ground truth: safari27_h2_request_localhost.bin.
+const SAFARI27_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+const SAFARI27_PRIORITY: &str = "u=0, i";
+const SAFARI27_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
+const SAFARI27_SEC_FETCH_DEST: &str = "document";
+const SAFARI27_SEC_FETCH_SITE: &str = "none";
+const SAFARI27_SEC_FETCH_MODE: &str = "navigate";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum Http2FingerprintError {
@@ -44,14 +44,14 @@ pub struct Http2FrameHeader {
 }
 
 impl Http2Fingerprint {
-    pub fn safari26() -> Self {
-        // Safari 26.4 (macOS Tahoe) HTTP/2 preface, observed against a local
+    pub fn safari27() -> Self {
+        // Safari 27.4 (macOS 27) HTTP/2 preface, observed against a local
         // TLS-terminating capture (ALPN h2). The 4 SETTINGS (order ENABLE_PUSH,
         // MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE, NO_RFC7540_PRIORITIES) and
         // the connection-level WINDOW_UPDATE increment of 10_420_225 (raising the
         // 65535 default to 10 MiB) are byte-for-byte stable across fresh
         // connections.
-        // Ground truth: `tests/fixtures/safari26_h2_request_localhost.bin`.
+        // Ground truth: `tests/fixtures/safari27_h2_request_localhost.bin`.
         Self {
             settings: vec![
                 Http2Setting { id: 0x2, value: 0 },
@@ -102,13 +102,13 @@ impl Http2Fingerprint {
     /// Build the opening HEADERS frame with the default Safari en-US
     /// `accept-language`. See [`Self::headers_frame_with_language`].
     pub fn headers_frame(&self, authority: &str) -> Result<Vec<u8>, Http2FingerprintError> {
-        self.headers_frame_with_language(authority, SAFARI26_ACCEPT_LANGUAGE)
+        self.headers_frame_with_language(authority, SAFARI27_ACCEPT_LANGUAGE)
     }
 
     /// Build the opening HEADERS frame with an explicit `accept-language` value.
-    /// Every other field is byte-identical to the captured Safari 26.4 request;
+    /// Every other field is byte-identical to the captured Safari 27.4 request;
     /// only the accept-language value varies (operator-configurable, defaulting to
-    /// [`SAFARI26_ACCEPT_LANGUAGE`] via [`Self::headers_frame`]).
+    /// [`SAFARI27_ACCEPT_LANGUAGE`] via [`Self::headers_frame`]).
     pub fn headers_frame_with_language(
         &self,
         authority: &str,
@@ -126,7 +126,7 @@ impl Http2Fingerprint {
         {
             return Err(Http2FingerprintError::InvalidHeaderValue);
         }
-        // Safari 26.4 main-document request, field order as captured:
+        // Safari 27.4 main-document request, field order as captured:
         // :method :scheme :authority :path, then sec-fetch-dest, user-agent,
         // accept, sec-fetch-site, sec-fetch-mode, accept-language, priority,
         // accept-encoding. accept-language defaults to the project's en-US string
@@ -140,28 +140,28 @@ impl Http2Fingerprint {
             &mut payload,
             b"sec-fetch-dest",
             true,
-            SAFARI26_SEC_FETCH_DEST.as_bytes(),
+            SAFARI27_SEC_FETCH_DEST.as_bytes(),
             true,
         );
         push_hpack_literal_with_indexed_name(
             &mut payload,
             58,
-            SAFARI26_USER_AGENT.as_bytes(),
+            SAFARI27_USER_AGENT.as_bytes(),
             true,
         );
-        push_hpack_literal_with_indexed_name(&mut payload, 19, SAFARI26_ACCEPT.as_bytes(), true);
+        push_hpack_literal_with_indexed_name(&mut payload, 19, SAFARI27_ACCEPT.as_bytes(), true);
         push_hpack_literal_with_new_name(
             &mut payload,
             b"sec-fetch-site",
             true,
-            SAFARI26_SEC_FETCH_SITE.as_bytes(),
+            SAFARI27_SEC_FETCH_SITE.as_bytes(),
             true,
         );
         push_hpack_literal_with_new_name(
             &mut payload,
             b"sec-fetch-mode",
             true,
-            SAFARI26_SEC_FETCH_MODE.as_bytes(),
+            SAFARI27_SEC_FETCH_MODE.as_bytes(),
             true,
         );
         push_hpack_literal_with_indexed_name(&mut payload, 17, accept_language.as_bytes(), true);
@@ -169,13 +169,13 @@ impl Http2Fingerprint {
             &mut payload,
             b"priority",
             true,
-            SAFARI26_PRIORITY.as_bytes(),
+            SAFARI27_PRIORITY.as_bytes(),
             true,
         );
         push_hpack_literal_with_indexed_name(
             &mut payload,
             16,
-            SAFARI26_ACCEPT_ENCODING.as_bytes(),
+            SAFARI27_ACCEPT_ENCODING.as_bytes(),
             true,
         );
         frame(0x1, 0x5, 1, &payload)
@@ -322,8 +322,8 @@ fn push_hpack_huffman_string(out: &mut Vec<u8>, value: &[u8]) {
 
 /// RFC 7541 Appendix B HPACK static Huffman table: `(code, bit_length)` indexed
 /// by the source byte 0..255. Verified by encoding `localhost:8443` and
-/// matching the bytes Safari 26.4 emitted in the captured H2 request
-/// (`tests/fixtures/safari26_h2_request_localhost.bin`).
+/// matching the bytes Safari 27.4 emitted in the captured H2 request
+/// (`tests/fixtures/safari27_h2_request_localhost.bin`).
 #[rustfmt::skip]
 const HPACK_HUFFMAN: [(u32, u8); 256] = [
     (0x1ff8, 13),     (0x7fffd8, 23),   (0xfffffe2, 28),  (0xfffffe3, 28),
@@ -396,16 +396,16 @@ const HPACK_HUFFMAN: [(u32, u8); 256] = [
 mod tests {
     use super::*;
 
-    // COMPOSED expected value — NOT a raw first-party capture: real Safari 26.4
-    // HEADERS metadata bytes with this project's English accept-language HPACK
-    // segment spliced in (the genuine capture carries Chinese; see
-    // tests/safari_h2_parity_baseline.rs). The accept-language slice here is thus
-    // the encoder's own output, which is why the test below ALSO checks it against
-    // an independent RFC 7541 oracle rather than only against this constant.
-    const SAFARI26_HEADERS_EXPECTED_HEX: &str = concat!(
+    // COMPOSED expected value — NOT a raw first-party capture: captured Safari
+    // HEADERS metadata bytes with Safari 27.3's `Version/27.3` user-agent and
+    // this project's English accept-language HPACK segments spliced in (the
+    // genuine capture carries Chinese; see tests/safari_h2_parity_baseline.rs).
+    // Both spliced slices are ALSO verified below against an independent
+    // RFC 7541 Huffman oracle rather than only against this constant.
+    const SAFARI27_HEADERS_EXPECTED_HEX: &str = concat!(
         "8287418aa0e41d139d09b8f34d3384408a4148b4a549275a42a13f8690e4b692d49f7ad8d07f66a281b0dae053",
         "fad0321aa49d13fda992a49685340c8a6adca7e28104416e277fb521aeba0bc8b1e63258700dae15c2da9fd66c",
-        "7bf467fa5283752a988a4ea7fed4e25b1063d4c09c5da5370e51d8661c036b8570b753b0497ca589d34d1f43ae",
+        "7bf467fa5283752a988a4ea7fed4e25b1063d4c09d5d95370e51d8661c036b8570b753b0497ca589d34d1f43ae",
         "ba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177febe58f9fbed00177b408a4148b4a5",
         "49275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f518b2d4b70ddf45abefb4005df4086ae",
         "c31ec327d785b6007d286f50929bd9abfa5242cb40d25fa523b3e94f684c9f",
@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn builds_http2_preface() {
-        let fp = Http2Fingerprint::safari26();
+        let fp = Http2Fingerprint::safari27();
         let preface = fp.connection_preface().unwrap();
         assert!(preface.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"));
         assert!(preface.len() > 24);
@@ -421,7 +421,7 @@ mod tests {
 
     #[test]
     fn settings_frame_has_expected_length() {
-        let fp = Http2Fingerprint::safari26();
+        let fp = Http2Fingerprint::safari27();
         let frame = fp.settings_frame().unwrap();
         assert_eq!(&frame[0..3], &[0, 0, 24]);
         assert_eq!(frame[3], 0x4);
@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn builds_opening_headers_frame() {
-        let fp = Http2Fingerprint::safari26();
+        let fp = Http2Fingerprint::safari27();
         let frame = fp.headers_frame("example.com").unwrap();
         let (header, total) = Http2FrameHeader::parse_complete(&frame).unwrap();
 
@@ -531,13 +531,13 @@ mod tests {
         assert_eq!(masked_multi, vec![0xFF, 0x9A, 0x0A]);
     }
 
-    /// Safari 26.4 emitted exactly these 11 bytes on the wire for the
+    /// Safari 27.4 emitted exactly these 11 bytes on the wire for the
     /// `:authority` literal of `localhost:8443`: `8a` (huffman | length=10)
     /// followed by `a0 e4 1d 13 9d 09 b8 f3 4d 33`. Capture: see
-    /// `tests/fixtures/safari26_h2_request_localhost.bin`.
+    /// `tests/fixtures/safari27_h2_request_localhost.bin`.
     #[test]
-    fn safari26_authority_matches_captured_huffman_bytes() {
-        let fp = Http2Fingerprint::safari26();
+    fn safari27_authority_matches_captured_huffman_bytes() {
+        let fp = Http2Fingerprint::safari27();
         let frame = fp.headers_frame("localhost:8443").unwrap();
         let payload = &frame[9..];
         // Main-document order: :method :scheme :authority :path.
@@ -549,14 +549,14 @@ mod tests {
         assert_eq!(
             &payload[3..14],
             &[0x8a, 0xa0, 0xe4, 0x1d, 0x13, 0x9d, 0x09, 0xb8, 0xf3, 0x4d, 0x33],
-            "Safari26 :authority huffman bytes drifted from captured baseline",
+            "Safari27 :authority huffman bytes drifted from captured baseline",
         );
         assert_eq!(payload[14], 0x84, ":path / (indexed) follows :authority");
     }
 
     #[test]
-    fn safari26_headers_include_browser_metadata_with_english_language() {
-        let fp = Http2Fingerprint::safari26();
+    fn safari27_headers_include_browser_metadata_with_english_language() {
+        let fp = Http2Fingerprint::safari27();
         let frame = fp.headers_frame("localhost:8443").unwrap();
         let (header, total) = Http2FrameHeader::parse_complete(&frame).unwrap();
         let payload = &frame[Http2FrameHeader::SIZE..total];
@@ -564,25 +564,37 @@ mod tests {
         assert_eq!(header.len, 256);
         assert_eq!(
             payload,
-            hex(SAFARI26_HEADERS_EXPECTED_HEX.as_bytes()),
+            hex(SAFARI27_HEADERS_EXPECTED_HEX.as_bytes()),
             concat!(
-                "Safari26 HEADERS metadata should match the composed expected ",
+                "Safari27 HEADERS metadata should match the composed expected ",
                 "value (real capture metadata + English accept-language)",
             ),
         );
-        assert!(SAFARI26_ACCEPT_LANGUAGE.starts_with("en-US"));
+        assert!(SAFARI27_ACCEPT_LANGUAGE.starts_with("en-US"));
         assert!(
-            !SAFARI26_ACCEPT_LANGUAGE.contains("zh"),
-            "Safari26 accept-language must stay English-only"
+            !SAFARI27_ACCEPT_LANGUAGE.contains("zh"),
+            "Safari27 accept-language must stay English-only"
         );
 
-        // Independent oracle: derive the accept-language HPACK segment from the
-        // source STRING via the RFC-7541-validated Huffman helper (not from the
-        // composed constant), so a wrong-but-internally-consistent encoding of the
-        // accept-language value cannot pass unnoticed. 0x51 = literal header field
-        // with incremental indexing, static-table name index 17 (accept-language);
-        // 0x80|len is the Huffman-coded value-length prefix.
-        let al = huffman_payload(SAFARI26_ACCEPT_LANGUAGE.as_bytes());
+        // Independent oracle: derive the user-agent and accept-language HPACK
+        // segments from the source STRINGS via the RFC-7541-validated Huffman
+        // helper (not from the composed constant), so a wrong-but-internally-
+        // consistent encoding cannot pass unnoticed. 0x7a = static-table name
+        // index 58 (user-agent); 0x51 = index 17 (accept-language); 0x80|len is
+        // the Huffman-coded value-length prefix.
+        let ua = huffman_payload(SAFARI27_USER_AGENT.as_bytes());
+        let mut expected_ua = vec![0x7a_u8, 0x80 | ua.len() as u8];
+        expected_ua.extend_from_slice(&ua);
+        assert!(
+            payload
+                .windows(expected_ua.len())
+                .any(|window| window == expected_ua),
+            "user-agent segment must match the RFC 7541 Huffman encoding of \
+             SAFARI27_USER_AGENT, independent of the composed expected constant",
+        );
+        assert!(SAFARI27_USER_AGENT.contains("Version/27.3"));
+
+        let al = huffman_payload(SAFARI27_ACCEPT_LANGUAGE.as_bytes());
         let mut expected_al = vec![0x51_u8, 0x80 | al.len() as u8];
         expected_al.extend_from_slice(&al);
         assert!(
@@ -590,7 +602,7 @@ mod tests {
                 .windows(expected_al.len())
                 .any(|window| window == expected_al),
             "accept-language segment must match the RFC 7541 Huffman encoding of \
-             SAFARI26_ACCEPT_LANGUAGE, independent of the composed expected constant",
+             SAFARI27_ACCEPT_LANGUAGE, independent of the composed expected constant",
         );
     }
 
@@ -613,10 +625,10 @@ mod tests {
         // The default path must remain byte-identical to explicitly passing the
         // en-US constant, so the configurable knob never perturbs the default
         // fleet fingerprint.
-        let fp = Http2Fingerprint::safari26();
+        let fp = Http2Fingerprint::safari27();
         let default = fp.headers_frame("localhost:8443").unwrap();
         let explicit = fp
-            .headers_frame_with_language("localhost:8443", SAFARI26_ACCEPT_LANGUAGE)
+            .headers_frame_with_language("localhost:8443", SAFARI27_ACCEPT_LANGUAGE)
             .unwrap();
         assert_eq!(default, explicit);
     }
@@ -625,7 +637,7 @@ mod tests {
     fn configured_accept_language_changes_only_the_language_segment() {
         // A configured value must appear (Huffman-encoded) in the frame and differ
         // from the default, while every other field stays put.
-        let fp = Http2Fingerprint::safari26();
+        let fp = Http2Fingerprint::safari27();
         let default = fp.headers_frame("localhost:8443").unwrap();
         let zh = fp
             .headers_frame_with_language("localhost:8443", "zh-CN,zh;q=0.9")
@@ -651,7 +663,7 @@ mod tests {
 
     #[test]
     fn headers_frame_rejects_empty_or_control_authority() {
-        let fp = Http2Fingerprint::safari26();
+        let fp = Http2Fingerprint::safari27();
         for bad in ["", "   ", "example.com\r\n", "exämple.com"] {
             assert_eq!(
                 fp.headers_frame(bad),

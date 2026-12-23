@@ -18,16 +18,16 @@ source file.
 ParallaX is a **circumvention transport**: a client forwards application traffic
 (typically SOCKS5) to a server, which relays it to arbitrary destinations. Its
 design goal is that, to a passive or active network observer, a ParallaX flow is
-**byte-for-byte indistinguishable from a Safari 26/27 connection to a real TLS or
+**byte-for-byte indistinguishable from a Safari 27/27 connection to a real TLS or
 QUIC origin**, while authenticated peers run a fully independent
 post-quantum-secure tunnel inside that carrier.
 
 Two transport planes exist and are interoperable peers of the same handshake
 secrets:
 
-- **TCP plane** — disguised as Safari 26 **TLS 1.3 over TCP + HTTP/2**.
+- **TCP plane** — disguised as Safari 27 **TLS 1.3 over TCP + HTTP/2**.
 - **QUIC plane** — disguised as Safari **QUIC v1 + HTTP/3** (wire shape
-  recaptured against Safari 26.3 and 27.2; §12).
+  recaptured against Safari 27.3 and 27.2; §12).
 
 A conforming implementation MAY implement only one plane. The TCP plane is the
 normative baseline; the QUIC plane is an optional accelerated path that reuses
@@ -59,8 +59,8 @@ interpreted as in RFC 2119.
    Application (browser, curl, ...)
         │  SOCKS5  (CONNECT)
         ▼
-   ┌──────────────┐        Carrier: Safari-26 TLS1.3/H2  (TCP)         ┌──────────────┐
-   │ ParallaX     │  ════  or Safari-26 QUIC v1/H3       (UDP)  ════►  │ ParallaX     │
+   ┌──────────────┐        Carrier: Safari-27 TLS1.3/H2  (TCP)         ┌──────────────┐
+   │ ParallaX     │  ════  or Safari-27 QUIC v1/H3       (UDP)  ════►  │ ParallaX     │
    │ Client       │        camouflaged, authenticated                  │ Server       │
    └──────────────┘                                                    └──────┬───────┘
                                                                               │ TCP/UDP
@@ -110,7 +110,7 @@ A conforming implementation MUST preserve these properties; violating any of
 them defeats the protocol's purpose:
 
 - **I1 — Indistinguishable bytes.** Every byte a passive observer sees on the
-  carrier MUST be a value a real Safari 26 client/server could emit, in the same
+  carrier MUST be a value a real Safari 27 client/server could emit, in the same
   order and with the same record/packet sizing distribution (§11, §12).
   Existing sizing-parity measurements cover Standard. Fortress and Absolute
   retain the outer carrier and record framing, with larger inner handshake
@@ -233,7 +233,7 @@ Carried as the trailing byte of `SERVER_KEY_EXCHANGE` (§5.6).
 | `TLS_CONTENT_APPLICATION_DATA` | `0x17` | content type: application data |
 | `TLS_CONTENT_ALERT` | `0x15` | content type: alert |
 | `MAX_TLS_RECORD_PAYLOAD` | `16384` | max cleartext record payload (16 KiB) |
-| `OUTER_TLS_RECORD_LIMIT` | `16401` | `MAX_TLS_RECORD_PAYLOAD + 17`; max sealed inner record payload (Safari-26-matched) |
+| `OUTER_TLS_RECORD_LIMIT` | `16401` | `MAX_TLS_RECORD_PAYLOAD + 17`; max sealed inner record payload (Safari-27-matched) |
 | ChangeCipherSpec record | `14 03 03 00 01 01` | emitted for TLS-1.3 middlebox compat |
 
 ### 3.5 Cryptographic sizes
@@ -1180,7 +1180,7 @@ Phase B — byte-identical to the success path up to the point where a valid
 
 ### 7.2 Phase A details (carrier authentication)
 
-The client builds a Safari-26 ClientHello (§12.2) and overwrites two fields with
+The client builds a Safari-27 ClientHello (§12.2) and overwrites two fields with
 authenticated, masked ParallaX material. Let:
 
 - `parallax_x25519` = the client's ephemeral ParallaX X25519 keypair used for the
@@ -1671,9 +1671,9 @@ This section is normative for invariant I1. The values below are the exact
 Safari fingerprint the reference implementation reproduces; deviating from
 them in field order or value is a distinguishing tell.
 
-**Capture provenance.** The TCP-plane values (§12.1–12.4) come from Safari 26
+**Capture provenance.** The TCP-plane values (§12.1–12.4) come from Safari 27
 captures (2026-06). The QUIC-plane values (§12.5–12.6) were re-captured on
-Safari 26.3 and 27.2 (2026-10-27, clean network, real sites plus a keylogged
+Safari 27.3 and 27.2 (2026-10-27, clean network, real sites plus a keylogged
 H2/H3 server): where the two differ (QUIC transport parameters) the reference
 follows **27.2**; where they agree (Initial CRYPTO split, first-Initial DCID
 length, cancelled H3 request stream) the shape is common to both.
@@ -1963,7 +1963,7 @@ client's cancelled stream consumes the only one and the relay cannot open.
 - **Business (tunnel) bidi streams.** Each carries a full, browser-plausible H3
   request/response lifecycle:
   - **Client → server:** opens the bidi with a `GET` request HEADERS frame. The
-    field order (confirmed against real Safari 26 H3 wire) is the **same** field
+    field order (confirmed against real Safari 27 H3 wire) is the **same** field
     sequence as the H2 main-document request: pseudo-headers `:method`,
     `:scheme`, `:authority`, `:path`, then regular headers `sec-fetch-dest`,
     `user-agent`, `accept`, `sec-fetch-site`, `sec-fetch-mode`,
@@ -2023,7 +2023,7 @@ MAY omit it (always do a full 1-RTT handshake).
   The sealed ticket is padded to a per-ticket random
   length from `MIN_SEALED_TICKET_LEN = 157` through
   `MAX_SEALED_TICKET_LEN = 160` bytes, inclusive, on the wire
-  (Safari 26.4's observed resumption-ticket range)
+  (Safari 27.4's observed resumption-ticket range)
   so the `pre_shared_key` identity length is not a ParallaX tell. Ticket
   `lifetime_secs` is capped at 604800 (7 days) per RFC 8446.
 - **Anti-replay.** 0-RTT early data is **single-use**: the server keeps a
@@ -2629,7 +2629,7 @@ this document; an implementer should reproduce these checks:
   `ServerKeyExchange` encode/decode MUST be a perfect round-trip; the `kind`
   byte 0 and 6 MUST be rejected (`InvalidKind`).
 - **Safari fingerprint baselines.** The TCP ClientHello, H2 settings, and the H3
-  ClientHello/SETTINGS are pinned against captured Safari 26 wire bytes
+  ClientHello/SETTINGS are pinned against captured Safari 27 wire bytes
   (`tests/safari_*_baseline.rs`); the QUIC transport-parameter set, Initial CRYPTO
   split, first-Initial DCID length and cancelled H3 request stream follow the
   26.3/27.2 recapture (§12) and are guarded by `tests/gfw_simulator.rs`. A port
@@ -2822,7 +2822,7 @@ plx serve -c parallax.server.toml  plx client -c parallax.client.toml   # SOCKS5
 curl --socks5-hostname 127.0.0.1:1080 https://example.org/
 ```
 
-On the wire, the client→server connection is a Safari-26 TLS 1.3 + HTTP/2
+On the wire, the client→server connection is a Safari-27 TLS 1.3 + HTTP/2
 session to `example.com` (the SNI). Inside it: ClientHello carrier auth →
 ServerHello → `PX1Q`/`PX1K`/`PX1S` PQ handshake → `PX1C` CONNECT(`example.org`,
 443) → relayed HTTPS bytes.

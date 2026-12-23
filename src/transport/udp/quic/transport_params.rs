@@ -114,7 +114,7 @@ pub struct TransportParameters {
 }
 
 impl TransportParameters {
-    /// The Safari-26 H3 client's fixed transport parameters.
+    /// The Safari-27 H3 client's fixed transport parameters.
     ///
     /// `scid` is the Initial-header source connection id (zero-length for Safari);
     /// it is echoed into `initial_source_connection_id` (0x0f) so the §7.3

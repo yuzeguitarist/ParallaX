@@ -52,7 +52,7 @@ The process-wide `:443` carrier decides each connection from its **first Initial
 
 1. A cheap pre-check rejects datagrams that are not a v1 long-header Initial padded
    to the RFC 9000 §14.1 minimum.
-2. The Safari-26 ClientHello spans **two** Initials (PQ-inflated), so the marker is
+2. The Safari-27 ClientHello spans **two** Initials (PQ-inflated), so the marker is
    only visible once the first flight reassembles. The carrier buffers up to
    `MAX_PENDING_INITIALS = 4` Initials for one pending decision.
 3. **Valid + fresh + first-sighting marker** → terminate locally; the accepted QUIC

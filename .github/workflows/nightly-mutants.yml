@@ -5,7 +5,7 @@ name: nightly-mutants
 # Purpose: prove the camouflage/crypto oracles are NOT self-referential by
 # showing that the indistinguishability + auth tests actually KILL byte-flip
 # and label-swap mutants. Scoped to the two highest-signal files:
-#   - src/tls/safari26.rs  (Safari 2.6 TLS fingerprint / ClientHello shape)
+#   - src/tls/safari27.rs  (Safari 27 TLS fingerprint / ClientHello shape)
 #   - src/crypto/auth.rs   (handshake auth / MAC verification)
 #
 # This workflow is informational only: `continue-on-error: true` and no
@@ -164,7 +164,7 @@ jobs:
               --in-place \
               --no-shuffle \
               --shard "$shard/8" \
-              -f src/tls/safari26.rs \
+              -f src/tls/safari27.rs \
               -f src/crypto/auth.rs
           else
             if [ "$MUT_SHARD_INDEX" = "auto" ]; then

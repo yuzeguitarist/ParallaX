@@ -23,7 +23,7 @@
 //!    of length-1 runs (1:1 lockstep tell), and 2×2 Markov transition rates
 //!    `P(C2S->C2S)` and `P(S2C->S2C)`.
 //! 6. **Browser distribution distance:** minimum Jensen-Shannon Divergence (JSD)
-//!    against empirical Safari 26 reference length histograms (both interactive
+//!    against empirical Safari 27 reference length histograms (both interactive
 //!    and bulk-transfer regimes).
 
 use std::collections::HashMap;
@@ -36,9 +36,9 @@ pub const MIN_SHAPING_RECORDS: usize = 12;
 /// ParallaX / Safari TLS 1.3 full application-data record length (16384 + 17).
 pub const FULL_TLS_RECORD_LEN: usize = 16401;
 
-/// Empirical 10-bucket length distributions for real Safari 26 traffic
-/// (calibrated from `tests/fixtures/safari26_tcp_records.tsv` and
-/// `tests/fixtures/safari26_tcp_bigpost_records.tsv`, plus standard web-browse
+/// Empirical 10-bucket length distributions for real Safari 27 traffic
+/// (calibrated from `tests/fixtures/safari27_tcp_records.tsv` and
+/// `tests/fixtures/safari27_tcp_bigpost_records.tsv`, plus standard web-browse
 /// HTTPS/2 mix). Taking the minimum JSD across legitimate browser regimes avoids
 /// falsely flagging bulk downloads against an interactive-only baseline.
 const SAFARI_INTERACTIVE_HIST: [f64; LENGTH_BUCKETS] =
@@ -160,7 +160,7 @@ pub enum ShapingAnomaly {
     AutocorrelatedTiming { ljung_box_q: f64 },
     /// Direction flips on nearly every record (1:1 lockstep ACK proxy pathology).
     LockstepDirectionAlternation { len1_run_frac: f64, mean_run: f64 },
-    /// Record-length histogram diverges strongly from every reference Safari 26
+    /// Record-length histogram diverges strongly from every reference Safari 27
     /// browser regime (interactive, mixed web, and bulk transfer).
     BrowserHistogramDivergence { min_jsd: f64 },
 }
@@ -331,7 +331,7 @@ pub fn extract_traffic_profile(records: &[LengthObservation]) -> FlowTrafficProf
         0.0
     };
 
-    // Histogram JSD against real Safari 26 regimes.
+    // Histogram JSD against real Safari 27 regimes.
     let mut hist = [0.0_f64; LENGTH_BUCKETS];
     if total_records > 0 {
         for &l in &all_lens {
@@ -502,7 +502,7 @@ impl TrafficShapingDetector {
             high_severity_count += 1;
         }
 
-        // 6. Strong histogram divergence from all Safari 26 reference regimes.
+        // 6. Strong histogram divergence from all Safari 27 reference regimes.
         if profile.min_jsd_to_safari >= self.jsd_divergence_threshold {
             anomalies.push(ShapingAnomaly::BrowserHistogramDivergence {
                 min_jsd: profile.min_jsd_to_safari,

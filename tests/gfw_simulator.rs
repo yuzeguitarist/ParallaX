@@ -26,7 +26,7 @@ use parallax::protocol::command::{
 };
 use parallax::protocol::data::{DataRecordCodec, SERVER_TO_CLIENT_AAD};
 use parallax::tls::record::TLS_HEADER_LEN;
-use parallax::tls::safari26::Safari26TlsCamouflage;
+use parallax::tls::safari27::Safari27TlsCamouflage;
 use parallax::traffic::PaddingProfile;
 
 use crate::gfw_sim::detection::active_prober::ProbeObservation;
@@ -41,7 +41,7 @@ use crate::gfw_sim::runtime::{
 
 // --------------------- helpers ---------------------
 
-/// Drive the REAL Safari 26 ParallaX camouflage emitter to produce the actual
+/// Drive the REAL Safari 27 ParallaX camouflage emitter to produce the actual
 /// product ClientHello bytes the server sends on the wire — the same drive
 /// pattern as `safari_parity_baseline.rs`. The GFW simulator's detectors then
 /// judge the real 20-cipher/13-extension/GREASE product instead of a synthetic
@@ -49,9 +49,9 @@ use crate::gfw_sim::runtime::{
 fn build_parallax_tcp_client_hello(sni: &str, _seed: u64) -> Vec<u8> {
     let server = X25519KeyPair::generate();
     let psk = b"0123456789abcdef0123456789abcdef";
-    Safari26TlsCamouflage
+    Safari27TlsCamouflage
         .start(sni.to_owned(), psk, &server.public)
-        .expect("start Safari 26 ParallaX TLS camouflage")
+        .expect("start Safari 27 ParallaX TLS camouflage")
         .client_hello_bytes()
         .to_vec()
 }
@@ -1020,12 +1020,12 @@ async fn udp_leg_initial_first_datagram_holds_only_partial_clienthello() {
     }
 }
 
-// --------------------- S5: Safari-26 H3 ClientHello structural gate ---------------------
+// --------------------- S5: Safari-27 H3 ClientHello structural gate ---------------------
 //
 // This gate drives the REAL UDP-leg QUIC client backend
 // (`parallax::transport::udp::client_config`), reassembles its multi-datagram
 // ClientHello via the in-repo RFC-9001 decryptor, and asserts the FULLY-CONFIRMED
-// Safari-26 H3 spec: the 20-cipher GREASE-led list, the static Safari extension
+// Safari-27 H3 spec: the 20-cipher GREASE-led list, the static Safari extension
 // order (GREASE matched by class) with extended_master_secret (0x17) /
 // renegotiation_info (0xff01) ABSENT, supported_versions = GREASE + 0x0304 only,
 // and the rotated-ascending `quic_transport_parameters` (0x39) id set with
@@ -1136,7 +1136,7 @@ fn tp_varint_value(params: &[(u64, Vec<u8>)], id: u64) -> Option<u64> {
 }
 
 #[tokio::test]
-async fn udp_leg_clienthello_matches_safari26_h3_structure() {
+async fn udp_leg_clienthello_matches_safari27_h3_structure() {
     use crate::gfw_sim::detection::sni_filter::parse_client_hello;
 
     // 1) Drive the real UDP-leg QUIC client and reassemble the full multi-datagram
@@ -1146,7 +1146,7 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
     let (crypto, header_scid) = capture_udp_leg_full_client_hello("cloudflare.com").await;
     // RFC 9000 §7.3: the Initial header Source Connection ID and the
     // initial_source_connection_id transport parameter (asserted zero-length
-    // below) MUST match. ParallaX uses a zero-length client SCID (Safari-26
+    // below) MUST match. ParallaX uses a zero-length client SCID (Safari-27
     // fidelity), so the header SCID itself must be empty — verified here directly
     // from the parsed long header, not just from the TP blob's self-report.
     assert!(
@@ -1174,7 +1174,7 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
     assert_eq!(
         parsed.cipher_suites.len(),
         4,
-        "Safari-26 H3 advertises 3 TLS 1.3 cipher suites led by one GREASE value; got {:?}",
+        "Safari-27 H3 advertises 3 TLS 1.3 cipher suites led by one GREASE value; got {:?}",
         parsed.cipher_suites
     );
     assert!(
@@ -1226,7 +1226,7 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
     ];
     assert_eq!(
         order, expected_order,
-        "extension order must be the static Safari-26 H3 table (GREASE by class, no EMS/reneg)"
+        "extension order must be the static Safari-27 H3 table (GREASE by class, no EMS/reneg)"
     );
     // The two GREASE bookends must be DISTINCT values (RFC 8701), and the hello is
     // cold-start: no pre_shared_key (0x29) / early_data (0x2a).
@@ -1291,7 +1291,7 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
     //    random start, with no vendor id (26.3's trailing 0xff080808 is gone). The
     //    confirmed VALUES are asserted too — EXCEPT initial_max_data (0x04), whose
     //    number is the single runtime-read value (assert presence only).
-    const SAFARI_26_3_VENDOR_TP: u64 = 0xff08_0808;
+    const LEGACY_26_3_VENDOR_TP: u64 = 0xff08_0808;
     let tp_body =
         extension_body(&record, 0x0039).expect("quic_transport_parameters (0x39) present");
     let tp = parse_transport_params(&tp_body).expect("0x39 body parses as TP list");
@@ -1310,7 +1310,7 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
         "transport-param ids must be a rotation of the confirmed Safari 27.2 set (no 0x03/0x08/0x0a/0x0b/0x0c/0x20); got {tp_ids:x?}"
     );
     assert!(
-        !tp_ids.contains(&SAFARI_26_3_VENDOR_TP),
+        !tp_ids.contains(&LEGACY_26_3_VENDOR_TP),
         "Safari 26.3's vendor id 0xff080808 must be omitted (27.2 dropped it)"
     );
     for dropped in [0x03_u64, 0x08, 0x0a, 0x0b, 0x0c, 0x20] {
@@ -1319,7 +1319,7 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
             "transport-param {dropped:#x} must be omitted per the confirmed spec"
         );
     }
-    // max_datagram_frame_size (0x20) is ABSENT: full disassembly confirms Safari-26
+    // max_datagram_frame_size (0x20) is ABSENT: full disassembly confirms Safari-27
     // sends no 0x20 for plain H3 (no datagrams), and ParallaX's reachability probe
     // now rides QUIC uni streams, so quinn's datagram support is disabled too.
     assert!(
@@ -1375,7 +1375,7 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
         Some(64),
         "active_connection_id_limit must be Safari's 64 (vendored CidQueue::LEN)"
     );
-    // initial_source_connection_id (0x0f) must be present AND zero-length: Safari-26
+    // initial_source_connection_id (0x0f) must be present AND zero-length: Safari-27
     // emits it with length 0 (full disassembly), and ParallaX's client uses a
     // zero-length source CID so the advertised value equals the Initial header SCID
     // (RFC 9000 §7.3).
@@ -1425,9 +1425,9 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
 
 /// JA4-QUIC fingerprint oracle for the UDP leg.
 ///
-/// The TCP camouflage's ClientHello is pinned to the real Safari-26 JA4 by
+/// The TCP camouflage's ClientHello is pinned to the real Safari-27 JA4 by
 /// `ja4_census_oracle.rs`, and the QUIC ClientHello's *structure* is pinned by
-/// `udp_leg_clienthello_matches_safari26_h3_structure` above — but the QUIC
+/// `udp_leg_clienthello_matches_safari27_h3_structure` above — but the QUIC
 /// *fingerprint* (JA4q) was never validated. `ja4_quic` existed only to be unit-
 /// tested on a synthetic hello; the real captured product QUIC ClientHello never
 /// flowed through it. This test closes that asymmetry so a JA4q drift on the QUIC
@@ -1445,11 +1445,11 @@ async fn udp_leg_clienthello_matches_safari26_h3_structure() {
 ///      Mirrors `ja4_census_oracle.rs::live_full_ja4_is_census_member_across_grease_samples`,
 ///      which loops several rounds so the invariance is not a two-sample fluke.
 #[tokio::test]
-async fn udp_leg_clienthello_ja4_quic_matches_safari26_h3_oracle() {
+async fn udp_leg_clienthello_ja4_quic_matches_safari27_h3_oracle() {
     use crate::gfw_sim::detection::sni_filter::parse_client_hello;
     use crate::gfw_sim::detection::tls_fingerprint::ja4_quic;
 
-    // The full JA4_a prefix is fixed by the Safari-26 H3 shape (see the structure
+    // The full JA4_a prefix is fixed by the Safari-27 H3 shape (see the structure
     // test): q(uic) 13 d(sni) 03(ciphers) 11(exts) h3(alpn).
     const EXPECTED_JA4_A: &str = "q13d0311h3";
     // Rotate SNIs so successive captures draw independent GREASE codepoints (the
@@ -1827,7 +1827,7 @@ fn scenario_12_traffic_shaping_detector_catches_naive_shapers_and_passes_paralla
 }
 
 /// Scenario 13: Pure-Rust Deep Learning (1D-CNN) + GBDT Ensemble Proxy Classifier.
-/// Proves held-out ROC-AUC >= 0.92 against real Safari 26 fixtures, detects
+/// Proves held-out ROC-AUC >= 0.92 against real Safari 27 fixtures, detects
 /// unseen proxy flows with feature attribution, and passes browser-shaped traffic.
 #[test]
 fn scenario_13_dl_1d_cnn_and_gbdt_ensemble_detects_proxies_and_passes_safari() {
@@ -2625,7 +2625,7 @@ fn scenario_17_live_e2e_parallax_full_traffic_capture_and_gfw_analysis() {
     });
     print_report(&report);
 
-    // 1) Positive indistinguishability: live ClientHello recognized as real Safari 26.
+    // 1) Positive indistinguishability: live ClientHello recognized as real Safari 27.
     assert_eq!(
         report
             .layer_verdicts
@@ -2634,7 +2634,7 @@ fn scenario_17_live_e2e_parallax_full_traffic_capture_and_gfw_analysis() {
             .expect("tls_fingerprint must run")
             .kind,
         VerdictKind::Allow,
-        "live ParallaX ClientHello must be recognized as real Safari 26"
+        "live ParallaX ClientHello must be recognized as real Safari 27"
     );
     // 2) Full-traffic statistical, shaping, TLS-in-TLS, regional, and DL layers ALL ran!
     for required_layer in [
@@ -3512,7 +3512,7 @@ fn scenario_18_live_https_over_parallax_red_team_experiment() {
                 .expect("tls_fingerprint ran")
                 .kind,
             VerdictKind::Allow,
-            "{label}: live ClientHello must match Safari 26"
+            "{label}: live ClientHello must match Safari 27"
         );
         assert_eq!(
             report

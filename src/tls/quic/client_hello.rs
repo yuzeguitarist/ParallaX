@@ -1,4 +1,4 @@
-//! Safari-26 H3 ClientHello assembly for the hand-written QUIC TLS client.
+//! Safari-27 H3 ClientHello assembly for the hand-written QUIC TLS client.
 //!
 //! Emits the handshake message (`type 0x01 || u24 len || body`) carried in the
 //! Initial CRYPTO stream — NOT a TLS record (QUIC has no record layer). The wire
@@ -26,7 +26,7 @@ use super::QuicTlsError;
 const HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const TLS12_LEGACY_VERSION: u16 = 0x0303;
 
-// Extension codepoints, in Safari-26 H3 wire order.
+// Extension codepoints, in Safari-27 H3 wire order.
 const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_STATUS_REQUEST: u16 = 0x0005;
 const EXT_SUPPORTED_GROUPS: u16 = 0x000a;
@@ -39,7 +39,7 @@ const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002d;
 const EXT_KEY_SHARE: u16 = 0x0033;
 const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
 /// `early_data` (RFC 8446 §4.2.10): empty in a 0-RTT ClientHello. Sent right after
-/// `psk_key_exchange_modes`, matching the Safari 26.4 0-RTT wire order.
+/// `psk_key_exchange_modes`, matching the Safari 27.4 0-RTT wire order.
 const EXT_EARLY_DATA: u16 = 0x002a;
 /// `pre_shared_key` (RFC 8446 §4.2.11): MUST be the last extension, after the
 /// trailing GREASE, carrying the ticket identity + the PSK binder.
@@ -80,7 +80,7 @@ pub(crate) struct ClientHelloParams<'a> {
     pub resumption: Option<ResumptionParams<'a>>,
 }
 
-/// Build the Safari-26 H3 ClientHello handshake message.
+/// Build the Safari-27 H3 ClientHello handshake message.
 pub(crate) fn build_client_hello(params: &ClientHelloParams) -> Result<Vec<u8>, QuicTlsError> {
     if params.mlkem768_public.len() != MLKEM768_PUBLIC_KEY_LEN {
         return Err(QuicTlsError::Crypto("ML-KEM-768 public key length".into()));
@@ -98,7 +98,7 @@ pub(crate) fn build_client_hello(params: &ClientHelloParams) -> Result<Vec<u8>, 
     body.push(1);
     body.push(0);
 
-    // extensions, in the fixed Safari-26 H3 order with GREASE bookends.
+    // extensions, in the fixed Safari-27 H3 order with GREASE bookends.
     let mut ext = Vec::with_capacity(1410);
     push_ext(&mut ext, params.grease.extension, &[])?;
     push_ext(
@@ -131,7 +131,7 @@ pub(crate) fn build_client_hello(params: &ClientHelloParams) -> Result<Vec<u8>, 
     )?;
     push_ext(&mut ext, EXT_PSK_KEY_EXCHANGE_MODES, &[1, 1])?;
     // 0-RTT resumption: `early_data` sits right after psk_key_exchange_modes and
-    // before supported_versions (the Safari 26.4 0-RTT wire order); empty body.
+    // before supported_versions (the Safari 27.4 0-RTT wire order); empty body.
     if params.resumption.is_some() {
         push_ext(&mut ext, EXT_EARLY_DATA, &[])?;
     }
@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn clienthello_matches_safari26_h3_structure() {
+    fn clienthello_matches_safari27_h3_structure() {
         let msg = sample_client_hello();
         let (ciphers, sid_len, order) = parse(&msg);
 
@@ -385,7 +385,7 @@ mod tests {
         assert!(order[0].1.is_empty(), "leading GREASE len 0");
         assert_eq!(order.last().unwrap().1, vec![0x00], "trailing GREASE len 1");
 
-        // Static Safari-26 H3 table between the GREASE bookends.
+        // Static Safari-27 H3 table between the GREASE bookends.
         assert_eq!(
             &types[1..types.len() - 1],
             &[

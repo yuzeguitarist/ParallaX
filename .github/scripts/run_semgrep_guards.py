@@ -49,7 +49,7 @@ RUST_INPUTS = {
                                 "src/transport/udp/quic/spaces.rs"},
     "check_quic_packet_guards.py": {"src/transport/udp/quic/conn.rs"},
     "check_replay_persistence.py": {"src/crypto/replay.rs"},
-    "check_tls_drain.py": {"src/tls/safari26.rs"},
+    "check_tls_drain.py": {"src/tls/safari27.rs"},
 }
 RUST_PATH = re.compile(r"src/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.rs")
 

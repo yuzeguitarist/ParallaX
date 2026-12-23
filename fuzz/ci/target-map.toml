@@ -55,7 +55,7 @@ sanitizer = "address"
 rss = 1024
 max_len = 4096
 timeout = 20
-paths = ["src/tls/client_hello.rs", "src/tls/record.rs", "src/tls/safari26.rs"]
+paths = ["src/tls/client_hello.rs", "src/tls/record.rs", "src/tls/safari27.rs"]
 
 [targets.tls_server_hello]
 sanitizer = "address"
@@ -69,7 +69,7 @@ sanitizer = "address"
 rss = 2048
 max_len = 4194304
 timeout = 25
-paths = ["src/tls/safari26.rs", "src/tls/record.rs"]
+paths = ["src/tls/safari27.rs", "src/tls/record.rs"]
 
 [targets.server_decide_inbound]
 sanitizer = "address"

@@ -1,16 +1,16 @@
-//! Regression baseline that locks the Safari 26 ParallaX ClientHello against
-//! real Safari 26.4 (macOS Tahoe) captures.
+//! Regression baseline that locks the Safari 27 ParallaX ClientHello against
+//! real Safari 27 (macOS 27) captures.
 //!
-//! The fixtures under `tests/fixtures/safari26_*.bin` are raw TLS records
-//! taken from `tcpdump -i en0 'tcp port 443'` while Safari 26.4 fetched the
-//! corresponding hostname. They are the ground truth that the Safari26
-//! profile is calibrated against in `src/tls/safari26.rs`.
+//! The fixtures under `tests/fixtures/safari27_*.bin` are raw TLS records
+//! taken from `tcpdump -i en0 'tcp port 443'` while Safari 27.4 fetched the
+//! corresponding hostname. They are the ground truth that the Safari27
+//! profile is calibrated against in `src/tls/safari27.rs`.
 //!
-//! These tests drive the Safari 26 handwritten TLS backend directly so the
+//! These tests drive the Safari 27 handwritten TLS backend directly so the
 //! ParallaX ClientHello bytes are the exact ones produced by the maintained
 //! TLS camouflage path, not a synthetic snapshot.
 
-use parallax::{crypto::session::X25519KeyPair, tls::safari26::Safari26TlsCamouflage};
+use parallax::{crypto::session::X25519KeyPair, tls::safari27::Safari27TlsCamouflage};
 
 const TLS12: u16 = 0x0303;
 const TLS13: u16 = 0x0304;
@@ -35,16 +35,16 @@ const GROUP_SECP256R1: u16 = 0x0017;
 const GROUP_SECP384R1: u16 = 0x0018;
 const GROUP_SECP521R1: u16 = 0x0019;
 
-/// TLS 1.3 cipher suites in Safari 26.4 ClientHello order.
+/// TLS 1.3 cipher suites in Safari 27.4 ClientHello order.
 const SAFARI_TLS13_CIPHER_PREFIX: &[u16] = &[0x1302, 0x1303, 0x1301];
 
-/// Full Safari 26.4 cipher suite list without the leading GREASE value.
+/// Full Safari 27.4 cipher suite list without the leading GREASE value.
 const SAFARI_CIPHERS: &[u16] = &[
     0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009, 0xc014,
     0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
 ];
 
-/// Safari 26.4 supported_groups (without GREASE), in apple.com wire order.
+/// Safari 27.4 supported_groups (without GREASE), in apple.com wire order.
 const SAFARI_SUPPORTED_GROUPS: &[u16] = &[
     GROUP_X25519_MLKEM768,
     GROUP_X25519,
@@ -53,7 +53,7 @@ const SAFARI_SUPPORTED_GROUPS: &[u16] = &[
     GROUP_SECP521R1,
 ];
 
-/// Safari 26.4 signature_algorithms in apple.com wire order, including the
+/// Safari 27.4 signature_algorithms in apple.com wire order, including the
 /// duplicated `rsa_pss_rsae_sha384` (0x0805) entry Apple emits twice.
 const SAFARI_SIGNATURE_ALGORITHMS_REAL: &[u16] = &[
     0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
@@ -75,9 +75,9 @@ const SAFARI_EXTENSION_ORDER_WITHOUT_GREASE: &[u16] = &[
     EXT_COMPRESS_CERTIFICATE,
 ];
 
-const SAFARI_APPLE_FIXTURE: &[u8] = include_bytes!("fixtures/safari26_apple_com_clienthello.bin");
+const SAFARI_APPLE_FIXTURE: &[u8] = include_bytes!("fixtures/safari27_apple_com_clienthello.bin");
 const SAFARI_CLOUDFLARE_FIXTURE: &[u8] =
-    include_bytes!("fixtures/safari26_cloudflare_com_clienthello.bin");
+    include_bytes!("fixtures/safari27_cloudflare_com_clienthello.bin");
 
 #[test]
 fn safari_fixture_apple_com_matches_known_shape() {
@@ -303,7 +303,7 @@ fn assert_parallax_matches_safari(safari: &ClientHelloFields, parallax: &ClientH
     assert_eq!(
         non_grease(&parallax.cipher_suites),
         SAFARI_CIPHERS,
-        "ParallaX cipher_suites must match Safari 26.4"
+        "ParallaX cipher_suites must match Safari 27.4"
     );
     assert_eq!(
         non_grease(&safari.cipher_suites),
@@ -371,7 +371,7 @@ fn assert_parallax_matches_safari(safari: &ClientHelloFields, parallax: &ClientH
     // Safari path reproduces the duplicate verbatim.
     assert_eq!(
         parallax.signature_algorithms, SAFARI_SIGNATURE_ALGORITHMS_REAL,
-        "ParallaX signature_algorithms must match Safari 26.4 exactly \
+        "ParallaX signature_algorithms must match Safari 27.4 exactly \
          (including the duplicate 0x0805)"
     );
     assert_eq!(
@@ -429,7 +429,7 @@ fn assert_parallax_matches_safari(safari: &ClientHelloFields, parallax: &ClientH
     assert_eq!(
         non_grease(&parallax.extensions),
         SAFARI_EXTENSION_ORDER_WITHOUT_GREASE,
-        "ParallaX extension order must match Safari 26.4"
+        "ParallaX extension order must match Safari 27.4"
     );
     assert_eq!(
         non_grease(&safari.extensions),
@@ -451,15 +451,15 @@ fn assert_parallax_matches_safari(safari: &ClientHelloFields, parallax: &ClientH
 
 /// Drive the Safari backend just far enough to materialise the ClientHello
 /// bytes. We deliberately do not run a full handshake here because
-/// `Safari26TlsSession::complete` also writes the HTTP/2 connection
+/// `Safari27TlsSession::complete` also writes the HTTP/2 connection
 /// preface, which requires a real h2 peer. For fingerprint regression we only
 /// need the wire-level ClientHello.
 fn generate_parallax_safari_client_hello() -> Vec<u8> {
     let server = X25519KeyPair::generate();
     let psk = b"0123456789abcdef0123456789abcdef";
-    let session = Safari26TlsCamouflage
+    let session = Safari27TlsCamouflage
         .start("apple.com".to_owned(), psk, &server.public)
-        .expect("start Safari 26 ParallaX TLS camouflage");
+        .expect("start Safari 27 ParallaX TLS camouflage");
     session.client_hello_bytes().to_vec()
 }
 

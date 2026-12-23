@@ -11,6 +11,6 @@ use libfuzzer_sys::fuzz_target;
 // Run with an RSS cap so the OOM is reported as a crash instead of killing the
 // host, e.g.  cargo +nightly fuzz run tls_compressed_cert -- -rss_limit_mb=2048
 fuzz_target!(|data: &[u8]| {
-    let _ = parallax::tls::safari26::fuzz::parse_compressed_certificate_body(data);
-    let _ = parallax::tls::safari26::fuzz::parse_certificate_body(data);
+    let _ = parallax::tls::safari27::fuzz::parse_compressed_certificate_body(data);
+    let _ = parallax::tls::safari27::fuzz::parse_certificate_body(data);
 });

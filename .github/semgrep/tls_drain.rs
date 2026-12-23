@@ -15,7 +15,7 @@ async fn drain_post_handshake(stream: &mut TcpStream) -> Result<usize, Error> {
                 reader.read_record_into(&mut record),
             ).await {
                 Ok(result) => result,
-                Err(_) => { return Err(Safari26TlsError::Handshake("partial".to_owned())) }
+                Err(_) => { return Err(Safari27TlsError::Handshake("partial".to_owned())) }
             },
         };
         match read {
@@ -105,7 +105,7 @@ async fn process_post_handshake_record(&mut self, stream: &mut TcpStream, keys: 
     }
     self.pending_post_handshake.extend_from_slice(plaintext);
     let mut consumed = 0;
-    while let Some(message) = parse_post_handshake_message(&self.pending_post_handshake[consumed..]).map_err(|message| Safari26TlsError::Handshake(message.to_owned()))? {
+    while let Some(message) = parse_post_handshake_message(&self.pending_post_handshake[consumed..]).map_err(|message| Safari27TlsError::Handshake(message.to_owned()))? {
         match message {
             PostHandshakeMessage::NewSessionTicket(total) => { consumed += total; }
             PostHandshakeMessage::KeyUpdate { request_update } => {
@@ -175,7 +175,7 @@ async fn open_http2_connection() -> Result<usize, Error> {
     if !keys.negotiated_h2() {
         return self.drain_post_handshake(stream, keys).await;
     }
-    let fingerprint = Http2Fingerprint::safari26();
+    let fingerprint = Http2Fingerprint::safari27();
     let mut flight = fingerprint.connection_preface()?;
     flight.extend_from_slice(&fingerprint.headers_frame_with_language(&self.sni, &self.accept_language)?);
     self.write_application_data(stream, keys, &flight).await?;
@@ -189,7 +189,7 @@ async fn open_http2_connection() -> Result<usize, Error> {
     if !keys.negotiated_h2() {
         return self.drain_post_handshake(stream, keys).await;
     }
-    let fingerprint = Http2Fingerprint::safari26();
+    let fingerprint = Http2Fingerprint::safari27();
     let mut flight = fingerprint.connection_preface()?;
     flight.extend_from_slice(&fingerprint.headers_frame_with_language(&self.sni, &self.accept_language)?);
     let observed = self.drain_post_handshake(stream, keys).await?;
@@ -217,7 +217,7 @@ async fn await_http2_peer_settings() -> Result<(), Error> {
                 match tokio::time::timeout_at(record_deadline, reader.read_record_into(&mut record)).await {
                     Ok(result) => result?,
                     Err(_) => {
-                        return Err(Safari26TlsError::Handshake("partial".to_owned()))
+                        return Err(Safari27TlsError::Handshake("partial".to_owned()))
                     }
                 }
             }

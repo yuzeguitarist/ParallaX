@@ -1,14 +1,14 @@
-//! Shared Safari-26 ClientHello shape primitives.
+//! Shared Safari-27 ClientHello shape primitives.
 //!
 //! This module is the single source of truth for the GREASE machinery and the
 //! structurally load-bearing ClientHello byte-builders (cipher list, supported
 //! groups, signature algorithms incl. Apple's duplicate `0x0805`, key_share
 //! container, supported versions). Two callers consume it:
 //!
-//! * the handwritten TCP camouflage path in [`super::safari26`], which assembles
+//! * the handwritten TCP camouflage path in [`super::safari27`], which assembles
 //!   a full ClientHello record from these extension bodies, and
 //! * the hand-written QUIC TLS engine in [`super::quic`], which assembles the
-//!   Safari-26 H3 ClientHello handshake message from the same GREASE rules and the
+//!   Safari-27 H3 ClientHello handshake message from the same GREASE rules and the
 //!   same exact `signature_algorithms` bytes.
 //!
 //! Keeping both paths on one builder guarantees the GREASE classes and the kept
@@ -72,7 +72,7 @@ const _: () = assert!(
 /// cipher, the first (len-0) extension, the supported_groups/key_share/
 /// supported_versions lead, and the last (len-1) extension. The first and last
 /// extension GREASE are drawn INDEPENDENTLY at random and only forced to differ
-/// — matching real Safari 26 wire behavior. Measured first/last index deltas
+/// — matching real Safari 27 wire behavior. Measured first/last index deltas
 /// across confirmed Safari ClientHellos span {1, 4, 6, 15} (captures
 /// `~/Desktop/safari-tcp`), so the last is NOT a fixed derivation of the first:
 /// neither a `value ^ 0x1010` (current BoringSSL master) nor a `(idx+1) % 16`
@@ -149,7 +149,7 @@ impl GreaseSet {
     }
 }
 
-/// The 20-suite Safari-26 cipher list (GREASE-led). Identical for the TCP and H3
+/// The 20-suite Safari-27 cipher list (GREASE-led). Identical for the TCP and H3
 /// paths: libquic's `quic_crypto_tls_setup` does NOT prune to pure-1.3 suites, so
 /// pruning would itself be a tell.
 pub(crate) fn safari_cipher_suites(grease: GreaseSet) -> [u16; 21] {
@@ -178,11 +178,11 @@ pub(crate) fn safari_cipher_suites(grease: GreaseSet) -> [u16; 21] {
     ]
 }
 
-/// Safari-26 QUIC ClientHello cipher list: GREASE + the 3 TLS 1.3 AEAD suites
+/// Safari-27 QUIC ClientHello cipher list: GREASE + the 3 TLS 1.3 AEAD suites
 /// ONLY. QUIC pins TLS 1.3, so the cipher_suites prune to 1.3 — UNLIKE the
 /// TCP/H2 path's 21-suite (1.2+1.3) [`safari_cipher_suites`] list. Reusing TCP's
 /// full list over QUIC is an instant tell (confirmed 2026-06-22 against real
-/// Safari 26.4 H3 wire: the QUIC ClientHello carries exactly GREASE,1302,1303,1301).
+/// Safari 27.4 H3 wire: the QUIC ClientHello carries exactly GREASE,1302,1303,1301).
 pub(crate) fn safari_quic_cipher_suites(grease: GreaseSet) -> [u16; 4] {
     [
         grease.cipher,
@@ -242,7 +242,7 @@ pub(crate) fn write_signature_algorithms_extension(out: &mut Vec<u8>) {
 ///
 /// `mlkem768_public` MUST be [`MLKEM768_PUBLIC_KEY_LEN`] bytes; the caller checks.
 /// Prefer [`key_share_extension_distinct`] so the hybrid share's X25519 component
-/// and the standalone X25519 share carry independent keys, matching real Safari 26.
+/// and the standalone X25519 share carry independent keys, matching real Safari 27.
 pub(crate) fn key_share_extension(
     grease_group: u16,
     mlkem768_public: &[u8],
@@ -253,7 +253,7 @@ pub(crate) fn key_share_extension(
 
 /// `key_share` extension body with independent X25519 public keys for the
 /// X25519MLKEM768 hybrid share and the standalone X25519 share — matching real
-/// Safari 26 wire captures (`tests/fixtures/safari26_*_clienthello.bin`), where
+/// Safari 27 wire captures (`tests/fixtures/safari27_*_clienthello.bin`), where
 /// reusing the same 32-byte key in both shares is a 100%-TPR DPI signature.
 ///
 /// `mlkem768_public` MUST be [`MLKEM768_PUBLIC_KEY_LEN`] bytes; the caller checks.

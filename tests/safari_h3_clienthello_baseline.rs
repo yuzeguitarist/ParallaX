@@ -1,8 +1,8 @@
-//! Regression baseline locking the Safari 26.4 QUIC (H3) ClientHello structure
+//! Regression baseline locking the Safari 27.4 QUIC (H3) ClientHello structure
 //! against a real public-internet capture (server-side keylog decrypt, 2026-06).
 //!
-//! The fixture `tests/fixtures/safari26_h3_clienthello.bin` is the reassembled
-//! ClientHello handshake message from a real Safari 26.4 H3 connection, REDACTED
+//! The fixture `tests/fixtures/safari27_h3_clienthello.bin` is the reassembled
+//! ClientHello handshake message from a real Safari 27.4 H3 connection, REDACTED
 //! so it carries no per-machine or identifying data: the per-connection
 //! `client_random` and the `key_share` ephemeral public keys are zeroed, and the
 //! SNI host_name is replaced with `example.com`. Everything that is a stable
@@ -12,7 +12,7 @@
 //! This catches drift in any of those, e.g. accidentally reusing the TCP path's
 //! 21-suite (1.2+1.3) cipher list over QUIC, or re-adding `ec_point_formats`.
 
-const CH: &[u8] = include_bytes!("fixtures/safari26_h3_clienthello.bin");
+const CH: &[u8] = include_bytes!("fixtures/safari27_h3_clienthello.bin");
 
 fn is_grease(v: u16) -> bool {
     v & 0x0f0f == 0x0a0a && (v >> 8) == (v & 0x00ff)

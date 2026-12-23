@@ -598,21 +598,21 @@ fn generated_http3_settings_parser_and_shape_checks_match_independent_values() {
         }
         let parsed = http3::parse_settings_payload(&wire).unwrap();
         prop_assert_eq!(parsed.as_slice(), expected.as_slice());
-        prop_assert!(http3::is_safari26_settings(&parsed));
+        prop_assert!(http3::is_safari27_settings(&parsed));
         for order in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
-            prop_assert!(!http3::is_safari26_settings(
+            prop_assert!(!http3::is_safari27_settings(
                 &order.map(|index| expected[index])
             ));
         }
         for setting in &expected {
             let mut duplicate = parsed.clone();
             duplicate.push(*setting);
-            prop_assert!(!http3::is_safari26_settings(&duplicate));
+            prop_assert!(!http3::is_safari27_settings(&duplicate));
         }
         for at in 0..2 {
             let mut invalid = expected;
             invalid[at].value ^= 1;
-            prop_assert!(!http3::is_safari26_settings(&invalid));
+            prop_assert!(!http3::is_safari27_settings(&invalid));
         }
         Ok(())
     });

@@ -31,12 +31,12 @@ def scan(semgrep, target, require_clean=False):
 
 
 def mutations(semgrep):
-    source = (ROOT / "src/tls/safari26.rs").read_text()
+    source = (ROOT / "src/tls/safari27.rs").read_text()
     start = source.index("    async fn drain_post_handshake(")
     end = source.index("    async fn open_http2_connection(", start)
     drain = source[start:end]
     boundary = "                None if reader.at_record_boundary() => return Ok(observed),\n"
-    timeout_error = """                        return Err(Safari26TlsError::Handshake(
+    timeout_error = """                        return Err(Safari27TlsError::Handshake(
                             "post-handshake drain timed out mid-record".to_owned(),
                         ))"""
     variants = {
@@ -215,7 +215,7 @@ def main():
     if result.returncode:
         raise RuntimeError(result.stdout + result.stderr)
     print(result.stdout.strip())
-    scan(args.semgrep, ROOT / "src/tls/safari26.rs", require_clean=True)
+    scan(args.semgrep, ROOT / "src/tls/safari27.rs", require_clean=True)
     mutations(args.semgrep)
     print("TLS opening and ready-only drain AST rules: passed (source, fixtures, mutations)")
 

@@ -41,7 +41,7 @@ TLS `ApplicationData`.
 
 1. The SOCKS5 parser accepts only CONNECT requests.
 2. The client opens a TCP connection to `client.server_addr`.
-3. `Safari26TlsCamouflage::start` builds a real TLS ClientHello and embeds
+3. `Safari27TlsCamouflage::start` builds a real TLS ClientHello and embeds
    ParallaX authentication material.
 4. The client skips bounded residual camouflage records, opens the server
    key-exchange record, and checks the configured data-AEAD policy before rekey.

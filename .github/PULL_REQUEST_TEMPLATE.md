@@ -37,7 +37,7 @@ diff. Delete sections that do not apply.
 
 - [ ] This change does **not** touch `src/tls/`, `src/fingerprint/`,
       `src/handshake/`, or `src/crypto/`.
-- [ ] If it does: the Safari-26 profile and `tests/fixtures/` parity tests still
+- [ ] If it does: the Safari-27 profile and `tests/fixtures/` parity tests still
       pass, and any changed wire bytes still match the imitated browser (explain
       below).
 - [ ] It does **not** introduce a new externally observable branch (distinct

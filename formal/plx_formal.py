@@ -4161,7 +4161,7 @@ MACHINE_ANCHORS: dict[str, dict[str, tuple[str, ...]]] = {
     "ParallaXZeroRtt": {
         "src/transport/udp/zero_rtt.rs": ("== ReplayInsertOutcome::Inserted",),
         "src/client/runtime.rs": (
-            "is_safari26_settings(&settings)",
+            "is_safari27_settings(&settings)",
             "take_session_ticket(",
         ),
         "src/tls/quic/server.rs": (
@@ -4982,7 +4982,7 @@ def correspond(root: Path = ROOT) -> None:
             "probe_client_read_and_verify(",
             "probe_client_over_bidi(",
             "ProbeOutcome::Verified",
-            "is_safari26_settings(&settings)",
+            "is_safari27_settings(&settings)",
             "take_session_ticket(",
             "reachability.store_quic_ticket(fresh)",
         ),

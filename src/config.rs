@@ -668,7 +668,7 @@ pub struct ClientConfig {
     pub data_aead: DataAeadPolicy,
     /// Optional `accept-language` header value advertised in the camouflage H2/H3
     /// request. Defaults (when unset) to the Safari en-US string
-    /// [`crate::fingerprint::http2::SAFARI26_ACCEPT_LANGUAGE`]. Operators in a
+    /// [`crate::fingerprint::http2::SAFARI27_ACCEPT_LANGUAGE`]. Operators in a
     /// region whose real Safari population is dominated by another locale can set
     /// their plausible value here so the fleet is not a single fixed `en-US`
     /// cross-connection invariant. The H2 business request (always-on TCP plane)

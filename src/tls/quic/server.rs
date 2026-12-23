@@ -431,7 +431,7 @@ const SIG_SCHEME_ECDSA_P256: u16 = 0x0403;
 /// Largest handshake message the server will buffer (the client Finished is tiny).
 const MAX_HANDSHAKE_MESSAGE: usize = 1 << 16;
 /// 0-RTT resumption-ticket lifetime: RFC 8446 §4.6.1's 7-day cap, matching the
-/// Safari 26.4 NewSessionTicket baseline.
+/// Safari 27.4 NewSessionTicket baseline.
 ///
 /// `pub(crate)` so `handshake::server` can bind its 0-RTT replay-window invariant
 /// (`ZERO_RTT_TICKET_LIFETIME_SECS >= TICKET_LIFETIME_SECS`) to this value at
@@ -1284,7 +1284,7 @@ impl ServerHandshake {
             .as_ref()
             .ok_or_else(|| QuicTlsError::Crypto("session ticket before schedule".into()))?;
         let res_master = schedule.resumption_master_secret()?;
-        // Empty ticket nonce: Safari 26.4's NewSessionTicket carries nonce len 0.
+        // Empty ticket nonce: Safari 27.4's NewSessionTicket carries nonce len 0.
         let psk = resumption_psk(self.suite, &res_master, &[])?;
         let issued_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)

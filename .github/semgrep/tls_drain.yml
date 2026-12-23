@@ -14,7 +14,7 @@ rules:
                 None => match timeout(TLS_RECORD_COMPLETION_TIMEOUT, $READER.read_record_into(&mut $RECORD)).await {
                   Ok(result) => result,
                   Err(_) => {
-                    return Err(Safari26TlsError::Handshake(...))
+                    return Err(Safari27TlsError::Handshake(...))
                   }
                 },
               };
@@ -173,7 +173,7 @@ rules:
             }
             self.pending_post_handshake.extend_from_slice(plaintext);
             let mut consumed = 0;
-            while let Some(message) = parse_post_handshake_message(&self.pending_post_handshake[consumed..]).map_err(|message| Safari26TlsError::Handshake(message.to_owned()))? {
+            while let Some(message) = parse_post_handshake_message(&self.pending_post_handshake[consumed..]).map_err(|message| Safari27TlsError::Handshake(message.to_owned()))? {
               ...
             }
             self.pending_post_handshake.drain(..consumed);
@@ -234,7 +234,7 @@ rules:
             None if $READER.at_record_boundary() => return Ok($OBSERVED),
             None => match timeout(TLS_RECORD_COMPLETION_TIMEOUT, $READER.read_record_into(...)).await {
               Ok(result) => result,
-              Err(_) => { return Err(Safari26TlsError::Handshake(...)) }
+              Err(_) => { return Err(Safari27TlsError::Handshake(...)) }
             },
           }
 
@@ -250,7 +250,7 @@ rules:
                 if !keys.negotiated_h2() {
                   return self.drain_post_handshake(stream, keys).await;
                 }
-                let fingerprint = Http2Fingerprint::safari26();
+                let fingerprint = Http2Fingerprint::safari27();
                 let mut flight = fingerprint.connection_preface()?;
                 flight.extend_from_slice(&fingerprint.headers_frame_with_language(&self.sni, &self.accept_language)?);
                 self.write_application_data(stream, keys, &flight).await?;
@@ -286,7 +286,7 @@ rules:
                   match tokio::time::timeout_at(record_deadline, reader.read_record_into(&mut record)).await {
                     Ok(result) => result?,
                     Err(_) => {
-                      return Err(Safari26TlsError::Handshake(...))
+                      return Err(Safari27TlsError::Handshake(...))
                     }
                   }
                 }

@@ -16,7 +16,7 @@ wired into the client and server runtimes, but it is **off by default**: setting
 reliable-stream carrier for single-Connect relays, mux-over-QUIC substreams, and
 `plx speed`'s optional QUIC run. While disabled, every path stays byte-identical
 on TCP. When enabled, its QUIC client already emits a
-Safari-26 H3-shaped ClientHello by default, but it stays off by default and is
+Safari-27 H3-shaped ClientHello by default, but it stays off by default and is
 not yet a production-ready operator mode, so it is for experimentation only. See
 the `[udp]`
 knobs in [Configuration Reference](Configuration-Reference.md) and the detector
@@ -38,7 +38,7 @@ context in [GFW Simulator & QUIC Research](<GFW-Simulator-&-QUIC-Research.md>).
 The product line favors one carefully shaped path over multiple half-maintained
 transports, so TCP/TLS is the default and the only fingerprint-hardened
 transport. The experimental UDP/QUIC fast plane exists for throughput
-experimentation; its QUIC client already emits a Safari-26 H3-shaped ClientHello
+experimentation; its QUIC client already emits a Safari-27 H3-shaped ClientHello
 by default, but it stays off by default and is not yet a production-ready
 operator mode. QUIC also remains important for the adversary model.
 

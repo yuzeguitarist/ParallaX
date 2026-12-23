@@ -393,7 +393,7 @@ struct RejectBallastCtx {
 /// performs no replay; it never changes the decision, only the timing).
 fn build_reject_ballast_ctx() -> Option<RejectBallastCtx> {
     let server = X25519KeyPair::generate();
-    let session = crate::tls::safari26::Safari26TlsCamouflage
+    let session = crate::tls::safari27::Safari27TlsCamouflage
         .start(
             "ballast.example".to_owned(),
             REJECT_BALLAST_PSK,
@@ -805,7 +805,7 @@ pub(crate) async fn build_quic_carrier_for_test(
 }
 
 /// 0-RTT resumption-ticket lifetime (RFC 8446 §4.6.1): 7 days, matching the
-/// Safari-26 NewSessionTicket baseline. The anti-replay window is sized to this so
+/// Safari-27 NewSessionTicket baseline. The anti-replay window is sized to this so
 /// a ticket stays replay-protected for exactly as long as it is valid.
 const ZERO_RTT_TICKET_LIFETIME_SECS: u64 = 604_800;
 /// Bind the cross-file invariant at compile time: the replay window here must be
@@ -5020,7 +5020,7 @@ async fn accept_probed_quic_from_peer(
 
 /// Serve the H3 reachability probe on an already-accepted (and source-IP-validated)
 /// fast-plane connection: open the control stream, accept + serve the request bidi,
-/// open the encoder stream, verify the client's Safari-26 H3 SETTINGS, and return the
+/// open the encoder stream, verify the client's Safari-27 H3 SETTINGS, and return the
 /// retained streams. Shared by the per-session ephemeral accept path
 /// ([`accept_probed_quic_from_peer`]) and the stable carrier handoff (which performs
 /// its own source-IP check on the routed connection before calling this).
@@ -5073,7 +5073,7 @@ async fn negotiate_probed_quic_on_conn(
     // first Initial. Every unauthenticated v1 Initial (no / forged / replayed marker)
     // is spliced verbatim to the real origin at datagram zero, BEFORE any ParallaX
     // QUIC byte is emitted, so an active prober reads the TRUE origin's SETTINGS +
-    // auth-failure behaviour, never this code path. The Safari-26 *client* SETTINGS
+    // auth-failure behaviour, never this code path. The Safari-27 *client* SETTINGS
     // sent here are therefore seen only by our own client (which expects them — the
     // LOCKSTEP below); they are not an origin-facing tell, and "drop on H3-probe
     // failure" only ever drops our own misbehaving client (a prober was already
@@ -5102,21 +5102,21 @@ async fn negotiate_probed_quic_on_conn(
         .ok()?;
     // Read + verify the client's H3 SETTINGS off its control stream (opened
     // before the bidi probe, so already in flight; no deadlock). A client that
-    // does not advertise Safari-26's SETTINGS is a protocol divergence; decline
+    // does not advertise Safari-27's SETTINGS is a protocol divergence; decline
     // (return None) so the session stays on TCP — the client, having seen a
     // Verified probe response, reports PX1P=Verified and the retention gate's
     // HardFail arm resets both ends cleanly.
     //
-    // LOCKSTEP: this requires the client's SETTINGS to be Safari-26-SHAPED — the
+    // LOCKSTEP: this requires the client's SETTINGS to be Safari-27-SHAPED — the
     // two QPACK params exact, the GREASE setting per-connection random so only its
-    // reserved form is checked (see `is_safari26_settings`). The client sends those
-    // (client runtime SETTINGS check). Both ends keep the Safari-26 client shape:
+    // reserved form is checked (see `is_safari27_settings`). The client sends those
+    // (client runtime SETTINGS check). Both ends keep the Safari-27 client shape:
     // since the carrier already spliced every unauthenticated Initial to the origin,
     // this SETTINGS exchange happens only between our own client and server (a prober
     // sees the TRUE origin's SETTINGS via the splice, never these), so the two sides
     // simply have to agree — they do.
     match crate::transport::udp::h3::read_peer_h3_settings(&conn).await {
-        Ok(settings) if crate::fingerprint::http3::is_safari26_settings(&settings) => {}
+        Ok(settings) if crate::fingerprint::http3::is_safari27_settings(&settings) => {}
         _ => {
             tracing::debug!(
                 cid,
@@ -6727,7 +6727,7 @@ async fn serve_mux_quic_substream_inner(
 
     let chunk_size = max_plaintext_len(traffic.max_padding);
 
-    // A business bidi opens with a Safari-26 request HEADERS frame (browser-plausible
+    // A business bidi opens with a Safari-27 request HEADERS frame (browser-plausible
     // HTTP/3 request lifecycle) before its relay DATA frames. Read+validate it off
     // the raw recv BEFORE wrapping the rest of the stream in the DATA-frame de-framer.
     // BOUNDED by the same control-read timeout as the ConnectRequest below: a client
@@ -11902,7 +11902,7 @@ mod tests {
         // equals the server mask_key = X25519(server.private, tls.pub), so the v4
         // carrier masks round-trip.
         let server = X25519KeyPair::generate();
-        let session = crate::tls::safari26::Safari26TlsCamouflage
+        let session = crate::tls::safari27::Safari27TlsCamouflage
             .start("example.com".to_owned(), PSK, &server.public)
             .unwrap();
         let record = session.client_hello_bytes().to_vec();
@@ -16697,7 +16697,7 @@ mod tests {
         for fragmented in [false, true] {
             let server_keys = X25519KeyPair::generate();
             let identity_keys = identity::keypair();
-            let mut session = crate::tls::safari26::Safari26TlsCamouflage
+            let mut session = crate::tls::safari27::Safari27TlsCamouflage
                 .start("example.com".to_owned(), PSK, &server_keys.public)
                 .unwrap();
             let first_client_record = session.client_hello_bytes().to_vec();

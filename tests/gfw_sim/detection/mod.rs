@@ -20,13 +20,13 @@
 //!   open-world one-class model; Xue et al. NDSS 2022.
 //! - [`traffic_shaping`]: 20-feature statistical packet/record & traffic-shaping
 //!   analyzer (length entropy, mod-64/pow2 padding quantization, constant-rate
-//!   pacing, Ljung-Box autocorrelation, lockstep alternation, JSD to Safari 26).
+//!   pacing, Ljung-Box autocorrelation, lockstep alternation, JSD to Safari 27).
 //! - [`tls_in_tls`]: encapsulated TLS-in-TLS handshake detector;
 //!   Xue et al. USENIX Security 2024.
 //! - [`cross_layer_rtt`]: cross-layer transport vs application RTT discrepancy;
 //!   Xue et al. NDSS 2025.
 //! - [`dl_classifier`]: pure-Rust 1D-CNN sequence neural network + GBDT
-//!   tabular ensemble with feature attribution, trained on Safari 26 fixtures
+//!   tabular ensemble with feature attribution, trained on Safari 27 fixtures
 //!   and six proxy families.
 //! - [`regional_firewall`]: Henan/Fujian provincial middleboxes (10-byte RST+ACK
 //!   payload, volatile TLD wildcards) + Aug 2025 port-443 surge block;

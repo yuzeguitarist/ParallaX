@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Maximum on-wire TLS record payload (the record `length` field: encrypted
-/// content + AEAD tag) the data plane emits. Real Safari 26 over TLS 1.3 emits
+/// content + AEAD tag) the data plane emits. Real Safari 27 over TLS 1.3 emits
 /// full application-data records of exactly **16401** bytes — `16384` plaintext
 /// `+ 1` TLS 1.3 inner content-type `+ 16` AEAD tag — measured across a bulk
 /// download (`~/Desktop/safari-tcp/big.pcap`, sole full-record bucket). The
@@ -2938,7 +2938,7 @@ mod tests {
     #[test]
     fn full_data_record_wire_length_matches_safari_16401() {
         // A1: a full data record's on-wire TLS `length` field must equal 16401 —
-        // identical to real Safari 26 (16384 plaintext + 1 inner-type + 16 tag)
+        // identical to real Safari 27 (16384 plaintext + 1 inner-type + 16 tag)
         // and to ParallaX's own camouflage path — so no camouflage→data record-size
         // switch is observable. With the default (0,0) padding profile a full
         // record carries `max_plaintext_len()` = 16383 plaintext, then +2 self-pad

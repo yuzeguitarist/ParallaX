@@ -25,10 +25,10 @@ test_tool = "nextest"
 #     below (CLI overrides config), so both are kept in sync and a plain local
 #     `cargo mutants` matches the nightly scope.
 
-# Mutate ONLY the two highest-signal files: the Safari 2.6 TLS fingerprint shape
+# Mutate ONLY the two highest-signal files: the Safari 27 TLS fingerprint shape
 # and the handshake auth / MAC path.
 examine_globs = [
-    "src/tls/safari26.rs",
+    "src/tls/safari27.rs",
     "src/crypto/auth.rs",
 ]
 
@@ -38,7 +38,7 @@ examine_globs = [
 # tests/mldsa_acvp.rs against the pqcrypto reference), NOT by the `--lib`-only test
 # scope used here, so its mutants would surface as false MISSED signal under a
 # crypto-module sweep. This exclude is inert for the nightly run (which only
-# examines safari26.rs + auth.rs) and only matters for a manual `module=crypto`
+# examines safari27.rs + auth.rs) and only matters for a manual `module=crypto`
 # dispatch of nightly-mutants.yml.
 exclude_globs = [
     "tests/**",
@@ -67,7 +67,7 @@ exclude_re = ["post_handshake_proofs::"]
 # robustness checks, not byte-flip / label-swap oracles. The kept set is exactly
 # the indistinguishability + auth oracle surface:
 #   --lib  ............... auth.rs mod tests (MAC / auth-tail / timestamp) +
-#                          safari26.rs unit tests (fingerprint shape)
+#                          safari27.rs unit tests (fingerprint shape)
 #   safari_parity_baseline, safari_h2_parity_baseline,
 #   ja4_census_oracle  ... byte-exact ClientHello + JA4 fingerprint oracles
 #   gfw_simulator, gfw_sim_provenance  in-memory censor sim over the real CH

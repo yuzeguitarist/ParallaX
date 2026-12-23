@@ -1,7 +1,7 @@
 //! Hand-written, transport-agnostic TLS 1.3 client engine for QUIC (RFC 9001).
 //!
 //! This is ParallaX's own TLS 1.3 client state machine. It owns the visible QUIC
-//! handshake wire image (a byte-faithful Safari-26 H3 ClientHello) and the full
+//! handshake wire image (a byte-faithful Safari-27 H3 ClientHello) and the full
 //! QUIC key schedule, with **no dependency on rustls and no dependency on quinn**.
 //! The crate's hand-written QUIC transport ([`crate::transport::udp::quic`])
 //! drives it directly through the transport-neutral API exported here.
@@ -131,7 +131,7 @@ impl QuicTlsError {
 /// Immutable configuration shared across handshakes from one client endpoint.
 ///
 /// Rustls-free analogue of the old `rustls::ClientConfig` the QUIC carrier used.
-/// The Safari-26 ClientHello shape, the pinned post-quantum-hybrid key exchange,
+/// The Safari-27 ClientHello shape, the pinned post-quantum-hybrid key exchange,
 /// and TLS-1.3-only are all hard-coded by the engine (they are camouflage
 /// invariants, not knobs); only the cert verifier and ALPN are configurable.
 #[derive(Clone)]
@@ -180,7 +180,7 @@ pub use handshake::{ClientHandshake, KeyChange};
 
 // Expose the pre-auth QUIC-TLS parser fuzz wrappers (the `handshake` module is
 // private, so re-export its fuzz submodule as `crate::tls::quic::fuzz`) — mirrors
-// how `crate::tls::safari26::fuzz` surfaces the TCP-plane twins.
+// how `crate::tls::safari27::fuzz` surfaces the TCP-plane twins.
 #[cfg(fuzzing)]
 pub use handshake::fuzz;
 

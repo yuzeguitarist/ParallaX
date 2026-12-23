@@ -7,7 +7,7 @@
 //! The crate's in-crate `#[cfg(test)]` loopback tests
 //! (`src/client/runtime.rs::socks_client_reaches_target_through_parallax_server_with_large_payloads`
 //! and friends) already drive the full client+server path, but they can only do
-//! so because `verify_server_certificate` in `src/tls/safari26.rs` has a
+//! so because `verify_server_certificate` in `src/tls/safari27.rs` has a
 //! `#[cfg(test)]`-only escape that accepts a fixed loopback camouflage cert by
 //! SHA-256. That escape is compiled ONLY when the crate itself is built with
 //! `--cfg test` (i.e. `cargo test --lib`); it does NOT exist in the library an
@@ -19,14 +19,14 @@
 //! through real webpki verification, the test mints a throwaway CA + an
 //! `example.com` leaf with `rcgen`, installs the CA into the process trust store
 //! via `SSL_CERT_FILE` (honored by `rustls-native-certs`, which
-//! `safari26::native_roots()` calls), and has the loopback camouflage origin
+//! `safari27::native_roots()` calls), and has the loopback camouflage origin
 //! present the leaf. The client then validates the origin exactly as in
 //! production: SNI match + a chain that terminates at a trusted root.
 //!
 //! What it asserts
 //! ---------------
 //! Driving a SOCKS5 app through the tunnel to a loopback echo target:
-//!   (a) the full authenticated handshake completes — Safari26 camouflage TLS
+//!   (a) the full authenticated handshake completes — Safari27 camouflage TLS
 //!       (spliced client<->origin through the ParallaX server) -> PQ rekey (PX1Q)
 //!       -> ML-DSA server-identity verify — because the target payload only
 //!       round-trips after every one of those stages succeeds (the local SOCKS
@@ -159,7 +159,7 @@ fn generate_camouflage_pki() -> CamouflagePki {
 }
 
 /// Write the CA to a temp file and point `SSL_CERT_FILE` at it so the client's
-/// `safari26::native_roots()` (via `rustls-native-certs`) trusts the loopback
+/// `safari27::native_roots()` (via `rustls-native-certs`) trusts the loopback
 /// origin's chain. Must run BEFORE the client's first handshake, since
 /// `native_roots()` memoizes the loaded roots in a process `OnceLock`. The
 /// returned guard owns the temp file; keep it alive for the whole test.
@@ -574,7 +574,7 @@ async fn run_roundtrip(pki: &CamouflagePki, force_predial: bool, tasks: &mut Fix
     let local_addr = spawn_local_client(upstream, &server_keys, &server_identity_keys, tasks).await;
 
     // SOCKS success is sent optimistically. Only the authenticated payload
-    // exchange below proves Safari26 TLS, PQ rekey and identity verification.
+    // exchange below proves Safari27 TLS, PQ rekey and identity verification.
     let app = connect_socks_target(local_addr, target_addr).await;
     let (mut app_read, mut app_write) = app.into_split();
 

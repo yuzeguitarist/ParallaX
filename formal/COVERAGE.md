@@ -88,7 +88,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/tls/quic/ticket.rs` | not-exhaustive | STEK-sealed ticket bytes |
 | `src/tls/quic/verify.rs` | not-exhaustive | certificate-chain bytes |
 | `src/tls/record.rs` | not-exhaustive | TLS record framing bytes |
-| `src/tls/safari26.rs` | bounded-elsewhere | Kani checks bounded post-handshake prefixes, KeyUpdate framing and minimal ticket vectors; Safari templates and the full TLS handshake are not proved |
+| `src/tls/safari27.rs` | bounded-elsewhere | Kani checks bounded post-handshake prefixes, KeyUpdate framing and minimal ticket vectors; Safari templates and the full TLS handshake are not proved |
 | `src/tls/safari_shape.rs` | not-exhaustive | ClientHello shape bytes |
 | `src/tls/server_hello.rs` | not-exhaustive | ServerHello byte parser |
 | `src/traffic.rs` | bounded-elsewhere | Kani proves the padding-length parser does not panic for every input up to 8 bytes. Cover-traffic sampling uses OS randomness |

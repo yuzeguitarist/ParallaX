@@ -1,7 +1,7 @@
 //! TLS 1.3 cipher suites and the HKDF/hash primitives the QUIC key schedule is
 //! built from.
 //!
-//! These mirror the proven `TlsCipherSuite` helpers in [`crate::tls::safari26`]
+//! These mirror the proven `TlsCipherSuite` helpers in [`crate::tls::safari27`]
 //! (the TCP camouflage path) but are kept independent so the QUIC engine owns its
 //! key schedule outright — the Phase-2 north star is a self-contained,
 //! transport-agnostic core. The "tls13 " HKDF-Expand-Label prefix (RFC 8446 §7.1)

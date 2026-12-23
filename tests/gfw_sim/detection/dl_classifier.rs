@@ -13,14 +13,14 @@
 //!   tree-ensemble classifiers (2024–2025). Gradient-boosted decision stumps
 //!   over the 20-dimensional [`FlowTrafficProfile`] (length moments, entropy,
 //!   padding quantization, IAT CV, Ljung-Box autocorrelation, Markov direction
-//!   transitions, and JSD to real Safari 26 distributions), providing per-flow
+//!   transitions, and JSD to real Safari 27 distributions), providing per-flow
 //!   signed feature attributions so red-team reports explain *which exact
 //!   packet/shaping features* triggered a proxy verdict.
 //!
 //! ### Training ground truth & honesty
 //! Benign training traces are anchored in the repository's real first-party
-//! macOS Safari 26 captures (`tests/fixtures/safari26_tcp_records.tsv` and
-//! `tests/fixtures/safari26_tcp_bigpost_records.tsv`), augmented with realistic
+//! macOS Safari 27 captures (`tests/fixtures/safari27_tcp_records.tsv` and
+//! `tests/fixtures/safari27_tcp_bigpost_records.tsv`), augmented with realistic
 //! benign HTTPS/2 browsing/bulk/streaming sessions. Proxy training traces span
 //! six distinct families: Trojan/V2Ray TLS-in-TLS, unshaped Shadowsocks/VMess
 //! chunks, constant-size padded shapers, constant-rate cover-traffic shapers,
@@ -787,7 +787,7 @@ static SHARED_ENSEMBLE: OnceLock<DlProxyDetector> = OnceLock::new();
 
 impl DlProxyDetector {
     /// Return a cached, deterministically trained ensemble (trained once per
-    /// test process on real Safari 26 fixtures + multi-family proxy traces).
+    /// test process on real Safari 27 fixtures + multi-family proxy traces).
     pub fn shared() -> &'static Self {
         SHARED_ENSEMBLE.get_or_init(|| Self::train_default(0xD120_266F))
     }
@@ -969,17 +969,17 @@ fn load_safari_tsv_slices(
         .collect()
 }
 
-/// Build the balanced benign (real Safari 26 + realistic HTTPS/2 web/bulk/video)
+/// Build the balanced benign (real Safari 27 + realistic HTTPS/2 web/bulk/video)
 /// vs multi-family proxy training corpus.
 fn build_training_corpus(seed: u64) -> (Vec<Vec<LengthObservation>>, Vec<u8>, usize) {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut benign = Vec::new();
 
-    // 1) Real first-party Safari 26 captures (interactive + big-POST bulk).
+    // 1) Real first-party Safari 27 captures (interactive + big-POST bulk).
     let mut safari_interactive =
-        load_safari_tsv_slices("tests/fixtures/safari26_tcp_records.tsv", "443", 48);
+        load_safari_tsv_slices("tests/fixtures/safari27_tcp_records.tsv", "443", 48);
     let mut safari_bulk = load_safari_tsv_slices(
-        "tests/fixtures/safari26_tcp_bigpost_records.tsv",
+        "tests/fixtures/safari27_tcp_bigpost_records.tsv",
         "8443",
         48,
     );
@@ -1391,7 +1391,7 @@ mod tests {
         let m = &det.metrics;
         assert!(
             m.safari_fixture_flows_loaded >= 10,
-            "expected real Safari 26 fixture slices to load; got {}",
+            "expected real Safari 27 fixture slices to load; got {}",
             m.safari_fixture_flows_loaded
         );
         assert!(

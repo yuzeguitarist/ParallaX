@@ -76,7 +76,7 @@ const SPLICE_IDLE: Duration = Duration::from_secs(30);
 const MARKER_REPLAY_WINDOW: u64 = 3600;
 
 /// Max Initials buffered for one pending marker decision before defaulting to a
-/// splice. The Safari-26 ClientHello spans two Initials (PQ-inflated), so the
+/// splice. The Safari-27 ClientHello spans two Initials (PQ-inflated), so the
 /// terminate-vs-splice fork can only decide once the full first flight is
 /// reassembled; the slack absorbs reordering without letting an Initial-shaped
 /// probe pin a held core indefinitely (past it, the flow is spliced to the origin).
@@ -1342,7 +1342,7 @@ impl Driver {
             return;
         }
 
-        // Origin-splice marker fork — buffer-decide-then-route. The Safari-26
+        // Origin-splice marker fork — buffer-decide-then-route. The Safari-27
         // ClientHello spans TWO Initials, and the marker's ECDH needs the client's
         // X25519 share (carried in the SECOND Initial), so terminate-vs-splice cannot
         // be decided on this first datagram. Hold the fed-but-never-flushed core plus

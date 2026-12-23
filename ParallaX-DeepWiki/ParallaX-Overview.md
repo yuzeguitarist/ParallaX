@@ -27,7 +27,7 @@ into the client and server runtimes, but it is **off by default**: setting
 reliable-stream carrier for single-Connect relays, mux-over-QUIC substreams, and
 `plx speed`'s optional QUIC run. While disabled, every path stays byte-identical
 on TCP. When enabled, its QUIC client already emits a
-Safari-26 H3-shaped ClientHello by default, but it stays off by default and is
+Safari-27 H3-shaped ClientHello by default, but it stays off by default and is
 not yet a production-ready operator mode, so enabling it is for experimentation,
 not censorship-resistant production use. QUIC also appears as research and detector
 context in the simulator; see
@@ -41,7 +41,7 @@ context in the simulator; see
 | Config loader | TOML schema, validation, secret-file permission checks, relative replay-cache paths. | `src/config.rs` |
 | Client runtime | Loopback SOCKS5, server dial, TLS camouflage, PQ rekey, identity check, relay. | `src/client/runtime.rs` |
 | Server runtime | First-record classification, replay check, fallback passthrough, authenticated relay. | `src/handshake/server.rs` |
-| TLS camouflage | Handwritten Safari 26 TLS 1.3 state machine with Safari-shaped ClientHello and HTTP/2 preface support. | `src/tls/safari26.rs`, `src/fingerprint/http2.rs` |
+| TLS camouflage | Handwritten Safari 27 TLS 1.3 state machine with Safari-shaped ClientHello and HTTP/2 preface support. | `src/tls/safari27.rs`, `src/fingerprint/http2.rs` |
 | Cryptography | PSK/X25519 auth, configurable data AEAD, profile-specific ML-KEM/FrodoKEM and ML-DSA/SLH-DSA, replay cache. | `src/crypto/` |
 | Wire protocol | Binary control commands and encrypted TLS ApplicationData records. | `src/protocol/` |
 | Operations | Local-build VPS deploy/uninstall, systemd hardening, BBR/fq setup. | `scripts/` |
@@ -72,7 +72,7 @@ plx serve
 ## Design principles
 
 1. **Keep one real Safari-shaped protocol path.** The camouflage path is the
-   handwritten Safari 26 TLS 1.3 implementation in `src/tls/safari26.rs`, not
+   handwritten Safari 27 TLS 1.3 implementation in `src/tls/safari27.rs`, not
    a configurable set of browser profiles.
 2. **Make denial indistinguishable from an ordinary website path.** Probe and
    auth failures are forwarded to the fallback origin.

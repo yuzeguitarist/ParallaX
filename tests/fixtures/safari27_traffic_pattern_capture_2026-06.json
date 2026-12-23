@@ -1,5 +1,5 @@
 {
-  "capture": "Safari 26.4 / macOS 26.4.1, private windows, 5 CN sites + subresources, en0, 2026-06-29",
+  "capture": "Safari 27.4 / macOS 26.4.1, private windows, 5 CN sites + subresources, en0, 2026-06-29",
   "safari_ja3": "ecdf4f49dd59effc439639da29186671",
   "note": "DESENSITIZED: only TLS record lengths (bytes), public hostnames, relative timing, and the public JA3 string. No source IP, no URLs/paths, no cookies, no payload, no raw packets.",
   "concurrency_note": "open_span_sec conflates sub-second parallel bursts (genuine concurrency, e.g. i.news.qq.com opened 6 connections in ~0.7s) with long-lived background reconnection (e.g. a ~120s span for long-poll/telemetry hosts). A small span with >1 connection = genuine parallel burst; a large span = spread-out reconnects, not simultaneity.",

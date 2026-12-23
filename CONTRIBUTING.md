@@ -104,7 +104,7 @@ Changes under `src/tls/`, `src/fingerprint/`, `src/handshake/`, and
 `src/crypto/` get extra scrutiny, because a regression there can be a *security*
 regression (see [`SECURITY.md`](./SECURITY.md)):
 
-- **Keep the camouflage exact.** The Safari-26 profile, parity fixtures under
+- **Keep the camouflage exact.** The Safari-27 profile, parity fixtures under
   `tests/fixtures/`, and the GFW simulator must stay green. If your change alters
   wire bytes, explain why the new bytes still match the imitated browser, and
   update fixtures deliberately (not to "make the test pass").

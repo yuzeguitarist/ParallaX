@@ -1,4 +1,4 @@
-//! Ground-truth source: the real Safari-26 QUIC capture from the large
+//! Ground-truth source: the real Safari-27 QUIC capture from the large
 //! mixed-site browse (`~/Desktop/safari-record-burst/capture.pcap`), normalised
 //! to a [`Trace`] via the shared [`udp_tsv`] parser.
 //!
@@ -14,7 +14,7 @@ use super::trace::Trace;
 use super::udp_tsv;
 
 /// Large mixed-site Safari QUIC capture (server port 443).
-pub const SAFARI_QUIC_FIXTURE: &str = "tests/fixtures/safari26_quic_udp_records.tsv";
+pub const SAFARI_QUIC_FIXTURE: &str = "tests/fixtures/safari27_quic_udp_records.tsv";
 /// The server port that marks the S2C (downlink) direction.
 pub const SAFARI_QUIC_SERVER_PORT: &str = "443";
 

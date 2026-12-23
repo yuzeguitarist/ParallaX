@@ -125,7 +125,7 @@ pub const HANDSHAKE_TEMPLATES: &[HandshakeTemplate] = &[
     },
     HandshakeTemplate {
         name: "tls13-pq-hybrid-nested",
-        // Calibrated to real X25519MLKEM768 TLS 1.3 (Chrome 131+, Safari 26,
+        // Calibrated to real X25519MLKEM768 TLS 1.3 (Chrome 131+, Safari 27,
         // rustls 0.23): ~1.5-1.7 KB ClientHello paired with ECDSA or RSA cert
         // chains (~1.2-5.5 KB ServerHello+EE+Cert+CV+Fin) and small Finished.
         target_bytes: [1620.0, 2200.0, 320.0],

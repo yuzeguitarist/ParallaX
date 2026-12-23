@@ -334,7 +334,7 @@ fn tcp_auth_keys_and_masked_carrier_recover_generated_material() {
         let server_key = derive_server_auth_key(&psk, &server_private, &client_public).unwrap();
         prop_assert_eq!(&*client_key, &*server_key);
         let shared = parallax::crypto::session::x25519_shared_secret(&tls_private, &server_public);
-        let mut hello = include_bytes!("fixtures/safari26_cloudflare_com_clienthello.bin").to_vec();
+        let mut hello = include_bytes!("fixtures/safari27_cloudflare_com_clienthello.bin").to_vec();
         let parsed = parse_client_hello(&hello).unwrap();
         let sni = parsed.sni.as_deref().unwrap();
         let captured_share = parsed.x25519_key_share.unwrap();

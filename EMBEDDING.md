@@ -228,12 +228,12 @@ scripts/check-apple.sh
 ```
 
 1. `cargo check --locked --lib` for `aarch64-apple-ios`, `aarch64-apple-ios-sim`
-   and `aarch64-apple-darwin` with `IPHONEOS_DEPLOYMENT_TARGET=26.0`.
+   and `aarch64-apple-darwin` with `IPHONEOS_DEPLOYMENT_TARGET=27.0`.
 2. `tests/embed_contract.rs`, including the loopback tests (`--ignored`).
 3. A grep guard: the embedding modules contain none of the process-global APIs
    in §3.
 
-Run it after any change to `src/client/`, `src/embed.rs`, `src/tls/safari26.rs`,
+Run it after any change to `src/client/`, `src/embed.rs`, `src/tls/safari27.rs`,
 `src/protocol/`, `src/handshake/server.rs` or `Cargo.toml`.
 
 ## 9. Versioning

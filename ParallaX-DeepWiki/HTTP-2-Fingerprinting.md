@@ -14,7 +14,7 @@ request) so the post-handshake behavior remains browser-like.
 | Piece | Purpose |
 |---|---|
 | HTTP/2 connection preface | Emits `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`. |
-| SETTINGS frame | Uses the captured Safari 26.4 settings order and values. |
+| SETTINGS frame | Uses the captured Safari 27.4 settings order and values. |
 | WINDOW_UPDATE | Emits the captured connection-level update. |
 | SETTINGS ACK parser | Lets the camouflage backend drain and ACK the server's SETTINGS after sending its own opening flight. |
 | HEADERS frame | Builds the Safari-like opening `GET` request header block, sent on the wire right after the preface (and reused by parity tests). `accept-language` defaults to Safari-like `en-US,en;q=0.9` but can be overridden with `client.accept_language`; the rest of the header order/values stay fixed. |
@@ -23,7 +23,7 @@ request) so the post-handshake behavior remains browser-like.
 
 When ALPN selects `h2`, the camouflage backend sends a browser-shaped opening
 flight and does **not** wait for the server's SETTINGS before sending its request
-(`open_http2_connection` in `src/tls/safari26.rs`):
+(`open_http2_connection` in `src/tls/safari27.rs`):
 
 1. the connection preface — the `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n` magic followed
    by the SETTINGS frame and the connection-level WINDOW_UPDATE, all built by
@@ -40,7 +40,7 @@ browser's first flight.
 The reference capture is:
 
 ```text
-tests/fixtures/safari26_h2_preface_localhost.bin
+tests/fixtures/safari27_h2_preface_localhost.bin
 ```
 
 The parity test is:

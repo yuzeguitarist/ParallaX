@@ -57,7 +57,7 @@ pub async fn bind_server_endpoint_0rtt(
 
 /// Bind a UDP QUIC client endpoint with the production wire shape.
 ///
-/// The client uses a ZERO-LENGTH source connection id. Safari-26 H3 emits
+/// The client uses a ZERO-LENGTH source connection id. Safari-27 H3 emits
 /// `initial_source_connection_id` (0x39 TP 0x0f) with length 0 (confirmed by full
 /// disassembly), and RFC 9000 §7.3 requires that transport parameter to equal the
 /// Source Connection ID in the client's first Initial packet header. The
@@ -71,7 +71,7 @@ pub async fn bind_server_endpoint_0rtt(
 /// can only index this connection by the UDP 4-tuple (there is no client CID to
 /// route on), so if the client's NAT remaps its source port mid-connection the
 /// server cannot re-associate the datagrams and the connection drops. This is a
-/// deliberate Safari-faithful choice: Safari-26 itself emits a zero-length SCID,
+/// deliberate Safari-faithful choice: Safari-27 itself emits a zero-length SCID,
 /// and ParallaX's UDP leg is a short-lived fast-plane session, so the exposure
 /// window is small and a rebind simply surfaces as the existing clean
 /// connection-reset failure mode (the caller re-probes / falls back).

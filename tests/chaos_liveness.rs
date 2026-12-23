@@ -45,11 +45,11 @@ const PSK: &[u8] = b"0123456789abcdef0123456789abcdef";
 /// not flake.
 const TERMINATE_BOUND: Duration = Duration::from_secs(10);
 
-/// A real Safari 26 ClientHello capture — a *complete*, well-formed TLS record
+/// A real Safari 27 ClientHello capture — a *complete*, well-formed TLS record
 /// that is unauthenticated against this test server's freshly-generated keys, so
 /// `decide_inbound` routes it to the fallback splice (exercising the post-decide
 /// relay teardown rather than the early prefix path).
-const REAL_CLIENT_HELLO: &[u8] = include_bytes!("fixtures/safari26_apple_com_clienthello.bin");
+const REAL_CLIENT_HELLO: &[u8] = include_bytes!("fixtures/safari27_apple_com_clienthello.bin");
 
 /// Build the same real `ServerConfig` shape the production server runs with
 /// (fresh keys, an owned private replay directory). Mirrors the setup in

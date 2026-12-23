@@ -293,7 +293,7 @@ impl FlowAcc {
     }
 }
 
-// A real Safari-26 TCP ClientHello with the X25519MLKEM768 key share is large;
+// A real Safari-27 TCP ClientHello with the X25519MLKEM768 key share is large;
 // 4096 leaves headroom so the captured first flight is never truncated (a
 // truncated ClientHello would fail to fingerprint and cause a confusing
 // hard-fail in the strong replay).

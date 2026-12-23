@@ -84,7 +84,7 @@ CLI). Its contract is [`EMBEDDING.md`](./EMBEDDING.md): API, runtime rules,
 memory profiles, the process-global effects the embedding path must never have,
 and the `API_VERSION` bump policy.
 
-- After changing `src/client/`, `src/embed.rs`, `src/tls/safari26.rs`,
+- After changing `src/client/`, `src/embed.rs`, `src/tls/safari27.rs`,
   `src/protocol/`, `src/handshake/server.rs`, or `Cargo.toml`, run
   `scripts/check-apple.sh` (Apple target builds, embedding guard, embed contract
   tests including loopback).

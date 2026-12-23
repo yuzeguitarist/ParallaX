@@ -27,7 +27,7 @@ for single-Connect relays, mux-over-QUIC substreams, and `plx speed`'s optional
 QUIC run, authenticated by an exporter-bound probe token (the QUIC leg treats
 its server certificate as camouflage, not the trust anchor).
 It is **off by default**; while disabled, every path stays byte-identical on TCP.
-When enabled, its QUIC client already emits a Safari-26 H3-shaped ClientHello by
+When enabled, its QUIC client already emits a Safari-27 H3-shaped ClientHello by
 default, but the fast plane is not yet a production-ready operator mode, so
 enabling it is for experimentation, not censorship-resistant production use.
 
@@ -36,9 +36,9 @@ enabling it is for experimentation, not censorship-resistant production use.
 ## What ParallaX optimizes for
 
 1. **Browser-shaped ingress to the server.** The client drives ParallaX's
-   single Safari 26 TLS 1.3 state machine and patches only the entropy fields
+   single Safari 27 TLS 1.3 state machine and patches only the entropy fields
    needed for authentication. The visible handshake is shaped around the
-   Safari 26 / macOS Tahoe profile implemented in `src/tls/safari26.rs`.
+   Safari 27 / macOS 27 profile implemented in `src/tls/safari27.rs`.
 2. **Probe-safe failure behavior.** If the first record is malformed,
    unauthenticated, unauthorized for SNI, or only a partial probe prefix, the
    server relays traffic to a configured fallback TLS origin instead of
@@ -66,7 +66,7 @@ enabling it is for experimentation, not censorship-resistant production use.
 | CLI and config | `check`, `keygen`, `crypto-self-test`, `serve`, `client`, `speed`, `netmatrix`, `bench`, `config-template`, `probe`, `init`, `seal`; TOML config with secret-permission checks. | `src/cli.rs`, `src/config.rs` |
 | Client runtime | Loopback-only SOCKS5 listener, authenticated server connection, PQ rekey, ML-DSA identity verification, bidirectional relay. | `src/client/runtime.rs`, `src/client/socks.rs` |
 | Server runtime | First-record classification, authorized-SNI check, fallback passthrough, authenticated data relay, fixed `server.data_target` support. | `src/handshake/server.rs` |
-| TLS camouflage | Handwritten Safari 26 TLS 1.3 client state machine with Safari cipher/group/extension ordering, GREASE, ALPN, ClientHello authentication fields, certificate verification, and HTTP/2 preface support. | `src/tls/safari26.rs`, `src/tls/client_hello.rs`, `src/fingerprint/http2.rs` |
+| TLS camouflage | Handwritten Safari 27 TLS 1.3 client state machine with Safari cipher/group/extension ordering, GREASE, ALPN, ClientHello authentication fields, certificate verification, and HTTP/2 preface support. | `src/tls/safari27.rs`, `src/tls/client_hello.rs`, `src/fingerprint/http2.rs` |
 | Handshake authentication | PSK + X25519 material embedded into `ClientHello.random` and compatibility `SessionID`; replay cache gates authenticated handshakes. | `src/crypto/auth.rs`, `src/crypto/replay.rs` |
 | PQ and identity | Transcript-bound X25519 + ML-KEM-1024 + PSK rekey, optional FrodoKEM-1344-AES, and ML-DSA-87 server identity with an optional SLH-DSA-SHA2-256f co-signature. | `src/crypto/pq.rs`, `src/crypto/identity.rs`, `src/protocol/command.rs` |
 | Data plane | AEAD records (server-negotiated AES-256-GCM or ChaCha20-Poly1305; 96-bit per-record counter nonce) carried inside TLS `ApplicationData` frames, per-direction nonce ratchets, optional padding/timing/cover traffic; bulk batches seal/open across a shared multi-core crypto pool. | `src/crypto/session.rs`, `src/protocol/data.rs`, `src/crypto/parallel.rs`, `src/traffic.rs` |

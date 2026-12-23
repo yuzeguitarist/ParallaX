@@ -5,7 +5,7 @@
 ## Scope
 
 This page describes how ParallaX builds the visible ClientHello. The active
-profile is Safari 26 / macOS Tahoe, implemented by `src/tls/safari26.rs`.
+profile is Safari 27 / macOS 27, implemented by `src/tls/safari27.rs`.
 
 ## Profile-owned fields
 

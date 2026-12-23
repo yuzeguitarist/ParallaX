@@ -1,7 +1,7 @@
-//! Ground-truth source: the real Safari-26 TCP/H2 capture, normalised to a
+//! Ground-truth source: the real Safari-27 TCP/H2 capture, normalised to a
 //! [`Trace`].
 //!
-//! Input is `tests/fixtures/safari26_tcp_records.tsv`, the tshark per-record
+//! Input is `tests/fixtures/safari27_tcp_records.tsv`, the tshark per-record
 //! export of `~/Desktop/safari-tcp/big.pcap` (one TLS stream). Columns:
 //!
 //! ```text
@@ -25,13 +25,13 @@ use super::trace::{Dir, Record, Trace};
 /// Control-frame stream: Safari uplink is almost entirely small H2 control
 /// records (44 B / 30 B). Server port 443. Good for the direction/timing
 /// structure, NOT for the full-record length regime (it has no large POST).
-pub const SAFARI_TCP_FIXTURE: &str = "tests/fixtures/safari26_tcp_records.tsv";
+pub const SAFARI_TCP_FIXTURE: &str = "tests/fixtures/safari27_tcp_records.tsv";
 pub const SAFARI_TCP_SERVER_PORT: &str = "443";
 
 /// Big-POST stream: a real large uplink transfer with ~900 full 16401-byte
 /// records — the "sole full-record bucket" the data plane is tuned to match.
 /// Server port 8443. This is the corpus to compare ParallaX record sizing to.
-pub const SAFARI_BIGPOST_FIXTURE: &str = "tests/fixtures/safari26_tcp_bigpost_records.tsv";
+pub const SAFARI_BIGPOST_FIXTURE: &str = "tests/fixtures/safari27_tcp_bigpost_records.tsv";
 pub const SAFARI_BIGPOST_SERVER_PORT: &str = "8443";
 
 /// Parse the Safari TSV at `path` into a [`Trace`] of application-data records.

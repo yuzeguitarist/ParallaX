@@ -26,7 +26,7 @@ on:
       - 'src/protocol/command.rs'
       - 'src/traffic.rs'
       - 'src/client/runtime.rs'
-      - 'src/tls/safari26.rs'
+      - 'src/tls/safari27.rs'
       - 'src/tls/quic/**'
       - 'src/transport/udp/quic/conn.rs'
       - 'src/transport/udp/quic/spaces.rs'

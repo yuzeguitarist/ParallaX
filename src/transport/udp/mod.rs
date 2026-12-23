@@ -27,7 +27,7 @@ pub mod probe;
 /// (which cargo-fuzz sets) so the QUIC wire parsers — which run on
 /// attacker-controlled, pre-authentication datagram bytes on the server — are
 /// reachable from the external `parallax-fuzz` crate. This adds no production API
-/// surface, matching the `tls::safari26::fuzz` / `client::socks::fuzz` seams.
+/// surface, matching the `tls::safari27::fuzz` / `client::socks::fuzz` seams.
 #[cfg(not(fuzzing))]
 pub(crate) mod quic;
 #[cfg(fuzzing)]
@@ -179,7 +179,7 @@ pub fn server_config_stable(
 /// this module ships no built-in "accept anything" default in production code.
 ///
 /// The TLS engine is ParallaX's hand-written, rustls-free [`crate::tls::quic`]
-/// client. It emits the byte-faithful Safari-26 H3 ClientHello (pinned
+/// client. It emits the byte-faithful Safari-27 H3 ClientHello (pinned
 /// post-quantum-hybrid key share, TLS 1.3 only, cold-start, internal zlib
 /// certificate decompression); the ascending `0x39` transport-parameters blob and
 /// the zero-length source connection id are emitted internally by the hand-rolled

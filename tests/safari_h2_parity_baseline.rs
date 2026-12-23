@@ -1,10 +1,10 @@
-//! Regression baseline that locks the Safari 26 HTTP/2 fingerprint against a
-//! real Safari 26.4 (macOS Tahoe) main-document capture.
+//! Regression baseline that locks the Safari 27 HTTP/2 fingerprint against a
+//! real Safari 27 (macOS 27) main-document capture.
 //!
-//! The fixture under `tests/fixtures/safari26_h2_request_localhost.bin` was
-//! captured by terminating a TLS connection from Safari 26.4 with ALPN `h2`
+//! The fixture under `tests/fixtures/safari27_h2_request_localhost.bin` was
+//! captured by terminating a TLS connection from Safari 27.4 with ALPN `h2`
 //! and dumping the plaintext of a top-level navigation (GET /). It supersedes
-//! the earlier `safari26_h2_preface_localhost.bin`, a stale capture (UA
+//! the earlier `safari27_h2_preface_localhost.bin`, a stale capture (UA
 //! Version/17.0, sub-resource headers, INITIAL_WINDOW_SIZE=4 MiB).
 //!
 //! The bytes we lock down are:
@@ -19,9 +19,11 @@
 //!   (sec-fetch-dest/site/mode, accept text/html, priority u=0,i), and
 //!   HPACK-Huffman-encoded values where Safari uses Huffman.
 
-use parallax::fingerprint::http2::{Http2Fingerprint, SAFARI26_ACCEPT_LANGUAGE};
+use parallax::fingerprint::http2::{
+    Http2Fingerprint, SAFARI27_ACCEPT_LANGUAGE, SAFARI27_USER_AGENT,
+};
 
-const SAFARI_H2_FIXTURE: &[u8] = include_bytes!("fixtures/safari26_h2_request_localhost.bin");
+const SAFARI_H2_FIXTURE: &[u8] = include_bytes!("fixtures/safari27_h2_request_localhost.bin");
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -117,7 +119,7 @@ fn safari_h2_fixture_settings_match_known_shape() {
             (0x4, 2_097_152), // INITIAL_WINDOW_SIZE = 2 MiB
             (0x9, 1),         // NO_RFC7540_PRIORITIES
         ],
-        "Safari 26.4 SETTINGS list or order drifted from the captured baseline",
+        "Safari 27.4 SETTINGS list or order drifted from the captured baseline",
     );
 }
 
@@ -135,7 +137,7 @@ fn safari_h2_fixture_window_update_matches_known_increment() {
             & 0x7fff_ffff;
     assert_eq!(
         increment, 10_420_225,
-        "Safari 26.4 connection-level WINDOW_UPDATE increment drifted"
+        "Safari 27.4 connection-level WINDOW_UPDATE increment drifted"
     );
 }
 
@@ -166,13 +168,13 @@ fn safari_h2_fixture_opening_headers_match_known_shape() {
     assert_eq!(
         &headers.payload[15..34],
         &hex(b"408a4148b4a549275a42a13f8690e4b692d49f"),
-        "Safari 26.4 sec-fetch-dest bytes drifted"
+        "Safari 27.4 sec-fetch-dest bytes drifted"
     );
     // accept: text/html,... (indexed name #19 + Huffman value).
     assert_eq!(
         &headers.payload[124..174],
         &hex(b"53b0497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177febe58f9fbed00177b"),
-        "Safari 26.4 accept (text/html main-document) bytes drifted"
+        "Safari 27.4 accept (text/html main-document) bytes drifted"
     );
     // priority `u=0, i` + accept-encoding `gzip, deflate, br, zstd` tail (after
     // accept-language). accept-language itself (offset 209..227) is the
@@ -180,13 +182,13 @@ fn safari_h2_fixture_opening_headers_match_known_shape() {
     assert_eq!(
         &headers.payload[227..],
         &hex(b"4086aec31ec327d785b6007d286f50929bd9abfa5242cb40d25fa523b3e94f684c9f"),
-        "Safari 26.4 priority / accept-encoding bytes drifted"
+        "Safari 27.4 priority / accept-encoding bytes drifted"
     );
 }
 
 #[test]
 fn parallax_safari_h2_preface_matches_fixture_byte_for_byte() {
-    let fp = Http2Fingerprint::safari26();
+    let fp = Http2Fingerprint::safari27();
 
     let preface = fp.connection_preface().expect("build ParallaX preface");
     let safari_frames = parse_frames(fixture_after_preface());
@@ -202,11 +204,11 @@ fn parallax_safari_h2_preface_matches_fixture_byte_for_byte() {
         .expect("ParallaX SETTINGS frame");
     assert_eq!(
         parallax_settings.payload, safari_settings.payload,
-        "ParallaX Safari26 SETTINGS payload must match Safari 26.4 byte-for-byte"
+        "ParallaX Safari27 SETTINGS payload must match Safari 27.4 byte-for-byte"
     );
     assert_eq!(
         parallax_settings.flags, safari_settings.flags,
-        "ParallaX Safari26 SETTINGS flags must match (no ACK on outbound)"
+        "ParallaX Safari27 SETTINGS flags must match (no ACK on outbound)"
     );
 
     let safari_wu = safari_frames
@@ -219,13 +221,13 @@ fn parallax_safari_h2_preface_matches_fixture_byte_for_byte() {
         .expect("ParallaX WINDOW_UPDATE");
     assert_eq!(
         parallax_wu.payload, safari_wu.payload,
-        "ParallaX Safari26 WINDOW_UPDATE increment must match Safari 26.4 byte-for-byte"
+        "ParallaX Safari27 WINDOW_UPDATE increment must match Safari 27.4 byte-for-byte"
     );
 }
 
 #[test]
 fn parallax_safari_opening_headers_match_fixture_metadata_except_language() {
-    let fp = Http2Fingerprint::safari26();
+    let fp = Http2Fingerprint::safari27();
     let parallax_headers_frame = fp
         .headers_frame(FIXTURE_AUTHORITY)
         .expect("build ParallaX Safari HEADERS");
@@ -250,18 +252,20 @@ fn parallax_safari_opening_headers_match_fixture_metadata_except_language() {
     );
     assert_eq!(
         parallax_headers.flags, safari_headers.flags,
-        "ParallaX Safari26 HEADERS flags must match Safari (END_STREAM | END_HEADERS)"
+        "ParallaX Safari27 HEADERS flags must match Safari (END_STREAM | END_HEADERS)"
     );
     assert_eq!(
         parallax_headers.flags,
         FLAG_END_STREAM | FLAG_END_HEADERS,
         "ParallaX must set END_STREAM | END_HEADERS on its initial GET /"
     );
-    // The provided Safari capture carries a Chinese accept-language setting.
-    // ParallaX keeps the same HPACK/order shape but uses the project's
-    // English-only default so deployments do not carry a locale-specific
-    // Chinese marker by default. accept-language sits at offset 209 in the
-    // main-document layout (after sec-fetch-mode, before priority).
+    // The checked-in Safari capture carries an earlier Version/26.4 user-agent
+    // (offset 34..124) and a Chinese accept-language (offset 209..227).
+    // ParallaX keeps the exact same HPACK framing, Huffman coding, and field
+    // order, while emitting Safari 27.3's `Version/27.3` user-agent (same 90B
+    // wire length) and the project's English-only default accept-language.
+    let ua_start = 34;
+    let ua_end = 124;
     let before_language = 209;
     let parallax_al_len = 13; // en-US,en;q=0.9 -> 0x51 0x8b + 11 Huffman bytes
     let safari_al_end = 227; // the capture's zh-CN accept-language ends here
@@ -271,22 +275,38 @@ fn parallax_safari_opening_headers_match_fixture_metadata_except_language() {
         "ParallaX HPACK payload length must match the main-document shape with English language"
     );
     assert_eq!(
-        &parallax_headers.payload[..before_language],
-        &safari_headers.payload[..before_language],
-        "ParallaX Safari26 metadata before accept-language diverged from the capture"
+        &parallax_headers.payload[..ua_start],
+        &safari_headers.payload[..ua_start],
+        "ParallaX Safari27 pseudo-headers / sec-fetch-dest diverged from the capture"
+    );
+    assert_eq!(
+        &parallax_headers.payload[ua_start..ua_end],
+        &hex(concat!(
+            "7ad8d07f66a281b0dae053fad0321aa49d13fda992a49685340c8a6adca7e28104416e277fb521aeba",
+            "0bc8b1e63258700dae15c2da9fd66c7bf467fa5283752a988a4ea7fed4e25b1063d4c09d5d95370e51",
+            "d8661c036b8570b7",
+        )
+        .as_bytes()),
+        "ParallaX Safari27 user-agent must be HPACK-Huffman encoded Safari 27.3"
+    );
+    assert_eq!(
+        &parallax_headers.payload[ua_end..before_language],
+        &safari_headers.payload[ua_end..before_language],
+        "ParallaX Safari27 accept / sec-fetch-site / sec-fetch-mode diverged from the capture"
     );
     assert_eq!(
         &parallax_headers.payload[before_language..before_language + parallax_al_len],
         &hex(b"518b2d4b70ddf45abefb4005df"),
-        "ParallaX Safari26 accept-language must be HPACK-Huffman encoded English"
+        "ParallaX Safari27 accept-language must be HPACK-Huffman encoded English"
     );
     assert_eq!(
         &parallax_headers.payload[before_language + parallax_al_len..],
         &safari_headers.payload[safari_al_end..],
-        "ParallaX Safari26 priority/accept-encoding diverged from the capture"
+        "ParallaX Safari27 priority/accept-encoding diverged from the capture"
     );
-    assert_eq!(SAFARI26_ACCEPT_LANGUAGE, "en-US,en;q=0.9");
-    assert!(!SAFARI26_ACCEPT_LANGUAGE.contains("zh"));
+    assert!(SAFARI27_USER_AGENT.contains("Version/27.3"));
+    assert_eq!(SAFARI27_ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+    assert!(!SAFARI27_ACCEPT_LANGUAGE.contains("zh"));
 }
 
 fn hex(s: &[u8]) -> Vec<u8> {

@@ -1,6 +1,6 @@
 //! Statistical distinguisher battery — test-support library.
 //!
-//! Measures selected differences between traffic traces. The battery compares the real Safari-26
+//! Measures selected differences between traffic traces. The battery compares the real Safari-27
 //! capture (ground truth) and ParallaX's own output, in the same units — with
 //! three independent two-sample distinguishers:
 //!

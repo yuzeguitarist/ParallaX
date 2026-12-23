@@ -11,7 +11,7 @@
 //!
 //! This file closes that gap with three layers of guard:
 //!
-//! 1. **Real-bytes-into-detectors bridge** — feed the *actual* Safari 26 ParallaX
+//! 1. **Real-bytes-into-detectors bridge** — feed the *actual* Safari 27 ParallaX
 //!    camouflage ClientHello through each top-level detector entry point and
 //!    assert the safety-critical invariants (never `KnownProxy`, always parses,
 //!    benign SNI passes / blocklisted SNI blocks).
@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use parallax::crypto::session::X25519KeyPair;
-use parallax::tls::safari26::Safari26TlsCamouflage;
+use parallax::tls::safari27::Safari27TlsCamouflage;
 
 use crate::gfw_sim::detection::burst_statistics::{BurstDetector, BurstVerdict, LengthObservation};
 use crate::gfw_sim::detection::dl_classifier::{DlProxyDetector, DlProxyVerdict};
@@ -54,7 +54,7 @@ use crate::gfw_sim::detection::traffic_shaping::{TrafficShapingDetector, Traffic
 // Real product bytes
 // --------------------------------------------------------------------------
 
-/// Drive the REAL Safari 26 ParallaX camouflage emitter to produce the actual
+/// Drive the REAL Safari 27 ParallaX camouflage emitter to produce the actual
 /// product ClientHello bytes that go on the wire — the exact pattern used by
 /// `safari_parity_baseline.rs` and `gfw_simulator.rs`. This is what every
 /// detector in this file is fed, so the simulator judges the real
@@ -66,9 +66,9 @@ use crate::gfw_sim::detection::traffic_shaping::{TrafficShapingDetector, Traffic
 fn real_parallax_client_hello(sni: &str) -> Vec<u8> {
     let server = X25519KeyPair::generate();
     let psk = b"0123456789abcdef0123456789abcdef";
-    Safari26TlsCamouflage
+    Safari27TlsCamouflage
         .start(sni.to_owned(), psk, &server.public)
-        .expect("start Safari 26 ParallaX TLS camouflage")
+        .expect("start Safari 27 ParallaX TLS camouflage")
         .client_hello_bytes()
         .to_vec()
 }
@@ -82,15 +82,15 @@ const BENIGN_SNI: &str = "apple.com";
 /// product bytes (not just on the synthetic fixture).
 const BLOCKLISTED_SNI: &str = "relay7.shadowsocks.io";
 
-/// The EXTERNAL ground-truth JA4 for real Safari 26 (FoxIO algorithm over the
+/// The EXTERNAL ground-truth JA4 for real Safari 27 (FoxIO algorithm over the
 /// in-tree first-party tcpdump captures). This is independent of the product:
 /// the provenance guard asserts the JA4 derived from the bytes a detector
 /// consumed equals THIS constant, so the check cannot be satisfied by the
 /// product validating against its own buffer. Sourced from the single canonical
-/// `gfw_sim::data::tls_fingerprints::SAFARI26_MACOS_JA4` so it can never desync
+/// `gfw_sim::data::tls_fingerprints::SAFARI27_MACOS_JA4` so it can never desync
 /// from the census `ja4_full` band (cross-checked by the census oracle's
 /// `census_ja4_full_agrees_with_canonical_constant` test).
-const REAL_SAFARI26_JA4: &str = gfw_sim::data::tls_fingerprints::SAFARI26_MACOS_JA4;
+const REAL_SAFARI27_JA4: &str = gfw_sim::data::tls_fingerprints::SAFARI27_MACOS_JA4;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -268,11 +268,11 @@ fn fully_encrypted_exempts_real_clienthello_via_tls_fingerprint() {
 /// The hash equality alone is necessary but not the strongest guarantee (a hash
 /// of a buffer against itself is weak ground truth), so the load-bearing core is
 /// independent: the JA4 derived from the bytes the detector consumed must equal
-/// the EXTERNAL real-Safari-26 constant [`REAL_SAFARI26_JA4`] AND must differ
+/// the EXTERNAL real-Safari-27 constant [`REAL_SAFARI27_JA4`] AND must differ
 /// from the strawman's JA4. The external constant is not the same buffer, so this
 /// cannot be satisfied by the product validating against its own bytes — pointing
 /// the detector at the strawman makes the derived JA4 the strawman's, which is
-/// `!= REAL_SAFARI26_JA4`, and the test goes red.
+/// `!= REAL_SAFARI27_JA4`, and the test goes red.
 #[test]
 fn detector_input_provenance_matches_real_emitter_via_external_ja4() {
     // The buffer the detector will consume — the real product bytes, captured once.
@@ -296,14 +296,14 @@ fn detector_input_provenance_matches_real_emitter_via_external_ja4() {
 
     // LOAD-BEARING, non-self-referential core: parse the bytes the detector
     // consumed and derive their JA4 with the in-tree FoxIO reimplementation. It
-    // must equal the EXTERNAL real-Safari-26 ground truth and must NOT equal the
+    // must equal the EXTERNAL real-Safari-27 ground truth and must NOT equal the
     // strawman's JA4. (Independent of the captured buffer, so it cannot self-pass.)
     let real_parsed = sni_filter::parse_client_hello(&detector_input).expect("real parses");
     let real_ja4 = fingerprint(&real_parsed).ja4;
     assert_eq!(
-        real_ja4, REAL_SAFARI26_JA4,
+        real_ja4, REAL_SAFARI27_JA4,
         "JA4 derived from the bytes the detector consumed must equal the external \
-         real-Safari-26 ground truth — if a detector is fed the strawman (or the \
+         real-Safari-27 ground truth — if a detector is fed the strawman (or the \
          product fingerprint drifts) this fails"
     );
 

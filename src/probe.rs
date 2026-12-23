@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::{
     config::{Config, Mode},
     crypto::session::X25519KeyPair,
-    tls::safari26::{Safari26TlsCamouflage, Safari26TlsError},
+    tls::safari27::{Safari27TlsCamouflage, Safari27TlsError},
     transport::tcp::connect_tuned_tcp_host,
 };
 
@@ -344,12 +344,12 @@ async fn complete_tls_probe(
     // ignores these auth fields, so a random key does not affect what we measure.
     let mut probe_psk = Zeroizing::new([0_u8; 32]);
     OsRng.fill_bytes(probe_psk.as_mut_slice());
-    let session = Safari26TlsCamouflage
+    let session = Safari27TlsCamouflage
         .start(sni.to_owned(), probe_psk.as_slice(), &server.public)
         .map_err(|err| match err {
             // Surface the dedicated, actionable SNI message instead of an opaque
             // generic string (makes the otherwise-dead ProbeError variant reachable).
-            Safari26TlsError::InvalidServerName(name) => {
+            Safari27TlsError::InvalidServerName(name) => {
                 ProbeError::InvalidServerName(name).to_string()
             }
             other => format!("Safari TLS client init failed: {other}"),

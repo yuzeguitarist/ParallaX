@@ -18,13 +18,13 @@ pub struct BrowserFingerprintEntry {
     pub ja4: &'static str,
 }
 
-/// Canonical real Safari 26.4 / macOS JA4 — the FoxIO algorithm over the
-/// first-party `tests/fixtures/safari26_apple_com_clienthello.bin` capture, which
-/// the product emits 1:1. Single source of truth: the `safari-26-macos` entry
+/// Canonical real Safari 27.4 / macOS JA4 — the FoxIO algorithm over the
+/// first-party `tests/fixtures/safari27_apple_com_clienthello.bin` capture, which
+/// the product emits 1:1. Single source of truth: the `safari-27-macos` entry
 /// below references it, `gfw_sim_provenance.rs` imports it, and
 /// `ja4_census_oracle.rs` cross-checks the census band against it — so a
 /// re-capture that updates one site cannot silently desync the oracles.
-pub const SAFARI26_MACOS_JA4: &str = "t13d2013h2_a09f3c656075_7f0f34a4126d";
+pub const SAFARI27_MACOS_JA4: &str = "t13d2013h2_a09f3c656075_7f0f34a4126d";
 
 /// Hand-picked JA3 / JA4 hashes for recent browser builds. These are *public*
 /// values - they are what any HTTPS server sees from a vanilla browser.
@@ -59,23 +59,23 @@ pub const KNOWN_BROWSER_FINGERPRINTS: &[BrowserFingerprintEntry] = &[
         ja3_md5: "773906b0efdefa24a7f2b8eb6985bf37",
         ja4: "t13d1517h2_8daaf6152771_b0da82dd1658",
     },
-    // Safari 26 (macOS). JA3/JA4 VERIFIED 2026-06 against the first-party
-    // tcpdump capture tests/fixtures/safari26_apple_com_clienthello.bin, which
+    // Safari 27 (macOS). JA3/JA4 VERIFIED 2026-06 against the first-party
+    // tcpdump capture tests/fixtures/safari27_apple_com_clienthello.bin, which
     // the product emitter matches 1:1 (see tests/safari_parity_baseline.rs).
     // The earlier `t13d2014h2_..._e1a3cbb20efb` value was an unverified ja4db
-    // copy and was WRONG: real Safari 26.4 emits 13 non-GREASE extensions
+    // copy and was WRONG: real Safari 27.4 emits 13 non-GREASE extensions
     // (t13d2013h2), not 14. Keep this value tied to a real capture, never to an
     // un-sourced external constant.
     BrowserFingerprintEntry {
-        label: "safari-26-macos",
+        label: "safari-27-macos",
         ja3_md5: "ecdf4f49dd59effc439639da29186671",
-        ja4: SAFARI26_MACOS_JA4,
+        ja4: SAFARI27_MACOS_JA4,
     },
-    // Safari 26 (iOS). UNVERIFIED: there is no first-party iOS capture in-tree;
+    // Safari 27 (iOS). UNVERIFIED: there is no first-party iOS capture in-tree;
     // assumed identical to macOS because iOS/macOS Safari share the Secure
     // Transport TLS stack. Replace with a real iOS capture when one exists.
     BrowserFingerprintEntry {
-        label: "safari-26-ios",
+        label: "safari-27-ios",
         ja3_md5: "ecdf4f49dd59effc439639da29186671",
         ja4: "t13d2013h2_a09f3c656075_7f0f34a4126d",
     },

@@ -1,4 +1,4 @@
-//! Ground-truth source: the real Safari-26 HTTP/3 (QUIC-over-UDP) capture,
+//! Ground-truth source: the real Safari-27 HTTP/3 (QUIC-over-UDP) capture,
 //! normalised to a [`Trace`] via the shared [`udp_tsv`] parser.
 //!
 //! Input is a tshark UDP-datagram export of `~/Desktop/safari-h3/*.pcap` — the
@@ -10,9 +10,9 @@ use super::trace::Trace;
 use super::udp_tsv;
 
 /// Safari H3 1-RTT capture (server port 443).
-pub const SAFARI_H3_FIXTURE: &str = "tests/fixtures/safari26_h3_udp_records.tsv";
+pub const SAFARI_H3_FIXTURE: &str = "tests/fixtures/safari27_h3_udp_records.tsv";
 /// Safari H3 0-RTT resumption capture (server port 443).
-pub const SAFARI_H3_0RTT_FIXTURE: &str = "tests/fixtures/safari26_h3_0rtt_udp_records.tsv";
+pub const SAFARI_H3_0RTT_FIXTURE: &str = "tests/fixtures/safari27_h3_0rtt_udp_records.tsv";
 /// The server port that marks the S2C (downlink) direction in both captures.
 pub const SAFARI_H3_SERVER_PORT: &str = "443";
 

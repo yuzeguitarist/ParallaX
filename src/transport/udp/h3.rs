@@ -2,12 +2,12 @@
 //!
 //! After a Verified probe both ends retain the QUIC connection for fast-plane
 //! relay/mux/speed paths. Before any payload data flows, this module establishes the
-//! HTTP/3 control-stream set a real Safari-26 H3 client/server would open, so the
+//! HTTP/3 control-stream set a real Safari-27 H3 client/server would open, so the
 //! post-handshake on-wire behaviour is RFC 9114-compliant H3 rather than a bare
 //! QUIC byte stream:
 //!
 //!   * a unidirectional **control stream** (`stream type 0x00`) whose first frame
-//!     is the Safari-26 SETTINGS frame ([`crate::fingerprint::http3::safari26_settings_frame`]);
+//!     is the Safari-27 SETTINGS frame ([`crate::fingerprint::http3::safari27_settings_frame`]);
 //!   * a unidirectional **QPACK encoder stream** (`stream type 0x02`). ParallaX
 //!     uses static-table-only QPACK (Required Insert Count = 0), so the encoder
 //!     stream carries only its type prefix and then stays idle — a fully
@@ -25,7 +25,7 @@
 //! control and encoder opens to match Safari's control -> request -> encoder
 //! stream order.
 //!
-//! TODO(qpack-dynamic-encoder): confirm whether real Safari 26 issues QPACK
+//! TODO(qpack-dynamic-encoder): confirm whether real Safari 27 issues QPACK
 //! dynamic-table inserts on its encoder stream for the first request. ParallaX is
 //! static-only, so its encoder stream is legitimately empty; if parity demands
 //! inserts this is where they would be written.
@@ -35,8 +35,8 @@ use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::fingerprint::http3::{
-    self, parse_settings_payload, response_status_200_headers_frame, safari26_headers_frame,
-    safari26_headers_frame_with_language, safari26_settings_frame, Http3Setting,
+    self, parse_settings_payload, response_status_200_headers_frame, safari27_headers_frame,
+    safari27_headers_frame_with_language, safari27_settings_frame, Http3Setting,
     FRAME_TYPE_HEADERS, FRAME_TYPE_SETTINGS, STREAM_TYPE_CONTROL, STREAM_TYPE_QPACK_DECODER,
     STREAM_TYPE_QPACK_ENCODER,
 };
@@ -72,7 +72,7 @@ impl H3ControlStreams {
     }
 }
 
-/// Open this endpoint's HTTP/3 **control** uni stream and send the Safari-26
+/// Open this endpoint's HTTP/3 **control** uni stream and send the Safari-27
 /// SETTINGS (writes `stream_type(0x00) ++ SETTINGS`). Returned send handle MUST
 /// be held for the connection's life (RFC 9114 §6.2.1). Opened FIRST in the
 /// Safari control -> request -> encoder stream order.
@@ -89,7 +89,7 @@ pub(crate) async fn open_h3_control_stream(conn: &Connection) -> Result<SendStre
             .expect("system CSPRNG must be available");
         seed
     };
-    let settings = safari26_settings_frame(http3::grease_setting_from_seed(grease_seed))
+    let settings = safari27_settings_frame(http3::grease_setting_from_seed(grease_seed))
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     control_bytes.extend_from_slice(&settings);
     control_send
@@ -283,7 +283,7 @@ pub(crate) async fn read_one_h3_frame(
 /// probe path's `MAX_PROBE_H3_FRAME_LEN`.
 const MAX_BUSINESS_HEADERS_FRAME_LEN: usize = 4096;
 
-/// Write the Safari-26 request HEADERS frame (method GET, `:authority = authority`)
+/// Write the Safari-27 request HEADERS frame (method GET, `:authority = authority`)
 /// as the FIRST frame on a fresh mux-over-QUIC business bidi, so the bidi opens
 /// with a browser-plausible HTTP/3 request lifecycle (HEADERS then DATA) instead of
 /// starting directly with a DATA frame. The encrypted ParallaX records follow as
@@ -297,8 +297,8 @@ pub(crate) async fn write_business_request_headers(
     accept_language: Option<&str>,
 ) -> Result<(), io::Error> {
     let headers = match accept_language {
-        Some(al) => safari26_headers_frame_with_language(authority, al),
-        None => safari26_headers_frame(authority),
+        Some(al) => safari27_headers_frame_with_language(authority, al),
+        None => safari27_headers_frame(authority),
     }
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     send.write_all(&headers)
@@ -367,11 +367,11 @@ pub(crate) fn decode_buffered_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fingerprint::http3::is_safari26_settings;
+    use crate::fingerprint::http3::is_safari27_settings;
     use crate::transport::udp::test_support::loopback_pair;
 
     /// Both ends open their H3 control set and each reads the OTHER's SETTINGS;
-    /// the parsed settings must equal Safari-26's ground truth, and the connection
+    /// the parsed settings must equal Safari-27's ground truth, and the connection
     /// must stay alive (control streams held open, not reset).
     #[tokio::test]
     async fn h3_control_settings_exchange_over_loopback() {
@@ -391,8 +391,8 @@ mod tests {
         };
         let ((_c_held, server_settings), (_s_held, client_settings)) = tokio::join!(client, server);
 
-        assert!(is_safari26_settings(&server_settings));
-        assert!(is_safari26_settings(&client_settings));
+        assert!(is_safari27_settings(&server_settings));
+        assert!(is_safari27_settings(&client_settings));
         assert!(client_conn.close_reason().is_none());
         assert!(server_conn.close_reason().is_none());
     }
@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     fn buffered_frame_decode_passthrough() {
-        let frame = safari26_settings_frame(http3::grease_setting_from_seed([0; 8])).unwrap();
+        let frame = safari27_settings_frame(http3::grease_setting_from_seed([0; 8])).unwrap();
         let (hdr, _payload, total) = decode_buffered_frame(&frame).unwrap();
         assert_eq!(hdr.frame_type, FRAME_TYPE_SETTINGS);
         assert_eq!(total, frame.len());

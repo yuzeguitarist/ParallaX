@@ -50,7 +50,7 @@ mod gfw_sim;
 
 use parallax::crypto::session::X25519KeyPair;
 use parallax::fingerprint::http2::Http2Fingerprint;
-use parallax::tls::safari26::Safari26TlsCamouflage;
+use parallax::tls::safari27::Safari27TlsCamouflage;
 
 use crate::census::{
     anti_inversion_decision, safari_census, FieldBand, MembershipOutcome, Provenance, Trust,
@@ -64,15 +64,15 @@ const EXT_SERVER_NAME: u16 = 0x0000;
 // Live product bytes (the exact pattern from safari_parity_baseline.rs).
 // --------------------------------------------------------------------------
 
-/// Drive the REAL Safari 26 ParallaX camouflage emitter and return its actual
+/// Drive the REAL Safari 27 ParallaX camouflage emitter and return its actual
 /// ClientHello bytes. GREASE / client-random / key-share are drawn from `OsRng`,
 /// so successive calls differ in those positions but agree on every JA4_a axis.
 fn live_client_hello(sni: &str) -> Vec<u8> {
     let server = X25519KeyPair::generate();
     let psk = b"0123456789abcdef0123456789abcdef";
-    Safari26TlsCamouflage
+    Safari27TlsCamouflage
         .start(sni.to_owned(), psk, &server.public)
-        .expect("start Safari 26 ParallaX TLS camouflage")
+        .expect("start Safari 27 ParallaX TLS camouflage")
         .client_hello_bytes()
         .to_vec()
 }
@@ -200,8 +200,8 @@ fn census_loader_accepts_well_formed_census() {
 fn census_loader_rejects_band_with_too_few_provenance_entries() {
     // A single-source band is a tautology; validate() must reject it.
     let solo: &[Provenance] = &[Provenance {
-        build: "Safari 26.4 / macOS Tahoe (apple.com capture)",
-        artifact: Some("tests/fixtures/safari26_apple_com_clienthello.bin"),
+        build: "Safari 27.4 / macOS 27 (apple.com capture)",
+        artifact: Some("tests/fixtures/safari27_apple_com_clienthello.bin"),
     }];
     let mut census = safari_census();
     census.n_ciphers = FieldBand {
@@ -227,8 +227,8 @@ fn census_loader_rejects_band_with_empty_build_string() {
             artifact: None,
         },
         Provenance {
-            build: "Safari 26.4 / macOS Tahoe (cloudflare.com capture)",
-            artifact: Some("tests/fixtures/safari26_cloudflare_com_clienthello.bin"),
+            build: "Safari 27.4 / macOS 27 (cloudflare.com capture)",
+            artifact: Some("tests/fixtures/safari27_cloudflare_com_clienthello.bin"),
         },
     ];
     let mut census = safari_census();
@@ -412,12 +412,12 @@ fn anti_inversion_fails_hard_on_first_party_band_disagreement() {
         members: &[20],
         provenance: &[
             Provenance {
-                build: "Safari 26.4 / macOS Tahoe (apple.com capture)",
-                artifact: Some("tests/fixtures/safari26_apple_com_clienthello.bin"),
+                build: "Safari 27.4 / macOS 27 (apple.com capture)",
+                artifact: Some("tests/fixtures/safari27_apple_com_clienthello.bin"),
             },
             Provenance {
-                build: "Safari 26.4 / macOS Tahoe (cloudflare.com capture)",
-                artifact: Some("tests/fixtures/safari26_cloudflare_com_clienthello.bin"),
+                build: "Safari 27.4 / macOS 27 (cloudflare.com capture)",
+                artifact: Some("tests/fixtures/safari27_cloudflare_com_clienthello.bin"),
             },
         ],
         trust: Trust::FirstPartyCapture,
@@ -523,7 +523,7 @@ fn live_h2_settings_and_window_update_are_census_members() {
     let census = safari_census();
     census.validate().expect("census valid");
 
-    let fp = Http2Fingerprint::safari26();
+    let fp = Http2Fingerprint::safari27();
     let settings_ids: Vec<u16> = fp.settings.iter().map(|s| s.id).collect();
 
     assert_member_or_warn(&census.h2_settings_id_order, settings_ids.as_slice());
@@ -541,7 +541,7 @@ fn h2_settings_order_is_load_bearing_not_just_the_set() {
     // rejects a permuted order, so the membership check above is not satisfiable
     // by the same ids in a different sequence.
     let census = safari_census();
-    let fp = Http2Fingerprint::safari26();
+    let fp = Http2Fingerprint::safari27();
     let mut permuted: Vec<u16> = fp.settings.iter().map(|s| s.id).collect();
     permuted.reverse();
     assert!(
@@ -552,18 +552,18 @@ fn h2_settings_order_is_load_bearing_not_just_the_set() {
 }
 
 /// Desync guard. The census `ja4_full` band and the canonical
-/// `gfw_sim::data::tls_fingerprints::SAFARI26_MACOS_JA4` (also referenced by
-/// `gfw_sim_provenance.rs`) must agree on the real Safari-26 JA4. A re-capture
+/// `gfw_sim::data::tls_fingerprints::SAFARI27_MACOS_JA4` (also referenced by
+/// `gfw_sim_provenance.rs`) must agree on the real Safari-27 JA4. A re-capture
 /// that updated one site but not the other would leave one oracle asserting
 /// stale ground truth while the other still passed; this fails the build the
 /// moment they diverge, so the JA4 constant has a single effective source.
 #[test]
 fn census_ja4_full_agrees_with_canonical_constant() {
-    use gfw_sim::data::tls_fingerprints::SAFARI26_MACOS_JA4;
+    use gfw_sim::data::tls_fingerprints::SAFARI27_MACOS_JA4;
     assert!(
-        safari_census().ja4_full.contains(SAFARI26_MACOS_JA4),
-        "census ja4_full band must contain the canonical SAFARI26_MACOS_JA4 \
-         ({SAFARI26_MACOS_JA4}); a re-capture desynced the JA4 oracles"
+        safari_census().ja4_full.contains(SAFARI27_MACOS_JA4),
+        "census ja4_full band must contain the canonical SAFARI27_MACOS_JA4 \
+         ({SAFARI27_MACOS_JA4}); a re-capture desynced the JA4 oracles"
     );
 }
 
@@ -579,8 +579,8 @@ fn validate_rejects_firstparty_band_corroborated_only_by_the_emitter() {
         members: &[20],
         provenance: &[
             Provenance {
-                build: "Safari 26.4 / macOS Tahoe (apple.com capture)",
-                artifact: Some("tests/fixtures/safari26_apple_com_clienthello.bin"),
+                build: "Safari 27.4 / macOS 27 (apple.com capture)",
+                artifact: Some("tests/fixtures/safari27_apple_com_clienthello.bin"),
             },
             Provenance {
                 build: "emitter (capture-calibrated, NOT an independent capture)",
@@ -608,8 +608,8 @@ fn validate_rejects_src_artifact_as_capture_provenance() {
         members: &[13],
         provenance: &[
             Provenance {
-                build: "Safari 26.4 / macOS Tahoe (apple.com capture)",
-                artifact: Some("tests/fixtures/safari26_apple_com_clienthello.bin"),
+                build: "Safari 27.4 / macOS 27 (apple.com capture)",
+                artifact: Some("tests/fixtures/safari27_apple_com_clienthello.bin"),
             },
             Provenance {
                 build: "product emitter source",

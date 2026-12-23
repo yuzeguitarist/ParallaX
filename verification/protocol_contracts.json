@@ -70,17 +70,17 @@
       "claim": "A real camouflage TLS client rejects an untrusted origin chain or mismatched SNI, then succeeds after corrected trust or SNI. Its Certificate parsers require exact outer/list consumption; the compressed parser also requires a complete, exactly consumed zlib stream before certificate verification. Server Certificate contexts are empty and chains/entries nonempty; ALPN and CertificateVerify consume their complete vectors before state commits. Chain validation occurs at Certificate before parsing CertificateVerify/Finished or waiting for another record.",
       "sources": [
         {
-          "file": "src/tls/safari26.rs",
+          "file": "src/tls/safari27.rs",
           "symbol": "verify_server_certificate",
           "kind": "fn"
         },
         {
-          "file": "src/tls/safari26.rs",
+          "file": "src/tls/safari27.rs",
           "symbol": "parse_certificate_body",
           "kind": "fn"
         },
         {
-          "file": "src/tls/safari26.rs",
+          "file": "src/tls/safari27.rs",
           "symbol": "parse_compressed_certificate_body",
           "kind": "fn"
         }
@@ -98,48 +98,48 @@
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::compressed_certificate_requires_complete_zlib_stream_and_exact_input_consumption"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::compressed_certificate_requires_complete_zlib_stream_and_exact_input_consumption"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::compressed_certificate_rejects_trailing_bytes_after_its_tls_vector"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::compressed_certificate_rejects_trailing_bytes_after_its_tls_vector"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::certificate_body_requires_exact_consumption_in_raw_and_compressed_paths"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::certificate_body_requires_exact_consumption_in_raw_and_compressed_paths"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::review_server_alpn_requires_exact_nonempty_selection"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::review_server_alpn_requires_exact_nonempty_selection"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::review_server_certificate_rejects_context_in_both_encodings"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::review_server_certificate_rejects_context_in_both_encodings"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::review_server_certificate_rejects_empty_chain_and_entries"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::review_server_certificate_rejects_empty_chain_and_entries"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::review_certificate_verify_rejects_trailing_bytes_before_state_commit"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::review_certificate_verify_rejects_trailing_bytes_before_state_commit"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::review_server_flight_requires_encrypted_extensions_before_certificates"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::review_server_flight_requires_encrypted_extensions_before_certificates"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::review_server_chain_is_validated_before_waiting_for_certificate_verify"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::review_server_chain_is_validated_before_waiting_for_certificate_verify"
         }
       ],
       "bounds": "Fresh generated CA/leaf, a wrong CA or DNS name, explicit client rejection and no target connection. Parser fixtures include valid positive controls, each one-to-four-byte checksum truncation, zlib/outer-vector trailing bytes and bytes after Certificate.certificate_list in raw and compressed paths.",
@@ -153,7 +153,7 @@
       "claim": "The real TLS validator requires the original 32-byte session ID echo, TLS 1.3 and valid extension framing; the extraction helper separately rejects truncated nested lengths. Both real readers reassemble fragmented ServerHello while retaining matching original record bytes for ParallaX key derivation; TLS hashes only the logical handshake. Existing TLS 1.2 coalesced-record forwarding/rejection behavior is preserved. Valid compatibility CCS prefixes are forwarded byte-for-byte under the existing two-record bound and total deadline, while both ParallaX contexts retain their original handshake-record-only representation.",
       "sources": [
         {
-          "file": "src/tls/safari26.rs",
+          "file": "src/tls/safari27.rs",
           "symbol": "parse_safari_server_hello",
           "kind": "fn"
         },
@@ -176,18 +176,18 @@
       "tests": [
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::parse_safari_server_hello_rejects_short_session_id"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::parse_safari_server_hello_rejects_short_session_id"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::parse_safari_server_hello_rejects_mismatched_session_id_echo"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::parse_safari_server_hello_rejects_mismatched_session_id_echo"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::server_hello_rejects_duplicate_unsolicited_and_trailing_extensions"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::server_hello_rejects_duplicate_unsolicited_and_trailing_extensions"
         },
         {
           "suite": "protocol_carrier",
@@ -196,13 +196,13 @@
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::fragmented_server_hello_preserves_wire_bytes_and_tls_transcript"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::fragmented_server_hello_preserves_wire_bytes_and_tls_transcript"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::fragmented_server_hello_rejects_bad_fragments_without_waiting"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::fragmented_server_hello_rejects_bad_fragments_without_waiting"
         },
         {
           "suite": "protocol_library",
@@ -251,8 +251,8 @@
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::prefix_ccs_rejects_bad_values_and_record_budget"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::prefix_ccs_rejects_bad_values_and_record_budget"
         }
       ],
       "bounds": "Finite strict-validator fixtures plus generated extraction fields and every truncated prefix. Reassembly is capped at 65,611 message bytes and 256 records; the server uses one total 8-second deadline. Tests cover every split of the fixture, a maximum extension vector, truncated/oversized/interleaved fragments and both legacy strict-mode outcomes.",
@@ -264,7 +264,7 @@
       "claim": "One supported TLS HelloRetryRequest rewrites only the requested key share/cookie, collapses the transcript and emits one compat CCS before ClientHello2.",
       "sources": [
         {
-          "file": "src/tls/safari26.rs",
+          "file": "src/tls/safari27.rs",
           "symbol": "parse_safari_server_hello",
           "kind": "fn"
         }
@@ -272,23 +272,23 @@
       "tests": [
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::retry_client_hello_differs_from_the_first_only_in_key_share"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::retry_client_hello_differs_from_the_first_only_in_key_share"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::hello_retry_emits_exactly_one_change_cipher_spec_before_client_hello2"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::hello_retry_emits_exactly_one_change_cipher_spec_before_client_hello2"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::transcript_collapses_client_hello1_into_message_hash"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::transcript_collapses_client_hello1_into_message_hash"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::fragmented_server_hello_retry_preserves_tls_transcript_and_ccs"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::fragmented_server_hello_retry_preserves_tls_transcript_and_ccs"
         }
       ],
       "bounds": "Synthetic HRR groups/cookies and captured second-flight bytes.",
@@ -414,7 +414,7 @@
       "claim": "The TLS-to-PQ handoff drains complete records and preserves buffered H2 bytes; a partial-record timeout/EOF does not establish a clean boundary.",
       "sources": [
         {
-          "file": "src/tls/safari26.rs",
+          "file": "src/tls/safari27.rs",
           "symbol": "drain_post_handshake",
           "kind": "fn"
         }
@@ -422,18 +422,18 @@
       "tests": [
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::drain_post_handshake_resumes_partial_header_and_payload"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::drain_post_handshake_resumes_partial_header_and_payload"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::drain_post_handshake_rejects_partial_record_timeout_and_eof"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::drain_post_handshake_rejects_partial_record_timeout_and_eof"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::drain_post_handshake_preserves_h2_frame_split_across_phases"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::drain_post_handshake_preserves_h2_frame_split_across_phases"
         }
       ],
       "bounds": "Controlled fragmented records, paused/bounded deadlines and H2 phase boundaries.",
@@ -445,7 +445,7 @@
       "claim": "Finished is accepted only after the required encrypted-extensions/certificate-verification order and with correct verify_data. Verified Finished must end its decrypted record; neither a complete nor partial tail commits completion. Protected CCS, malformed CCS and CCS outside the compatibility window fail with unexpected_message.",
       "sources": [
         {
-          "file": "src/tls/safari26.rs",
+          "file": "src/tls/safari27.rs",
           "symbol": "process_server_handshake_messages",
           "kind": "fn"
         }
@@ -453,28 +453,28 @@
       "tests": [
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::process_handshake_rejects_finished_before_encrypted_extensions"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::process_handshake_rejects_finished_before_encrypted_extensions"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::process_handshake_rejects_finished_before_certificate_verify"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::process_handshake_rejects_finished_before_certificate_verify"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::process_handshake_rejects_finished_with_wrong_verify_data"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::process_handshake_rejects_finished_with_wrong_verify_data"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::server_finished_rejects_complete_and_partial_same_record_tail"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::server_finished_rejects_complete_and_partial_same_record_tail"
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::ccs_records_reject_invalid_shapes_and_invalid_epochs"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::ccs_records_reject_invalid_shapes_and_invalid_epochs"
         }
       ],
       "bounds": "Finite handshake-flight state and MAC fixtures; cryptographic hardness is assumed. Real signed raw/compressed flights and actual handshake/application record ciphers cover tails and CCS across handshake, drain and H2 stages.",
@@ -1216,7 +1216,7 @@
           "kind": "fn"
         },
         {
-          "file": "src/tls/safari26.rs",
+          "file": "src/tls/safari27.rs",
           "symbol": "process_http2_frames",
           "kind": "fn"
         }
@@ -1229,8 +1229,8 @@
         },
         {
           "suite": "protocol_library",
-          "file": "src/tls/safari26.rs",
-          "name": "tls::safari26::tests::process_http2_frames_acks_each_settings_in_one_batch"
+          "file": "src/tls/safari27.rs",
+          "name": "tls::safari27::tests::process_http2_frames_acks_each_settings_in_one_batch"
         }
       ],
       "bounds": "Literal preface/setting encodings, bounded payloads, declared 24-bit length boundary classes and batched settings.",
@@ -1274,7 +1274,7 @@
         },
         {
           "file": "src/fingerprint/http3.rs",
-          "symbol": "is_safari26_settings",
+          "symbol": "is_safari27_settings",
           "kind": "fn"
         }
       ],

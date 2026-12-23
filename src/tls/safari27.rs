@@ -1,8 +1,8 @@
-//! Safari 26 single-path TLS camouflage backend.
+//! Safari 27 single-path TLS camouflage backend.
 //!
 //! ParallaX intentionally owns the visible TLS 1.3 wire image here instead of
 //! delegating the client state machine to rustls. The implementation is narrow
-//! on purpose: Safari 26-style ClientHello, TLS 1.3 server-authenticated
+//! on purpose: Safari 27-style ClientHello, TLS 1.3 server-authenticated
 //! handshake, and the small amount of encrypted HTTP/2 camouflage traffic that
 //! ParallaX sends before switching to its own data records.
 
@@ -178,7 +178,7 @@ const LOOPBACK_CAMOUFLAGE_CERT_SHA256: [u8; 32] = [
 ];
 
 #[derive(Debug, Error)]
-pub enum Safari26TlsError {
+pub enum Safari27TlsError {
     #[error("ClientHello authentication failed: {0}")]
     Auth(#[from] AuthError),
     #[error("I/O error: {0}")]
@@ -189,9 +189,9 @@ pub enum Safari26TlsError {
     InvalidServerName(String),
     #[error("ServerHello parse failed: {0}")]
     ServerHello(#[from] ServerHelloError),
-    #[error("Safari 26 TLS camouflage did not observe a TLS 1.3 ServerHello")]
+    #[error("Safari 27 TLS camouflage did not observe a TLS 1.3 ServerHello")]
     MissingServerHello,
-    #[error("Safari 26 TLS camouflage generated an unauthenticated ClientHello")]
+    #[error("Safari 27 TLS camouflage generated an unauthenticated ClientHello")]
     UnauthenticatedClientHello,
     #[error("TLS handshake parse failed: {0}")]
     Handshake(String),
@@ -211,7 +211,7 @@ pub enum Safari26TlsError {
     MlKem,
 }
 
-impl Safari26TlsError {
+impl Safari27TlsError {
     fn protocol(description: u8, message: impl Into<String>) -> Self {
         Self::Protocol {
             description,
@@ -275,20 +275,20 @@ pub trait ServerCertVerifier: Send + Sync + fmt::Debug {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct Safari26TlsCamouflage;
+pub struct Safari27TlsCamouflage;
 
-impl Safari26TlsCamouflage {
+impl Safari27TlsCamouflage {
     pub fn start(
         &self,
         sni: String,
         psk: &[u8],
         server_public_key: &[u8; 32],
-    ) -> Result<Safari26TlsSession, Safari26TlsError> {
+    ) -> Result<Safari27TlsSession, Safari27TlsError> {
         self.start_with_key_share(sni, psk, server_public_key, Self::prepare_key_share()?)
     }
 
-    pub(crate) fn prepare_key_share() -> Result<DecapsulationKey, Safari26TlsError> {
-        DecapsulationKey::generate(&ML_KEM_768).map_err(|_| Safari26TlsError::MlKem)
+    pub(crate) fn prepare_key_share() -> Result<DecapsulationKey, Safari27TlsError> {
+        DecapsulationKey::generate(&ML_KEM_768).map_err(|_| Safari27TlsError::MlKem)
     }
 
     pub(crate) fn start_with_key_share(
@@ -297,9 +297,9 @@ impl Safari26TlsCamouflage {
         psk: &[u8],
         server_public_key: &[u8; 32],
         mlkem_dk: DecapsulationKey,
-    ) -> Result<Safari26TlsSession, Safari26TlsError> {
+    ) -> Result<Safari27TlsSession, Safari27TlsError> {
         ServerName::try_from(sni.as_str())
-            .map_err(|_| Safari26TlsError::InvalidServerName(sni.clone()))?;
+            .map_err(|_| Safari27TlsError::InvalidServerName(sni.clone()))?;
 
         // Batch all per-ClientHello randomness (parallax X25519 private [32],
         // standalone TLS X25519 private [32], hybrid X25519MLKEM768 X25519
@@ -336,9 +336,9 @@ impl Safari26TlsCamouflage {
         let mask_ecdh = Zeroizing::new(mask_ecdh_raw);
         let mask_key = derive_mask_key(psk, &mask_ecdh)?;
 
-        // Real Safari 26 generates an INDEPENDENT X25519 keypair for the
+        // Real Safari 27 generates an INDEPENDENT X25519 keypair for the
         // classical component of X25519MLKEM768 (confirmed in both first-party
-        // captures `safari26_{apple,cloudflare}_com_clienthello.bin`). Reusing
+        // captures `safari27_{apple,cloudflare}_com_clienthello.bin`). Reusing
         // `tls_x25519.public` in both shares would be a 100%-TPR / ~0%-FPR
         // single-packet DPI signature.
         let mut tls_hybrid_priv = Zeroizing::new([0_u8; 32]);
@@ -372,7 +372,7 @@ impl Safari26TlsCamouflage {
         let mlkem_public = mlkem_dk
             .encapsulation_key()
             .and_then(|ek| ek.key_bytes())
-            .map_err(|_| Safari26TlsError::MlKem)?;
+            .map_err(|_| Safari27TlsError::MlKem)?;
         let mut grease_seed = [0_u8; 6];
         grease_seed.copy_from_slice(&entropy[104..110]);
         let grease = GreaseSet::from_seed(grease_seed);
@@ -393,7 +393,7 @@ impl Safari26TlsCamouflage {
             &parsed,
         )?
         else {
-            return Err(Safari26TlsError::UnauthenticatedClientHello);
+            return Err(Safari27TlsError::UnauthenticatedClientHello);
         };
         let auth = verify_masked_stateful_client_hello_auth_with_parsed_material(
             &client_hello,
@@ -406,10 +406,10 @@ impl Safari26TlsCamouflage {
             auth.x25519_key_share,
             parallax_x25519.public,
         ) {
-            return Err(Safari26TlsError::UnauthenticatedClientHello);
+            return Err(Safari27TlsError::UnauthenticatedClientHello);
         }
 
-        Ok(Safari26TlsSession {
+        Ok(Safari27TlsSession {
             client_hello,
             parallax_x25519,
             parallax_x25519_shared_secret: parallax_shared_secret,
@@ -418,7 +418,7 @@ impl Safari26TlsCamouflage {
             tls_mlkem768_dk: mlkem_dk,
             sent_session_id: session_id,
             sni,
-            accept_language: crate::fingerprint::http2::SAFARI26_ACCEPT_LANGUAGE.to_owned(),
+            accept_language: crate::fingerprint::http2::SAFARI27_ACCEPT_LANGUAGE.to_owned(),
             retry_key_share: None,
             sent_compat_ccs: false,
             pending_http2_plaintext: Vec::new(),
@@ -439,7 +439,7 @@ fn own_client_hello_is_authenticated(
     authenticated && recovered_share == Some(expected_share)
 }
 
-pub struct Safari26TlsSession {
+pub struct Safari27TlsSession {
     client_hello: Vec<u8>,
     parallax_x25519: X25519KeyPair,
     parallax_x25519_shared_secret: Zeroizing<[u8; 32]>,
@@ -453,7 +453,7 @@ pub struct Safari26TlsSession {
     sent_session_id: [u8; 32],
     sni: String,
     /// `accept-language` value advertised in the H2 camouflage request. Defaults
-    /// to [`crate::fingerprint::http2::SAFARI26_ACCEPT_LANGUAGE`]; overridable via
+    /// to [`crate::fingerprint::http2::SAFARI27_ACCEPT_LANGUAGE`]; overridable via
     /// [`Self::with_accept_language`] so an operator's configured locale flows
     /// into the emitted request instead of a fleet-wide constant.
     accept_language: String,
@@ -480,7 +480,7 @@ pub struct Safari26TlsSession {
     cert_verifier: Option<Arc<dyn ServerCertVerifier>>,
 }
 
-impl Safari26TlsSession {
+impl Safari27TlsSession {
     /// Borrow the raw ClientHello TLS record emitted by the handwritten Safari
     /// 26 path.
     pub fn client_hello_bytes(&self) -> &[u8] {
@@ -505,7 +505,7 @@ impl Safari26TlsSession {
     pub async fn complete(
         mut self,
         stream: &mut TcpStream,
-    ) -> Result<CompletedSafari26Handshake, Safari26TlsError> {
+    ) -> Result<CompletedSafari27Handshake, Safari27TlsError> {
         // Retain the current write epoch across every fallible handshake stage so
         // protocol failures produce an alert the peer can actually decrypt.
         let mut traffic_keys = None;
@@ -557,7 +557,7 @@ impl Safari26TlsSession {
             let negotiated_alpn = keys.negotiated_alpn.clone();
             let post_handshake_records = self.open_http2_connection(stream, keys).await?;
             self.ensure_post_handshake_boundary()?;
-            Ok::<_, Safari26TlsError>((
+            Ok::<_, Safari27TlsError>((
                 server_hello_record,
                 hrr_exchange,
                 negotiated_alpn,
@@ -581,7 +581,7 @@ impl Safari26TlsSession {
                 }
             };
 
-        Ok(CompletedSafari26Handshake {
+        Ok(CompletedSafari27Handshake {
             client_hello: self.client_hello,
             client_x25519: self.parallax_x25519,
             x25519_shared_secret: self.parallax_x25519_shared_secret,
@@ -597,7 +597,7 @@ impl Safari26TlsSession {
         &mut self,
         stream: &mut TcpStream,
         cipher: Option<&mut RecordCipher>,
-        error: &Safari26TlsError,
+        error: &Safari27TlsError,
     ) {
         let Some(description) = fatal_alert_description(error) else {
             return;
@@ -621,8 +621,8 @@ impl Safari26TlsSession {
     ///
     /// A real BoringSSL/Safari client emits `14 03 03 00 01 01` immediately before
     /// its SECOND flight, COALESCED into the same TCP write as that flight (e.g.
-    /// 6B CCS + 58B Finished = one 64B TCP segment in `safari26_tcp_records.tsv`
-    /// pkt 202 and `safari26_tcp_bigpost_records.tsv` pkt 32). Writing CCS in its
+    /// 6B CCS + 58B Finished = one 64B TCP segment in `safari27_tcp_records.tsv`
+    /// pkt 202 and `safari27_tcp_bigpost_records.tsv` pkt 32). Writing CCS in its
     /// own `write_all` under `TCP_NODELAY` would emit a standalone 6-byte TCP
     /// packet no real Safari client produces.
     ///
@@ -642,7 +642,7 @@ impl Safari26TlsSession {
     async fn send_compat_ccs_once(
         &mut self,
         stream: &mut TcpStream,
-    ) -> Result<(), Safari26TlsError> {
+    ) -> Result<(), Safari27TlsError> {
         let mut ccs = Vec::with_capacity(6);
         self.append_compat_ccs_once(&mut ccs);
         if ccs.is_empty() {
@@ -672,14 +672,14 @@ impl Safari26TlsSession {
         stream: &mut TcpStream,
         transcript: &mut HandshakeTranscript,
         hrr_record: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), Safari26TlsError> {
+    ) -> Result<(Vec<u8>, Vec<u8>), Safari27TlsError> {
         let hrr = parse_hello_retry_request(hrr_record, &self.sent_session_id)?;
 
         let (retry_share, key_share_body) = if let Some(selected_group) = hrr.selected_group {
             // RFC 8446 §4.1.4: abort if the server asks for a group we already sent a
             // key share for — retrying would loop forever and no real client does it.
             if matches!(selected_group, GROUP_X25519 | GROUP_X25519_MLKEM768) {
-                return Err(Safari26TlsError::protocol(
+                return Err(Safari27TlsError::protocol(
                     TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                     "HelloRetryRequest selected a group already offered as a key_share",
                 ));
@@ -719,7 +719,7 @@ impl Safari26TlsSession {
 
         let next = self.read_server_hello_record(stream).await?;
         if is_hello_retry_request(&next) {
-            return Err(Safari26TlsError::Handshake(
+            return Err(Safari27TlsError::Handshake(
                 "server sent a second HelloRetryRequest".to_owned(),
             ));
         }
@@ -730,7 +730,7 @@ impl Safari26TlsSession {
         // build the handshake on two different hashes.
         let selected = parse_safari_server_hello(&next, &self.sent_session_id)?.cipher_suite;
         if selected != hrr.cipher_suite {
-            return Err(Safari26TlsError::protocol(
+            return Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                 "ServerHello cipher_suite does not match the HelloRetryRequest",
             ));
@@ -741,28 +741,28 @@ impl Safari26TlsSession {
     async fn read_server_hello_record(
         &mut self,
         stream: &mut TcpStream,
-    ) -> Result<Vec<u8>, Safari26TlsError> {
+    ) -> Result<Vec<u8>, Safari27TlsError> {
         let mut ccs_records = 0_usize;
         let mut reassembly = ServerHelloReassembly::default();
         loop {
             let record = read_record(stream).await?;
             self.tap_records(RecordDirection::Inbound, &record);
             let header = parse_header(&record)
-                .map_err(|err| Safari26TlsError::Handshake(err.to_string()))?;
+                .map_err(|err| Safari27TlsError::Handshake(err.to_string()))?;
             match header.content_type {
                 TLS_RECORD_CHANGE_CIPHER_SPEC => {
                     if reassembly.started() {
                         return Err(ServerHelloError::NotHandshakeRecord.into());
                     }
                     if !is_compat_change_cipher_spec(&record) {
-                        return Err(Safari26TlsError::protocol(
+                        return Err(Safari27TlsError::protocol(
                             TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
                             "invalid compatibility ChangeCipherSpec",
                         ));
                     }
                     ccs_records += 1;
                     if ccs_records > MAX_CHANGE_CIPHER_SPEC_RECORDS {
-                        return Err(Safari26TlsError::Handshake(
+                        return Err(Safari27TlsError::Handshake(
                             "too many ChangeCipherSpec records before ServerHello".to_owned(),
                         ));
                     }
@@ -776,7 +776,7 @@ impl Safari26TlsSession {
                         return Ok(records);
                     }
                 }
-                _ => return Err(Safari26TlsError::MissingServerHello),
+                _ => return Err(Safari27TlsError::MissingServerHello),
             }
         }
     }
@@ -785,7 +785,7 @@ impl Safari26TlsSession {
     pub(crate) async fn read_server_hello_record_for_test(
         &mut self,
         stream: &mut TcpStream,
-    ) -> Result<(Vec<u8>, Vec<RecordEvent>), Safari26TlsError> {
+    ) -> Result<(Vec<u8>, Vec<RecordEvent>), Safari27TlsError> {
         let records = self.read_server_hello_record(stream).await?;
         Ok((records, self.tap.events.clone()))
     }
@@ -793,14 +793,14 @@ impl Safari26TlsSession {
     fn tls_shared_secret(
         &self,
         server_hello: &ParsedServerHello,
-    ) -> Result<Zeroizing<Vec<u8>>, Safari26TlsError> {
+    ) -> Result<Zeroizing<Vec<u8>>, Safari27TlsError> {
         // After a HelloRetryRequest the negotiated group is the retried one, and
         // the first ClientHello's shares are no longer on the table. Requiring an
         // exact match closes the door on a server that answers the retry with a
         // key_share for some OTHER group.
         if let Some(retry) = &self.retry_key_share {
             if server_hello.key_share_group != retry.group {
-                return Err(Safari26TlsError::protocol(
+                return Err(Safari27TlsError::protocol(
                     TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                     "ServerHello key_share group does not match the retried group",
                 ));
@@ -812,7 +812,7 @@ impl Safari26TlsSession {
             let shared = aws_lc_rs::agreement::agree(
                 &retry.private,
                 peer,
-                Safari26TlsError::protocol(
+                Safari27TlsError::protocol(
                     TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                     "EC key agreement failed",
                 ),
@@ -823,7 +823,7 @@ impl Safari26TlsSession {
         match server_hello.key_share_group {
             GROUP_X25519 => {
                 if server_hello.key_share.len() != X25519_KEY_LEN {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                         "invalid X25519 server key_share length",
                     ));
@@ -839,7 +839,7 @@ impl Safari26TlsSession {
                 // RFC 8446 §7.4.2 MUST: reject an all-zero X25519 shared secret
                 // (small-order peer point) with illegal_parameter, matching Safari.
                 if bool::from(shared.ct_eq(&[0_u8; X25519_KEY_LEN])) {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                         "degenerate X25519 server key_share",
                     ));
@@ -848,7 +848,7 @@ impl Safari26TlsSession {
             }
             GROUP_X25519_MLKEM768 => {
                 if server_hello.key_share.len() != MLKEM768_CIPHERTEXT_LEN + X25519_KEY_LEN {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                         "invalid X25519MLKEM768 server key_share length",
                     ));
@@ -858,7 +858,7 @@ impl Safari26TlsSession {
                 let mlkem_shared = self
                     .tls_mlkem768_dk
                     .decapsulate(Ciphertext::from(mlkem_ciphertext))
-                    .map_err(|_| Safari26TlsError::MlKem)?;
+                    .map_err(|_| Safari27TlsError::MlKem)?;
                 let mut server_public = [0_u8; X25519_KEY_LEN];
                 server_public.copy_from_slice(server_x25519);
                 // Scrub the raw [u8; 32] x25519 secret on drop (mlkem_shared is
@@ -869,7 +869,7 @@ impl Safari26TlsSession {
                     &server_public,
                 ));
                 if bool::from(x25519_shared.ct_eq(&[0_u8; X25519_KEY_LEN])) {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                         "degenerate X25519 server key_share in X25519MLKEM768",
                     ));
@@ -879,7 +879,7 @@ impl Safari26TlsSession {
                 combined.extend_from_slice(&*x25519_shared);
                 Ok(Zeroizing::new(combined))
             }
-            _ => Err(Safari26TlsError::protocol(
+            _ => Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                 "unsupported TLS key_share group",
             )),
@@ -891,7 +891,7 @@ impl Safari26TlsSession {
         stream: &mut TcpStream,
         keys: &mut Tls13Keys,
         transcript: &mut HandshakeTranscript,
-    ) -> Result<ServerFlight, Safari26TlsError> {
+    ) -> Result<ServerFlight, Safari27TlsError> {
         let mut flight = ServerFlight::default();
         let mut handshake_buf = Vec::new();
         let mut ccs_records = 0_usize;
@@ -905,7 +905,7 @@ impl Safari26TlsSession {
             // false indefinitely. Mirror the CCS/message-length caps and fail
             // closed on exceed (defense-in-depth atop CLIENT_ESTABLISH_TIMEOUT).
             if records_read >= MAX_SERVER_FLIGHT_RECORDS {
-                return Err(Safari26TlsError::Handshake(
+                return Err(Safari27TlsError::Handshake(
                     "server flight exceeded maximum record count".to_owned(),
                 ));
             }
@@ -913,18 +913,18 @@ impl Safari26TlsSession {
             let record = read_record(stream).await?;
             self.tap_records(RecordDirection::Inbound, &record);
             let header = parse_header(&record)
-                .map_err(|err| Safari26TlsError::Handshake(err.to_string()))?;
+                .map_err(|err| Safari27TlsError::Handshake(err.to_string()))?;
             match header.content_type {
                 TLS_RECORD_CHANGE_CIPHER_SPEC => {
                     if !is_compat_change_cipher_spec(&record) || !handshake_buf.is_empty() {
-                        return Err(Safari26TlsError::protocol(
+                        return Err(Safari27TlsError::protocol(
                             TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
                             "invalid or interleaved ChangeCipherSpec in server flight",
                         ));
                     }
                     ccs_records += 1;
                     if ccs_records > MAX_CHANGE_CIPHER_SPEC_RECORDS {
-                        return Err(Safari26TlsError::Handshake(
+                        return Err(Safari27TlsError::Handshake(
                             "too many ChangeCipherSpec records in server flight".to_owned(),
                         ));
                     }
@@ -937,18 +937,18 @@ impl Safari26TlsSession {
                         if decrypted.content_type == TLS_CONTENT_ALERT
                             && decrypted.plaintext.len() >= 2
                         {
-                            return Err(Safari26TlsError::Alert {
+                            return Err(Safari27TlsError::Alert {
                                 level: decrypted.plaintext[0],
                                 description: decrypted.plaintext[1],
                             });
                         }
-                        return Err(Safari26TlsError::Handshake(
+                        return Err(Safari27TlsError::Handshake(
                             "expected encrypted handshake record".to_owned(),
                         ));
                     }
                     total_decrypted = total_decrypted.saturating_add(decrypted.plaintext.len());
                     if server_flight_exceeds_decrypted_budget(total_decrypted) {
-                        return Err(Safari26TlsError::Handshake(
+                        return Err(Safari27TlsError::Handshake(
                             "server flight exceeded maximum decrypted size".to_owned(),
                         ));
                     }
@@ -976,7 +976,7 @@ impl Safari26TlsSession {
                     }
                 }
                 _ => {
-                    return Err(Safari26TlsError::Handshake(format!(
+                    return Err(Safari27TlsError::Handshake(format!(
                         "unexpected TLS record type {} in server flight",
                         header.content_type
                     )));
@@ -993,13 +993,13 @@ impl Safari26TlsSession {
         keys: &mut Tls13Keys,
         transcript: &mut HandshakeTranscript,
         certificate_requested: bool,
-    ) -> Result<(), Safari26TlsError> {
+    ) -> Result<(), Safari27TlsError> {
         // Coalesce the entire client second flight — [optional compat CCS] +
         // [optional empty Certificate] + Finished — into ONE write_all so under
         // TCP_NODELAY the wire carries Safari's single 64B (SHA-256) / 80B
         // (SHA-384) TCP segment instead of a telltale standalone 6B CCS packet
-        // (confirmed in safari26_tcp_records.tsv pkt 202 and
-        // safari26_tcp_bigpost_records.tsv pkt 32).
+        // (confirmed in safari27_tcp_records.tsv pkt 202 and
+        // safari27_tcp_bigpost_records.tsv pkt 32).
         let mut flight = Vec::with_capacity(128);
         self.append_compat_ccs_once(&mut flight);
 
@@ -1034,7 +1034,7 @@ impl Safari26TlsSession {
         &mut self,
         stream: &mut TcpStream,
         keys: &mut Tls13Keys,
-    ) -> Result<usize, Safari26TlsError> {
+    ) -> Result<usize, Safari27TlsError> {
         let mut observed = 0usize;
         // Drain only immediately readable records before our opening flight.
         // Keep one UNBUFFERED reader: if the ready-only poll consumes a prefix,
@@ -1054,7 +1054,7 @@ impl Safari26TlsSession {
                 {
                     Ok(result) => result,
                     Err(_) => {
-                        return Err(Safari26TlsError::Handshake(
+                        return Err(Safari27TlsError::Handshake(
                             "post-handshake drain timed out mid-record".to_owned(),
                         ))
                     }
@@ -1070,11 +1070,11 @@ impl Safari26TlsSession {
             observed += 1;
             self.tap_records(RecordDirection::Inbound, &record);
             let header = parse_header(&record)
-                .map_err(|err| Safari26TlsError::Handshake(err.to_string()))?;
+                .map_err(|err| Safari27TlsError::Handshake(err.to_string()))?;
             match header.content_type {
                 TLS_CONTENT_ALERT => return parse_alert(&record),
                 TLS_RECORD_CHANGE_CIPHER_SPEC => {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
                         "ChangeCipherSpec arrived after server Finished",
                     ));
@@ -1105,7 +1105,7 @@ impl Safari26TlsSession {
                         if is_warning_close_notify(level, description) {
                             return Ok(observed - 1);
                         }
-                        return Err(Safari26TlsError::Alert { level, description });
+                        return Err(Safari27TlsError::Alert { level, description });
                     }
                     if decrypted.content_type == TLS_RECORD_APPLICATION_DATA && keys.negotiated_h2()
                     {
@@ -1128,7 +1128,7 @@ impl Safari26TlsSession {
         stream: &mut TcpStream,
         keys: &mut Tls13Keys,
         plaintext: &[u8],
-    ) -> Result<(), Safari26TlsError> {
+    ) -> Result<(), Safari27TlsError> {
         if plaintext.is_empty()
             || self
                 .pending_post_handshake
@@ -1136,7 +1136,7 @@ impl Safari26TlsSession {
                 .saturating_add(plaintext.len())
                 > POST_HANDSHAKE_BUFFER_LIMIT
         {
-            return Err(Safari26TlsError::Handshake(
+            return Err(Safari27TlsError::Handshake(
                 "empty or oversized post-handshake fragment".to_owned(),
             ));
         }
@@ -1144,7 +1144,7 @@ impl Safari26TlsSession {
         let mut consumed = 0;
         while let Some(message) =
             parse_post_handshake_message(&self.pending_post_handshake[consumed..])
-                .map_err(|message| Safari26TlsError::Handshake(message.to_owned()))?
+                .map_err(|message| Safari27TlsError::Handshake(message.to_owned()))?
         {
             match message {
                 PostHandshakeMessage::NewSessionTicket(total) => {
@@ -1173,9 +1173,9 @@ impl Safari26TlsSession {
         Ok(())
     }
 
-    fn ensure_post_handshake_boundary(&self) -> Result<(), Safari26TlsError> {
+    fn ensure_post_handshake_boundary(&self) -> Result<(), Safari27TlsError> {
         if !self.pending_post_handshake.is_empty() {
-            return Err(Safari26TlsError::Handshake(
+            return Err(Safari27TlsError::Handshake(
                 "incomplete post-handshake message at record-type change or handoff".to_owned(),
             ));
         }
@@ -1186,7 +1186,7 @@ impl Safari26TlsSession {
         &mut self,
         stream: &mut TcpStream,
         keys: &mut Tls13Keys,
-    ) -> Result<usize, Safari26TlsError> {
+    ) -> Result<usize, Safari27TlsError> {
         if !keys.negotiated_h2() {
             return self.drain_post_handshake(stream, keys).await;
         }
@@ -1205,7 +1205,7 @@ impl Safari26TlsSession {
         // HEADERS], as real Safari sends it over a real network (2026-06-23 capture:
         // first app-data record carries H2 frame types 4,8,1). Two records would put
         // a preface-sized record length on the wire that Safari never produces.
-        let fingerprint = Http2Fingerprint::safari26();
+        let fingerprint = Http2Fingerprint::safari27();
         let mut flight = fingerprint.connection_preface()?;
         flight.extend_from_slice(
             &fingerprint.headers_frame_with_language(&self.sni, &self.accept_language)?,
@@ -1225,7 +1225,7 @@ impl Safari26TlsSession {
         stream: &mut TcpStream,
         keys: &mut Tls13Keys,
         plaintext: &[u8],
-    ) -> Result<(), Safari26TlsError> {
+    ) -> Result<(), Safari27TlsError> {
         for chunk in plaintext.chunks(super::record::MAX_TLS_RECORD_PAYLOAD) {
             let record = keys
                 .client_application
@@ -1240,7 +1240,7 @@ impl Safari26TlsSession {
         &mut self,
         stream: &mut TcpStream,
         keys: &mut Tls13Keys,
-    ) -> Result<(), Safari26TlsError> {
+    ) -> Result<(), Safari27TlsError> {
         let mut plaintext = std::mem::take(&mut self.pending_http2_plaintext);
         if self
             .process_http2_frames(&mut plaintext, stream, keys)
@@ -1275,7 +1275,7 @@ impl Safari26TlsSession {
                     {
                         Ok(result) => result?,
                         Err(_) => {
-                            return Err(Safari26TlsError::Handshake(
+                            return Err(Safari27TlsError::Handshake(
                                 "http/2 settings timed out mid-record".to_owned(),
                             ))
                         }
@@ -1284,11 +1284,11 @@ impl Safari26TlsSession {
             }
             self.tap_records(RecordDirection::Inbound, &record);
             let header = parse_header(&record)
-                .map_err(|err| Safari26TlsError::Handshake(err.to_string()))?;
+                .map_err(|err| Safari27TlsError::Handshake(err.to_string()))?;
             match header.content_type {
                 TLS_CONTENT_ALERT => return parse_alert(&record),
                 TLS_RECORD_CHANGE_CIPHER_SPEC => {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
                         "ChangeCipherSpec arrived after server Finished",
                     ));
@@ -1314,7 +1314,7 @@ impl Safari26TlsSession {
                             if is_warning_close_notify(level, description) {
                                 return Ok(());
                             }
-                            return Err(Safari26TlsError::Alert { level, description });
+                            return Err(Safari27TlsError::Alert { level, description });
                         }
                         continue;
                     }
@@ -1346,7 +1346,7 @@ impl Safari26TlsSession {
         plaintext: &mut Vec<u8>,
         stream: &mut TcpStream,
         keys: &mut Tls13Keys,
-    ) -> Result<bool, Safari26TlsError> {
+    ) -> Result<bool, Safari27TlsError> {
         let mut offset = 0;
         let mut saw_settings = false;
 
@@ -1388,7 +1388,7 @@ impl Safari26TlsSession {
     }
 }
 
-pub struct CompletedSafari26Handshake {
+pub struct CompletedSafari27Handshake {
     pub client_hello: Vec<u8>,
     pub client_x25519: X25519KeyPair,
     pub server_hello_record: Vec<u8>,
@@ -1401,15 +1401,15 @@ pub struct CompletedSafari26Handshake {
     x25519_shared_secret: Zeroizing<[u8; 32]>,
 }
 
-impl CompletedSafari26Handshake {
+impl CompletedSafari27Handshake {
     pub fn x25519_shared_secret(&self) -> &[u8; 32] {
         &self.x25519_shared_secret
     }
 }
 
-impl fmt::Debug for CompletedSafari26Handshake {
+impl fmt::Debug for CompletedSafari27Handshake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompletedSafari26Handshake")
+        f.debug_struct("CompletedSafari27Handshake")
             .field("client_hello", &self.client_hello)
             .field("client_x25519", &self.client_x25519)
             .field("x25519_shared_secret", &"<redacted>")
@@ -1429,9 +1429,9 @@ fn build_safari_client_hello(
     x25519_public: &[u8; 32],
     mlkem768_public: &[u8],
     grease: GreaseSet,
-) -> Result<Vec<u8>, Safari26TlsError> {
+) -> Result<Vec<u8>, Safari27TlsError> {
     if mlkem768_public.len() != MLKEM768_PUBLIC_KEY_LEN {
-        return Err(Safari26TlsError::MlKem);
+        return Err(Safari27TlsError::MlKem);
     }
 
     // Assemble the entire TLS record + ClientHello handshake message + extensions
@@ -1497,12 +1497,12 @@ fn build_safari_client_hello(
     push_extension(&mut record, grease.final_extension, &[0])?;
 
     let ext_len = u16::try_from(record.len() - ext_start)
-        .map_err(|_| Safari26TlsError::Handshake("TLS vector too large".to_owned()))?;
+        .map_err(|_| Safari27TlsError::Handshake("TLS vector too large".to_owned()))?;
     record[ext_len_pos..ext_len_pos + 2].copy_from_slice(&ext_len.to_be_bytes());
 
     let body_len = record.len() - body_start;
     if body_len > 0x00ff_ffff {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "TLS handshake message too large".to_owned(),
         ));
     }
@@ -1511,22 +1511,22 @@ fn build_safari_client_hello(
     record[8] = (body_len & 0xff) as u8;
 
     let handshake_len = u16::try_from(4 + body_len)
-        .map_err(|_| Safari26TlsError::Handshake("TLS vector too large".to_owned()))?;
+        .map_err(|_| Safari27TlsError::Handshake("TLS vector too large".to_owned()))?;
     record[3..5].copy_from_slice(&handshake_len.to_be_bytes());
 
     Ok(record)
 }
 
-fn push_server_name_extension(out: &mut Vec<u8>, sni: &str) -> Result<(), Safari26TlsError> {
+fn push_server_name_extension(out: &mut Vec<u8>, sni: &str) -> Result<(), Safari27TlsError> {
     let name = sni.as_bytes();
     let name_len = u16::try_from(name.len())
-        .map_err(|_| Safari26TlsError::Handshake("SNI too long".to_owned()))?;
+        .map_err(|_| Safari27TlsError::Handshake("SNI too long".to_owned()))?;
     let list_len = name_len
         .checked_add(3)
-        .ok_or_else(|| Safari26TlsError::Handshake("SNI too long".to_owned()))?;
+        .ok_or_else(|| Safari27TlsError::Handshake("SNI too long".to_owned()))?;
     let ext_len = list_len
         .checked_add(2)
-        .ok_or_else(|| Safari26TlsError::Handshake("SNI too long".to_owned()))?;
+        .ok_or_else(|| Safari27TlsError::Handshake("SNI too long".to_owned()))?;
     out.extend_from_slice(&EXT_SERVER_NAME.to_be_bytes());
     out.extend_from_slice(&ext_len.to_be_bytes());
     out.extend_from_slice(&list_len.to_be_bytes());
@@ -1540,20 +1540,20 @@ fn push_extension_with(
     out: &mut Vec<u8>,
     ext_type: u16,
     write_body: impl FnOnce(&mut Vec<u8>),
-) -> Result<(), Safari26TlsError> {
+) -> Result<(), Safari27TlsError> {
     out.extend_from_slice(&ext_type.to_be_bytes());
     let len_pos = out.len();
     out.extend_from_slice(&[0, 0]);
     let body_start = out.len();
     write_body(out);
     let body_len = u16::try_from(out.len() - body_start)
-        .map_err(|_| Safari26TlsError::Handshake("TLS vector too large".to_owned()))?;
+        .map_err(|_| Safari27TlsError::Handshake("TLS vector too large".to_owned()))?;
     out[len_pos..len_pos + 2].copy_from_slice(&body_len.to_be_bytes());
     Ok(())
 }
 
 #[cfg(test)]
-fn alpn_extension() -> Result<Vec<u8>, Safari26TlsError> {
+fn alpn_extension() -> Result<Vec<u8>, Safari27TlsError> {
     let mut out = Vec::with_capacity(14);
     push_u16_len(&mut out, 12)?;
     out.push(2);
@@ -1568,7 +1568,7 @@ fn alpn_extension() -> Result<Vec<u8>, Safari26TlsError> {
 /// outside this list is rejected in EncryptedExtensions (RFC 7301 §3.2).
 const OFFERED_ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
 
-fn push_extension(out: &mut Vec<u8>, ext_type: u16, data: &[u8]) -> Result<(), Safari26TlsError> {
+fn push_extension(out: &mut Vec<u8>, ext_type: u16, data: &[u8]) -> Result<(), Safari27TlsError> {
     out.extend_from_slice(&ext_type.to_be_bytes());
     push_vec_u16(out, data)
 }
@@ -1577,7 +1577,7 @@ fn handshake_record(
     record_version: [u8; 2],
     handshake_type: u8,
     body: &[u8],
-) -> Result<Vec<u8>, Safari26TlsError> {
+) -> Result<Vec<u8>, Safari27TlsError> {
     let handshake_len = 4 + body.len();
     let mut record = Vec::with_capacity(5 + handshake_len);
     record.push(TLS_RECORD_HANDSHAKE);
@@ -1589,7 +1589,7 @@ fn handshake_record(
     Ok(record)
 }
 
-fn push_u16_len_prefixed_u16s(out: &mut Vec<u8>, values: &[u16]) -> Result<(), Safari26TlsError> {
+fn push_u16_len_prefixed_u16s(out: &mut Vec<u8>, values: &[u16]) -> Result<(), Safari27TlsError> {
     push_u16_len(out, values.len() * 2)?;
     for value in values {
         out.extend_from_slice(&value.to_be_bytes());
@@ -1597,22 +1597,22 @@ fn push_u16_len_prefixed_u16s(out: &mut Vec<u8>, values: &[u16]) -> Result<(), S
     Ok(())
 }
 
-fn push_vec_u16(out: &mut Vec<u8>, data: &[u8]) -> Result<(), Safari26TlsError> {
+fn push_vec_u16(out: &mut Vec<u8>, data: &[u8]) -> Result<(), Safari27TlsError> {
     push_u16_len(out, data.len())?;
     out.extend_from_slice(data);
     Ok(())
 }
 
-fn push_u16_len(out: &mut Vec<u8>, len: usize) -> Result<(), Safari26TlsError> {
+fn push_u16_len(out: &mut Vec<u8>, len: usize) -> Result<(), Safari27TlsError> {
     let len = u16::try_from(len)
-        .map_err(|_| Safari26TlsError::Handshake("TLS vector too large".to_owned()))?;
+        .map_err(|_| Safari27TlsError::Handshake("TLS vector too large".to_owned()))?;
     out.extend_from_slice(&len.to_be_bytes());
     Ok(())
 }
 
-fn push_u24(out: &mut Vec<u8>, len: usize) -> Result<(), Safari26TlsError> {
+fn push_u24(out: &mut Vec<u8>, len: usize) -> Result<(), Safari27TlsError> {
     if len > 0x00ff_ffff {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "TLS handshake message too large".to_owned(),
         ));
     }
@@ -1632,33 +1632,33 @@ struct ParsedServerHello {
 fn parse_safari_server_hello(
     record: &[u8],
     expected_session_id: &[u8],
-) -> Result<ParsedServerHello, Safari26TlsError> {
+) -> Result<ParsedServerHello, Safari27TlsError> {
     let payload = server_hello_payload(record)?;
     let mut c = TlsCursor::new(&payload);
     let handshake_type = c.u8()?;
     if handshake_type != HANDSHAKE_SERVER_HELLO {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "expected ServerHello".to_owned(),
         ));
     }
     let body_len = c.u24()? as usize;
     let body = c.bytes(body_len)?;
     if c.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "trailing bytes after ServerHello".to_owned(),
         ));
     }
     let mut b = TlsCursor::new(body);
     let legacy_version = b.u16()?;
     if legacy_version != TLS12 {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "ServerHello legacy_version is not TLS 1.2",
         ));
     }
     let random = b.bytes(32)?;
     if random == hrr_random() {
-        return Err(Safari26TlsError::Unsupported("HelloRetryRequest"));
+        return Err(Safari27TlsError::Unsupported("HelloRetryRequest"));
     }
     let session_id = b.vec_u8()?;
     // RFC 8446 §4.1.3: the server MUST echo the ClientHello's legacy_session_id
@@ -1669,21 +1669,21 @@ fn parse_safari_server_hello(
     // client. The comparison subsumes the prior length guard because
     // `expected_session_id` is always the 32-byte value this client sent.
     if session_id != expected_session_id {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "ServerHello did not echo the ClientHello legacy_session_id",
         ));
     }
     let cipher_suite = TlsCipherSuite::from_u16(b.u16()?)?;
     if b.u8()? != 0 {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "ServerHello compression_method is not null",
         ));
     }
     let extensions = b.vec_u16()?;
     if b.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "trailing bytes after ServerHello extensions".to_owned(),
         ));
     }
@@ -1696,7 +1696,7 @@ fn parse_safari_server_hello(
         let ext_type = e.u16()?;
         let data = e.vec_u16()?;
         if seen_extensions.contains(&ext_type) {
-            return Err(Safari26TlsError::protocol(
+            return Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                 "duplicate extension in ServerHello",
             ));
@@ -1705,7 +1705,7 @@ fn parse_safari_server_hello(
         match ext_type {
             EXT_SUPPORTED_VERSIONS => {
                 if data.len() != 2 || u16::from_be_bytes([data[0], data[1]]) != TLS13 {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                         "ServerHello supported_versions did not select TLS 1.3",
                     ));
@@ -1717,13 +1717,13 @@ fn parse_safari_server_hello(
                 key_share_group = Some(ks.u16()?);
                 key_share = Some(ks.vec_u16()?.to_vec());
                 if ks.remaining() != 0 {
-                    return Err(Safari26TlsError::Handshake(
+                    return Err(Safari27TlsError::Handshake(
                         "trailing bytes in ServerHello key_share".to_owned(),
                     ));
                 }
             }
             _ => {
-                return Err(Safari26TlsError::protocol(
+                return Err(Safari27TlsError::protocol(
                     TLS_ALERT_DESC_UNSUPPORTED_EXTENSION,
                     "unsolicited extension in ServerHello",
                 ))
@@ -1731,7 +1731,7 @@ fn parse_safari_server_hello(
         }
     }
     if !tls13_selected {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_MISSING_EXTENSION,
             "ServerHello missing supported_versions",
         ));
@@ -1739,13 +1739,13 @@ fn parse_safari_server_hello(
     Ok(ParsedServerHello {
         cipher_suite,
         key_share_group: key_share_group.ok_or_else(|| {
-            Safari26TlsError::protocol(
+            Safari27TlsError::protocol(
                 TLS_ALERT_DESC_MISSING_EXTENSION,
                 "ServerHello missing key_share",
             )
         })?,
         key_share: key_share.ok_or_else(|| {
-            Safari26TlsError::protocol(
+            Safari27TlsError::protocol(
                 TLS_ALERT_DESC_MISSING_EXTENSION,
                 "ServerHello missing key_share data",
             )
@@ -1790,38 +1790,38 @@ fn is_hello_retry_request(record: &[u8]) -> bool {
 fn parse_hello_retry_request(
     record: &[u8],
     expected_session_id: &[u8; 32],
-) -> Result<HelloRetryRequest, Safari26TlsError> {
+) -> Result<HelloRetryRequest, Safari27TlsError> {
     let payload = server_hello_payload(record)?;
     let mut c = TlsCursor::new(&payload);
     if c.u8()? != HANDSHAKE_SERVER_HELLO {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "expected HelloRetryRequest".to_owned(),
         ));
     }
     let body_len = c.u24()? as usize;
     let body = c.bytes(body_len)?;
     if c.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "trailing bytes after HelloRetryRequest".to_owned(),
         ));
     }
     let mut b = TlsCursor::new(body);
     if b.u16()? != TLS12 {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "HelloRetryRequest legacy_version is not TLS 1.2",
         ));
     }
     let _random = b.bytes(32)?;
     if b.vec_u8()? != expected_session_id {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "HelloRetryRequest did not echo the ClientHello legacy_session_id",
         ));
     }
     let cipher_suite = TlsCipherSuite::from_u16(b.u16()?)?;
     if b.u8()? != 0 {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "HelloRetryRequest compression_method is not null",
         ));
@@ -1829,7 +1829,7 @@ fn parse_hello_retry_request(
 
     let mut e = TlsCursor::new(b.vec_u16()?);
     if b.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "trailing bytes after HelloRetryRequest extensions".to_owned(),
         ));
     }
@@ -1847,7 +1847,7 @@ fn parse_hello_retry_request(
         let ext_type = e.u16()?;
         let data = e.vec_u16()?;
         if seen_extensions.contains(&ext_type) {
-            return Err(Safari26TlsError::protocol(
+            return Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                 format!("HelloRetryRequest repeated extension {ext_type:#06x}"),
             ));
@@ -1856,12 +1856,12 @@ fn parse_hello_retry_request(
         match ext_type {
             EXT_SUPPORTED_VERSIONS => {
                 if data.len() != 2 {
-                    return Err(Safari26TlsError::Handshake(
+                    return Err(Safari27TlsError::Handshake(
                         "malformed HelloRetryRequest supported_versions".to_owned(),
                     ));
                 }
                 if u16::from_be_bytes([data[0], data[1]]) != TLS13 {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                         "HelloRetryRequest supported_versions did not select TLS 1.3",
                     ));
@@ -1874,7 +1874,7 @@ fn parse_hello_retry_request(
                 let mut ks = TlsCursor::new(data);
                 selected_group = Some(ks.u16()?);
                 if ks.remaining() != 0 {
-                    return Err(Safari26TlsError::Handshake(
+                    return Err(Safari27TlsError::Handshake(
                         "HelloRetryRequest key_share carried a key_exchange".to_owned(),
                     ));
                 }
@@ -1888,14 +1888,14 @@ fn parse_hello_retry_request(
                 let mut ck = TlsCursor::new(data);
                 let value = ck.vec_u16()?.to_vec();
                 if value.is_empty() || ck.remaining() != 0 {
-                    return Err(Safari26TlsError::Handshake(
+                    return Err(Safari27TlsError::Handshake(
                         "HelloRetryRequest cookie is malformed".to_owned(),
                     ));
                 }
                 cookie = Some(value);
             }
             _ => {
-                return Err(Safari26TlsError::protocol(
+                return Err(Safari27TlsError::protocol(
                     TLS_ALERT_DESC_UNSUPPORTED_EXTENSION,
                     "unsolicited extension in HelloRetryRequest",
                 ))
@@ -1903,7 +1903,7 @@ fn parse_hello_retry_request(
         }
     }
     if !tls13_selected {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_MISSING_EXTENSION,
             "HelloRetryRequest missing supported_versions",
         ));
@@ -1912,7 +1912,7 @@ fn parse_hello_retry_request(
     // in the ClientHello, then the client MUST abort the handshake with an
     // 'illegal_parameter' alert." Either key_share or cookie (or both) suffices.
     if selected_group.is_none() && cookie.is_none() {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "HelloRetryRequest caused no change to ClientHello",
         ));
@@ -1932,24 +1932,24 @@ fn parse_hello_retry_request(
 /// group outside `supported_groups` was never on offer. Both illegal cases are
 /// rejected by the caller before reaching here, matching BoringSSL, which treats
 /// either as `illegal_parameter`.
-fn generate_retry_key_share(group: u16) -> Result<RetryKeyShare, Safari26TlsError> {
+fn generate_retry_key_share(group: u16) -> Result<RetryKeyShare, Safari27TlsError> {
     use aws_lc_rs::agreement;
     let algorithm = match group {
         GROUP_SECP256R1 => &agreement::ECDH_P256,
         GROUP_SECP384R1 => &agreement::ECDH_P384,
         GROUP_SECP521R1 => &agreement::ECDH_P521,
         _ => {
-            return Err(Safari26TlsError::protocol(
+            return Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                 "HelloRetryRequest selected a group this client does not offer",
             ))
         }
     };
     let private = agreement::PrivateKey::generate(algorithm)
-        .map_err(|_| Safari26TlsError::Handshake("EC key generation failed".to_owned()))?;
+        .map_err(|_| Safari27TlsError::Handshake("EC key generation failed".to_owned()))?;
     let public = private
         .compute_public_key()
-        .map_err(|_| Safari26TlsError::Handshake("EC public key encoding failed".to_owned()))?
+        .map_err(|_| Safari27TlsError::Handshake("EC public key encoding failed".to_owned()))?
         .as_ref()
         .to_vec();
     Ok(RetryKeyShare {
@@ -1961,7 +1961,7 @@ fn generate_retry_key_share(group: u16) -> Result<RetryKeyShare, Safari26TlsErro
 
 /// A `key_share` extension body carrying exactly one entry, which is the shape
 /// RFC 8446 §4.2.8 requires in a post-HelloRetryRequest ClientHello.
-fn single_key_share_extension(group: u16, public: &[u8]) -> Result<Vec<u8>, Safari26TlsError> {
+fn single_key_share_extension(group: u16, public: &[u8]) -> Result<Vec<u8>, Safari27TlsError> {
     let mut entry = Vec::with_capacity(4 + public.len());
     entry.extend_from_slice(&group.to_be_bytes());
     push_vec_u16(&mut entry, public)?;
@@ -1979,7 +1979,7 @@ fn single_key_share_extension(group: u16, public: &[u8]) -> Result<Vec<u8>, Safa
 /// the server supplied one) — there is no `early_data` or `pre_shared_key` to
 /// adjust. Rewriting guarantees that by construction: every other extension, the
 /// cipher-suite list, the GREASE placement, the random and the session_id are
-/// copied through byte-for-byte, so the retry cannot drift from the Safari 26
+/// copied through byte-for-byte, so the retry cannot drift from the Safari 27
 /// fingerprint the first ClientHello was validated against. Rebuilding from the
 /// original inputs would re-derive all of that and put every field back at risk of
 /// divergence — the exact passive tell this change must not introduce.
@@ -1993,7 +1993,7 @@ fn single_key_share_extension(group: u16, public: &[u8]) -> Result<Vec<u8>, Safa
 /// # Interaction with ParallaX authentication
 ///
 /// Recovering ParallaX's masked auth material depends on the FIRST ClientHello's
-/// X25519 `key_share` (see [`Safari26TlsCamouflage::start`]). This rewrite replaces
+/// X25519 `key_share` (see [`Safari27TlsCamouflage::start`]). This rewrite replaces
 /// that extension wholesale, so ClientHello2 does not preserve the auth binding.
 ///
 /// The server authenticates ClientHello1 and the retry preserves its random,
@@ -2003,12 +2003,12 @@ fn rewrite_client_hello_for_retry(
     client_hello: &[u8],
     key_share_body: Option<&[u8]>,
     cookie: Option<&[u8]>,
-) -> Result<Vec<u8>, Safari26TlsError> {
+) -> Result<Vec<u8>, Safari27TlsError> {
     let (_, payload) = super::record::parse_exact(client_hello)
-        .map_err(|err| Safari26TlsError::Handshake(err.to_string()))?;
+        .map_err(|err| Safari27TlsError::Handshake(err.to_string()))?;
     let mut c = TlsCursor::new(payload);
     if c.u8()? != HANDSHAKE_CLIENT_HELLO {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "cannot retry a non-ClientHello".to_owned(),
         ));
     }
@@ -2027,7 +2027,7 @@ fn rewrite_client_hello_for_retry(
     let prefix = &body[prefix_start..prefix_end];
     let extensions = b.vec_u16()?;
     if b.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "trailing bytes after ClientHello extensions".to_owned(),
         ));
     }
@@ -2052,7 +2052,7 @@ fn rewrite_client_hello_for_retry(
         }
     }
     if !saw_key_share {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "first ClientHello carried no key_share to replace".to_owned(),
         ));
     }
@@ -2082,12 +2082,12 @@ enum TlsCipherSuite {
 }
 
 impl TlsCipherSuite {
-    fn from_u16(value: u16) -> Result<Self, Safari26TlsError> {
+    fn from_u16(value: u16) -> Result<Self, Safari27TlsError> {
         match value {
             TLS_AES_128_GCM_SHA256 => Ok(Self::Aes128GcmSha256),
             TLS_AES_256_GCM_SHA384 => Ok(Self::Aes256GcmSha384),
             TLS_CHACHA20_POLY1305_SHA256 => Ok(Self::Chacha20Poly1305Sha256),
-            _ => Err(Safari26TlsError::protocol(
+            _ => Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                 "unsupported TLS cipher suite",
             )),
@@ -2115,17 +2115,17 @@ impl TlsCipherSuite {
         }
     }
 
-    fn hmac(self, key: &[u8], data: &[u8]) -> Result<Vec<u8>, Safari26TlsError> {
+    fn hmac(self, key: &[u8], data: &[u8]) -> Result<Vec<u8>, Safari27TlsError> {
         match self {
             Self::Aes256GcmSha384 => {
                 let mut mac = <Hmac<Sha384> as Mac>::new_from_slice(key)
-                    .map_err(|_| Safari26TlsError::Hkdf)?;
+                    .map_err(|_| Safari27TlsError::Hkdf)?;
                 mac.update(data);
                 Ok(mac.finalize().into_bytes().to_vec())
             }
             Self::Aes128GcmSha256 | Self::Chacha20Poly1305Sha256 => {
                 let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
-                    .map_err(|_| Safari26TlsError::Hkdf)?;
+                    .map_err(|_| Safari27TlsError::Hkdf)?;
                 mac.update(data);
                 Ok(mac.finalize().into_bytes().to_vec())
             }
@@ -2151,7 +2151,7 @@ impl TlsCipherSuite {
         label: &str,
         context: &[u8],
         len: usize,
-    ) -> Result<Vec<u8>, Safari26TlsError> {
+    ) -> Result<Vec<u8>, Safari27TlsError> {
         let mut info = Vec::with_capacity(2 + 1 + 6 + label.len() + 1 + context.len());
         push_u16_len(&mut info, len)?;
         let full_label = format!("tls13 {label}");
@@ -2163,14 +2163,14 @@ impl TlsCipherSuite {
         let mut out = vec![0_u8; len];
         match self {
             Self::Aes256GcmSha384 => Hkdf::<Sha384>::from_prk(secret)
-                .map_err(|_| Safari26TlsError::Hkdf)?
+                .map_err(|_| Safari27TlsError::Hkdf)?
                 .expand(&info, &mut out)
-                .map_err(|_| Safari26TlsError::Hkdf)?,
+                .map_err(|_| Safari27TlsError::Hkdf)?,
             Self::Aes128GcmSha256 | Self::Chacha20Poly1305Sha256 => {
                 Hkdf::<Sha256>::from_prk(secret)
-                    .map_err(|_| Safari26TlsError::Hkdf)?
+                    .map_err(|_| Safari27TlsError::Hkdf)?
                     .expand(&info, &mut out)
-                    .map_err(|_| Safari26TlsError::Hkdf)?
+                    .map_err(|_| Safari27TlsError::Hkdf)?
             }
         }
         Ok(out)
@@ -2181,7 +2181,7 @@ impl TlsCipherSuite {
         secret: &[u8],
         label: &str,
         transcript: &[u8],
-    ) -> Result<Vec<u8>, Safari26TlsError> {
+    ) -> Result<Vec<u8>, Safari27TlsError> {
         let hash = self.digest(transcript);
         self.hkdf_expand_label(secret, label, &hash, self.hash_len())
     }
@@ -2387,7 +2387,7 @@ impl Tls13Keys {
         suite: TlsCipherSuite,
         shared_secret: &[u8],
         transcript: &HandshakeTranscript,
-    ) -> Result<Self, Safari26TlsError> {
+    ) -> Result<Self, Safari27TlsError> {
         let zeros = vec![0_u8; suite.hash_len()];
         // `early_secret`/first `derived` are the PSK-less public HKDF(0,0) constant
         // and its derivative (not secret), but `handshake_secret` and the second
@@ -2427,7 +2427,7 @@ impl Tls13Keys {
     fn install_application_keys(
         &mut self,
         transcript: &HandshakeTranscript,
-    ) -> Result<(), Safari26TlsError> {
+    ) -> Result<(), Safari27TlsError> {
         let client_application_secret = Zeroizing::new(self.suite.derive_secret(
             &self.master_secret,
             "c ap traffic",
@@ -2445,7 +2445,7 @@ impl Tls13Keys {
         Ok(())
     }
 
-    fn update_server_application_keys(&mut self) -> Result<(), Safari26TlsError> {
+    fn update_server_application_keys(&mut self) -> Result<(), Safari27TlsError> {
         update_application_traffic_keys(
             self.suite,
             &mut self.server_application_secret,
@@ -2453,7 +2453,7 @@ impl Tls13Keys {
         )
     }
 
-    fn update_client_application_keys(&mut self) -> Result<(), Safari26TlsError> {
+    fn update_client_application_keys(&mut self) -> Result<(), Safari27TlsError> {
         update_application_traffic_keys(
             self.suite,
             &mut self.client_application_secret,
@@ -2464,7 +2464,7 @@ impl Tls13Keys {
     fn server_finished_verify_data(
         &self,
         transcript: &HandshakeTranscript,
-    ) -> Result<Vec<u8>, Safari26TlsError> {
+    ) -> Result<Vec<u8>, Safari27TlsError> {
         finished_verify_data(
             self.suite,
             &self.server_handshake_secret,
@@ -2475,7 +2475,7 @@ impl Tls13Keys {
     fn client_finished_verify_data(
         &self,
         transcript: &HandshakeTranscript,
-    ) -> Result<Vec<u8>, Safari26TlsError> {
+    ) -> Result<Vec<u8>, Safari27TlsError> {
         finished_verify_data(
             self.suite,
             &self.client_handshake_secret,
@@ -2492,7 +2492,7 @@ fn update_application_traffic_keys(
     suite: TlsCipherSuite,
     secret: &mut Zeroizing<Vec<u8>>,
     cipher: &mut RecordCipher,
-) -> Result<(), Safari26TlsError> {
+) -> Result<(), Safari27TlsError> {
     let next =
         Zeroizing::new(suite.hkdf_expand_label(secret, "traffic upd", &[], suite.hash_len())?);
     let next_cipher = RecordCipher::new(suite, &next)?;
@@ -2506,7 +2506,7 @@ fn finished_verify_data(
     suite: TlsCipherSuite,
     traffic_secret: &[u8],
     transcript: &[u8],
-) -> Result<Vec<u8>, Safari26TlsError> {
+) -> Result<Vec<u8>, Safari27TlsError> {
     // The finished_key is a transient derivation of the (secret) traffic secret;
     // scrub it on drop so it does not linger in freed heap.
     let finished_key = Zeroizing::new(suite.hkdf_expand_label(
@@ -2537,7 +2537,7 @@ impl RecordCipher {
         }
     }
 
-    fn new(suite: TlsCipherSuite, traffic_secret: &[u8]) -> Result<Self, Safari26TlsError> {
+    fn new(suite: TlsCipherSuite, traffic_secret: &[u8]) -> Result<Self, Safari27TlsError> {
         let key =
             Zeroizing::new(suite.hkdf_expand_label(traffic_secret, "key", &[], suite.key_len())?);
         // The expanded IV bytes are key material; scrub the transient Vec on drop
@@ -2558,14 +2558,14 @@ impl RecordCipher {
         &mut self,
         inner_type: u8,
         plaintext: &[u8],
-    ) -> Result<Vec<u8>, Safari26TlsError> {
+    ) -> Result<Vec<u8>, Safari27TlsError> {
         if plaintext.len() > super::record::MAX_TLS_RECORD_PAYLOAD {
-            return Err(Safari26TlsError::protocol(
+            return Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_RECORD_OVERFLOW,
                 "TLS record plaintext exceeds 16384-byte RFC 8446 limit",
             ));
         }
-        let next_seq = self.seq.checked_add(1).ok_or(Safari26TlsError::Aead)?;
+        let next_seq = self.seq.checked_add(1).ok_or(Safari27TlsError::Aead)?;
         let mut payload = Vec::with_capacity(plaintext.len() + 1 + AEAD_TAG_LEN);
         payload.extend_from_slice(plaintext);
         payload.push(inner_type);
@@ -2579,28 +2579,28 @@ impl RecordCipher {
         match self.suite {
             TlsCipherSuite::Aes128GcmSha256 => {
                 let cipher =
-                    Aes128Gcm::new_from_slice(&self.key).map_err(|_| Safari26TlsError::Aead)?;
+                    Aes128Gcm::new_from_slice(&self.key).map_err(|_| Safari27TlsError::Aead)?;
                 let tag = cipher
                     .encrypt_in_place_detached((&nonce).into(), &aad, &mut payload)
-                    .map_err(|_| Safari26TlsError::Aead)?;
+                    .map_err(|_| Safari27TlsError::Aead)?;
                 record.extend_from_slice(&payload);
                 record.extend_from_slice(&tag);
             }
             TlsCipherSuite::Aes256GcmSha384 => {
                 let cipher =
-                    Aes256Gcm::new_from_slice(&self.key).map_err(|_| Safari26TlsError::Aead)?;
+                    Aes256Gcm::new_from_slice(&self.key).map_err(|_| Safari27TlsError::Aead)?;
                 let tag = cipher
                     .encrypt_in_place_detached((&nonce).into(), &aad, &mut payload)
-                    .map_err(|_| Safari26TlsError::Aead)?;
+                    .map_err(|_| Safari27TlsError::Aead)?;
                 record.extend_from_slice(&payload);
                 record.extend_from_slice(&tag);
             }
             TlsCipherSuite::Chacha20Poly1305Sha256 => {
                 let cipher = ChaCha20Poly1305::new_from_slice(&self.key)
-                    .map_err(|_| Safari26TlsError::Aead)?;
+                    .map_err(|_| Safari27TlsError::Aead)?;
                 let tag = cipher
                     .encrypt_in_place_detached((&nonce).into(), &aad, &mut payload)
-                    .map_err(|_| Safari26TlsError::Aead)?;
+                    .map_err(|_| Safari27TlsError::Aead)?;
                 record.extend_from_slice(&payload);
                 record.extend_from_slice(&tag);
             }
@@ -2609,11 +2609,11 @@ impl RecordCipher {
         Ok(record)
     }
 
-    fn decrypt_record(&mut self, record: &[u8]) -> Result<PlainRecord, Safari26TlsError> {
+    fn decrypt_record(&mut self, record: &[u8]) -> Result<PlainRecord, Safari27TlsError> {
         let header =
-            parse_header(record).map_err(|err| Safari26TlsError::Handshake(err.to_string()))?;
+            parse_header(record).map_err(|err| Safari27TlsError::Handshake(err.to_string()))?;
         if header.content_type != TLS_CONTENT_APPLICATION_DATA {
-            return Err(Safari26TlsError::Handshake(
+            return Err(Safari27TlsError::Handshake(
                 "expected encrypted TLS application record".to_owned(),
             ));
         }
@@ -2622,9 +2622,9 @@ impl RecordCipher {
         // without an arithmetic expression whose mutations are equivalent
         // after AEAD rejects the same malformed inputs.
         if record.len() < header.total_len || header.payload_len <= AEAD_TAG_LEN {
-            return Err(Safari26TlsError::Aead);
+            return Err(Safari27TlsError::Aead);
         }
-        let next_seq = self.seq.checked_add(1).ok_or(Safari26TlsError::Aead)?;
+        let next_seq = self.seq.checked_add(1).ok_or(Safari27TlsError::Aead)?;
         let aad = &record[..super::record::TLS_HEADER_LEN];
         let mut payload = record[super::record::TLS_HEADER_LEN..header.total_len].to_vec();
         let tag_start = payload.len() - AEAD_TAG_LEN;
@@ -2633,24 +2633,24 @@ impl RecordCipher {
         match self.suite {
             TlsCipherSuite::Aes128GcmSha256 => {
                 let cipher =
-                    Aes128Gcm::new_from_slice(&self.key).map_err(|_| Safari26TlsError::Aead)?;
+                    Aes128Gcm::new_from_slice(&self.key).map_err(|_| Safari27TlsError::Aead)?;
                 cipher
                     .decrypt_in_place_detached((&nonce).into(), aad, &mut payload, (&*tag).into())
-                    .map_err(|_| Safari26TlsError::Aead)?;
+                    .map_err(|_| Safari27TlsError::Aead)?;
             }
             TlsCipherSuite::Aes256GcmSha384 => {
                 let cipher =
-                    Aes256Gcm::new_from_slice(&self.key).map_err(|_| Safari26TlsError::Aead)?;
+                    Aes256Gcm::new_from_slice(&self.key).map_err(|_| Safari27TlsError::Aead)?;
                 cipher
                     .decrypt_in_place_detached((&nonce).into(), aad, &mut payload, (&*tag).into())
-                    .map_err(|_| Safari26TlsError::Aead)?;
+                    .map_err(|_| Safari27TlsError::Aead)?;
             }
             TlsCipherSuite::Chacha20Poly1305Sha256 => {
                 let cipher = ChaCha20Poly1305::new_from_slice(&self.key)
-                    .map_err(|_| Safari26TlsError::Aead)?;
+                    .map_err(|_| Safari27TlsError::Aead)?;
                 cipher
                     .decrypt_in_place_detached((&nonce).into(), aad, &mut payload, (&*tag).into())
-                    .map_err(|_| Safari26TlsError::Aead)?;
+                    .map_err(|_| Safari27TlsError::Aead)?;
             }
         }
         self.seq = next_seq;
@@ -2658,10 +2658,10 @@ impl RecordCipher {
         let content_type_pos = payload
             .iter()
             .rposition(|b| *b != 0)
-            .ok_or(Safari26TlsError::Aead)?;
+            .ok_or(Safari27TlsError::Aead)?;
         let content_type = payload[content_type_pos];
         if content_type == TLS_RECORD_CHANGE_CIPHER_SPEC {
-            return Err(Safari26TlsError::protocol(
+            return Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
                 "protected ChangeCipherSpec is forbidden in TLS 1.3",
             ));
@@ -2670,7 +2670,7 @@ impl RecordCipher {
         // RFC 8446 §5.2: decrypted content (excluding inner content type and
         // zero padding) MUST NOT exceed 2^14 bytes.
         if payload.len() > super::record::MAX_TLS_RECORD_PAYLOAD {
-            return Err(Safari26TlsError::protocol(
+            return Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_RECORD_OVERFLOW,
                 "decrypted TLS record plaintext exceeds 16384-byte limit",
             ));
@@ -2712,12 +2712,12 @@ struct ServerFlight {
 /// stays true, letting an active MITM prove possession of an attacker key
 /// (Certificate#1 + CV) and then present the real chain (Certificate#2) before
 /// Finished — defeating the cover-origin TLS authentication.
-fn reject_out_of_order_certificate(flight: &ServerFlight) -> Result<(), Safari26TlsError> {
+fn reject_out_of_order_certificate(flight: &ServerFlight) -> Result<(), Safari27TlsError> {
     if !flight.encrypted_extensions_seen
         || !flight.certificates.is_empty()
         || flight.certificate_verify_seen
     {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
             "duplicate or out-of-order Certificate message in server flight",
         ));
@@ -2732,7 +2732,7 @@ fn process_server_handshake_messages(
     flight: &mut ServerFlight,
     transcript: &mut HandshakeTranscript,
     keys: &mut Tls13Keys,
-) -> Result<(), Safari26TlsError> {
+) -> Result<(), Safari27TlsError> {
     loop {
         if buf.len() < 4 {
             return Ok(());
@@ -2744,7 +2744,7 @@ fn process_server_handshake_messages(
         // record, closing the memory-amplification vector from an unauthenticated
         // cover origin.
         if len > MAX_ENCRYPTED_HANDSHAKE_MESSAGE {
-            return Err(Safari26TlsError::Handshake(
+            return Err(Safari27TlsError::Handshake(
                 "encrypted handshake message length exceeds maximum".to_owned(),
             ));
         }
@@ -2760,7 +2760,7 @@ fn process_server_handshake_messages(
                     || !flight.certificates.is_empty()
                     || flight.certificate_verify_seen
                 {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
                         "duplicate or out-of-order EncryptedExtensions in server flight",
                     ));
@@ -2781,7 +2781,7 @@ fn process_server_handshake_messages(
                     || !flight.certificates.is_empty()
                     || flight.certificate_verify_seen
                 {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
                         "duplicate or out-of-order CertificateRequest",
                     ));
@@ -2801,7 +2801,7 @@ fn process_server_handshake_messages(
                     || flight.certificates.is_empty()
                     || flight.certificate_verify_seen
                 {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
                         "duplicate or out-of-order CertificateVerify in server flight",
                     ));
@@ -2815,7 +2815,7 @@ fn process_server_handshake_messages(
                     || flight.certificates.is_empty()
                     || !flight.certificate_verify_seen
                 {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
                         "server Finished arrived before the authenticated flight",
                     ));
@@ -2825,7 +2825,7 @@ fn process_server_handshake_messages(
                 // (handshake.rs / server.rs verify the Finished MAC via `ct_eq`)
                 // and avoids a per-byte timing distinguisher on the verify_data.
                 if !bool::from(body.ct_eq(&expected)) {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_DECRYPT_ERROR,
                         "server Finished verify_data mismatch",
                     ));
@@ -2833,7 +2833,7 @@ fn process_server_handshake_messages(
                 // Finished immediately precedes a key change and must end its
                 // record (RFC 8446 section 5.1). TLS padding is already removed.
                 if !buf.is_empty() {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
                         "server flight carried trailing handshake bytes after Finished",
                     ));
@@ -2843,7 +2843,7 @@ fn process_server_handshake_messages(
                 return Ok(());
             }
             _ => {
-                return Err(Safari26TlsError::Unsupported(
+                return Err(Safari27TlsError::Unsupported(
                     "unexpected encrypted TLS handshake message",
                 ));
             }
@@ -2851,16 +2851,16 @@ fn process_server_handshake_messages(
     }
 }
 
-fn parse_certificate_request(body: &[u8]) -> Result<(), Safari26TlsError> {
+fn parse_certificate_request(body: &[u8]) -> Result<(), Safari27TlsError> {
     let mut request = TlsCursor::new(body);
     if !request.vec_u8()?.is_empty() {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "initial CertificateRequest context is not empty".to_owned(),
         ));
     }
     let mut extensions = TlsCursor::new(request.vec_u16()?);
     if request.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "trailing bytes after CertificateRequest".to_owned(),
         ));
     }
@@ -2869,7 +2869,7 @@ fn parse_certificate_request(body: &[u8]) -> Result<(), Safari26TlsError> {
         let kind = extensions.u16()?;
         let data = extensions.vec_u16()?;
         if seen.contains(&kind) {
-            return Err(Safari26TlsError::Handshake(
+            return Err(Safari27TlsError::Handshake(
                 "duplicate CertificateRequest extension".to_owned(),
             ));
         }
@@ -2878,14 +2878,14 @@ fn parse_certificate_request(body: &[u8]) -> Result<(), Safari26TlsError> {
             let mut algorithms = TlsCursor::new(data);
             let schemes = algorithms.vec_u16()?;
             if schemes.is_empty() || schemes.len() % 2 != 0 || algorithms.remaining() != 0 {
-                return Err(Safari26TlsError::Handshake(
+                return Err(Safari27TlsError::Handshake(
                     "malformed CertificateRequest signature algorithms".to_owned(),
                 ));
             }
         }
     }
     if !seen.contains(&EXT_SIGNATURE_ALGORITHMS) {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "CertificateRequest missing signature_algorithms".to_owned(),
         ));
     }
@@ -2900,11 +2900,11 @@ fn parse_certificate_request(body: &[u8]) -> Result<(), Safari26TlsError> {
 /// anything rejected here (trailing bytes, a duplicate extension, an unsolicited
 /// extension, an unoffered ALPN) would equally fail against Safari, Chrome and
 /// Firefox, so no reachable origin can depend on it.
-fn parse_encrypted_extensions(body: &[u8], keys: &mut Tls13Keys) -> Result<(), Safari26TlsError> {
+fn parse_encrypted_extensions(body: &[u8], keys: &mut Tls13Keys) -> Result<(), Safari27TlsError> {
     let mut c = TlsCursor::new(body);
     let extensions = c.vec_u16()?;
     if c.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "trailing bytes after EncryptedExtensions".to_owned(),
         ));
     }
@@ -2915,7 +2915,7 @@ fn parse_encrypted_extensions(body: &[u8], keys: &mut Tls13Keys) -> Result<(), S
         let ext_type = e.u16()?;
         let data = e.vec_u16()?;
         if !seen.insert(ext_type) {
-            return Err(Safari26TlsError::protocol(
+            return Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                 "duplicate extension in EncryptedExtensions",
             ));
@@ -2925,7 +2925,7 @@ fn parse_encrypted_extensions(body: &[u8], keys: &mut Tls13Keys) -> Result<(), S
                 let selected = parse_selected_alpn(data)?;
                 // RFC 7301 §3.2: the server MUST select a protocol we offered.
                 if !OFFERED_ALPN.contains(&selected) {
-                    return Err(Safari26TlsError::protocol(
+                    return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                         "server selected an ALPN protocol the client did not offer",
                     ));
@@ -2936,7 +2936,7 @@ fn parse_encrypted_extensions(body: &[u8], keys: &mut Tls13Keys) -> Result<(), S
             // MUST be empty.
             EXT_SERVER_NAME => {
                 if !data.is_empty() {
-                    return Err(Safari26TlsError::Handshake(
+                    return Err(Safari27TlsError::Handshake(
                         "non-empty server_name in EncryptedExtensions".to_owned(),
                     ));
                 }
@@ -2947,13 +2947,13 @@ fn parse_encrypted_extensions(body: &[u8], keys: &mut Tls13Keys) -> Result<(), S
                 let mut g = TlsCursor::new(data);
                 let groups = g.vec_u16()?;
                 if groups.is_empty() || groups.len() % 2 != 0 || g.remaining() != 0 {
-                    return Err(Safari26TlsError::Handshake(
+                    return Err(Safari27TlsError::Handshake(
                         "malformed supported_groups in EncryptedExtensions".to_owned(),
                     ));
                 }
             }
             _ => {
-                return Err(Safari26TlsError::protocol(
+                return Err(Safari27TlsError::protocol(
                     TLS_ALERT_DESC_UNSUPPORTED_EXTENSION,
                     "unsolicited extension in EncryptedExtensions",
                 ));
@@ -2963,34 +2963,34 @@ fn parse_encrypted_extensions(body: &[u8], keys: &mut Tls13Keys) -> Result<(), S
     Ok(())
 }
 
-fn parse_selected_alpn(data: &[u8]) -> Result<&[u8], Safari26TlsError> {
+fn parse_selected_alpn(data: &[u8]) -> Result<&[u8], Safari27TlsError> {
     let mut c = TlsCursor::new(data);
     let list = c.vec_u16()?;
     if c.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "trailing bytes after ALPN protocol list".to_owned(),
         ));
     }
     let mut l = TlsCursor::new(list);
     let proto = l.vec_u8()?;
     if proto.is_empty() || l.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "server ALPN must select exactly one non-empty protocol".to_owned(),
         ));
     }
     Ok(proto)
 }
 
-fn parse_certificate_body(body: &[u8]) -> Result<Vec<Vec<u8>>, Safari26TlsError> {
+fn parse_certificate_body(body: &[u8]) -> Result<Vec<Vec<u8>>, Safari27TlsError> {
     let mut c = TlsCursor::new(body);
     if !c.vec_u8()?.is_empty() {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "non-empty certificate_request_context in server Certificate".to_owned(),
         ));
     }
     let list = c.vec_u24()?;
     if c.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "trailing bytes after the certificate list".to_owned(),
         ));
     }
@@ -2999,7 +2999,7 @@ fn parse_certificate_body(body: &[u8]) -> Result<Vec<Vec<u8>>, Safari26TlsError>
     while l.remaining() > 0 {
         let cert = l.vec_u24()?;
         if cert.is_empty() {
-            return Err(Safari26TlsError::Handshake(
+            return Err(Safari27TlsError::Handshake(
                 "empty certificate entry".to_owned(),
             ));
         }
@@ -3008,7 +3008,7 @@ fn parse_certificate_body(body: &[u8]) -> Result<Vec<Vec<u8>>, Safari26TlsError>
         validate_certificate_entry_extensions(extensions)?;
     }
     if certs.is_empty() {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "empty server certificate chain".to_owned(),
         ));
     }
@@ -3019,7 +3019,7 @@ fn parse_certificate_body(body: &[u8]) -> Result<Vec<Vec<u8>>, Safari26TlsError>
 /// Only extensions this client offered that are permitted in `Certificate`
 /// (`status_request` and `signed_certificate_timestamp`) may appear, at most
 /// once per entry, with exact framing.
-fn validate_certificate_entry_extensions(extensions: &[u8]) -> Result<(), Safari26TlsError> {
+fn validate_certificate_entry_extensions(extensions: &[u8]) -> Result<(), Safari27TlsError> {
     let mut e = TlsCursor::new(extensions);
     let mut saw_status_request = false;
     let mut saw_sct = false;
@@ -3030,14 +3030,14 @@ fn validate_certificate_entry_extensions(extensions: &[u8]) -> Result<(), Safari
             EXT_STATUS_REQUEST => &mut saw_status_request,
             EXT_SIGNED_CERTIFICATE_TIMESTAMP => &mut saw_sct,
             _ => {
-                return Err(Safari26TlsError::protocol(
+                return Err(Safari27TlsError::protocol(
                     TLS_ALERT_DESC_UNSUPPORTED_EXTENSION,
                     "unsolicited extension in Certificate entry",
                 ));
             }
         };
         if *seen {
-            return Err(Safari26TlsError::protocol(
+            return Err(Safari27TlsError::protocol(
                 TLS_ALERT_DESC_ILLEGAL_PARAMETER,
                 "duplicate extension in Certificate entry",
             ));
@@ -3047,18 +3047,18 @@ fn validate_certificate_entry_extensions(extensions: &[u8]) -> Result<(), Safari
     Ok(())
 }
 
-fn parse_compressed_certificate_body(body: &[u8]) -> Result<Vec<Vec<u8>>, Safari26TlsError> {
+fn parse_compressed_certificate_body(body: &[u8]) -> Result<Vec<Vec<u8>>, Safari27TlsError> {
     let mut c = TlsCursor::new(body);
     let algorithm = c.u16()?;
     let uncompressed_len = c.u24()? as usize;
     let compressed = c.vec_u24()?;
     if c.remaining() != 0 || compressed.is_empty() {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "malformed compressed certificate vector".to_owned(),
         ));
     }
     if algorithm != CERT_COMPRESSION_ZLIB {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "unsupported compressed_certificate algorithm",
         ));
@@ -3070,7 +3070,7 @@ fn parse_compressed_certificate_body(body: &[u8]) -> Result<Vec<Vec<u8>>, Safari
     // the handshake keys come from the still-unauthenticated server key_share —
     // could OOM-kill the client/prober with one small CompressedCertificate.
     if uncompressed_len > MAX_DECOMPRESSED_CERT_CHAIN {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "compressed_certificate uncompressed_length exceeds maximum",
         ));
@@ -3083,22 +3083,22 @@ fn parse_compressed_certificate_body(body: &[u8]) -> Result<Vec<Vec<u8>>, Safari
     let status = decoder
         .decompress(compressed, &mut decompressed, FlushDecompress::Finish)
         .map_err(|_| {
-            Safari26TlsError::protocol(TLS_ALERT_DESC_BAD_CERTIFICATE, "zlib decompression failed")
+            Safari27TlsError::protocol(TLS_ALERT_DESC_BAD_CERTIFICATE, "zlib decompression failed")
         })?;
     if decoder.total_out() > uncompressed_len as u64 {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_BAD_CERTIFICATE,
             "compressed_certificate inflates beyond maximum",
         ));
     }
     if status != Status::StreamEnd || decoder.total_in() != compressed.len() as u64 {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_BAD_CERTIFICATE,
             "compressed_certificate incomplete or trailing zlib stream",
         ));
     }
     if decoder.total_out() != uncompressed_len as u64 {
-        return Err(Safari26TlsError::protocol(
+        return Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_BAD_CERTIFICATE,
             "compressed_certificate length mismatch",
         ));
@@ -3119,23 +3119,23 @@ fn verify_certificate_verify(
     flight: &ServerFlight,
     transcript: &HandshakeTranscript,
     keys: &Tls13Keys,
-) -> Result<(), Safari26TlsError> {
+) -> Result<(), Safari27TlsError> {
     let leaf = flight
         .certificates
         .first()
-        .ok_or_else(|| Safari26TlsError::Handshake("missing server certificate".to_owned()))?;
+        .ok_or_else(|| Safari27TlsError::Handshake("missing server certificate".to_owned()))?;
     let mut c = TlsCursor::new(body);
     let scheme = c.u16()?;
     let signature = c.vec_u16()?;
     if c.remaining() != 0 {
-        return Err(Safari26TlsError::Handshake(
+        return Err(Safari27TlsError::Handshake(
             "trailing bytes after CertificateVerify signature".to_owned(),
         ));
     }
     let alg = certificate_verify_algorithm(scheme)?;
     let cert_der = CertificateDer::from(leaf.as_slice());
     let cert = webpki::EndEntityCert::try_from(&cert_der)
-        .map_err(|err| Safari26TlsError::Certificate(err.to_string()))?;
+        .map_err(|err| Safari27TlsError::Certificate(err.to_string()))?;
     let transcript_hash = keys.suite.digest(transcript.bytes());
     let mut signed = Vec::with_capacity(64 + 34 + transcript_hash.len());
     signed.extend_from_slice(&[0x20; 64]);
@@ -3143,12 +3143,12 @@ fn verify_certificate_verify(
     signed.push(0);
     signed.extend_from_slice(&transcript_hash);
     cert.verify_signature(alg, &signed, signature)
-        .map_err(|err| Safari26TlsError::protocol(TLS_ALERT_DESC_DECRYPT_ERROR, err.to_string()))
+        .map_err(|err| Safari27TlsError::protocol(TLS_ALERT_DESC_DECRYPT_ERROR, err.to_string()))
 }
 
 fn certificate_verify_algorithm(
     scheme: u16,
-) -> Result<&'static dyn rustls_pki_types::SignatureVerificationAlgorithm, Safari26TlsError> {
+) -> Result<&'static dyn rustls_pki_types::SignatureVerificationAlgorithm, Safari27TlsError> {
     match scheme {
         SIG_ECDSA_SECP256R1_SHA256 => Ok(webpki::aws_lc_rs::ECDSA_P256_SHA256),
         SIG_RSA_PSS_RSAE_SHA256 => Ok(webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY),
@@ -3158,7 +3158,7 @@ fn certificate_verify_algorithm(
         SIG_RSA_PKCS1_SHA384 => Ok(webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA384),
         SIG_RSA_PSS_RSAE_SHA512 => Ok(webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY),
         SIG_RSA_PKCS1_SHA512 => Ok(webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA512),
-        _ => Err(Safari26TlsError::protocol(
+        _ => Err(Safari27TlsError::protocol(
             TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "unsupported CertificateVerify signature scheme",
         )),
@@ -3169,12 +3169,12 @@ fn verify_server_certificate(
     sni: &str,
     flight: &ServerFlight,
     transcript: &HandshakeTranscript,
-) -> Result<(), Safari26TlsError> {
+) -> Result<(), Safari27TlsError> {
     let _ = transcript;
     let leaf = flight
         .certificates
         .first()
-        .ok_or_else(|| Safari26TlsError::Certificate("missing server certificate".to_owned()))?;
+        .ok_or_else(|| Safari27TlsError::Certificate("missing server certificate".to_owned()))?;
     #[cfg(test)]
     if is_loopback_test_certificate(sni, &Sha256::digest(leaf)) {
         return Ok(());
@@ -3182,7 +3182,7 @@ fn verify_server_certificate(
 
     let leaf_der = CertificateDer::from(leaf.as_slice());
     let cert = webpki::EndEntityCert::try_from(&leaf_der)
-        .map_err(|err| Safari26TlsError::Certificate(err.to_string()))?;
+        .map_err(|err| Safari27TlsError::Certificate(err.to_string()))?;
     let intermediates = flight
         .certificates
         .iter()
@@ -3190,15 +3190,15 @@ fn verify_server_certificate(
         .map(|cert| CertificateDer::from(cert.as_slice()))
         .collect::<Vec<_>>();
     let server_name = ServerName::try_from(sni)
-        .map_err(|_| Safari26TlsError::InvalidServerName(sni.to_owned()))?;
+        .map_err(|_| Safari27TlsError::InvalidServerName(sni.to_owned()))?;
     cert.verify_is_valid_for_subject_name(&server_name)
-        .map_err(|err| Safari26TlsError::Certificate(err.to_string()))?;
+        .map_err(|err| Safari27TlsError::Certificate(err.to_string()))?;
 
     let anchors = native_roots()?;
     let now = UnixTime::since_unix_epoch(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|err| Safari26TlsError::Certificate(err.to_string()))?,
+            .map_err(|err| Safari27TlsError::Certificate(err.to_string()))?,
     );
     cert.verify_for_usage(
         webpki::ALL_VERIFICATION_ALGS,
@@ -3209,7 +3209,7 @@ fn verify_server_certificate(
         None,
         None,
     )
-    .map_err(|err| Safari26TlsError::Certificate(err.to_string()))?;
+    .map_err(|err| Safari27TlsError::Certificate(err.to_string()))?;
     Ok(())
 }
 
@@ -3220,11 +3220,11 @@ fn verify_server_certificate_with(
     verifier: &dyn ServerCertVerifier,
     sni: &str,
     flight: &ServerFlight,
-) -> Result<(), Safari26TlsError> {
+) -> Result<(), Safari27TlsError> {
     let leaf = flight
         .certificates
         .first()
-        .ok_or_else(|| Safari26TlsError::Certificate("missing server certificate".to_owned()))?;
+        .ok_or_else(|| Safari27TlsError::Certificate("missing server certificate".to_owned()))?;
     let intermediates = flight
         .certificates
         .iter()
@@ -3233,11 +3233,11 @@ fn verify_server_certificate_with(
         .collect::<Vec<_>>();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|err| Safari26TlsError::Certificate(err.to_string()))?
+        .map_err(|err| Safari27TlsError::Certificate(err.to_string()))?
         .as_secs();
     verifier
         .verify(leaf, &intermediates, sni, now)
-        .map_err(Safari26TlsError::Certificate)
+        .map_err(Safari27TlsError::Certificate)
 }
 
 /// The certificate pin is a test-only bypass. Keep BOTH conditions independently
@@ -3248,7 +3248,7 @@ fn is_loopback_test_certificate(sni: &str, digest: &[u8]) -> bool {
     sni == "example.com" && digest == LOOPBACK_CAMOUFLAGE_CERT_SHA256
 }
 
-fn native_roots() -> Result<&'static [TrustAnchor<'static>], Safari26TlsError> {
+fn native_roots() -> Result<&'static [TrustAnchor<'static>], Safari27TlsError> {
     // Cache only the SUCCESS value: a transient empty/error load (boot-time
     // trust-store rotation, a momentary sandbox denial) must NOT be memoized, or
     // it would poison certificate verification for the whole process lifetime.
@@ -3275,7 +3275,7 @@ fn native_roots() -> Result<&'static [TrustAnchor<'static>], Safari26TlsError> {
             .first()
             .map(ToString::to_string)
             .unwrap_or_else(|| "platform root store returned no certificates".to_owned());
-        return Err(Safari26TlsError::Certificate(detail));
+        return Err(Safari27TlsError::Certificate(detail));
     }
     // Another thread may win the init race; both then observe the winner's value.
     let _ = ROOTS.set(anchors);
@@ -3299,11 +3299,11 @@ impl HandshakeTranscript {
         self.bytes.extend_from_slice(message);
     }
 
-    fn push_handshake_record(&mut self, record: &[u8]) -> Result<(), Safari26TlsError> {
+    fn push_handshake_record(&mut self, record: &[u8]) -> Result<(), Safari27TlsError> {
         let mut remaining = record;
         while !remaining.is_empty() {
             let (header, payload) = super::record::parse_exact(remaining)
-                .map_err(|err| Safari26TlsError::Handshake(err.to_string()))?;
+                .map_err(|err| Safari27TlsError::Handshake(err.to_string()))?;
             self.bytes.extend_from_slice(payload);
             remaining = &remaining[header.total_len..];
         }
@@ -3326,7 +3326,7 @@ impl HandshakeTranscript {
     /// Getting this wrong does not fail loudly at the rewrite; it surfaces as a
     /// Finished-MAC mismatch at the very end of the handshake, so the unit test
     /// pins the byte layout directly.
-    fn collapse_for_hello_retry(&mut self, suite: TlsCipherSuite) -> Result<(), Safari26TlsError> {
+    fn collapse_for_hello_retry(&mut self, suite: TlsCipherSuite) -> Result<(), Safari27TlsError> {
         let hash = suite.digest(&self.bytes);
         debug_assert_eq!(hash.len(), suite.hash_len());
         let mut collapsed = Vec::with_capacity(4 + hash.len());
@@ -3338,29 +3338,29 @@ impl HandshakeTranscript {
     }
 }
 
-fn parse_alert<T>(record: &[u8]) -> Result<T, Safari26TlsError> {
+fn parse_alert<T>(record: &[u8]) -> Result<T, Safari27TlsError> {
     if record.len() >= 7 {
-        Err(Safari26TlsError::Alert {
+        Err(Safari27TlsError::Alert {
             level: record[5],
             description: record[6],
         })
     } else {
-        Err(Safari26TlsError::Alert {
+        Err(Safari27TlsError::Alert {
             level: 0,
             description: 0,
         })
     }
 }
 
-fn fatal_alert_description(error: &Safari26TlsError) -> Option<u8> {
+fn fatal_alert_description(error: &Safari27TlsError) -> Option<u8> {
     match error {
-        Safari26TlsError::Protocol { description, .. } => Some(*description),
-        Safari26TlsError::Aead => Some(20), // bad_record_mac
-        Safari26TlsError::Certificate(_) => Some(42), // bad_certificate
-        Safari26TlsError::Handshake(_) | Safari26TlsError::ServerHello(_) => Some(50), // decode_error
-        Safari26TlsError::MissingServerHello | Safari26TlsError::Unsupported(_) => Some(10), // unexpected_message
-        Safari26TlsError::Hkdf | Safari26TlsError::MlKem => Some(80), // internal_error
-        Safari26TlsError::Io(error) if error.kind() == io::ErrorKind::InvalidData => Some(50),
+        Safari27TlsError::Protocol { description, .. } => Some(*description),
+        Safari27TlsError::Aead => Some(20), // bad_record_mac
+        Safari27TlsError::Certificate(_) => Some(42), // bad_certificate
+        Safari27TlsError::Handshake(_) | Safari27TlsError::ServerHello(_) => Some(50), // decode_error
+        Safari27TlsError::MissingServerHello | Safari27TlsError::Unsupported(_) => Some(10), // unexpected_message
+        Safari27TlsError::Hkdf | Safari27TlsError::MlKem => Some(80), // internal_error
+        Safari27TlsError::Io(error) if error.kind() == io::ErrorKind::InvalidData => Some(50),
         // A peer alert is terminal already; transport/local-configuration failures
         // do not represent a TLS protocol error to report back to the peer.
         _ => None,
@@ -3399,27 +3399,27 @@ impl<'a> TlsCursor<'a> {
         self.data.len().saturating_sub(self.pos)
     }
 
-    fn u8(&mut self) -> Result<u8, Safari26TlsError> {
+    fn u8(&mut self) -> Result<u8, Safari27TlsError> {
         if self.remaining() < 1 {
-            return Err(Safari26TlsError::Handshake("TLS data truncated".to_owned()));
+            return Err(Safari27TlsError::Handshake("TLS data truncated".to_owned()));
         }
         let value = self.data[self.pos];
         self.pos += 1;
         Ok(value)
     }
 
-    fn u16(&mut self) -> Result<u16, Safari26TlsError> {
+    fn u16(&mut self) -> Result<u16, Safari27TlsError> {
         if self.remaining() < 2 {
-            return Err(Safari26TlsError::Handshake("TLS data truncated".to_owned()));
+            return Err(Safari27TlsError::Handshake("TLS data truncated".to_owned()));
         }
         let value = u16::from_be_bytes([self.data[self.pos], self.data[self.pos + 1]]);
         self.pos += 2;
         Ok(value)
     }
 
-    fn u24(&mut self) -> Result<u32, Safari26TlsError> {
+    fn u24(&mut self) -> Result<u32, Safari27TlsError> {
         if self.remaining() < 3 {
-            return Err(Safari26TlsError::Handshake("TLS data truncated".to_owned()));
+            return Err(Safari27TlsError::Handshake("TLS data truncated".to_owned()));
         }
         let value = u32::from_be_bytes([
             0,
@@ -3431,26 +3431,26 @@ impl<'a> TlsCursor<'a> {
         Ok(value)
     }
 
-    fn bytes(&mut self, len: usize) -> Result<&'a [u8], Safari26TlsError> {
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8], Safari27TlsError> {
         if self.remaining() < len {
-            return Err(Safari26TlsError::Handshake("TLS data truncated".to_owned()));
+            return Err(Safari27TlsError::Handshake("TLS data truncated".to_owned()));
         }
         let start = self.pos;
         self.pos += len;
         Ok(&self.data[start..start + len])
     }
 
-    fn vec_u8(&mut self) -> Result<&'a [u8], Safari26TlsError> {
+    fn vec_u8(&mut self) -> Result<&'a [u8], Safari27TlsError> {
         let len = self.u8()? as usize;
         self.bytes(len)
     }
 
-    fn vec_u16(&mut self) -> Result<&'a [u8], Safari26TlsError> {
+    fn vec_u16(&mut self) -> Result<&'a [u8], Safari27TlsError> {
         let len = self.u16()? as usize;
         self.bytes(len)
     }
 
-    fn vec_u24(&mut self) -> Result<&'a [u8], Safari26TlsError> {
+    fn vec_u24(&mut self) -> Result<&'a [u8], Safari27TlsError> {
         let len = self.u24()? as usize;
         self.bytes(len)
     }
@@ -3484,7 +3484,7 @@ mod tests {
         flight: &mut ServerFlight,
         transcript: &mut HandshakeTranscript,
         keys: &mut Tls13Keys,
-    ) -> Result<(), Safari26TlsError> {
+    ) -> Result<(), Safari27TlsError> {
         loop {
             let buffered = buf.len();
             process_server_handshake_messages(buf, flight, transcript, keys)?;
@@ -3523,7 +3523,7 @@ mod tests {
         let body = build_compressed_cert_body(MAX_DECOMPRESSED_CERT_CHAIN + 1, b"hi");
         let err = parse_compressed_certificate_body(&body).unwrap_err();
         assert!(
-            matches!(err, Safari26TlsError::Protocol { description: 47, ref message } if message.contains("exceeds maximum")),
+            matches!(err, Safari27TlsError::Protocol { description: 47, ref message } if message.contains("exceeds maximum")),
             "unexpected error: {err:?}"
         );
     }
@@ -3537,7 +3537,7 @@ mod tests {
         let body = build_compressed_cert_body(64, &plaintext);
         let err = parse_compressed_certificate_body(&body).unwrap_err();
         assert!(
-            matches!(err, Safari26TlsError::Protocol { description: 42, ref message } if message.contains("beyond maximum")),
+            matches!(err, Safari27TlsError::Protocol { description: 42, ref message } if message.contains("beyond maximum")),
             "unexpected error: {err:?}"
         );
     }
@@ -3553,7 +3553,7 @@ mod tests {
         body[..2].copy_from_slice(&0x0002_u16.to_be_bytes());
         let err = parse_compressed_certificate_body(&body).unwrap_err();
         assert!(
-            matches!(err, Safari26TlsError::Protocol { description: 47, ref message } if message.contains("algorithm")),
+            matches!(err, Safari27TlsError::Protocol { description: 47, ref message } if message.contains("algorithm")),
             "unexpected error: {err:?}"
         );
     }
@@ -3567,7 +3567,7 @@ mod tests {
         let body = build_compressed_cert_body(6, b"hello");
         let err = parse_compressed_certificate_body(&body).unwrap_err();
         assert!(
-            matches!(err, Safari26TlsError::Protocol { description: 42, ref message } if message.contains("length mismatch")),
+            matches!(err, Safari27TlsError::Protocol { description: 42, ref message } if message.contains("length mismatch")),
             "unexpected error: {err:?}"
         );
     }
@@ -3627,10 +3627,10 @@ mod tests {
     }
 
     #[test]
-    fn safari26_camouflage_emits_authenticated_client_hello() {
+    fn safari27_camouflage_emits_authenticated_client_hello() {
         let server = X25519KeyPair::generate();
         let psk = b"0123456789abcdef0123456789abcdef";
-        let session = Safari26TlsCamouflage
+        let session = Safari27TlsCamouflage
             .start("example.com".to_owned(), psk, &server.public)
             .unwrap();
 
@@ -3639,7 +3639,7 @@ mod tests {
             &server.private,
             &parsed
                 .x25519_key_share
-                .expect("Safari26 carries a standalone X25519 key_share"),
+                .expect("Safari27 carries a standalone X25519 key_share"),
         );
         let material = recover_stateful_auth_material(&session.client_hello, psk, &mask_ecdh)
             .unwrap()
@@ -3663,7 +3663,7 @@ mod tests {
     fn handwritten_client_hello_uses_safari_wire_order() {
         let server = X25519KeyPair::generate();
         let psk = b"0123456789abcdef0123456789abcdef";
-        let session = Safari26TlsCamouflage
+        let session = Safari27TlsCamouflage
             .start("apple.com".to_owned(), psk, &server.public)
             .unwrap();
         let (_, payload) = super::super::record::parse_exact(&session.client_hello).unwrap();
@@ -3745,10 +3745,10 @@ mod tests {
 
     // ---- Helpers for the HTTP/2 camouflage tail tests ----
 
-    fn test_session() -> Safari26TlsSession {
+    fn test_session() -> Safari27TlsSession {
         let server = X25519KeyPair::generate();
         let psk = b"0123456789abcdef0123456789abcdef";
-        Safari26TlsCamouflage
+        Safari27TlsCamouflage
             .start("example.com".to_owned(), psk, &server.public)
             .unwrap()
     }
@@ -3838,7 +3838,7 @@ mod tests {
         // Match on the borrowed Result so the (never-taken) Ok(ServerFlight) arm
         // does not require ServerFlight: Debug.
         assert!(
-            matches!(&result, Err(Safari26TlsError::Handshake(m)) if m.contains("maximum record count")),
+            matches!(&result, Err(Safari27TlsError::Handshake(m)) if m.contains("maximum record count")),
             "expected the per-flight record-count bound",
         );
     }
@@ -3884,8 +3884,8 @@ mod tests {
         frame
     }
 
-    fn sample_handshake(shared_secret: [u8; 32]) -> CompletedSafari26Handshake {
-        CompletedSafari26Handshake {
+    fn sample_handshake(shared_secret: [u8; 32]) -> CompletedSafari27Handshake {
+        CompletedSafari27Handshake {
             client_hello: vec![1, 2, 3],
             // Deterministic so the Debug-redaction test never scans random public
             // bytes: X25519KeyPair's Debug prints `public` verbatim, so a random
@@ -4103,7 +4103,7 @@ mod tests {
             .decrypt_record(&record)
             .unwrap()
             .plaintext;
-        let fingerprint = Http2Fingerprint::safari26();
+        let fingerprint = Http2Fingerprint::safari27();
         let mut expected = fingerprint.connection_preface().unwrap();
         expected.extend_from_slice(
             &fingerprint
@@ -4184,7 +4184,7 @@ mod tests {
             session
                 .process_post_handshake_record(&mut stream, &mut keys, &oversized)
                 .await,
-            Err(Safari26TlsError::Handshake(ref message))
+            Err(Safari27TlsError::Handshake(ref message))
                 if message == "empty or oversized post-handshake fragment"
         ));
         assert_eq!(session.pending_post_handshake, pending);
@@ -4602,7 +4602,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, Safari26TlsError::Io(_)));
+        assert!(matches!(error, Safari27TlsError::Io(_)));
         assert_eq!(*keys.client_application_secret, *old_client_secret);
     }
 
@@ -4718,10 +4718,10 @@ mod tests {
                     tokio::time::pause();
                 }
                 if !close {
-                    assert!(matches!(err, Safari26TlsError::Handshake(ref message)
+                    assert!(matches!(err, Safari27TlsError::Handshake(ref message)
                         if message == "post-handshake drain timed out mid-record"));
                 } else {
-                    assert!(matches!(err, Safari26TlsError::Io(ref err)
+                    assert!(matches!(err, Safari27TlsError::Io(ref err)
                         if err.kind() == std::io::ErrorKind::UnexpectedEof));
                 }
             }
@@ -4894,7 +4894,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Alert {
+            Safari27TlsError::Alert {
                 level: 0x02,
                 description: 0x28
             }
@@ -4920,7 +4920,7 @@ mod tests {
             .drain_post_handshake(&mut stream, &mut keys)
             .await
             .unwrap_err();
-        assert!(matches!(err, Safari26TlsError::Alert { .. }));
+        assert!(matches!(err, Safari27TlsError::Alert { .. }));
     }
 
     // ---- await_http2_peer_settings ----
@@ -4942,7 +4942,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Alert {
+            Safari27TlsError::Alert {
                 level: 0x02,
                 description: 0x28
             }
@@ -4969,7 +4969,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Alert {
+            Safari27TlsError::Alert {
                 level: 0x02,
                 description: 0x2a
             }
@@ -5021,7 +5021,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Alert {
+            Safari27TlsError::Alert {
                 level: 0x02,
                 description: 0x00
             }
@@ -5050,7 +5050,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Alert {
+            Safari27TlsError::Alert {
                 level: 0x01,
                 description: 0x5a
             }
@@ -5074,7 +5074,7 @@ mod tests {
             .await_http2_peer_settings(&mut stream, &mut keys)
             .await
             .unwrap_err();
-        assert!(matches!(err, Safari26TlsError::Alert { .. }));
+        assert!(matches!(err, Safari27TlsError::Alert { .. }));
     }
 
     #[tokio::test]
@@ -5097,7 +5097,7 @@ mod tests {
             .await_http2_peer_settings(&mut stream, &mut session_keys)
             .await
             .unwrap_err();
-        assert!(matches!(error, Safari26TlsError::Handshake(_)));
+        assert!(matches!(error, Safari27TlsError::Handshake(_)));
     }
 
     #[tokio::test]
@@ -5234,7 +5234,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Handshake(ref m) if m.contains("mid-record")
+            Safari27TlsError::Handshake(ref m) if m.contains("mid-record")
         ));
         drop(peer);
     }
@@ -5252,7 +5252,7 @@ mod tests {
                 .await_http2_peer_settings(&mut stream, &mut keys)
                 .await
                 .unwrap_err();
-            assert!(matches!(err, Safari26TlsError::Io(ref err)
+            assert!(matches!(err, Safari27TlsError::Io(ref err)
                 if err.kind() == std::io::ErrorKind::UnexpectedEof));
         }
     }
@@ -5279,7 +5279,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, Safari26TlsError::Io(_)),
+            matches!(err, Safari27TlsError::Io(_)),
             "a non-clean read error must propagate, got {err:?}"
         );
     }
@@ -5328,7 +5328,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Alert {
+            Safari27TlsError::Alert {
                 level: 0x02,
                 description: 0x28
             }
@@ -5365,7 +5365,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Alert {
+            Safari27TlsError::Alert {
                 level: 0x02,
                 description: 0x28
             }
@@ -5431,7 +5431,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Alert {
+            Safari27TlsError::Alert {
                 level: 0x02,
                 description: 0x28
             }
@@ -5439,7 +5439,7 @@ mod tests {
         let _ = writer.await;
     }
 
-    // ---- CompletedSafari26Handshake accessors ----
+    // ---- CompletedSafari27Handshake accessors ----
 
     #[test]
     fn completed_handshake_exposes_stored_shared_secret() {
@@ -5455,7 +5455,7 @@ mod tests {
     fn completed_handshake_debug_redacts_secret_and_lists_fields() {
         let handshake = sample_handshake([9_u8; 32]);
         let rendered = format!("{handshake:?}");
-        assert!(rendered.contains("CompletedSafari26Handshake"));
+        assert!(rendered.contains("CompletedSafari27Handshake"));
         assert!(rendered.contains("<redacted>"));
         assert!(rendered.contains("negotiated_alpn"));
         assert!(!rendered.contains("9, 9, 9")); // raw secret bytes never printed
@@ -5505,7 +5505,7 @@ mod tests {
         // X25519 with a 31-byte (wrong) share is rejected.
         assert!(matches!(
             session.tls_shared_secret(&server_hello_with(GROUP_X25519, vec![0u8; 31])),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
             })
@@ -5516,15 +5516,15 @@ mod tests {
                 GROUP_X25519_MLKEM768,
                 vec![0u8; MLKEM768_CIPHERTEXT_LEN + X25519_KEY_LEN - 1],
             )),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
-            } | Safari26TlsError::MlKem)
+            } | Safari27TlsError::MlKem)
         ));
         // An unknown group is Unsupported.
         assert!(matches!(
             session.tls_shared_secret(&server_hello_with(0x4242, vec![0u8; 32])),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
             })
@@ -5561,12 +5561,12 @@ mod tests {
     fn push_u24_rejects_oversized_length() {
         let mut out = Vec::new();
         let err = push_u24(&mut out, 0x0100_0000).unwrap_err();
-        assert!(matches!(err, Safari26TlsError::Handshake(_)));
+        assert!(matches!(err, Safari27TlsError::Handshake(_)));
     }
 
     // ---- HelloRetryRequest retry path (#198) ----
 
-    /// A first ClientHello built by the real Safari 26 builder, so the retry
+    /// A first ClientHello built by the real Safari 27 builder, so the retry
     /// tests operate on the exact bytes the fingerprint was validated against.
     fn hrr_test_client_hello() -> Vec<u8> {
         build_safari_client_hello(
@@ -5729,14 +5729,14 @@ mod tests {
     /// enforces the RFC 8446 echo, so a mismatched id would be rejected before
     /// anything reached the wire and every downstream assertion would pass
     /// vacuously.
-    async fn run_retry_and_capture_wire(group: u16) -> (Safari26TlsSession, Vec<u8>) {
+    async fn run_retry_and_capture_wire(group: u16) -> (Safari27TlsSession, Vec<u8>) {
         use tokio::io::AsyncReadExt as _;
         use tokio::net::{TcpListener, TcpStream};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_key = X25519KeyPair::generate();
-        let mut session = Safari26TlsCamouflage
+        let mut session = Safari27TlsCamouflage
             .start(
                 "example.com".to_owned(),
                 b"0123456789abcdef0123456789abcdef",
@@ -5838,7 +5838,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut session = Safari26TlsCamouflage
+        let mut session = Safari27TlsCamouflage
             .start(
                 "example.com".to_owned(),
                 b"0123456789abcdef0123456789abcdef",
@@ -6100,7 +6100,7 @@ mod tests {
         for group in [GROUP_X25519, GROUP_X25519_MLKEM768] {
             assert!(matches!(
                 generate_retry_key_share(group),
-                Err(Safari26TlsError::Protocol {
+                Err(Safari27TlsError::Protocol {
                     description: 47,
                     ..
                 })
@@ -6109,7 +6109,7 @@ mod tests {
         // Never advertised at all.
         assert!(matches!(
             generate_retry_key_share(0x1234),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
             })
@@ -6339,7 +6339,7 @@ mod tests {
         );
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x55; 32]),
-            Err(Safari26TlsError::ServerHello(
+            Err(Safari27TlsError::ServerHello(
                 ServerHelloError::NotServerHello
             ))
         ));
@@ -6358,7 +6358,7 @@ mod tests {
         );
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x55; 32]),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
             })
@@ -6389,7 +6389,7 @@ mod tests {
         );
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x55; 32]),
-            Err(Safari26TlsError::Unsupported("HelloRetryRequest"))
+            Err(Safari27TlsError::Unsupported("HelloRetryRequest"))
         ));
     }
 
@@ -6406,7 +6406,7 @@ mod tests {
         );
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x55; 32]),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
             })
@@ -6424,7 +6424,7 @@ mod tests {
         let record = valid_safari_server_hello();
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x11; 32]),
-            Err(Safari26TlsError::Protocol { description: 47, message: ref m })
+            Err(Safari27TlsError::Protocol { description: 47, message: ref m })
                 if m.contains("did not echo the ClientHello legacy_session_id")
         ));
         // The exact echo is accepted, pinning the `!=`->`==` mutant on the guard.
@@ -6444,7 +6444,7 @@ mod tests {
         );
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x55; 32]),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
             })
@@ -6480,7 +6480,7 @@ mod tests {
         );
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x55; 32]),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
             })
@@ -6509,7 +6509,7 @@ mod tests {
         );
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x55; 32]),
-            Err(Safari26TlsError::Protocol { description: 109, message: ref m }) if m.contains("missing key_share")
+            Err(Safari27TlsError::Protocol { description: 109, message: ref m }) if m.contains("missing key_share")
         ));
     }
 
@@ -6597,7 +6597,7 @@ mod tests {
         record.pop(); // record.len() now < header.total_len
         assert!(matches!(
             dec.decrypt_record(&record),
-            Err(Safari26TlsError::Aead)
+            Err(Safari27TlsError::Aead)
         ));
     }
 
@@ -6610,7 +6610,7 @@ mod tests {
         record.extend_from_slice(&[0xaa; 4]);
         assert!(matches!(
             dec.decrypt_record(&record),
-            Err(Safari26TlsError::Aead)
+            Err(Safari27TlsError::Aead)
         ));
     }
 
@@ -6677,7 +6677,7 @@ mod tests {
         let err =
             process_unverified_server_flight(&mut buf, &mut flight, &mut transcript, &mut keys)
                 .unwrap_err();
-        assert!(matches!(err, Safari26TlsError::Unsupported(_)));
+        assert!(matches!(err, Safari27TlsError::Unsupported(_)));
         assert!(buf.is_empty()); // the complete 4-byte frame was consumed before rejection
     }
 
@@ -6696,7 +6696,7 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Handshake(ref m) if m.contains("exceeds maximum")
+            Safari27TlsError::Handshake(ref m) if m.contains("exceeds maximum")
         ));
     }
 
@@ -6731,7 +6731,7 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                Safari26TlsError::Protocol {
+                Safari27TlsError::Protocol {
                     description: 10,
                     message
                 } if message.contains(needle)
@@ -7016,7 +7016,7 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Protocol { description: 10, ref message }
+            Safari27TlsError::Protocol { description: 10, ref message }
                 if message.contains("before the authenticated flight")
         ));
     }
@@ -7037,7 +7037,7 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Protocol { description: 10, ref message }
+            Safari27TlsError::Protocol { description: 10, ref message }
                 if message.contains("before the authenticated flight")
         ));
     }
@@ -7075,7 +7075,7 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Protocol { description: 51, message: ref m } if m.contains("verify_data mismatch")
+            Safari27TlsError::Protocol { description: 51, message: ref m } if m.contains("verify_data mismatch")
         ));
         assert!(!flight.finished);
     }
@@ -7091,7 +7091,7 @@ mod tests {
         let err = verify_certificate_verify(&[], &flight, &transcript, &keys).unwrap_err();
         assert!(matches!(
             err,
-            Safari26TlsError::Handshake(ref m) if m.contains("missing server certificate")
+            Safari27TlsError::Handshake(ref m) if m.contains("missing server certificate")
         ));
     }
 
@@ -7185,7 +7185,7 @@ mod tests {
         record[pos + marker.len() - 1] = 0x03; // TLS 1.2, still a two-byte version.
         assert!(matches!(
             parse_hello_retry_request(&record, &id),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
             })
@@ -7269,7 +7269,7 @@ mod tests {
         let transcript = HandshakeTranscript::new();
         assert!(matches!(
             verify_server_certificate("example.com", &ServerFlight::default(), &transcript),
-            Err(Safari26TlsError::Certificate(_))
+            Err(Safari27TlsError::Certificate(_))
         ));
         let flight = ServerFlight {
             certificates: vec![vec![0x30, 0x00]], // DER SEQUENCE with no certificate fields.
@@ -7280,7 +7280,7 @@ mod tests {
         for sni in ["example.com", "other.example"] {
             assert!(matches!(
                 verify_server_certificate(sni, &flight, &transcript),
-                Err(Safari26TlsError::Certificate(_))
+                Err(Safari27TlsError::Certificate(_))
             ));
         }
     }
@@ -7311,7 +7311,7 @@ mod tests {
             ),
             // Sandboxes legitimately may have no host roots. In that case
             // fail-closed is correct; fabricating Ok(empty) is not.
-            Err(Safari26TlsError::Certificate(_)) => {}
+            Err(Safari27TlsError::Certificate(_)) => {}
             Err(_) => panic!("unexpected trust-store error variant"),
         }
     }
@@ -7324,7 +7324,7 @@ mod tests {
         let mismatch = server_hello_with(GROUP_X25519, vec![0x01; X25519_KEY_LEN]);
         assert!(matches!(
             session.tls_shared_secret(&mismatch),
-            Err(Safari26TlsError::Protocol { description: 47, message: ref m }) if m.contains("retried group")
+            Err(Safari27TlsError::Protocol { description: 47, message: ref m }) if m.contains("retried group")
         ));
         let matched = server_hello_with(GROUP_SECP256R1, peer.public);
         assert_eq!(session.tls_shared_secret(&matched).unwrap().len(), 32);
@@ -7375,7 +7375,7 @@ mod tests {
 
     async fn retry_with_server_cipher_suite(
         cipher_suite: u16,
-    ) -> Result<Vec<u8>, Safari26TlsError> {
+    ) -> Result<Vec<u8>, Safari27TlsError> {
         let mut session = test_session();
         let hrr = hrr_record(GROUP_SECP256R1, &session.sent_session_id, None);
         let mut transcript = HandshakeTranscript::new();
@@ -7406,7 +7406,7 @@ mod tests {
         );
         assert!(matches!(
             retry_with_server_cipher_suite(TLS_AES_256_GCM_SHA384).await,
-            Err(Safari26TlsError::Protocol { description: 47, message: ref m }) if m.contains("does not match the HelloRetryRequest")
+            Err(Safari27TlsError::Protocol { description: 47, message: ref m }) if m.contains("does not match the HelloRetryRequest")
         ));
     }
 
@@ -7603,7 +7603,7 @@ mod tests {
         drop(peer);
         assert!(
             matches!(session.read_server_hello_record(&mut client).await,
-            Err(Safari26TlsError::Io(ref error)) if error.kind() == io::ErrorKind::UnexpectedEof)
+            Err(Safari27TlsError::Io(ref error)) if error.kind() == io::ErrorKind::UnexpectedEof)
         );
         let (mut fallback, mut origin) = loopback().await;
         origin.write_all(&truncated).await.unwrap();
@@ -7632,12 +7632,12 @@ mod tests {
             let result = session.read_server_hello_record(&mut client).await;
             if over_budget {
                 assert!(
-                    matches!(result, Err(Safari26TlsError::Handshake(ref message)) if message.contains("too many ChangeCipherSpec"))
+                    matches!(result, Err(Safari27TlsError::Handshake(ref message)) if message.contains("too many ChangeCipherSpec"))
                 );
             } else {
                 assert!(matches!(
                     result,
-                    Err(Safari26TlsError::Protocol {
+                    Err(Safari27TlsError::Protocol {
                         description: 10,
                         ..
                     })
@@ -7685,7 +7685,7 @@ mod tests {
 
         assert!(matches!(
             session.read_server_hello_record(&mut client).await,
-            Err(Safari26TlsError::Handshake(ref m)) if m.contains("too many ChangeCipherSpec")
+            Err(Safari27TlsError::Handshake(ref m)) if m.contains("too many ChangeCipherSpec")
         ));
     }
 
@@ -7699,7 +7699,7 @@ mod tests {
         drop(peer);
         assert!(matches!(
             session.read_server_hello_record(&mut client).await,
-            Err(Safari26TlsError::Alert {
+            Err(Safari27TlsError::Alert {
                 level: 2,
                 description: 40
             })
@@ -7734,7 +7734,7 @@ mod tests {
             session
                 .read_encrypted_server_flight(&mut client, &mut keys, &mut transcript)
                 .await,
-            Err(Safari26TlsError::Alert {
+            Err(Safari27TlsError::Alert {
                 level: 2,
                 description: 40
             })
@@ -7757,7 +7757,7 @@ mod tests {
             session
                 .read_encrypted_server_flight(&mut client, &mut keys, &mut transcript)
                 .await,
-            Err(Safari26TlsError::Handshake(ref m)) if m.contains("too many ChangeCipherSpec")
+            Err(Safari27TlsError::Handshake(ref m)) if m.contains("too many ChangeCipherSpec")
         ));
     }
 
@@ -7778,7 +7778,7 @@ mod tests {
             session
                 .read_encrypted_server_flight(&mut client, &mut keys, &mut transcript)
                 .await,
-            Err(Safari26TlsError::Alert {
+            Err(Safari27TlsError::Alert {
                 level: 2,
                 description: 42
             })
@@ -7802,7 +7802,7 @@ mod tests {
             session
                 .read_encrypted_server_flight(&mut client, &mut keys, &mut transcript)
                 .await,
-            Err(Safari26TlsError::Handshake(ref m)) if m.contains("expected encrypted handshake")
+            Err(Safari27TlsError::Handshake(ref m)) if m.contains("expected encrypted handshake")
         ));
     }
 
@@ -7862,7 +7862,7 @@ mod tests {
         client.readable().await.unwrap();
         assert!(matches!(
             session.drain_post_handshake(&mut client, &mut keys).await,
-            Err(Safari26TlsError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidData
+            Err(Safari27TlsError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidData
         ));
     }
 
@@ -7891,7 +7891,7 @@ mod tests {
         client.readable().await.unwrap();
         assert!(matches!(
             session.drain_post_handshake(&mut client, &mut keys).await,
-            Err(Safari26TlsError::Handshake(ref m))
+            Err(Safari27TlsError::Handshake(ref m))
                 if m == "post-handshake drain timed out mid-record"
         ));
     }
@@ -7933,7 +7933,7 @@ mod tests {
             );
         };
         let (result, ()) = tokio::join!(session.complete(&mut stream), exchange);
-        assert!(matches!(result, Err(Safari26TlsError::ServerHello(_))));
+        assert!(matches!(result, Err(Safari27TlsError::ServerHello(_))));
     }
 
     #[tokio::test]
@@ -8040,20 +8040,20 @@ mod tests {
     #[test]
     fn fatal_alerts_do_not_respond_to_peer_alerts_or_transport_close() {
         assert_eq!(
-            fatal_alert_description(&Safari26TlsError::Alert {
+            fatal_alert_description(&Safari27TlsError::Alert {
                 level: 2,
                 description: 40
             }),
             None
         );
         assert_eq!(
-            fatal_alert_description(&Safari26TlsError::Io(io::Error::from(
+            fatal_alert_description(&Safari27TlsError::Io(io::Error::from(
                 io::ErrorKind::UnexpectedEof
             ))),
             None
         );
         assert_eq!(
-            fatal_alert_description(&Safari26TlsError::Certificate("untrusted".to_owned())),
+            fatal_alert_description(&Safari27TlsError::Certificate("untrusted".to_owned())),
             Some(42)
         );
     }
@@ -8064,12 +8064,12 @@ mod tests {
         // peer. Deleting either grouped match arm, or weakening the InvalidData
         // guard, makes the corresponding case fall through to `None`.
         for (error, expected) in [
-            (Safari26TlsError::MissingServerHello, Some(10)),
-            (Safari26TlsError::Unsupported("unsupported path"), Some(10)),
-            (Safari26TlsError::Hkdf, Some(80)),
-            (Safari26TlsError::MlKem, Some(80)),
+            (Safari27TlsError::MissingServerHello, Some(10)),
+            (Safari27TlsError::Unsupported("unsupported path"), Some(10)),
+            (Safari27TlsError::Hkdf, Some(80)),
+            (Safari27TlsError::MlKem, Some(80)),
             (
-                Safari26TlsError::Io(io::Error::from(io::ErrorKind::InvalidData)),
+                Safari27TlsError::Io(io::Error::from(io::ErrorKind::InvalidData)),
                 Some(50),
             ),
         ] {
@@ -8161,7 +8161,7 @@ mod tests {
             assert!(
                 matches!(
                     err,
-                    Safari26TlsError::Handshake(ref message)
+                    Safari27TlsError::Handshake(ref message)
                         if message.contains("malformed CertificateRequest signature algorithms")
                 ),
                 "signature algorithms {data:?} must fail as malformed"
@@ -8381,7 +8381,7 @@ mod tests {
             .expect("an untrusted chain must fail while the peer is silent")
             .err()
             .expect("the random self-signed chain is not trusted");
-            assert!(matches!(error, Safari26TlsError::Certificate(_)));
+            assert!(matches!(error, Safari27TlsError::Certificate(_)));
             assert_eq!(fatal_alert_description(&error), Some(42));
         }
     }
@@ -8637,7 +8637,7 @@ mod tests {
         let mut keys = app_keys();
         assert!(matches!(
             process_unverified_server_flight(&mut wire, &mut flight, &mut transcript, &mut keys),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 51,
                 ..
             })
@@ -8650,13 +8650,13 @@ mod tests {
 
     #[test]
     fn client_hello_uses_independent_x25519_keys_for_hybrid_and_standalone_shares() {
-        // Real Safari 26 generates two independent X25519 keypairs for the
+        // Real Safari 27 generates two independent X25519 keypairs for the
         // X25519MLKEM768 hybrid share and the standalone X25519 share. Reusing
         // the same 32 bytes in both is a 100%-TPR single-packet DPI tell.
         let server = X25519KeyPair::generate();
         let psk = b"0123456789abcdef0123456789abcdef";
         for _ in 0..8 {
-            let session = Safari26TlsCamouflage
+            let session = Safari27TlsCamouflage
                 .start("apple.com".to_owned(), psk, &server.public)
                 .unwrap();
 
@@ -8696,7 +8696,7 @@ mod tests {
             assert_eq!(standalone.as_slice(), &session.tls_x25519.public);
 
             // ML-KEM-768 public key (first 1152 bytes) must carry valid FIPS 203
-            // 12-bit polynomial coefficients strictly < 3329 (matching Safari 26).
+            // 12-bit polynomial coefficients strictly < 3329 (matching Safari 27).
             for triple in hybrid[..1152].chunks_exact(3) {
                 let c0 = u16::from(triple[0]) | ((u16::from(triple[1]) & 0x0f) << 8);
                 let c1 = (u16::from(triple[1]) >> 4) | (u16::from(triple[2]) << 4);
@@ -8742,7 +8742,7 @@ mod tests {
     async fn write_client_finished_coalesces_ccs_and_finished_into_single_tcp_write() {
         use tokio::io::AsyncReadExt as _;
 
-        // Production sockets enable TCP_NODELAY before handshake; real Safari 26
+        // Production sockets enable TCP_NODELAY before handshake; real Safari 27
         // emits CCS (6B) + Finished (58B for SHA-256) as ONE 64-byte TCP write,
         // never a standalone 6-byte CCS packet.
         for (cert_requested, expected_records) in [(false, 2_usize), (true, 3_usize)] {
@@ -8771,7 +8771,7 @@ mod tests {
             assert_eq!(records[0].1, change_cipher_spec());
             if !cert_requested {
                 // SHA-256 Finished = 5B hdr + (4 + 32 + 1 + 16) = 58B; + 6B CCS = 64B.
-                assert_eq!(n, 64, "exact Safari 26 SHA-256 CCS+Finished segment length");
+                assert_eq!(n, 64, "exact Safari 27 SHA-256 CCS+Finished segment length");
             }
             assert_eq!(session.tap.events.len(), expected_records);
         }
@@ -8845,7 +8845,7 @@ mod tests {
             handshake_record(TLS12.to_be_bytes(), HANDSHAKE_SERVER_HELLO, &no_change_body).unwrap();
         assert!(matches!(
             parse_hello_retry_request(&no_change_hrr, &session_id),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
             })
@@ -8948,7 +8948,7 @@ mod tests {
             assert!(
                 matches!(
                     session.tls_shared_secret(&server_hello_with(GROUP_X25519, bad.to_vec())),
-                    Err(Safari26TlsError::Protocol {
+                    Err(Safari27TlsError::Protocol {
                         description: 47,
                         ..
                     })
@@ -8960,7 +8960,7 @@ mod tests {
             assert!(
                 matches!(
                     session.tls_shared_secret(&server_hello_with(GROUP_X25519_MLKEM768, hybrid)),
-                    Err(Safari26TlsError::Protocol {
+                    Err(Safari27TlsError::Protocol {
                         description: 47,
                         ..
                     })
@@ -9019,7 +9019,7 @@ mod tests {
         push_extension(&mut dup_exts, EXT_STATUS_REQUEST, &[1]).unwrap();
         assert!(matches!(
             parse_certificate_body(&cert_with_exts(&dup_exts)),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 47,
                 ..
             })
@@ -9031,7 +9031,7 @@ mod tests {
             push_extension(&mut unsolicited, bad_ext, &[]).unwrap();
             assert!(matches!(
                 parse_certificate_body(&cert_with_exts(&unsolicited)),
-                Err(Safari26TlsError::Protocol {
+                Err(Safari27TlsError::Protocol {
                     description: 110,
                     ..
                 })
@@ -9051,7 +9051,7 @@ mod tests {
         assert!(matches!(
             keys.client_application
                 .encrypt_record(TLS_RECORD_APPLICATION_DATA, &oversized),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 22,
                 ..
             })
@@ -9077,7 +9077,7 @@ mod tests {
         wire.extend_from_slice(&tag);
         assert!(matches!(
             keys.server_application.decrypt_record(&wire),
-            Err(Safari26TlsError::Protocol {
+            Err(Safari27TlsError::Protocol {
                 description: 22,
                 ..
             })
@@ -9088,7 +9088,7 @@ mod tests {
         assert!(matches!(
             keys.client_application
                 .encrypt_record(TLS_RECORD_APPLICATION_DATA, b"hi"),
-            Err(Safari26TlsError::Aead)
+            Err(Safari27TlsError::Aead)
         ));
     }
 }

@@ -48,7 +48,7 @@ use crate::{
     },
     tls::{
         record::{log_record_read, TlsRecordError, TlsRecordReader},
-        safari26::{Safari26TlsCamouflage, Safari26TlsError, ServerCertVerifier},
+        safari27::{Safari27TlsCamouflage, Safari27TlsError, ServerCertVerifier},
     },
     traffic::{BulkFeedbackCadence, CoverTrafficProfile},
     transport::{
@@ -321,8 +321,8 @@ pub enum ClientRuntimeError {
     Socks(#[from] SocksError),
     #[error("connect request error: {0}")]
     ConnectRequest(#[from] ConnectRequestError),
-    #[error("Safari 26 TLS camouflage error: {0}")]
-    Safari26Tls(#[from] Safari26TlsError),
+    #[error("Safari 27 TLS camouflage error: {0}")]
+    Safari27Tls(#[from] Safari27TlsError),
     #[error("ClientHello auth error: {0}")]
     Auth(#[from] AuthError),
     #[error("client handshake error: {0}")]
@@ -1419,7 +1419,7 @@ fn reserve_slot(
 
 fn retryable_mux_build_error(err: &ClientRuntimeError) -> bool {
     let io = match err {
-        ClientRuntimeError::Io(io) | ClientRuntimeError::Safari26Tls(Safari26TlsError::Io(io)) => {
+        ClientRuntimeError::Io(io) | ClientRuntimeError::Safari27Tls(Safari27TlsError::Io(io)) => {
             io
         }
         _ => return false,
@@ -3924,18 +3924,18 @@ async fn run_client_udp_probe_inner(
             // Read + verify the server's H3 SETTINGS off its control stream (the
             // server opened its control stream before serving the bidi probe, so it
             // is already in flight; no deadlock). A peer that does not advertise
-            // Safari-26's SETTINGS is a protocol divergence -> stay on TCP.
+            // Safari-27's SETTINGS is a protocol divergence -> stay on TCP.
             //
-            // LOCKSTEP: this requires the server's SETTINGS to be Safari-26-SHAPED
+            // LOCKSTEP: this requires the server's SETTINGS to be Safari-27-SHAPED
             // — the two QPACK params exact, the GREASE setting per-connection random
-            // so only its reserved form is checked (see `is_safari26_settings`). The
-            // server sends those same Safari-26 SETTINGS, and keeps that shape: the
+            // so only its reserved form is checked (see `is_safari27_settings`). The
+            // server sends those same Safari-27 SETTINGS, and keeps that shape: the
             // server's stable carrier already splices every unauthenticated Initial to
             // the real origin, so this SETTINGS exchange happens only between our own
             // client and server (a prober sees the TRUE origin's SETTINGS via the
-            // splice). Both sides just have to agree on the Safari-26 shape — they do.
+            // splice). Both sides just have to agree on the Safari-27 shape — they do.
             match crate::transport::udp::h3::read_peer_h3_settings(&conn).await {
-                Ok(settings) if crate::fingerprint::http3::is_safari26_settings(&settings) => {}
+                Ok(settings) if crate::fingerprint::http3::is_safari27_settings(&settings) => {}
                 _ => return unreachable(),
             }
             // Deposit a fresh single-use resumption ticket for the next session's
@@ -4639,10 +4639,10 @@ async fn connect_and_establish_data_session(
     // The first ML-KEM key generation can take tens of milliseconds. Prepare
     // a fresh key before opening TCP, then build the timestamped ClientHello
     // after connect so DNS and connect retries do not age its authentication.
-    let key_share = Safari26TlsCamouflage::prepare_key_share()?;
+    let key_share = Safari27TlsCamouflage::prepare_key_share()?;
     let mut server = server_addr.connect().await?;
     tune_tcp_stream(&server)?;
-    let mut session = Safari26TlsCamouflage.start_with_key_share(
+    let mut session = Safari27TlsCamouflage.start_with_key_share(
         config.sni.clone(),
         psk,
         server_public,
@@ -7081,7 +7081,7 @@ mod tests {
             &ClientRuntimeError::MissingClient
         ));
         assert!(!retryable_mux_build_error(
-            &ClientRuntimeError::Safari26Tls(Safari26TlsError::Certificate(
+            &ClientRuntimeError::Safari27Tls(Safari27TlsError::Certificate(
                 "bad certificate".into()
             ))
         ));
@@ -10562,7 +10562,7 @@ mod tests {
 
     /// Regression (client-side sibling): the camouflage origin ends its side with a
     /// real TLS 1.3 `close_notify` alert (encrypted, level 1 desc 0) before its FIN.
-    /// That alert can land while the client is still in `Safari26TlsSession::complete()`
+    /// That alert can land while the client is still in `Safari27TlsSession::complete()`
     /// (drain_post_handshake / await_http2_peer_settings). Those loops must treat a
     /// warning close_notify as a clean end-of-stream — not abort with Err(Alert) —
     /// so the client finishes its camouflage, writes PX1Q, and the relay completes.
@@ -13340,7 +13340,7 @@ mod tests {
         flush_rustls_server(&mut server, &mut stream).await;
         // The origin FINs the moment its TLS handshake completes — before the
         // client's PX1Q can traverse the splice. The client's own
-        // `Safari26TlsSession::complete()` tolerates a bare origin FIN (its H2
+        // `Safari27TlsSession::complete()` tolerates a bare origin FIN (its H2
         // settings-ack wait treats a clean close as done), so the client still
         // finishes its camouflage and writes PX1Q; the ParallaX SERVER is the side
         // that must not treat this origin FIN as fatal. A bare FIN (no close_notify
@@ -13366,7 +13366,7 @@ mod tests {
     /// with a real TLS 1.3 `close_notify` alert (AEAD-encrypted, level 1 desc 0)
     /// before the FIN — what a real served origin actually sends. This exercises
     /// the CLIENT-side tolerance: the close_notify can land while the client is
-    /// still in `Safari26TlsSession::complete()` (drain_post_handshake /
+    /// still in `Safari27TlsSession::complete()` (drain_post_handshake /
     /// await_http2_peer_settings), which must treat a warning close_notify as a
     /// clean end-of-stream rather than aborting the handshake, so the client still
     /// finishes its camouflage and writes PX1Q and the relay completes.
@@ -13414,7 +13414,7 @@ mod tests {
                 STANDARD.decode(CAMOUFLAGE_KEY_DER_B64).unwrap(),
             ));
             let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-            // Offer ONLY SECP256R1 so Safari 26's X25519 + X25519MLKEM768 initial
+            // Offer ONLY SECP256R1 so Safari 27's X25519 + X25519MLKEM768 initial
             // key_share forces a genuine TLS 1.3 HelloRetryRequest.
             provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
             let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
@@ -13638,7 +13638,7 @@ mod tests {
         let _tcp_accept = tokio::spawn(async move { while tcp_listener.accept().await.is_ok() {} });
 
         // Server mirror of `accept_probed_quic_from_peer`: accept, open the control
-        // stream (Safari-26 SETTINGS the client verifies), serve one bidi probe, open
+        // stream (Safari-27 SETTINGS the client verifies), serve one bidi probe, open
         // the encoder. Returns whether it accepted 0-RTT plus the held streams (kept
         // alive by `join!` until the client finishes reading).
         async fn serve_one(server: &Endpoint, psk: &[u8], offer_id: &[u8]) -> (bool, impl Send) {

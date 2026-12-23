@@ -45,7 +45,7 @@ use crate::{
 pub use crate::client::local::{DirectWriter, LocalReader, LocalWriter};
 pub use crate::config::DataAeadPolicy;
 pub use crate::crypto::pq::PqMode;
-pub use crate::tls::safari26::ServerCertVerifier;
+pub use crate::tls::safari27::ServerCertVerifier;
 
 /// Version of this module's public contract. An embedder pins the value it was
 /// written against and fails its build on a mismatch; see `EMBEDDING.md` for the

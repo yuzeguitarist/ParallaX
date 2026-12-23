@@ -1,10 +1,10 @@
-//! Regression baseline locking the Safari 26.4 QUIC (H3) **0-RTT** ClientHello
+//! Regression baseline locking the Safari 27.4 QUIC (H3) **0-RTT** ClientHello
 //! structure against a real public-internet capture (server-side keylog decrypt,
 //! 2026-06). Complements the 1-RTT baseline in
 //! `safari_h3_clienthello_baseline.rs`.
 //!
-//! The fixture `tests/fixtures/safari26_h3_clienthello_0rtt.bin` is the
-//! reassembled ClientHello from a real Safari 26.4 resumed (0-RTT) H3 connection,
+//! The fixture `tests/fixtures/safari27_h3_clienthello_0rtt.bin` is the
+//! reassembled ClientHello from a real Safari 27.4 resumed (0-RTT) H3 connection,
 //! REDACTED so it carries no per-machine or identifying data: `client_random`,
 //! the `key_share` ephemeral public keys, and — specific to 0-RTT — the
 //! `pre_shared_key` identity (the session ticket), its `obfuscated_ticket_age`,
@@ -17,7 +17,7 @@
 //! sits after `psk_key_exchange_modes`, and `pre_shared_key` (0x29) is ALWAYS the
 //! last extension. The cipher list is still pruned to TLS 1.3 (no 1.2 suites).
 
-const CH: &[u8] = include_bytes!("fixtures/safari26_h3_clienthello_0rtt.bin");
+const CH: &[u8] = include_bytes!("fixtures/safari27_h3_clienthello_0rtt.bin");
 
 fn is_grease(v: u16) -> bool {
     v & 0x0f0f == 0x0a0a && (v >> 8) == (v & 0x00ff)

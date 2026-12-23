@@ -7,7 +7,7 @@
 The UDP/QUIC fast plane is **experimental and off by default**. With
 `[udp].enabled = false` (the default) every code path stays byte-identical to
 TCP-only and this whole subsystem is inert. Enabling it requires `enabled = true`
-on **both** ends with matched binaries. The QUIC client already emits a Safari-26
+on **both** ends with matched binaries. The QUIC client already emits a Safari-27
 H3-shaped ClientHello by default, but the plane is **not yet a production-ready,
 censorship-resistant operator mode** — it is for throughput experimentation. There
 is no `--quic` CLI flag; the plane is configured only through the `[udp]` table in
@@ -140,7 +140,7 @@ QUIC session takes new byte streams and existing TCP streams continue.
    spliced byte-for-byte to the real origin. See
    [QUIC Origin-Splice & Active-Probing Resistance](QUIC-Origin-Splice-&-Active-Probing-Resistance.md).
 3. **Handshake.** The hand-written QUIC TLS 1.3 engine (`src/tls/quic/`) completes
-   the handshake, emitting a Safari-26 H3-shaped ClientHello and the H3 SETTINGS /
+   the handshake, emitting a Safari-27 H3-shaped ClientHello and the H3 SETTINGS /
    control-stream flight. Accepted connections are routed back to their waiting
    session by Destination Connection ID. The first-Initial DCID is the first 8
    bytes of the session `offer_id` (`OFFER_DCID_LEN = 8`, Safari's length; a 16-byte
@@ -207,7 +207,7 @@ receivable.
 This subsystem is under active development and pre-production gated. Treat the
 "experimental, off by default, not production-ready" framing as load-bearing: do
 not document the plane as a production transport. When the `[udp]` LIVE/RESERVED
-split, the congestion controller, or the Safari-26 ClientHello shape changes,
+split, the congestion controller, or the Safari-27 ClientHello shape changes,
 update this page together with [Configuration Reference](Configuration-Reference.md),
 [Transport Layer](Transport-Layer.md), and the
 [Documentation Metadata & Search Graph](Documentation-Metadata-Search-Graph.md).

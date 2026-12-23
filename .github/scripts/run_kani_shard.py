@@ -18,7 +18,7 @@ WIPE_CONTRACTS = [
 SHARDS = {
     "crypto-buffers": ((WIPE_SOURCE, "src/crypto/replay.rs"), 9),
     "core": (("src/crypto/session.rs", "src/client/runtime.rs", "src/handshake/server.rs",
-              "src/traffic.rs", "src/protocol/data.rs", "src/tls/safari26.rs"), 23),
+              "src/traffic.rs", "src/protocol/data.rs", "src/tls/safari27.rs"), 23),
     "quic-conn": (("src/transport/udp/quic/conn.rs",), 31),
     "quic-params": (("src/transport/udp/quic/spaces.rs",
                      "src/transport/udp/quic/transport_params.rs"), 11),

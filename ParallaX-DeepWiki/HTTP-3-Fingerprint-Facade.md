@@ -6,7 +6,7 @@
 
 The experimental QUIC fast plane carries its relay inside a masquerading HTTP/3
 face. `src/fingerprint/http3.rs` is the pure-library codec that builds and parses
-the H3 frames and QPACK field sections needed to make that face look like Safari 26,
+the H3 frames and QPACK field sections needed to make that face look like Safari 27,
 mirroring what [HTTP/2 Fingerprinting](HTTP-2-Fingerprinting.md) does for the TCP
 path. It builds and parses bytes only — it does not own the QUIC connection, streams,
 probe, or relay (that is [QUIC Fast Plane](QUIC-Fast-Plane.md)).
@@ -16,7 +16,7 @@ probe, or relay (that is [QUIC Fast Plane](QUIC-Fast-Plane.md)).
 | In scope | Out of scope |
 |---|---|
 | H3 frame encode/decode (RFC 9114). | QUIC connection / stream orchestration. |
-| Safari-26 SETTINGS, control + QPACK uni-stream shaping. | The QUIC transport (`src/transport/udp/quic/`). |
+| Safari-27 SETTINGS, control + QPACK uni-stream shaping. | The QUIC transport (`src/transport/udp/quic/`). |
 | Static-only QPACK field sections (RFC 9204). | The QPACK **dynamic** table is advertised for Safari parity (`QPACK_MAX_TABLE_CAPACITY = 16383` in SETTINGS) but never populated — Required Insert Count stays 0. ParallaX controls both ends, so no dynamic entries are inserted. |
 
 ## QPACK subset
@@ -40,7 +40,7 @@ probe, or relay (that is [QUIC Fast Plane](QUIC-Fast-Plane.md)).
 | `STREAM_TYPE_QPACK_DECODER` | `0x03` |
 | `MAX_PAYLOAD_LEN` | `1 << 20` (1 MiB defensive bound) |
 
-## Safari-26 SETTINGS
+## Safari-27 SETTINGS
 
 On the control stream, the SETTINGS frame carries exactly three settings, in this
 wire order:
@@ -51,13 +51,13 @@ wire order:
    a random value.
 
 Notably Safari does **not** send `MAX_FIELD_SECTION_SIZE` (`0x06`); the codec omits
-it deliberately. `is_safari26_settings()` validates this exact shape.
+it deliberately. `is_safari27_settings()` validates this exact shape.
 
 ## Stream-open order and the cancelled request stream
 
 The connection-level stream pattern is part of the fingerprint, and lives in
 `src/transport/udp/h3.rs` rather than this codec: control uni stream, then a request
-bidi, then the QPACK encoder uni stream. On every connection (Safari 26.3 and 27.2,
+bidi, then the QPACK encoder uni stream. On every connection (Safari 27.3 and 27.2,
 cold and 0-RTT) Safari additionally opens one request bidi and cancels it unused —
 `STOP_SENDING` + `RESET_STREAM` in one packet with `H3_REQUEST_CANCELLED` (`0x10c`)
 and no data — before its real request, so the real request rides the next bidi
@@ -67,7 +67,7 @@ a 0-RTT resumption it follows the early request. The server needs no special cas
 beyond granting the extra bidi stream; its accept path skips a peer stream reset
 before any byte arrived.
 
-## Safari-26 request fields
+## Safari-27 request fields
 
 The request HEADERS frame uses Safari's exact field order. The pseudo-header order
 is `:method :scheme :authority :path` (authority before path, matching the H2
@@ -81,12 +81,12 @@ agree.
 ## API surface
 
 - Frames: `encode_frame`, `decode_frame`.
-- Settings: `safari26_settings`, `safari26_settings_frame`, `parse_settings_payload`,
-  `is_safari26_settings`.
-- Headers: `safari26_headers_frame(authority)`,
-  `safari26_headers_frame_with_language(authority, accept_language)`,
-  `safari26_request_fields(authority)`,
-  `safari26_request_fields_with_language(authority, accept_language)`, and
+- Settings: `safari27_settings`, `safari27_settings_frame`, `parse_settings_payload`,
+  `is_safari27_settings`.
+- Headers: `safari27_headers_frame(authority)`,
+  `safari27_headers_frame_with_language(authority, accept_language)`,
+  `safari27_request_fields(authority)`,
+  `safari27_request_fields_with_language(authority, accept_language)`, and
   `response_status_200_headers_frame`.
 - QPACK: `encode_field_section`, `decode_field_section`.
 

@@ -6,7 +6,7 @@
 //!
 //! Flow (cold-start, no client auth, no 0-RTT):
 //! 1. [`ClientHandshake::new`] generates the X25519 + ML-KEM-768 hybrid key share
-//!    and the Safari-26 H3 ClientHello.
+//!    and the Safari-27 H3 ClientHello.
 //! 2. [`write_handshake`] emits the ClientHello (Initial CRYPTO).
 //! 3. [`read_handshake_at`] consumes the ServerHello (Initial), derives the handshake
 //!    secrets; the next [`write_handshake`] returns [`KeyChange::Handshake`].
@@ -885,7 +885,7 @@ impl ClientHandshake {
         match group {
             GROUP_X25519 => {
                 // Accepted trade-off: a server selecting plain X25519 (dropping the
-                // ML-KEM hybrid) is honoured for Safari-26 parity (the ClientHello
+                // ML-KEM hybrid) is honoured for Safari-27 parity (the ClientHello
                 // offers X25519 as a group). This is sound against an active MITM
                 // (the QUIC leg's TLS auth is off by design; trust is the
                 // exporter-bound token), but it silently forgoes post-quantum
@@ -3129,7 +3129,7 @@ mod tests {
         let body = compressed_certificate_body(1, plain.len(), &compressed);
         assert!(parse_compressed_certificate_body(&body).is_ok());
         assert_eq!(
-            crate::tls::safari26::compressed_certificate_alert_for_test(&body),
+            crate::tls::safari27::compressed_certificate_alert_for_test(&body),
             None
         );
         let mut stream_tail = compressed.clone();
@@ -3183,7 +3183,7 @@ mod tests {
                 Some(expected)
             );
             assert_eq!(
-                crate::tls::safari26::compressed_certificate_alert_for_test(&body),
+                crate::tls::safari27::compressed_certificate_alert_for_test(&body),
                 Some(expected)
             );
         }

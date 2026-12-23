@@ -63,7 +63,7 @@ use crate::{
         data::SERVER_TO_CLIENT_AAD,
         data::{DataRecordCodec, DataRecordError, SealedRecord, CLIENT_TO_SERVER_AAD},
     },
-    tls::{client_hello::parse_client_hello, safari26::Safari26TlsCamouflage},
+    tls::{client_hello::parse_client_hello, safari27::Safari27TlsCamouflage},
     traffic::PaddingProfile,
     transport::leg::LegWriter,
 };
@@ -366,7 +366,7 @@ const CASES: &[CaseRunner] = &[
     bench_hkdf_session_keys_from_shared,
     bench_hkdf_hybrid_rekey,
     bench_hkdf_hybrid_sandwich_rekey,
-    bench_safari26_clienthello_start,
+    bench_safari27_clienthello_start,
     bench_clienthello_parse,
     bench_clienthello_verify_auth,
     bench_server_decide_inbound,
@@ -742,16 +742,16 @@ fn bench_hkdf_hybrid_sandwich_rekey(options: BenchmarkOptions) -> Result<Benchma
 // handshake.protocol
 // ---------------------------------------------------------------------------
 
-fn bench_safari26_clienthello_start(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+fn bench_safari27_clienthello_start(options: BenchmarkOptions) -> Result<BenchmarkCase> {
     let server = X25519KeyPair::generate();
     run_case(
         BenchGroup::HandshakeProtocol,
-        "safari26.clienthello_start",
+        "safari27.clienthello_start",
         TIER_MEDIUM,
         options,
         || {
             let session =
-                Safari26TlsCamouflage.start(BENCH_SNI.to_owned(), BENCH_PSK, &server.public)?;
+                Safari27TlsCamouflage.start(BENCH_SNI.to_owned(), BENCH_PSK, &server.public)?;
             Ok(black_box(session.client_hello_bytes().len() as u64))
         },
     )
@@ -813,22 +813,22 @@ fn bench_server_decide_inbound(options: BenchmarkOptions) -> Result<BenchmarkCas
 /// so verification benchmarks can run without re-deriving keys per call.
 fn signed_client_hello_fixture() -> Result<(Vec<u8>, [u8; KEY_LEN], StatefulAuthMaterial)> {
     let server = X25519KeyPair::generate();
-    let session = Safari26TlsCamouflage.start(BENCH_SNI.to_owned(), BENCH_PSK, &server.public)?;
+    let session = Safari27TlsCamouflage.start(BENCH_SNI.to_owned(), BENCH_PSK, &server.public)?;
     let record = session.client_hello_bytes().to_vec();
     let parsed = parse_client_hello(&record)?;
     let tls_key_share = parsed.x25519_key_share.ok_or_else(|| {
-        anyhow::anyhow!("Safari26 ClientHello carries a standalone X25519 key_share")
+        anyhow::anyhow!("Safari27 ClientHello carries a standalone X25519 key_share")
     })?;
     let mask_ecdh = x25519_shared_secret(&server.private, &tls_key_share);
     let material = recover_stateful_auth_material(&record, BENCH_PSK, &mask_ecdh)?
-        .ok_or_else(|| anyhow::anyhow!("Safari26 ClientHello must carry stateful auth material"))?;
+        .ok_or_else(|| anyhow::anyhow!("Safari27 ClientHello must carry stateful auth material"))?;
     let server_auth = derive_server_auth_key(BENCH_PSK, &server.private, &material.x25519_public)?;
     Ok((record, *server_auth, material))
 }
 
 fn authenticated_client_hello_fixture() -> Result<(Vec<u8>, [u8; KEY_LEN])> {
     let server = X25519KeyPair::generate();
-    let session = Safari26TlsCamouflage.start(BENCH_SNI.to_owned(), BENCH_PSK, &server.public)?;
+    let session = Safari27TlsCamouflage.start(BENCH_SNI.to_owned(), BENCH_PSK, &server.public)?;
     Ok((session.client_hello_bytes().to_vec(), server.private))
 }
 

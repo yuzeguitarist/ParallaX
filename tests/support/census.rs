@@ -1,5 +1,5 @@
 //! Safari JA4 / JA4H "census" — a dated, provenanced record of the
-//! fingerprint-relevant fields of a real Safari 26.4 ClientHello and HTTP/2
+//! fingerprint-relevant fields of a real Safari 27.4 ClientHello and HTTP/2
 //! preface.
 //!
 //! Why a census instead of a fixture
@@ -55,7 +55,7 @@
 #[derive(Debug, Clone, Copy)]
 pub struct Provenance {
     /// Exact build / capture string, e.g.
-    /// "Safari 26.4 / macOS Tahoe (apple.com capture)". Must be non-empty.
+    /// "Safari 27.4 / macOS 27 (apple.com capture)". Must be non-empty.
     pub build: &'static str,
     /// In-tree artifact the value was derived from, when one exists. `None`
     /// marks a value whose provenance is only inferred (see [`Trust`]).
@@ -172,7 +172,7 @@ pub fn anti_inversion_decision(outcome: &MembershipOutcome) -> Result<Option<Str
 ///
 /// All numeric values below were cross-checked on 2026-06 against the two
 /// first-party tcpdump captures in `tests/fixtures/` AND against the live
-/// product emitter (`Safari26TlsCamouflage`), which the captures match 1:1.
+/// product emitter (`Safari27TlsCamouflage`), which the captures match 1:1.
 pub struct Census {
     /// JA4 "version" two-char token, e.g. "13" for TLS 1.3.
     pub ja4_version: FieldBand<&'static str>,
@@ -325,12 +325,12 @@ impl Census {
 // CENSUS DATE: 2026-06-15.
 //
 // First-party captures backing the bands:
-//   A = "Safari 26.4 / macOS Tahoe (apple.com capture)"
-//       -> tests/fixtures/safari26_apple_com_clienthello.bin
-//   B = "Safari 26.4 / macOS Tahoe (cloudflare.com capture)"
-//       -> tests/fixtures/safari26_cloudflare_com_clienthello.bin
-//   H = "Safari 26.4 / macOS Tahoe (localhost h2 main-document capture)"
-//       -> tests/fixtures/safari26_h2_request_localhost.bin
+//   A = "Safari 27.4 / macOS 27 (apple.com capture)"
+//       -> tests/fixtures/safari27_apple_com_clienthello.bin
+//   B = "Safari 27.4 / macOS 27 (cloudflare.com capture)"
+//       -> tests/fixtures/safari27_cloudflare_com_clienthello.bin
+//   H = "Safari 27.4 / macOS 27 (localhost h2 main-document capture)"
+//       -> tests/fixtures/safari27_h2_request_localhost.bin
 //
 // The ClientHello bands are corroborated by TWO independent captures (A and B):
 // both agree on every scalar/structural axis below (they differ only in SNI and
@@ -343,12 +343,12 @@ impl Census {
 /// Provenance shared by ClientHello-derived bands: both first-party captures.
 const PROV_CLIENTHELLO: &[Provenance] = &[
     Provenance {
-        build: "Safari 26.4 / macOS Tahoe (apple.com capture)",
-        artifact: Some("tests/fixtures/safari26_apple_com_clienthello.bin"),
+        build: "Safari 27.4 / macOS 27 (apple.com capture)",
+        artifact: Some("tests/fixtures/safari27_apple_com_clienthello.bin"),
     },
     Provenance {
-        build: "Safari 26.4 / macOS Tahoe (cloudflare.com capture)",
-        artifact: Some("tests/fixtures/safari26_cloudflare_com_clienthello.bin"),
+        build: "Safari 27.4 / macOS 27 (cloudflare.com capture)",
+        artifact: Some("tests/fixtures/safari27_cloudflare_com_clienthello.bin"),
     },
 ];
 
@@ -360,17 +360,17 @@ const PROV_CLIENTHELLO: &[Provenance] = &[
 /// future work pending a second independent Safari H2 main-document capture.
 const PROV_H2: &[Provenance] = &[
     Provenance {
-        build: "Safari 26.4 / macOS Tahoe (localhost h2 main-document capture)",
-        artifact: Some("tests/fixtures/safari26_h2_request_localhost.bin"),
+        build: "Safari 27.4 / macOS 27 (localhost h2 main-document capture)",
+        artifact: Some("tests/fixtures/safari27_h2_request_localhost.bin"),
     },
     Provenance {
         build:
-            "Http2Fingerprint::safari26 emitter (capture-calibrated, NOT an independent capture)",
+            "Http2Fingerprint::safari27 emitter (capture-calibrated, NOT an independent capture)",
         artifact: None,
     },
 ];
 
-/// Real Safari 26.4 non-GREASE cipher suite list, sorted ascending (JA4 section
+/// Real Safari 27.4 non-GREASE cipher suite list, sorted ascending (JA4 section
 /// 1 input). 20 entries — verified against both ClientHello captures. Note the
 /// TLS 1.3 suites 0x1301..0x1303 sort numerically *before* the 0xc0xx/0xccxx
 /// suites, which is the ordering the JA4 algorithm's `sort_unstable` produces.
@@ -379,20 +379,20 @@ const SAFARI_CIPHER_SET_SORTED: &[u16] = &[
     0xc013, 0xc014, 0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9,
 ];
 
-/// Real Safari 26.4 non-GREASE extension set, sorted ascending, with SNI
+/// Real Safari 27.4 non-GREASE extension set, sorted ascending, with SNI
 /// (0x0000) and ALPN (0x0010) removed (JA4 section 2 input). 11 entries (13
 /// non-GREASE extensions minus SNI and ALPN).
 const SAFARI_EXT_SET_SORTED_NO_SNI_ALPN: &[u16] = &[
     0x0005, 0x000a, 0x000b, 0x000d, 0x0012, 0x0017, 0x001b, 0x002b, 0x002d, 0x0033, 0xff01,
 ];
 
-/// Real Safari 26.4 signature_algorithms in wire order, including Apple's
+/// Real Safari 27.4 signature_algorithms in wire order, including Apple's
 /// duplicated 0x0805 (JA4 section 2 preserves wire order).
 const SAFARI_SIG_ALG_ORDER: &[u16] = &[
     0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
 ];
 
-/// Real Safari 26.4 HTTP/2 SETTINGS id-set in wire order.
+/// Real Safari 27.4 HTTP/2 SETTINGS id-set in wire order.
 const SAFARI_H2_SETTINGS_ID_ORDER: &[u16] = &[0x2, 0x3, 0x4, 0x9];
 
 /// Build the dated census. Free function (not `const`) so the band `members`
@@ -443,9 +443,9 @@ pub fn safari_census() -> Census {
         },
         ja4_full: FieldBand {
             axis: "ja4_full",
-            // The full JA4 the FoxIO algorithm yields over real Safari 26.4.
+            // The full JA4 the FoxIO algorithm yields over real Safari 27.4.
             // SYNC: must equal the canonical `gfw_sim::data::tls_fingerprints::
-            // SAFARI26_MACOS_JA4`; the `census_ja4_full_agrees_with_canonical_constant`
+            // SAFARI27_MACOS_JA4`; the `census_ja4_full_agrees_with_canonical_constant`
             // test in ja4_census_oracle.rs fails the build if these ever desync.
             members: &["t13d2013h2_a09f3c656075_7f0f34a4126d"],
             provenance: PROV_CLIENTHELLO,

@@ -70,7 +70,7 @@ class ReassemblyTests(unittest.TestCase):
         self.assertTrue(all(flow["direction_record_counts"] == [1, 1] for flow in summaries))
 
     def test_public_clienthello_structure_omits_site_keys_and_random(self):
-        fixture = Path(__file__).resolve().parents[2] / "tests/fixtures/safari26_cloudflare_com_clienthello.bin"
+        fixture = Path(__file__).resolve().parents[2] / "tests/fixtures/safari27_cloudflare_com_clienthello.bin"
         profile = analyze.client_hello_structure(fixture.read_bytes())
         self.assertIsNotNone(profile)
         self.assertGreater(len(profile["extension_types"]), 5)

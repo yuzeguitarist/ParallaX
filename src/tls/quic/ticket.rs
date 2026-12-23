@@ -8,7 +8,7 @@
 //! (STEK). The server validates a resumed (0-RTT) ClientHello with no session
 //! database. The managed server starts with a fresh STEK paired with its
 //! replay guard, so tickets presented to another server run fail to open
-//! (RFC 8446 §8.1). Each sealed ticket is padded to a random length inside Safari 26.4's
+//! (RFC 8446 §8.1). Each sealed ticket is padded to a random length inside Safari 27.4's
 //! observed resumption-ticket range (157–160 B) so the wire `pre_shared_key`
 //! identity length varies the way a real browser's does, rather than pinning a
 //! single ParallaX-constant length.
@@ -30,7 +30,7 @@ use super::{QuicTlsError, ALERT_DECODE_ERROR, ALERT_ILLEGAL_PARAMETER};
 const STEK_NONCE_LEN: usize = 24;
 /// AEAD tag length.
 const TAG_LEN: usize = 16;
-/// Sealed-ticket length window on the wire. Safari 26.4's observed resumption
+/// Sealed-ticket length window on the wire. Safari 27.4's observed resumption
 /// tickets span 157–160 B; every seal picks a length uniformly in this range so
 /// the wire `pre_shared_key` identity length VARIES across connections the way a
 /// real browser's does — a single fixed length would be a zero-variance

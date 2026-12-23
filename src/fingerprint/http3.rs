@@ -17,7 +17,7 @@
 //! uses static-only encoding, which is fully RFC-compliant.
 //!
 //! QPACK dynamic table (encoder-stream inserts): confirmed NOT needed for Safari
-//! parity. Real Safari 26.4 (2026-06-22 browser h3 wire capture, server-side
+//! parity. Real Safari 27.4 (2026-06-22 browser h3 wire capture, server-side
 //! keylog decrypt) encodes its request HEADERS entirely with literal / static
 //! representations: Required Insert Count = 0, no encoder-stream insert
 //! instructions. So ParallaX advertises a non-zero QPACK_MAX_TABLE_CAPACITY
@@ -27,18 +27,18 @@
 
 use thiserror::Error;
 
-/// Safari 26 `accept-language`. Same source value as the HTTP/2 façade.
-pub use crate::fingerprint::http2::SAFARI26_ACCEPT_LANGUAGE;
-/// Safari 26 request User-Agent. Reused from the HTTP/2 façade so the H2 and H3
+/// Safari 27 `accept-language`. Same source value as the HTTP/2 façade.
+pub use crate::fingerprint::http2::SAFARI27_ACCEPT_LANGUAGE;
+/// Safari 27 request User-Agent. Reused from the HTTP/2 façade so the H2 and H3
 /// fingerprints stay in lockstep.
-pub use crate::fingerprint::http2::SAFARI26_USER_AGENT;
+pub use crate::fingerprint::http2::SAFARI27_USER_AGENT;
 
-const SAFARI26_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
-const SAFARI26_PRIORITY: &str = "u=0, i";
-const SAFARI26_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
-const SAFARI26_SEC_FETCH_DEST: &str = "document";
-const SAFARI26_SEC_FETCH_SITE: &str = "none";
-const SAFARI26_SEC_FETCH_MODE: &str = "navigate";
+const SAFARI27_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+const SAFARI27_PRIORITY: &str = "u=0, i";
+const SAFARI27_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
+const SAFARI27_SEC_FETCH_DEST: &str = "document";
+const SAFARI27_SEC_FETCH_SITE: &str = "none";
+const SAFARI27_SEC_FETCH_MODE: &str = "navigate";
 
 /// HTTP/3 frame type codes (RFC 9114 §7.2).
 pub const FRAME_TYPE_DATA: u64 = 0x00;
@@ -173,7 +173,7 @@ pub fn decode_frame(input: &[u8]) -> Result<(Http3FrameHeader, &[u8], usize), Ht
 }
 
 // ---------------------------------------------------------------------------
-// SETTINGS builder — Safari-26 control-stream first frame (RFC 9114 §7.2.4).
+// SETTINGS builder — Safari-27 control-stream first frame (RFC 9114 §7.2.4).
 // ---------------------------------------------------------------------------
 
 /// One HTTP/3 SETTINGS parameter `id := value`.
@@ -211,10 +211,10 @@ pub fn grease_setting_from_seed(seed: [u8; 8]) -> Http3Setting {
     }
 }
 
-/// Safari 26 HTTP/3 SETTINGS for one connection, in the exact on-wire order:
+/// Safari 27 HTTP/3 SETTINGS for one connection, in the exact on-wire order:
 /// QPACK_MAX_TABLE_CAPACITY, QPACK_BLOCKED_STREAMS, then the per-connection
 /// `grease` setting. Notably Safari does NOT send MAX_FIELD_SECTION_SIZE (0x06).
-pub fn safari26_settings(grease: Http3Setting) -> [Http3Setting; 3] {
+pub fn safari27_settings(grease: Http3Setting) -> [Http3Setting; 3] {
     [
         Http3Setting {
             id: SETTINGS_QPACK_MAX_TABLE_CAPACITY,
@@ -228,12 +228,12 @@ pub fn safari26_settings(grease: Http3Setting) -> [Http3Setting; 3] {
     ]
 }
 
-/// Verify a peer advertised Safari-26-shaped H3 SETTINGS: the two fixed QPACK
+/// Verify a peer advertised Safari-27-shaped H3 SETTINGS: the two fixed QPACK
 /// params (exact id+value), then exactly one GREASE setting (id form-checked, value
 /// free), and nothing else (no MAX_FIELD_SECTION_SIZE). The GREASE id/value are
 /// per-connection random, so this checks the SHAPE, not byte-equality with our own
 /// SETTINGS.
-pub fn is_safari26_settings(settings: &[Http3Setting]) -> bool {
+pub fn is_safari27_settings(settings: &[Http3Setting]) -> bool {
     matches!(
         settings,
         [cap, blocked, grease]
@@ -255,10 +255,10 @@ fn settings_payload(settings: &[Http3Setting]) -> Vec<u8> {
     payload
 }
 
-/// Build Safari 26's SETTINGS frame (the control stream's first frame) with the
+/// Build Safari 27's SETTINGS frame (the control stream's first frame) with the
 /// given per-connection GREASE setting.
-pub fn safari26_settings_frame(grease: Http3Setting) -> Result<Vec<u8>, Http3Error> {
-    let payload = settings_payload(&safari26_settings(grease));
+pub fn safari27_settings_frame(grease: Http3Setting) -> Result<Vec<u8>, Http3Error> {
+    let payload = settings_payload(&safari27_settings(grease));
     encode_frame(FRAME_TYPE_SETTINGS, &payload)
 }
 
@@ -277,40 +277,40 @@ pub fn parse_settings_payload(mut payload: &[u8]) -> Result<Vec<Http3Setting>, H
 }
 
 // ---------------------------------------------------------------------------
-// Request HEADERS builder — Safari-26 field order (RFC 9114 §4.1).
+// Request HEADERS builder — Safari-27 field order (RFC 9114 §4.1).
 // ---------------------------------------------------------------------------
 
-/// Build Safari 26's opening request HEADERS frame for `authority`.
+/// Build Safari 27's opening request HEADERS frame for `authority`.
 ///
-/// Field order is Safari-26's observed main-document H3 order, which is the same
+/// Field order is Safari-27's observed main-document H3 order, which is the same
 /// field sequence as the H2 main-document request (confirmed against real H3
 /// wire): pseudo-headers `:method :scheme :authority :path`, then
 /// `sec-fetch-dest, user-agent, accept, sec-fetch-site, sec-fetch-mode,
 /// accept-language, priority, accept-encoding`.
-pub fn safari26_headers_frame(authority: &str) -> Result<Vec<u8>, Http3Error> {
-    safari26_headers_frame_with_language(authority, SAFARI26_ACCEPT_LANGUAGE)
+pub fn safari27_headers_frame(authority: &str) -> Result<Vec<u8>, Http3Error> {
+    safari27_headers_frame_with_language(authority, SAFARI27_ACCEPT_LANGUAGE)
 }
 
 /// Build the opening H3 request HEADERS frame with an explicit `accept-language`
 /// value (kept in lockstep with the H2 path so the two planes never diverge).
-pub fn safari26_headers_frame_with_language(
+pub fn safari27_headers_frame_with_language(
     authority: &str,
     accept_language: &str,
 ) -> Result<Vec<u8>, Http3Error> {
-    let fields = safari26_request_fields_with_language(authority, accept_language);
+    let fields = safari27_request_fields_with_language(authority, accept_language);
     let section = encode_field_section(&fields);
     encode_frame(FRAME_TYPE_HEADERS, &section)
 }
 
-/// The ordered `(name, value)` header list Safari 26 sends on its opening H3
+/// The ordered `(name, value)` header list Safari 27 sends on its opening H3
 /// request, with the default en-US `accept-language`. Exposed for tests and for
 /// callers that want the field list without the QPACK/frame wrapping.
-pub fn safari26_request_fields(authority: &str) -> Vec<(String, String)> {
-    safari26_request_fields_with_language(authority, SAFARI26_ACCEPT_LANGUAGE)
+pub fn safari27_request_fields(authority: &str) -> Vec<(String, String)> {
+    safari27_request_fields_with_language(authority, SAFARI27_ACCEPT_LANGUAGE)
 }
 
-/// Like [`safari26_request_fields`] but with an explicit `accept-language`.
-pub fn safari26_request_fields_with_language(
+/// Like [`safari27_request_fields`] but with an explicit `accept-language`.
+pub fn safari27_request_fields_with_language(
     authority: &str,
     accept_language: &str,
 ) -> Vec<(String, String)> {
@@ -321,23 +321,23 @@ pub fn safari26_request_fields_with_language(
         (":path".to_string(), "/".to_string()),
         (
             "sec-fetch-dest".to_string(),
-            SAFARI26_SEC_FETCH_DEST.to_string(),
+            SAFARI27_SEC_FETCH_DEST.to_string(),
         ),
-        ("user-agent".to_string(), SAFARI26_USER_AGENT.to_string()),
-        ("accept".to_string(), SAFARI26_ACCEPT.to_string()),
+        ("user-agent".to_string(), SAFARI27_USER_AGENT.to_string()),
+        ("accept".to_string(), SAFARI27_ACCEPT.to_string()),
         (
             "sec-fetch-site".to_string(),
-            SAFARI26_SEC_FETCH_SITE.to_string(),
+            SAFARI27_SEC_FETCH_SITE.to_string(),
         ),
         (
             "sec-fetch-mode".to_string(),
-            SAFARI26_SEC_FETCH_MODE.to_string(),
+            SAFARI27_SEC_FETCH_MODE.to_string(),
         ),
         ("accept-language".to_string(), accept_language.to_string()),
-        ("priority".to_string(), SAFARI26_PRIORITY.to_string()),
+        ("priority".to_string(), SAFARI27_PRIORITY.to_string()),
         (
             "accept-encoding".to_string(),
-            SAFARI26_ACCEPT_ENCODING.to_string(),
+            SAFARI27_ACCEPT_ENCODING.to_string(),
         ),
     ]
 }
@@ -371,7 +371,7 @@ enum FieldEncoding {
     LiteralHuffman,
 }
 
-/// Choose Safari-26's QPACK encoding for one `(name, value)` field. Fully
+/// Choose Safari-27's QPACK encoding for one `(name, value)` field. Fully
 /// static-table matches use Indexed Field Line; fields whose name is in the
 /// static table use a name reference with a Huffman value; everything else uses
 /// a fully literal (Huffman name + Huffman value) representation.
@@ -949,7 +949,7 @@ mod tests {
 
     #[test]
     fn frame_roundtrip_settings() {
-        let payload = settings_payload(&safari26_settings(grease_setting_from_seed([0; 8])));
+        let payload = settings_payload(&safari27_settings(grease_setting_from_seed([0; 8])));
         let frame = encode_frame(FRAME_TYPE_SETTINGS, &payload).unwrap();
         let (hdr, body, total) = decode_frame(&frame).unwrap();
         assert_eq!(hdr.frame_type, FRAME_TYPE_SETTINGS);
@@ -1084,7 +1084,7 @@ mod tests {
 
     #[test]
     fn qpack_roundtrip_mixed_full_request() {
-        let fields = safari26_request_fields("localhost:8443");
+        let fields = safari27_request_fields("localhost:8443");
         let section = encode_field_section(&fields);
         assert_eq!(decode_field_section(&section).unwrap(), fields);
     }
@@ -1229,12 +1229,12 @@ mod tests {
         );
     }
 
-    // --- SETTINGS: Safari-26 ground truth ---------------------------------
+    // --- SETTINGS: Safari-27 ground truth ---------------------------------
 
     #[test]
-    fn settings_match_safari26_ground_truth() {
+    fn settings_match_safari27_ground_truth() {
         let grease = grease_setting_from_seed([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
-        let settings = safari26_settings(grease);
+        let settings = safari27_settings(grease);
         assert_eq!(settings.len(), 3);
         // Exact id set + order for the two fixed QPACK params.
         assert_eq!(settings[0].id, SETTINGS_QPACK_MAX_TABLE_CAPACITY);
@@ -1246,7 +1246,7 @@ mod tests {
         // Must NOT advertise MAX_FIELD_SECTION_SIZE (0x06).
         assert!(settings.iter().all(|s| s.id != 0x06));
         // The whole set is accepted by the shape verifier.
-        assert!(is_safari26_settings(&settings));
+        assert!(is_safari27_settings(&settings));
         // GREASE is per-connection random: a different seed yields a different id
         // AND value (these two distinct seeds differ in every byte).
         let other = grease_setting_from_seed([0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
@@ -1256,16 +1256,16 @@ mod tests {
     }
 
     #[test]
-    fn settings_frame_byte_layout_matches_safari26() {
+    fn settings_frame_byte_layout_matches_safari27() {
         let grease = grease_setting_from_seed([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
-        let frame = safari26_settings_frame(grease).unwrap();
+        let frame = safari27_settings_frame(grease).unwrap();
         let (hdr, payload, total) = decode_frame(&frame).unwrap();
         assert_eq!(hdr.frame_type, FRAME_TYPE_SETTINGS);
         assert_eq!(total, frame.len());
 
         let parsed = parse_settings_payload(payload).unwrap();
-        assert!(is_safari26_settings(&parsed));
-        assert_eq!(parsed.to_vec(), safari26_settings(grease).to_vec());
+        assert!(is_safari27_settings(&parsed));
+        assert_eq!(parsed.to_vec(), safari27_settings(grease).to_vec());
 
         // The two fixed QPACK params are byte-exact and lead the payload: 0x01
         // 0x7fff (16383 as 2-byte varint), then 0x07 0x40 0x64 (100 as 2-byte
@@ -1284,11 +1284,11 @@ mod tests {
         assert!(parsed.iter().all(|s| s.id != 0x06));
     }
 
-    // --- HEADERS: Safari-26 order, incl. the H2 divergence points ---------
+    // --- HEADERS: Safari-27 order, incl. the H2 divergence points ---------
 
     #[test]
-    fn headers_field_order_matches_safari26() {
-        let fields = safari26_request_fields("example.com");
+    fn headers_field_order_matches_safari27() {
+        let fields = safari27_request_fields("example.com");
         let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
@@ -1313,7 +1313,7 @@ mod tests {
     fn headers_pseudo_order_matches_h2_main_document() {
         // Main-document pseudo order is :method :scheme :authority :path on BOTH
         // H3 and H2 (authority precedes path) — confirmed against real H3 wire.
-        let fields = safari26_request_fields("example.com");
+        let fields = safari27_request_fields("example.com");
         let authority_pos = fields.iter().position(|(n, _)| n == ":authority").unwrap();
         let path_pos = fields.iter().position(|(n, _)| n == ":path").unwrap();
         assert!(
@@ -1328,7 +1328,7 @@ mod tests {
         // accept, sec-fetch-site, sec-fetch-mode, accept-language, priority,
         // accept-encoding. user-agent precedes priority (the main-document
         // shape), and sec-fetch-dest leads the regular headers.
-        let fields = safari26_request_fields("example.com");
+        let fields = safari27_request_fields("example.com");
         let pos = |name: &str| fields.iter().position(|(n, _)| n == name).unwrap();
         assert!(pos("sec-fetch-dest") < pos("user-agent"));
         assert!(pos("user-agent") < pos("accept"));
@@ -1337,14 +1337,14 @@ mod tests {
     }
 
     #[test]
-    fn headers_frame_decodes_to_safari26_fields() {
+    fn headers_frame_decodes_to_safari27_fields() {
         let authority = "localhost:8443";
-        let frame = safari26_headers_frame(authority).unwrap();
+        let frame = safari27_headers_frame(authority).unwrap();
         let (hdr, payload, total) = decode_frame(&frame).unwrap();
         assert_eq!(hdr.frame_type, FRAME_TYPE_HEADERS);
         assert_eq!(total, frame.len());
         let decoded = decode_field_section(payload).unwrap();
-        assert_eq!(decoded, safari26_request_fields(authority));
+        assert_eq!(decoded, safari27_request_fields(authority));
     }
 
     #[test]
@@ -1359,11 +1359,11 @@ mod tests {
 
     #[test]
     fn headers_reuse_http2_constants() {
-        let fields = safari26_request_fields("example.com");
+        let fields = safari27_request_fields("example.com");
         let ua = &fields[5].1;
         let al = &fields[9].1;
-        assert_eq!(ua, SAFARI26_USER_AGENT);
-        assert_eq!(al, SAFARI26_ACCEPT_LANGUAGE);
+        assert_eq!(ua, SAFARI27_USER_AGENT);
+        assert_eq!(al, SAFARI27_ACCEPT_LANGUAGE);
         // accept-language stays English-only, matching the H2 façade.
         assert!(al.starts_with("en-US"));
         assert!(!al.contains("zh"));

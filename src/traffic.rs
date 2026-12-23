@@ -317,9 +317,9 @@ impl CoverTrafficProfile {
 ///     `CONNECT_RECORD_SIZE_BANDS` (+ jitter) so mux `Open` and `PX1A` UDP
 ///     associate never leak `host.len()`.
 ///   - **Standalone zero-payload control-only mux records** (`Fin`, `Reset`,
-///     `Cover`, empty `Data` ACK): sampled onto directional Safari 26 HTTP/2
-///     small-control record lengths observed in `safari26_tcp*_records.tsv`,
-///     eliminating the constant `31`-byte (`0` occurrences in Safari 26) tell.
+///     `Cover`, empty `Data` ACK): sampled onto directional Safari 27 HTTP/2
+///     small-control record lengths observed in `safari27_tcp*_records.tsv`,
+///     eliminating the constant `31`-byte (`0` occurrences in Safari 27) tell.
 ///
 /// Every post-handshake data record and every non-TLS user data record receives
 /// **zero** extra padding and **zero** artificial delay, preserving native
@@ -392,10 +392,10 @@ impl TlsInTlsShaper {
     const FIN_TARGET_MAX: usize = 3_600;
     const FIN_MAX_PAYLOAD: usize = 2_048;
 
-    // Directional Safari 26 HTTP/2 small-control TLS 1.3 record payload lengths
+    // Directional Safari 27 HTTP/2 small-control TLS 1.3 record payload lengths
     // (>= 44 B for C2S, >= 32 B for S2C) directly observed in
-    // `tests/fixtures/safari26_tcp_records.tsv` and
-    // `tests/fixtures/safari26_tcp_bigpost_records.tsv`. Every single length is
+    // `tests/fixtures/safari27_tcp_records.tsv` and
+    // `tests/fixtures/safari27_tcp_bigpost_records.tsv`. Every single length is
     // present in that direction's real Safari capture (31 B occurs 0 times in
     // 6,062 Safari records). Duplicated entries reflect empirical prevalence.
     const SAFARI_C2S_MUX_CONTROL_TARGETS: [usize; 10] = [44, 44, 44, 44, 47, 53, 55, 98, 98, 102];
@@ -835,12 +835,12 @@ impl BulkFeedbackCadence {
     const MAX_THRESHOLD_BYTES: usize = 256 * 1024;
     const DATA_RECORD_WIRE_OVERHEAD: usize = 18; // 2B pad-len trailer + 16B AEAD tag
 
-    /// Observed Safari 26/27 C2S H2 small control record payload lengths
-    /// (`safari26_tcp_records.tsv` / `safari26_tcp_bigpost_records.tsv`).
+    /// Observed Safari 27/27 C2S H2 small control record payload lengths
+    /// (`safari27_tcp_records.tsv` / `safari27_tcp_bigpost_records.tsv`).
     const SAFARI_C2S_FEEDBACK_TARGETS: [usize; 8] = [30, 30, 30, 44, 44, 47, 53, 98];
 
-    /// Observed Safari 26/27 S2C H2 `WINDOW_UPDATE` / control record payload
-    /// lengths during bulk uploads (`safari26_tcp_bigpost_records.tsv`).
+    /// Observed Safari 27/27 S2C H2 `WINDOW_UPDATE` / control record payload
+    /// lengths during bulk uploads (`safari27_tcp_bigpost_records.tsv`).
     const SAFARI_S2C_FEEDBACK_TARGETS: [usize; 9] = [26, 26, 30, 30, 30, 43, 56, 56, 108];
 
     pub fn new<R: Rng + ?Sized>(rng: &mut R) -> Self {
@@ -1397,7 +1397,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(707);
 
         // Standalone Fin/Reset/Cover never emit 31B and spread across real
-        // directional Safari 26 H2 control sizes (never a single constant).
+        // directional Safari 27 H2 control sizes (never a single constant).
         let mut c2s_wires = BTreeSet::new();
         let mut s2c_wires = BTreeSet::new();
         for kind in [3u8, 4u8, 5u8] {

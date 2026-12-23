@@ -20,7 +20,7 @@ stubbing = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(kani)'] }
 
 [features]
-# (No Safari-QUIC feature gate: the Safari-26 H3 ClientHello carrier — the
+# (No Safari-QUIC feature gate: the Safari-27 H3 ClientHello carrier — the
 # clean-room QUIC + TLS stack (`src/transport/udp/quic` + `src/tls/quic`) — is the
 # DEFAULT QUIC client backend in `udp::client_config`. The QUIC plane itself is
 # gated at the config level by `[udp].enabled = false`, which is the real off-switch.)

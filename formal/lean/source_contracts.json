@@ -73,7 +73,7 @@
       {"id": "data_aead_server_selection", "path": "src/handshake/server.rs", "function": "server_data_cipher_suite", "sha256": "d75499f664da8500090625fe8cbf1b189ca8f6eeca00a0024321a8748ca6f6d0"},
       {"id": "data_aead_server_use", "path": "src/handshake/server.rs", "start": "let cipher_suite = server_data_cipher_suite(", "end": "crate::process_hardening::protect_secret_bytes(", "sha256": "1d1f26bb41ea20ce3b756cdef5adf353d29e387cb15e3e07ae658513e4dc5bdb"},
       {"id": "data_aead_server_encode", "path": "src/handshake/server.rs", "function": "encapsulate_pq_blocking", "sha256": "383d9b82067ab0f0ba78145a2267add463d0ea38dc750a1df0e856296d4c0309"},
-      {"id": "data_aead_client_creation", "path": "src/client/runtime.rs", "function": "connect_and_establish_data_session", "sha256": "bed6a2724ca7a88c4f88d0c20d67326e00d69ef28ac410a2feb63d3cd9037b71"},
+      {"id": "data_aead_client_creation", "path": "src/client/runtime.rs", "function": "connect_and_establish_data_session", "sha256": "349e0adfe8b048f3415e1f718b7dd59398fb5fb4895586dc983266be8891c1de"},
       {"id": "data_aead_client_install_pin", "path": "src/handshake/client.rs", "function": "new_with_data_aead", "sha256": "2f10706cdd8cfe45832dfdaec7594033e3208739bc65d3bc087c84792641d2f4"},
       {"id": "data_aead_client_policy", "path": "src/handshake/client.rs", "function": "check_data_cipher_suite", "sha256": "738446398fbbde084446902b60e6fd90384ad425756ec3b9240949d7099ced4b"},
       {"id": "data_aead_server_rekey_call", "path": "src/handshake/server.rs", "start": "write_all_with_handshake_timeout(&mut client_write, &key_exchange_record)", "end": "x25519_ephemeral_shared.zeroize();", "sha256": "68c8c7528bf6391fd4aa450c6f8fda6e4e271092ad82a3468c838e36f3a8cafe"},

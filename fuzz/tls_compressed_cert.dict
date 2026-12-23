@@ -1,4 +1,4 @@
-# tls_compressed_cert: src/tls/safari26.rs parse_compressed_certificate_body
+# tls_compressed_cert: src/tls/safari27.rs parse_compressed_certificate_body
 alg_zlib="\x00\x01"
 zlib_hdr_default="\x78\xda"
 zlib_hdr_fast="\x78\x01"

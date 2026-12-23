@@ -4,7 +4,7 @@
 
 ## Design
 
-`Safari26TlsCamouflage` owns the single Safari 26 TLS 1.3 camouflage path. It
+`Safari27TlsCamouflage` owns the single Safari 27 TLS 1.3 camouflage path. It
 serializes the ClientHello directly, validates the authenticated ClientHello
 fields, completes the narrow TLS 1.3 handshake against the fallback origin, and
 then exposes the result to the client runtime.
@@ -18,9 +18,9 @@ transition behind that traffic.
 
 | Entity | Role |
 |---|---|
-| `Safari26TlsCamouflage` | Starts the profile-shaped TLS session. |
-| `Safari26TlsSession` | Holds ClientHello bytes, TLS key-share material, ParallaX X25519 material, and record tap state. |
-| `CompletedSafari26Handshake` | Returns ParallaX X25519 material, ServerHello bytes, negotiated ALPN, and post-handshake record counts after handshake completion. |
+| `Safari27TlsCamouflage` | Starts the profile-shaped TLS session. |
+| `Safari27TlsSession` | Holds ClientHello bytes, TLS key-share material, ParallaX X25519 material, and record tap state. |
+| `CompletedSafari27Handshake` | Returns ParallaX X25519 material, ServerHello bytes, negotiated ALPN, and post-handshake record counts after handshake completion. |
 | `VecRecordTap` / `RecordEvent` | Test/diagnostic hooks for emitted and received TLS records. |
 | Certificate verifier | Uses native roots plus `webpki` to verify fallback-origin certificates and TLS 1.3 CertificateVerify. |
 
@@ -31,7 +31,7 @@ start()
   ├─ generate ParallaX auth X25519 and TLS X25519MLKEM768 material
   ├─ serialize Safari-shaped ClientHello record
   ├─ verify embedded ClientHello auth material
-  └─ return Safari26TlsSession
+  └─ return Safari27TlsSession
 
 complete()
   ├─ write ClientHello to fallback-origin stream

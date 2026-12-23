@@ -9,7 +9,7 @@ ParallaX ships TCP/TLS as its default, fingerprint-hardened transport and has no
 UDP/QUIC fast plane** wired into the client and server runtimes (enabled with
 `[udp].enabled = true` on both ends; see [Transport Layer](Transport-Layer.md)
 and [Configuration Reference](Configuration-Reference.md)). Its QUIC client
-already emits a Safari-26 H3-shaped ClientHello by default (matching Safari's
+already emits a Safari-27 H3-shaped ClientHello by default (matching Safari's
 cipher suites, GREASE, and transport-parameter encoding); the plane is for
 throughput experimentation and remains off by default and not yet a
 production-ready operator mode.
