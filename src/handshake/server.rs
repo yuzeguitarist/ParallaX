@@ -7610,18 +7610,42 @@ mod mux_tail_proofs {
 /// payload with its `MuxFrameKind::Fin` into one outer TLS record.
 fn drain_ready_tcp_read_detecting_eof(
     reader: &OwnedReadHalf,
-    buf: &mut [u8],
+    buf: &mut ZeroizePrefixBuf,
     mut filled: usize,
 ) -> io::Result<(usize, bool)> {
     while filled < buf.len() {
-        match reader.try_read(&mut buf[filled..]) {
+        match reader.try_read(&mut buf.as_mut_slice()[filled..]) {
             Ok(0) => return Ok((filled, true)),
-            Ok(n) => filled += n,
+            Ok(n) => {
+                filled += n;
+                buf.note_written(filled);
+            }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
             Err(err) => return Err(err),
         }
     }
     Ok((filled, false))
+}
+
+/// Drains additional immediately-readable bytes into `buf[..limit]` while
+/// guaranteeing `buf`'s zeroize high-water mark covers any partial bytes read
+/// even if a later `try_read` returns an error.
+fn drain_ready_into_zeroize_buf(
+    reader: &OwnedReadHalf,
+    buf: &mut ZeroizePrefixBuf,
+    limit: usize,
+    filled: usize,
+) -> io::Result<usize> {
+    match drain_ready_tcp_read(reader, &mut buf.as_mut_slice()[..limit], filled) {
+        Ok(n) => {
+            buf.note_written(n);
+            Ok(n)
+        }
+        Err(err) => {
+            buf.note_written(limit);
+            Err(err)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7694,11 +7718,8 @@ async fn server_mux_target_reader_loop(
         let received_at = Instant::now();
         bump_relay_activity(&activity);
         let (n, eof_ready) =
-            match drain_ready_tcp_read_detecting_eof(&target_read, target_buf.as_mut_slice(), n) {
-                Ok(pair) => {
-                    target_buf.note_written(pair.0);
-                    pair
-                }
+            match drain_ready_tcp_read_detecting_eof(&target_read, &mut target_buf, n) {
+                Ok(pair) => pair,
                 Err(err) => {
                     // Drain of additional ready bytes failed: same prompt teardown as
                     // the primary read-error path above.
@@ -9463,8 +9484,7 @@ where
             return Ok(server_seal);
         }
         bump_relay_activity(&activity);
-        n = drain_ready_tcp_read(&target_read, &mut target_buf.as_mut_slice()[..cap], n)?;
-        target_buf.note_written(n);
+        n = drain_ready_into_zeroize_buf(&target_read, &mut target_buf, cap, n)?;
 
         loop {
             if n == cap {
@@ -9478,21 +9498,28 @@ where
                 #[cfg(test)]
                 DOWNLOAD_READ_AHEAD_ENGAGED.fetch_add(1, Ordering::Relaxed);
                 let spare = spare_buf.get_or_insert_with(|| ZeroizePrefixBuf::new(cap));
-                let next_n = write_batch_with_read_ahead(
+                let next_n = match write_batch_with_read_ahead(
                     &mut *client_write,
                     seal_scratch.records_buf.as_slice(),
                     target_read.read(&mut spare.as_mut_slice()[..cap]),
                 )
-                .await?;
-                spare.note_written(next_n);
+                .await
+                {
+                    Ok(n) => {
+                        spare.note_written(n);
+                        n
+                    }
+                    Err(err) => {
+                        spare.note_written(cap);
+                        return Err(err.into());
+                    }
+                };
                 if next_n == 0 {
                     finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
                     return Ok(server_seal);
                 }
                 bump_relay_activity(&activity);
-                let next_n =
-                    drain_ready_tcp_read(&target_read, &mut spare.as_mut_slice()[..cap], next_n)?;
-                spare.note_written(next_n);
+                let next_n = drain_ready_into_zeroize_buf(&target_read, spare, cap, next_n)?;
 
                 let scratch_slot = spare_scratch
                     .get_or_insert_with(|| RelaySealScratch::with_payload_capacity(cap));
@@ -9523,12 +9550,8 @@ where
                         .write_records(seal_scratch.records_buf.as_slice())
                         .await?;
                     target_buf.as_mut_slice().copy_within(full_len..n, 0);
-                    let carried = drain_ready_tcp_read(
-                        &target_read,
-                        &mut target_buf.as_mut_slice()[..cap],
-                        rem,
-                    )?;
-                    target_buf.note_written(carried);
+                    let carried =
+                        drain_ready_into_zeroize_buf(&target_read, &mut target_buf, cap, rem)?;
                     if carried > rem {
                         bump_relay_activity(&activity);
                         n = carried;
@@ -9583,12 +9606,12 @@ where
                     }
                 };
                 bump_relay_activity(&activity);
-                n = drain_ready_tcp_read(
+                n = drain_ready_into_zeroize_buf(
                     &target_read,
-                    &mut target_buf.as_mut_slice()[..cap],
+                    &mut target_buf,
+                    cap,
                     pending + next_n,
                 )?;
-                target_buf.note_written(n);
             }
         }
     }
@@ -9602,8 +9625,8 @@ where
                 return Ok(server_seal);
             }
             bump_relay_activity(&activity);
-            let n = drain_ready_tcp_read(&target_read, target_buf.as_mut_slice(), n)?;
-            target_buf.note_written(n);
+            let limit = target_buf.len();
+            let n = drain_ready_into_zeroize_buf(&target_read, &mut target_buf, limit, n)?;
 
             let delay = timing.sample_delay(&mut rng);
             if !delay.is_zero() {
@@ -9648,8 +9671,8 @@ where
                     return Ok(server_seal);
                 }
                 bump_relay_activity(&activity);
-                let n = drain_ready_tcp_read(&target_read, target_buf.as_mut_slice(), n)?;
-                target_buf.note_written(n);
+                let limit = target_buf.len();
+                let n = drain_ready_into_zeroize_buf(&target_read, &mut target_buf, limit, n)?;
 
                 let delay = timing.sample_delay(&mut rng);
                 if !delay.is_zero() {
