@@ -24,6 +24,7 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 struct State {
     jobs: VecDeque<Job>,
+    idle_workers: usize,
     shutdown: bool,
 }
 
@@ -45,7 +46,8 @@ impl CryptoPool {
         let width = width.max(1);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                jobs: VecDeque::new(),
+                jobs: VecDeque::with_capacity(width.saturating_mul(2)),
+                idle_workers: 0,
                 shutdown: false,
             }),
             available: Condvar::new(),
@@ -79,15 +81,16 @@ impl CryptoPool {
         if job_count == 0 {
             return;
         }
-        {
+        let wakes = {
             let mut state = self
                 .shared
                 .state
                 .lock()
                 .expect("crypto pool mutex poisoned");
             state.jobs.extend(jobs);
-        }
-        for _ in 0..job_count {
+            job_count.min(state.idle_workers)
+        };
+        for _ in 0..wakes {
             self.shared.available.notify_one();
         }
     }
@@ -239,10 +242,12 @@ fn worker_loop(shared: &Shared) {
                 if state.shutdown {
                     break None;
                 }
+                state.idle_workers += 1;
                 state = shared
                     .available
                     .wait(state)
                     .expect("crypto pool condvar poisoned");
+                state.idle_workers -= 1;
             }
         };
         match job {

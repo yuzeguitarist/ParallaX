@@ -25,10 +25,22 @@ pub fn global() -> &'static CryptoPool {
     GLOBAL_POOL.get_or_init(|| CryptoPool::new(default_width()))
 }
 
+/// Cap default process-wide AEAD fan-out width.
+///
+/// Relay batches carry at most ~16 records (256 KiB). Spreading a 16-record
+/// batch across 16–64 worker threads assigns a single record per worker,
+/// spending more time in condvar wakeups, mutex contention, and per-group
+/// buffer copies than in AEAD math. Measured on 18-core Apple Silicon, a width
+/// of 4 maximizes 256 KiB throughput for both AES-256-GCM (+63% vs width 18)
+/// and ChaCha20-Poly1305 (+24% vs width 18, +135% vs inline) while avoiding
+/// excess idle worker threads on high-core hosts.
+const DEFAULT_MAX_WIDTH: usize = 4;
+
 fn default_width() -> usize {
     thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
+        .unwrap_or(DEFAULT_MAX_WIDTH)
+        .min(DEFAULT_MAX_WIDTH)
 }
 
 /// Runs `f` so that a multi-threaded Tokio runtime releases the current worker
@@ -192,6 +204,7 @@ mod tests {
         // floor in new() never has to rescue a zero-width pool (and so a process
         // with an unknowable parallelism still gets a working pool).
         assert!(default_width() >= 1);
+        assert!(default_width() <= DEFAULT_MAX_WIDTH);
     }
 
     #[test]

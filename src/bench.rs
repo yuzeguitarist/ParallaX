@@ -8,7 +8,7 @@
 //!
 //! Design notes:
 //!
-//! * 65 cases across six groups exercise the asymmetric primitives, KDFs,
+//! * 73 cases across six groups exercise the asymmetric primitives, KDFs,
 //!   handshake composition, application-data AEAD pipeline, traffic shaping,
 //!   and replay-cache bookkeeping that dominate ParallaX's wall-clock cost.
 //! * Each case declares an iteration [`Tier`]. Tiers are static constants so
@@ -41,7 +41,7 @@ use crate::{
             derive_server_auth_key, recover_stateful_auth_material,
             verify_masked_stateful_client_hello_auth_with_material, StatefulAuthMaterial,
         },
-        frodo, identity, pq,
+        frodo, identity, parallel, pq,
         replay::{ReplayCache, ReplayEntry},
         session::{
             derive_client_keys, derive_client_keys_from_shared, x25519_public_from_private,
@@ -84,6 +84,7 @@ const SIZE_64B: usize = 64;
 const SIZE_1K: usize = 1024;
 const SIZE_16K: usize = 16 * 1024;
 const SIZE_64K: usize = 64 * 1024;
+const SIZE_256K_ALIGNED: usize = 16 * 16_383;
 const SIZE_1M: usize = 1024 * 1024;
 
 /// Padding profile applied to every [`DataRecordCodec`] benchmark. Fixed at
@@ -407,6 +408,14 @@ const CASES: &[CaseRunner] = &[
     bench_record_seal_bulk_1mb_default_metadata,
     bench_record_seal_bulk_1mb_default_untracked,
     bench_record_bulk_1mb_default,
+    bench_record_seal_256k_aes_inline,
+    bench_record_seal_256k_aes_parallel,
+    bench_record_open_256k_aes_inline,
+    bench_record_open_256k_aes_parallel,
+    bench_record_seal_256k_chacha_inline,
+    bench_record_seal_256k_chacha_parallel,
+    bench_record_open_256k_chacha_inline,
+    bench_record_open_256k_chacha_parallel,
     bench_tls_record_reader_bulk_1mb,
     bench_padding_apply_1k,
     bench_padding_apply_default_1k,
@@ -1913,6 +1922,155 @@ fn bench_record_seal_bulk_1mb_default_untracked(
             enc.seal_chunks_into_untracked(&payload, &mut rng, &mut buf)?;
             Ok(black_box(buf.len() as u64))
         },
+    )
+}
+
+fn bench_record_seal_256k_suite(
+    options: BenchmarkOptions,
+    name: &'static str,
+    suite: CipherSuite,
+    use_parallel: bool,
+) -> Result<BenchmarkCase> {
+    let padding = PaddingProfile::new(0, 0)?;
+    let mut enc = DataRecordCodec::new(
+        AeadCodec::new_with_suite(suite, [0x07; KEY_LEN], [0x09; NONCE_LEN]),
+        padding,
+        CLIENT_TO_SERVER_AAD,
+    );
+    let payload = vec![0x42_u8; SIZE_256K_ALIGNED];
+    let lens = vec![16_383_usize; 16];
+    let mut rng = StdRng::seed_from_u64(RNG_SEED);
+    let mut buf: Vec<u8> = Vec::with_capacity(SIZE_256K_ALIGNED + 1024);
+    let pool = use_parallel.then(parallel::global);
+    run_case(BenchGroup::RecordPipeline, name, TIER_BULK, options, || {
+        buf.clear();
+        if let Some(pool) = pool {
+            enc.seal_records_into_parallel(pool, &payload, &lens, &mut rng, &mut buf)?;
+        } else {
+            enc.seal_chunks_into_untracked(&payload, &mut rng, &mut buf)?;
+        }
+        Ok(black_box(buf.len() as u64))
+    })
+}
+
+fn bench_record_open_256k_suite(
+    options: BenchmarkOptions,
+    name: &'static str,
+    suite: CipherSuite,
+    use_parallel: bool,
+) -> Result<BenchmarkCase> {
+    let padding = PaddingProfile::new(0, 0)?;
+    let mut enc = DataRecordCodec::new(
+        AeadCodec::new_with_suite(suite, [0x07; KEY_LEN], [0x09; NONCE_LEN]),
+        padding,
+        CLIENT_TO_SERVER_AAD,
+    );
+    let mut dec = DataRecordCodec::new(
+        AeadCodec::new_with_suite(suite, [0x07; KEY_LEN], [0x09; NONCE_LEN]),
+        padding,
+        CLIENT_TO_SERVER_AAD,
+    );
+    let payload = vec![0x42_u8; SIZE_256K_ALIGNED];
+    let mut rng = StdRng::seed_from_u64(RNG_SEED);
+    let (iterations, warmup) = effective_tier(TIER_BULK, options);
+    let total = iterations.saturating_add(warmup) as usize;
+    let mut batches: Vec<Vec<u8>> = Vec::with_capacity(total);
+    for _ in 0..total {
+        let mut sealed = Vec::with_capacity(SIZE_256K_ALIGNED + 1024);
+        enc.seal_chunks_into_untracked(&payload, &mut rng, &mut sealed)?;
+        batches.push(sealed);
+    }
+    let mut opened = Vec::with_capacity(SIZE_256K_ALIGNED);
+    let pool = use_parallel.then(parallel::global);
+    let mut idx = 0_usize;
+    run_case(BenchGroup::RecordPipeline, name, TIER_BULK, options, || {
+        opened.clear();
+        let batch = &mut batches[idx];
+        idx += 1;
+        if let Some(pool) = pool {
+            dec.open_concat_records_parallel(pool, batch, &mut opened)?;
+        } else {
+            dec.open_concat_records(batch, &mut opened)?;
+        }
+        if opened.len() != payload.len() {
+            bail!(
+                "{name} lost {} bytes of plaintext",
+                payload.len().saturating_sub(opened.len())
+            );
+        }
+        Ok(black_box(opened.len() as u64))
+    })
+}
+
+fn bench_record_seal_256k_aes_inline(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    bench_record_seal_256k_suite(
+        options,
+        "record.seal_256k_aes_inline",
+        CipherSuite::Aes256Gcm,
+        false,
+    )
+}
+
+fn bench_record_seal_256k_aes_parallel(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    bench_record_seal_256k_suite(
+        options,
+        "record.seal_256k_aes_parallel",
+        CipherSuite::Aes256Gcm,
+        true,
+    )
+}
+
+fn bench_record_open_256k_aes_inline(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    bench_record_open_256k_suite(
+        options,
+        "record.open_256k_aes_inline",
+        CipherSuite::Aes256Gcm,
+        false,
+    )
+}
+
+fn bench_record_open_256k_aes_parallel(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    bench_record_open_256k_suite(
+        options,
+        "record.open_256k_aes_parallel",
+        CipherSuite::Aes256Gcm,
+        true,
+    )
+}
+
+fn bench_record_seal_256k_chacha_inline(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    bench_record_seal_256k_suite(
+        options,
+        "record.seal_256k_chacha_inline",
+        CipherSuite::ChaCha20Poly1305,
+        false,
+    )
+}
+
+fn bench_record_seal_256k_chacha_parallel(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    bench_record_seal_256k_suite(
+        options,
+        "record.seal_256k_chacha_parallel",
+        CipherSuite::ChaCha20Poly1305,
+        true,
+    )
+}
+
+fn bench_record_open_256k_chacha_inline(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    bench_record_open_256k_suite(
+        options,
+        "record.open_256k_chacha_inline",
+        CipherSuite::ChaCha20Poly1305,
+        false,
+    )
+}
+
+fn bench_record_open_256k_chacha_parallel(options: BenchmarkOptions) -> Result<BenchmarkCase> {
+    bench_record_open_256k_suite(
+        options,
+        "record.open_256k_chacha_parallel",
+        CipherSuite::ChaCha20Poly1305,
+        true,
     )
 }
 

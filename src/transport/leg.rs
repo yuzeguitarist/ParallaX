@@ -296,6 +296,61 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::fingerprint::http3::{read_stream_type, FRAME_TYPE_DATA, MAX_PAYLOAD_LEN};
 
+/// Maximum byte length of an HTTP/3 frame header (`type` + `length` QUIC varints,
+/// each at most 8 bytes per RFC 9000 §16).
+const MAX_H3_FRAME_HEADER_LEN: usize = 16;
+
+/// Small-write threshold under which [`H3DataFrameLegWriter`] coalesces the
+/// header and payload into a single stack buffer so interactive frames pay only
+/// one stream-lock acquisition and driver wake while bulk writes skip any copy.
+const H3_SMALL_FRAME_STACK_LIMIT: usize = 2048;
+
+/// Encode a single QUIC varint (RFC 9000 §16) into `dst`, returning bytes written.
+#[inline]
+fn encode_quic_varint(dst: &mut [u8], v: u64) -> usize {
+    if v < 0x40 {
+        dst[0] = v as u8;
+        1
+    } else if v < 0x4000 {
+        dst[..2].copy_from_slice(&((v as u16) | 0x4000).to_be_bytes());
+        2
+    } else if v < 0x4000_0000 {
+        dst[..4].copy_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
+        4
+    } else {
+        dst[..8].copy_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes());
+        8
+    }
+}
+
+/// Encode an HTTP/3 DATA frame header (`varint(FRAME_TYPE_DATA) || varint(len)`)
+/// onto the stack without heap allocation.
+#[inline]
+fn encode_h3_data_frame_header(payload_len: usize) -> ([u8; MAX_H3_FRAME_HEADER_LEN], usize) {
+    let mut header = [0_u8; MAX_H3_FRAME_HEADER_LEN];
+    let n1 = encode_quic_varint(&mut header, FRAME_TYPE_DATA);
+    let n2 = encode_quic_varint(&mut header[n1..], payload_len as u64);
+    (header, n1 + n2)
+}
+
+/// Exact number of additional header bytes guaranteed to belong to the current
+/// HTTP/3 frame header (`type` + `length` varints), never reading into the
+/// payload or a subsequent frame.
+#[inline]
+fn h3_header_bytes_needed(header: &[u8]) -> usize {
+    if header.is_empty() {
+        // Every valid H3 frame header is at least 2 bytes (1B type + 1B length).
+        return 2;
+    }
+    let type_len = 1_usize << (header[0] >> 6);
+    if header.len() <= type_len {
+        // Finish the `type` varint and read the leading byte of `length`.
+        return (type_len + 1) - header.len();
+    }
+    let len_len = 1_usize << (header[type_len] >> 6);
+    (type_len + len_len).saturating_sub(header.len())
+}
+
 /// An `AsyncRead` that de-frames HTTP/3 DATA frames from an inner reader, yielding
 /// only the concatenated DATA-frame payload bytes. Frame headers (`DATA` type +
 /// length varints) are consumed and discarded; a non-DATA frame on this stream is
@@ -305,7 +360,8 @@ pub(crate) struct H3DataFrameReader<R> {
     /// Bytes left in the current DATA frame's payload; 0 means "read a header next".
     remaining: u64,
     /// Partial frame-header bytes accumulated while parsing `type` + `length`.
-    header: Vec<u8>,
+    header: [u8; MAX_H3_FRAME_HEADER_LEN],
+    header_len: usize,
 }
 
 impl<R> H3DataFrameReader<R> {
@@ -313,7 +369,8 @@ impl<R> H3DataFrameReader<R> {
         Self {
             inner,
             remaining: 0,
-            header: Vec::with_capacity(9),
+            header: [0_u8; MAX_H3_FRAME_HEADER_LEN],
+            header_len: 0,
         }
     }
 }
@@ -335,8 +392,9 @@ where
         // inside a payload, then copy payload bytes into `buf`.
         while this.remaining == 0 {
             // Try to parse `type` + `length` from the bytes accumulated so far.
-            if let Some((frame_type, type_len)) = read_stream_type(&this.header) {
-                if let Some((len, _len_len)) = read_stream_type(&this.header[type_len..]) {
+            let header = &this.header[..this.header_len];
+            if let Some((frame_type, type_len)) = read_stream_type(header) {
+                if let Some((len, _len_len)) = read_stream_type(&header[type_len..]) {
                     if frame_type != FRAME_TYPE_DATA {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -349,7 +407,7 @@ where
                             format!("H3 DATA frame length {len} exceeds bound"),
                         )));
                     }
-                    this.header.clear();
+                    this.header_len = 0;
                     this.remaining = len;
                     // A zero-length DATA frame carries no payload; loop to read the
                     // next header rather than returning Ok with 0 bytes (which a
@@ -370,13 +428,17 @@ where
                     break;
                 }
             }
-            // Need more header bytes: read exactly one more into a 1-byte scratch.
-            let mut byte = [0u8; 1];
-            let mut one = ReadBuf::new(&mut byte);
-            match Pin::new(&mut this.inner).poll_read(cx, &mut one) {
+            // Read only the exact remaining header bytes known to belong to
+            // `type` + `length` so we never over-read into payload bytes while
+            // amortizing header reads down to 1–2 `poll_read` calls.
+            let need = h3_header_bytes_needed(&this.header[..this.header_len])
+                .min(MAX_H3_FRAME_HEADER_LEN - this.header_len);
+            let mut slice = ReadBuf::new(&mut this.header[this.header_len..this.header_len + need]);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut slice) {
                 Poll::Ready(Ok(())) => {
-                    if one.filled().is_empty() {
-                        return Poll::Ready(if this.header.is_empty() {
+                    let got = slice.filled().len();
+                    if got == 0 {
+                        return Poll::Ready(if this.header_len == 0 {
                             Ok(())
                         } else {
                             // InvalidData keeps truncated H3 framing distinct from
@@ -387,7 +449,7 @@ where
                             ))
                         });
                     }
-                    this.header.push(byte[0]);
+                    this.header_len += got;
                 }
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Pending => return Poll::Pending,
@@ -474,9 +536,18 @@ impl LegWriter for H3DataFrameLegWriter {
             // Stage at most one bounded frame, preserving a single empty DATA
             // frame for an empty write as well.
             let (chunk, rest) = remaining.split_at(remaining.len().min(MAX_PAYLOAD_LEN));
-            let framed = crate::fingerprint::http3::encode_frame(FRAME_TYPE_DATA, chunk)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-            AsyncWriteExt::write_all(&mut self.0, &framed).await?;
+            let (header, header_len) = encode_h3_data_frame_header(chunk.len());
+            if chunk.is_empty() {
+                AsyncWriteExt::write_all(&mut self.0, &header[..header_len]).await?;
+            } else if chunk.len() <= H3_SMALL_FRAME_STACK_LIMIT {
+                let mut stack = [0_u8; MAX_H3_FRAME_HEADER_LEN + H3_SMALL_FRAME_STACK_LIMIT];
+                stack[..header_len].copy_from_slice(&header[..header_len]);
+                stack[header_len..header_len + chunk.len()].copy_from_slice(chunk);
+                AsyncWriteExt::write_all(&mut self.0, &stack[..header_len + chunk.len()]).await?;
+            } else {
+                AsyncWriteExt::write_all(&mut self.0, &header[..header_len]).await?;
+                AsyncWriteExt::write_all(&mut self.0, chunk).await?;
+            }
             if rest.is_empty() {
                 break;
             }
@@ -1469,5 +1540,86 @@ mod tests {
         let h3_writer = H3DataFrameLegWriter(send);
         assert!(!h3_reader.requires_authenticated_eof());
         assert!(!h3_writer.requires_authenticated_eof());
+    }
+
+    #[test]
+    fn h3_data_frame_header_matches_encode_frame_across_varint_boundaries() {
+        for len in [
+            0,
+            1,
+            63,
+            64,
+            2048,
+            2049,
+            16_383,
+            16_384,
+            262_128,
+            MAX_PAYLOAD_LEN,
+        ] {
+            let (header, header_len) = encode_h3_data_frame_header(len);
+            let payload = vec![0xab_u8; len.min(64)];
+            let expected = crate::fingerprint::http3::encode_frame(FRAME_TYPE_DATA, &payload)
+                .expect("encode_frame succeeds within MAX_PAYLOAD_LEN");
+            if len <= 64 {
+                assert_eq!(&header[..header_len], &expected[..expected.len() - len]);
+            } else {
+                let (frame_type, type_len) = read_stream_type(&header[..header_len]).unwrap();
+                let (decoded_len, len_len) =
+                    read_stream_type(&header[type_len..header_len]).unwrap();
+                assert_eq!(frame_type, FRAME_TYPE_DATA);
+                assert_eq!(decoded_len, len as u64);
+                assert_eq!(type_len + len_len, header_len);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn h3_stream_reader_reads_exact_header_width_without_overread() {
+        struct CountingReader<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+            polls: usize,
+        }
+
+        impl AsyncRead for CountingReader<'_> {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                this.polls += 1;
+                let take = (this.bytes.len() - this.pos).min(buf.remaining());
+                buf.put_slice(&this.bytes[this.pos..this.pos + take]);
+                this.pos += take;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Frame 1: 2-byte header (type=0, len=5), Frame 2: 3-byte header (type=0, len=64).
+        let mut wire = crate::fingerprint::http3::encode_frame(FRAME_TYPE_DATA, b"hello").unwrap();
+        let body2 = vec![0x5a_u8; 64];
+        wire.extend_from_slice(
+            &crate::fingerprint::http3::encode_frame(FRAME_TYPE_DATA, &body2).unwrap(),
+        );
+
+        let mut reader = H3DataFrameReader::new(CountingReader {
+            bytes: &wire,
+            pos: 0,
+            polls: 0,
+        });
+        let mut out = [0_u8; 5];
+        reader.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"hello");
+        // 1 poll for the 2-byte header + 1 poll for the 5-byte payload (never touched frame 2).
+        assert_eq!(reader.inner.polls, 2);
+        assert_eq!(reader.inner.pos, 7);
+
+        let mut out2 = vec![0_u8; 64];
+        reader.read_exact(&mut out2).await.unwrap();
+        assert_eq!(out2, body2);
+        // Frame 2: 2 polls for the 3-byte header (2B + 1B) + 1 poll for payload.
+        assert_eq!(reader.inner.polls, 5);
+        assert_eq!(reader.inner.pos, wire.len());
     }
 }

@@ -4,7 +4,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, rngs::StdRng, SeedableRng};
 use thiserror::Error;
 use tokio::time::Instant;
 
@@ -605,7 +605,9 @@ where
 {
     let mut start: Option<Instant> = None;
     let mut received = 0_u64;
-    let mut record = Vec::new();
+    let mut record = Vec::with_capacity(
+        crate::tls::record::TLS_HEADER_LEN + crate::protocol::data::OUTER_TLS_RECORD_LIMIT,
+    );
     let mut empty_records = 0_u32;
 
     while received < expected_bytes {
@@ -661,8 +663,13 @@ where
     }
     let batch_len = relay_read_buffer_len(chunk_len);
     let payload = vec![0x5A; batch_len];
-    let mut rng = OsRng;
-    let mut sealed = Vec::with_capacity(batch_len + 256);
+    let mut rng = StdRng::from_entropy();
+    // Size the scratch buffer for the full batch's record headers, pad trailers,
+    // and AEAD tags up front so the first upload write never triggers a 2x realloc.
+    let record_count = batch_len.div_ceil(chunk_len);
+    let per_record_overhead =
+        crate::tls::record::TLS_HEADER_LEN + crate::crypto::session::AEAD_TAG_LEN + 2;
+    let mut sealed = Vec::with_capacity(batch_len + record_count * per_record_overhead);
     let mut remaining = expected_bytes;
     let start = Instant::now();
 
@@ -692,7 +699,9 @@ async fn read_ack_from_records<R>(
 where
     R: LegReader,
 {
-    let mut record = Vec::new();
+    let mut record = Vec::with_capacity(
+        crate::tls::record::TLS_HEADER_LEN + crate::protocol::data::OUTER_TLS_RECORD_LIMIT,
+    );
     let mut empty_records = 0_u32;
     loop {
         reader.read_record_into(&mut record).await?;
