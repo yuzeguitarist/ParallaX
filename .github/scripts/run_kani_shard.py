@@ -118,9 +118,12 @@ def main():
         return
     # Exact fully qualified names avoid substring/regex ambiguity. The
     # wipe-window proofs run in the same shard as the proofs using the model.
+    # The two volatile-wipe contract proofs each peak at ~9-10 GiB in CBMC,
+    # so serialize crypto-buffers to stay within the 16 GiB hosted runner.
+    effective_jobs = 1 if args.shard == "crypto-buffers" else args.jobs
     command = ["cargo", "kani", "--exact"]
-    if args.jobs > 1:
-        command.extend(["--jobs", str(args.jobs), "--output-format", "terse"])
+    if effective_jobs > 1:
+        command.extend(["--jobs", str(effective_jobs), "--output-format", "terse"])
     for name in groups[args.shard]:
         command.extend(["--harness", name])
     subprocess.run(command, check=True)

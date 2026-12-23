@@ -595,13 +595,13 @@ impl Poly {
     /// `POLYZ_PACKEDBYTES` (640) into [`polyz_unpack`](Self::polyz_unpack), so the
     /// whole 256-coefficient draw is deterministic in the stream (no branch on
     /// secret data).
-    pub fn poly_uniform_gamma1(&mut self, seed: &[u8], nonce: u16) {
+    pub fn poly_uniform_gamma1(&mut self, seed: &[u8], domain_sep: u16) {
         const POLY_UNIFORM_GAMMA1_NBLOCKS: usize = POLYZ_PACKEDBYTES.div_ceil(SHAKE256_RATE);
         // `buf` IS the packed secret mask `y` (ExpandMask output); zeroize it on
         // drop so the cleartext mask is not left on the stack (plan §5).
         let mut buf = zeroize::Zeroizing::new([0u8; POLY_UNIFORM_GAMMA1_NBLOCKS * SHAKE256_RATE]);
 
-        let mut state = Shake256Stream::init(seed, nonce);
+        let mut state = Shake256Stream::init(seed, domain_sep);
         state.read(&mut buf[..]);
         self.polyz_unpack(&buf[..]);
     }
@@ -611,14 +611,14 @@ impl Poly {
         p0: &mut Poly,
         p1: &mut Poly,
         seed: &[u8; super::params::CRHBYTES],
-        nonce0: u16,
-        nonce1: u16,
+        domain_sep0: u16,
+        domain_sep1: u16,
     ) {
         const POLY_UNIFORM_GAMMA1_NBLOCKS: usize = POLYZ_PACKEDBYTES.div_ceil(SHAKE256_RATE);
         let mut buf0 = zeroize::Zeroizing::new([0u8; POLY_UNIFORM_GAMMA1_NBLOCKS * SHAKE256_RATE]);
         let mut buf1 = zeroize::Zeroizing::new([0u8; POLY_UNIFORM_GAMMA1_NBLOCKS * SHAKE256_RATE]);
 
-        let mut state = Shake256StreamX2::init(seed, nonce0, nonce1);
+        let mut state = Shake256StreamX2::init(seed, domain_sep0, domain_sep1);
         state.squeeze_blocks(&mut buf0[..], &mut buf1[..], POLY_UNIFORM_GAMMA1_NBLOCKS);
         p0.polyz_unpack(&buf0[..]);
         p1.polyz_unpack(&buf1[..]);

@@ -308,7 +308,18 @@ impl Bbr {
             BBR_CWND_GAIN
         };
         let target = (gain * bdp as f64) as u64;
-        self.cwnd = target.max(BBR_MIN_PIPE_CWND);
+        if self.mode == BbrMode::Startup {
+            // BBRv1 Startup never shrinks cwnd before the pipe fills (an early
+            // small sample or sub-millisecond loopback RTT must not slash below
+            // the RFC 9002 initial window).
+            self.cwnd = self.cwnd.max(target).max(INITIAL_WINDOW);
+        } else {
+            // Without ACK-aggregation (`extra_acked`) tracking, sub-millisecond
+            // paths (loopback/LAN) can yield a tiny BDP; keep ProbeBW at least
+            // at RFC 9002's initial window while ProbeRTT still drains to
+            // BBR_MIN_PIPE_CWND above.
+            self.cwnd = target.max(INITIAL_WINDOW);
+        }
     }
 }
 
@@ -625,5 +636,51 @@ mod tests {
         }
         assert!(saw_above, "the 5/4 phase paced above the bottleneck");
         assert!(saw_below, "the 3/4 phase paced below the bottleneck");
+    }
+
+    #[test]
+    fn bbr_does_not_shrink_below_initial_window_on_low_rtt_loopback() {
+        let now = Instant::now();
+        let mut cc = Bbr::new();
+        let loopback_ack = |delivered: u64, at: Instant| AckInfo {
+            now: at,
+            bytes_acked: MAX_DATAGRAM_SIZE,
+            rtt: Duration::from_micros(50),
+            delivery_rate: 20_000_000, // BDP = 1_000 B -> 2.885 * BDP < 4_800 B
+            in_flight: 0,
+            delivered,
+            app_limited: false,
+        };
+
+        // First Startup sample with tiny BDP must not slash cwnd below INITIAL_WINDOW.
+        let mut delivered = 1_200;
+        cc.on_ack(&loopback_ack(delivered, now));
+        assert_eq!(cc.mode, BbrMode::Startup);
+        assert!(
+            cc.window() >= INITIAL_WINDOW,
+            "Startup cwnd ({}) shrank below INITIAL_WINDOW ({INITIAL_WINDOW})",
+            cc.window()
+        );
+
+        // Drive past Startup into ProbeBW on the same sub-millisecond loopback path.
+        for i in 1..=20 {
+            delivered += INITIAL_WINDOW;
+            cc.on_ack(&loopback_ack(delivered, now + Duration::from_millis(i)));
+        }
+        assert_eq!(cc.mode, BbrMode::ProbeBw);
+        assert!(
+            cc.window() >= INITIAL_WINDOW,
+            "ProbeBW cwnd ({}) shrank below INITIAL_WINDOW ({INITIAL_WINDOW})",
+            cc.window()
+        );
+
+        // ProbeRTT must still dip to BBR_MIN_PIPE_CWND to drain queues.
+        delivered += INITIAL_WINDOW;
+        cc.on_ack(&loopback_ack(
+            delivered,
+            now + BBR_PROBE_RTT_INTERVAL + Duration::from_secs(1),
+        ));
+        assert_eq!(cc.mode, BbrMode::ProbeRtt);
+        assert_eq!(cc.window(), BBR_MIN_PIPE_CWND);
     }
 }

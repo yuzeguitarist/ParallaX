@@ -77,10 +77,10 @@ impl Polyvecl {
     }
 
     /// `polyvecl_uniform_gamma1`: sample each of the `L` polynomials in
-    /// `[-(GAMMA1-1), GAMMA1]` via `poly_uniform_gamma1` with per-element nonce
-    /// `L * nonce + i`. `seed` is `CRHBYTES` (64) long. (ExpandMask for `y`.)
-    pub fn uniform_gamma1(&mut self, seed: &[u8; CRHBYTES], nonce: u16) {
-        let base = (L as u32) * (nonce as u32);
+    /// `[-(GAMMA1-1), GAMMA1]` via `poly_uniform_gamma1` with per-element counter
+    /// `L * kappa + i`. `seed` is `CRHBYTES` (64) long. (ExpandMask for `y`.)
+    pub fn uniform_gamma1(&mut self, seed: &[u8; CRHBYTES], kappa: u16) {
+        let base = (L as u32) * (kappa as u32);
         let mut i = 0;
         while i + 1 < L {
             let (left, right) = self.vec.split_at_mut(i + 1);

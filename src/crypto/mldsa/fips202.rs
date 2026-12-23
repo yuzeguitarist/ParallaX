@@ -156,12 +156,12 @@ pub fn shake128(out: &mut [u8], inputs: &[&[u8]]) {
     new_reader::<Shake128Core>(inputs).read(out);
 }
 
-/// Encode the 16-bit domain-separation nonce as 2 little-endian bytes, exactly
+/// Encode the 16-bit domain-separation index as 2 little-endian bytes, exactly
 /// as `dilithium_shake{128,256}_stream_init` does
-/// (`t[0] = nonce & 0xff; t[1] = nonce >> 8`).
+/// (`t[0] = domain_sep & 0xff; t[1] = domain_sep >> 8`).
 #[inline]
-fn nonce_bytes(nonce: u16) -> [u8; 2] {
-    nonce.to_le_bytes()
+fn domain_sep_bytes(domain_sep: u16) -> [u8; 2] {
+    domain_sep.to_le_bytes()
 }
 
 /// Incremental SHAKE128 absorb-once / squeeze-many stream, mirroring
@@ -179,10 +179,10 @@ pub struct Shake128Stream {
 }
 
 impl Shake128Stream {
-    /// `stream128_init`: absorb `seed || LE16(nonce)` and finalize.
-    pub fn init(seed: &[u8], nonce: u16) -> Self {
+    /// `stream128_init`: absorb `seed || LE16(domain_sep)` and finalize.
+    pub fn init(seed: &[u8], domain_sep: u16) -> Self {
         Self {
-            reader: new_reader::<Shake128Core>(&[seed, &nonce_bytes(nonce)]),
+            reader: new_reader::<Shake128Core>(&[seed, &domain_sep_bytes(domain_sep)]),
         }
     }
 
@@ -207,10 +207,10 @@ pub struct Shake256Stream {
 }
 
 impl Shake256Stream {
-    /// `stream256_init`: absorb `seed || LE16(nonce)` and finalize.
-    pub fn init(seed: &[u8], nonce: u16) -> Self {
+    /// `stream256_init`: absorb `seed || LE16(domain_sep)` and finalize.
+    pub fn init(seed: &[u8], domain_sep: u16) -> Self {
         Self {
-            reader: new_reader::<Shake256Core>(&[seed, &nonce_bytes(nonce)]),
+            reader: new_reader::<Shake256Core>(&[seed, &domain_sep_bytes(domain_sep)]),
         }
     }
 
@@ -253,8 +253,8 @@ enum Shake128X2Inner {
 
 impl Shake128StreamX2 {
     /// Initialize two independent SHAKE128 streams sharing a 32-byte `seed`
-    /// with distinct 16-bit nonces `nonce0` and `nonce1`.
-    pub fn init(seed: &[u8; 32], nonce0: u16, nonce1: u16) -> Self {
+    /// with distinct 16-bit domain separators `domain_sep0` and `domain_sep1`.
+    pub fn init(seed: &[u8; 32], domain_sep0: u16, domain_sep1: u16) -> Self {
         #[cfg(target_arch = "aarch64")]
         {
             if std::arch::is_aarch64_feature_detected!("sha3") {
@@ -264,8 +264,8 @@ impl Shake128StreamX2 {
                     state[2 * i] = w;
                     state[2 * i + 1] = w;
                 }
-                state[8] = (nonce0 as u64) | (0x1Fu64 << 16);
-                state[9] = (nonce1 as u64) | (0x1Fu64 << 16);
+                state[8] = (domain_sep0 as u64) | (0x1Fu64 << 16);
+                state[9] = (domain_sep1 as u64) | (0x1Fu64 << 16);
                 state[40] = 0x8000_0000_0000_0000;
                 state[41] = 0x8000_0000_0000_0000;
                 return Self {
@@ -274,15 +274,15 @@ impl Shake128StreamX2 {
             }
             Self {
                 inner: Shake128X2Inner::Fallback(Box::new((
-                    Shake128Stream::init(seed, nonce0),
-                    Shake128Stream::init(seed, nonce1),
+                    Shake128Stream::init(seed, domain_sep0),
+                    Shake128Stream::init(seed, domain_sep1),
                 ))),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
         Self {
-            s0: Shake128Stream::init(seed, nonce0),
-            s1: Shake128Stream::init(seed, nonce1),
+            s0: Shake128Stream::init(seed, domain_sep0),
+            s1: Shake128Stream::init(seed, domain_sep1),
         }
     }
 
@@ -332,8 +332,8 @@ enum Shake256X2Inner {
 
 impl Shake256StreamX2 {
     /// Initialize two independent SHAKE256 streams sharing a 64-byte `seed`
-    /// with distinct 16-bit nonces `nonce0` and `nonce1`.
-    pub fn init(seed: &[u8; 64], nonce0: u16, nonce1: u16) -> Self {
+    /// with distinct 16-bit domain separators `domain_sep0` and `domain_sep1`.
+    pub fn init(seed: &[u8; 64], domain_sep0: u16, domain_sep1: u16) -> Self {
         #[cfg(target_arch = "aarch64")]
         {
             if std::arch::is_aarch64_feature_detected!("sha3") {
@@ -343,8 +343,8 @@ impl Shake256StreamX2 {
                     state[2 * i] = w;
                     state[2 * i + 1] = w;
                 }
-                state[16] = (nonce0 as u64) | (0x1Fu64 << 16);
-                state[17] = (nonce1 as u64) | (0x1Fu64 << 16);
+                state[16] = (domain_sep0 as u64) | (0x1Fu64 << 16);
+                state[17] = (domain_sep1 as u64) | (0x1Fu64 << 16);
                 state[32] = 0x8000_0000_0000_0000;
                 state[33] = 0x8000_0000_0000_0000;
                 return Self {
@@ -353,15 +353,15 @@ impl Shake256StreamX2 {
             }
             Self {
                 inner: Shake256X2Inner::Fallback(Box::new((
-                    Shake256Stream::init(seed, nonce0),
-                    Shake256Stream::init(seed, nonce1),
+                    Shake256Stream::init(seed, domain_sep0),
+                    Shake256Stream::init(seed, domain_sep1),
                 ))),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
         Self {
-            s0: Shake256Stream::init(seed, nonce0),
-            s1: Shake256Stream::init(seed, nonce1),
+            s0: Shake256Stream::init(seed, domain_sep0),
+            s1: Shake256Stream::init(seed, domain_sep1),
         }
     }
 
@@ -638,12 +638,12 @@ mod tests {
     #[test]
     fn arbitrary_stream_reads_preserve_unconsumed_output_and_empty_reads() {
         let seed = [0x5a; 169];
-        let nonce = 0x0201;
-        let input = [&seed[..], &nonce_bytes(nonce)].concat();
+        let domain_sep = 0x0201;
+        let input = [&seed[..], &domain_sep_bytes(domain_sep)].concat();
         let chunks = [0, 1, 135, 0, 136, 137, 167, 0, 168, 169, 0];
         let output_len = chunks.iter().sum();
-        let mut stream128 = Shake128Stream::init(&seed, nonce);
-        let mut stream256 = Shake256Stream::init(&seed, nonce);
+        let mut stream128 = Shake128Stream::init(&seed, domain_sep);
+        let mut stream256 = Shake256Stream::init(&seed, domain_sep);
         let mut result128 = vec![];
         let mut result256 = vec![];
         for length in chunks {

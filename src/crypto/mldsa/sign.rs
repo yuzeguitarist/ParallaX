@@ -167,7 +167,8 @@ pub fn signature_ctx(
     s2.ntt();
     t0.ntt();
 
-    let mut nonce: u16 = 0;
+    // FIPS 204 Alg 7 rejection-sampling counter `κ` (public, starts at 0).
+    let mut kappa: u16 = 0;
     let mut sig = [0u8; SIGNBYTES];
     // Per-iteration buffers hoisted out of the rejection loop to avoid repeated
     // stack zero-fills; every buffer is fully overwritten before being read on
@@ -182,8 +183,8 @@ pub fn signature_ctx(
 
     let result = loop {
         // Sample intermediate vector y (ExpandMask).
-        y.uniform_gamma1(&rhoprime, nonce);
-        nonce = nonce.wrapping_add(1);
+        y.uniform_gamma1(&rhoprime, kappa);
+        kappa = kappa.wrapping_add(1);
 
         // w = A * y (NTT domain) -> invntt.
         z = y;
