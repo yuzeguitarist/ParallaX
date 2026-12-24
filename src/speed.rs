@@ -1261,6 +1261,7 @@ mod tests {
                 listen: "127.0.0.1:8443".parse::<SocketAddr>().unwrap(),
                 fallback_addr: "fallback.example:443".to_owned(),
                 data_target: None,
+                allowed_targets: crate::config::AllowedTarget::default_web_targets(),
                 nat64_prefixes: vec![],
                 private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
                 identity_secret_key: STANDARD

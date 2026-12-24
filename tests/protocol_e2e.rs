@@ -828,7 +828,7 @@ async fn scenario(case: Case) {
     let client_path = dir.path().join("client.toml");
     let traffic = if mux { 8 } else { 1 };
     let fixed_target = if matches!(case, Case::DeniedTarget) || public_target.is_some() {
-        String::new()
+        String::from("allowed_targets = [\"*:*\"]")
     } else {
         format!("data_target = \"{target_addr}\"")
     };

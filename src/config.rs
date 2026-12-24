@@ -166,6 +166,16 @@ pub enum ConfigError {
     UnsafeClientListen(SocketAddr),
     #[error("server.authorized_sni must not be empty")]
     EmptyAuthorizedSni,
+    #[error(
+        "server must declare a forwarding policy: set either server.data_target (fixed target) \
+         or non-empty server.allowed_targets (e.g. [\"*:80\", \"*:443\"])"
+    )]
+    EmptyForwardingPolicy,
+    #[error(
+        "server.data_target and server.allowed_targets cannot both be set \
+         (data_target overrides every client-requested target)"
+    )]
+    ConflictingForwardingPolicy,
     #[error("server.replay_cache_capacity must be at least 1")]
     InvalidReplayCacheCapacity,
     #[error("server.max_concurrent_per_source_v4/v6 must be at least 1")]
@@ -732,6 +742,388 @@ impl Nat64Prefix {
     }
 }
 
+/// Authorized client-requested forwarding target rule (`<host-pattern>:<port-spec>`).
+///
+/// Used in `server.allowed_targets` when `server.data_target` is unset. Never weakens
+/// the runtime public-IP SSRF screen (`is_denied_outbound_ip_with_nat64`).
+///
+/// Supported patterns:
+/// - Exact host/IP: `"example.com:443"`, `"203.0.113.10:8443"`, `"[2001:db8::1]:443"`
+/// - Subdomain wildcard: `"*.example.com:443"` (matches `a.example.com`, not `example.com`)
+/// - IPv4/IPv6 CIDR: `"203.0.113.0/24:443"`, `"[2001:db8::/32]:443"`
+/// - Host wildcard: `"*:443"`, `"*:8000-8080"`, `"*:*"`
+/// - Port spec: single port (`443`), inclusive range (`8000-8080`), or `*` (1..=65535)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedTarget {
+    host: AllowedHost,
+    port: AllowedPort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AllowedHost {
+    Any,
+    Exact(String),
+    Subdomain(String),
+    CidrV4 { network: Ipv4Addr, prefix_len: u8 },
+    CidrV6 { network: Ipv6Addr, prefix_len: u8 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowedPort {
+    Any,
+    Range(u16, u16),
+}
+
+fn parse_ascii_u16(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+fn parse_ascii_u8(raw: &str) -> Option<u8> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+fn normalize_allowed_hostname(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.len() > 255 {
+        return Err("target host must be 1..=255 ASCII characters");
+    }
+    if !raw.is_ascii()
+        || raw.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'*' | b'/' | b':' | b'[' | b']')
+        })
+    {
+        return Err("target host contains invalid characters");
+    }
+    if raw.starts_with('.') || raw.ends_with('.') || raw.contains("..") {
+        return Err("target host must not contain empty labels");
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+impl std::str::FromStr for AllowedTarget {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (host_raw, port_raw) = value
+            .rsplit_once(':')
+            .ok_or("expected <host-pattern>:<port-spec>")?;
+        if host_raw.is_empty() || port_raw.is_empty() {
+            return Err("expected non-empty <host-pattern>:<port-spec>");
+        }
+        let port = if port_raw == "*" {
+            AllowedPort::Any
+        } else if let Some((start, end)) = port_raw.split_once('-') {
+            let start = parse_ascii_u16(start).ok_or("invalid port range start")?;
+            let end = parse_ascii_u16(end).ok_or("invalid port range end")?;
+            if start == 0 || start > end {
+                return Err("port range must satisfy 1 <= start <= end <= 65535");
+            }
+            AllowedPort::Range(start, end)
+        } else {
+            let port = parse_ascii_u16(port_raw).ok_or("invalid port number")?;
+            if port == 0 {
+                return Err("target port must be 1..=65535");
+            }
+            AllowedPort::Range(port, port)
+        };
+
+        let host = if host_raw == "*" {
+            AllowedHost::Any
+        } else if let Some(suffix) = host_raw.strip_prefix("*.") {
+            let normalized = normalize_allowed_hostname(suffix)?;
+            if normalized.parse::<Ipv4Addr>().is_ok() {
+                return Err("subdomain wildcard cannot wrap an IPv4 literal");
+            }
+            AllowedHost::Subdomain(normalized)
+        } else if host_raw.starts_with('[') || host_raw.ends_with(']') {
+            let inner = host_raw
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or("malformed bracketed IPv6 host or CIDR")?;
+            if let Some((addr_str, len_str)) = inner.split_once('/') {
+                let network: Ipv6Addr =
+                    addr_str.parse().map_err(|_| "invalid IPv6 CIDR address")?;
+                let prefix_len = parse_ascii_u8(len_str).ok_or("invalid IPv6 prefix length")?;
+                if prefix_len > 128 {
+                    return Err("IPv6 prefix length must be 0..=128");
+                }
+                let host_bits = if prefix_len == 0 {
+                    u128::from(network)
+                } else if prefix_len == 128 {
+                    0
+                } else {
+                    u128::from(network) & (u128::MAX >> prefix_len)
+                };
+                if host_bits != 0 {
+                    return Err("IPv6 CIDR must have zero host bits");
+                }
+                // Canonicalize IPv4-mapped IPv6 CIDRs (`::ffff:0:0/96..128`) into IPv4
+                // CIDRs so IPv4 and `::ffff:<ipv4>` targets match symmetrically.
+                if prefix_len >= 96 {
+                    if let Some(v4) = network.to_ipv4_mapped() {
+                        AllowedHost::CidrV4 {
+                            network: v4,
+                            prefix_len: prefix_len - 96,
+                        }
+                    } else {
+                        AllowedHost::CidrV6 {
+                            network,
+                            prefix_len,
+                        }
+                    }
+                } else {
+                    AllowedHost::CidrV6 {
+                        network,
+                        prefix_len,
+                    }
+                }
+            } else {
+                let network: Ipv6Addr = inner.parse().map_err(|_| "invalid IPv6 address")?;
+                if let Some(v4) = network.to_ipv4_mapped() {
+                    AllowedHost::CidrV4 {
+                        network: v4,
+                        prefix_len: 32,
+                    }
+                } else {
+                    AllowedHost::CidrV6 {
+                        network,
+                        prefix_len: 128,
+                    }
+                }
+            }
+        } else if host_raw.contains(':') {
+            return Err("IPv6 host or CIDR must be enclosed in brackets");
+        } else if let Some((addr_str, len_str)) = host_raw.split_once('/') {
+            let network: Ipv4Addr = addr_str.parse().map_err(|_| "invalid IPv4 CIDR address")?;
+            let prefix_len = parse_ascii_u8(len_str).ok_or("invalid IPv4 prefix length")?;
+            if prefix_len > 32 {
+                return Err("IPv4 prefix length must be 0..=32");
+            }
+            let host_bits = if prefix_len == 0 {
+                u32::from(network)
+            } else if prefix_len == 32 {
+                0
+            } else {
+                u32::from(network) & (u32::MAX >> prefix_len)
+            };
+            if host_bits != 0 {
+                return Err("IPv4 CIDR must have zero host bits");
+            }
+            AllowedHost::CidrV4 {
+                network,
+                prefix_len,
+            }
+        } else if let Ok(ip) = host_raw.parse::<Ipv4Addr>() {
+            AllowedHost::CidrV4 {
+                network: ip,
+                prefix_len: 32,
+            }
+        } else {
+            AllowedHost::Exact(normalize_allowed_hostname(host_raw)?)
+        };
+
+        Ok(Self { host, port })
+    }
+}
+
+impl fmt::Display for AllowedTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.host {
+            AllowedHost::Any => f.write_str("*")?,
+            AllowedHost::Exact(host) => f.write_str(host)?,
+            AllowedHost::Subdomain(suffix) => write!(f, "*.{suffix}")?,
+            AllowedHost::CidrV4 {
+                network,
+                prefix_len: 32,
+            } => write!(f, "{network}")?,
+            AllowedHost::CidrV4 {
+                network,
+                prefix_len,
+            } => write!(f, "{network}/{prefix_len}")?,
+            AllowedHost::CidrV6 {
+                network,
+                prefix_len: 128,
+            } => write!(f, "[{network}]")?,
+            AllowedHost::CidrV6 {
+                network,
+                prefix_len,
+            } => write!(f, "[{network}/{prefix_len}]")?,
+        }
+        f.write_str(":")?;
+        match self.port {
+            AllowedPort::Any => f.write_str("*"),
+            AllowedPort::Range(start, end) if start == end => write!(f, "{start}"),
+            AllowedPort::Range(start, end) => write!(f, "{start}-{end}"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AllowedTarget {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(de::Error::custom)
+    }
+}
+
+impl AllowedTarget {
+    /// Explicit wildcard rule (`"*:*"`), authorizing any public destination/port
+    /// subject to the server's runtime SSRF denylist.
+    pub fn any() -> Self {
+        Self {
+            host: AllowedHost::Any,
+            port: AllowedPort::Any,
+        }
+    }
+
+    /// Safe default web-proxy allowlist emitted by `plx init` (`["*:80", "*:443"]`).
+    pub fn default_web_targets() -> Vec<Self> {
+        vec![
+            Self {
+                host: AllowedHost::Any,
+                port: AllowedPort::Range(80, 80),
+            },
+            Self {
+                host: AllowedHost::Any,
+                port: AllowedPort::Range(443, 443),
+            },
+        ]
+    }
+
+    /// True when this rule authorizes all ports (`*` or `1-65535`) across all
+    /// hosts (`*`), all IPv4 (`0.0.0.0/0`), or all IPv6 (`[::/0]`).
+    pub fn is_unrestricted_wildcard(&self) -> bool {
+        let all_hosts = matches!(
+            self.host,
+            AllowedHost::Any
+                | AllowedHost::CidrV4 { prefix_len: 0, .. }
+                | AllowedHost::CidrV6 { prefix_len: 0, .. }
+        );
+        let all_ports = matches!(
+            self.port,
+            AllowedPort::Any | AllowedPort::Range(1, u16::MAX)
+        );
+        all_hosts && all_ports
+    }
+
+    pub(crate) fn is_ip_or_cidr(&self) -> bool {
+        matches!(
+            self.host,
+            AllowedHost::CidrV4 { .. } | AllowedHost::CidrV6 { .. }
+        )
+    }
+
+    /// Validates a client-requested host before DNS lookup: accepts either a
+    /// bracketed IPv6 literal, a bare IPv4/IPv6 literal, or a valid ASCII
+    /// hostname (optionally with a single trailing root dot).
+    pub(crate) fn is_valid_target_host(host: &str) -> bool {
+        if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return inner.parse::<Ipv6Addr>().is_ok();
+        }
+        if host.contains('[') || host.contains(']') {
+            return false;
+        }
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return true;
+        }
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        normalize_allowed_hostname(trimmed).is_ok()
+    }
+
+    pub fn matches_port(&self, port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        match self.port {
+            AllowedPort::Any => true,
+            AllowedPort::Range(start, end) => (start..=end).contains(&port),
+        }
+    }
+
+    pub fn matches_ip(&self, ip: std::net::IpAddr) -> bool {
+        match (&self.host, ip) {
+            (AllowedHost::Any, _) => true,
+            (
+                AllowedHost::CidrV4 {
+                    network,
+                    prefix_len,
+                },
+                std::net::IpAddr::V4(v4),
+            ) => cidr_v4_contains(*network, *prefix_len, v4),
+            (
+                AllowedHost::CidrV4 {
+                    network,
+                    prefix_len,
+                },
+                std::net::IpAddr::V6(v6),
+            ) => v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| cidr_v4_contains(*network, *prefix_len, v4)),
+            // Exclude IPv4-mapped IPv6 (`::ffff:0:0/96`) from IPv6 CIDR rules so
+            // an IPv6-only allowlist (e.g. `[::/0]:443`) cannot reach IPv4 hosts
+            // over dual-stack sockets.
+            (
+                AllowedHost::CidrV6 {
+                    network,
+                    prefix_len,
+                },
+                std::net::IpAddr::V6(v6),
+            ) => v6.to_ipv4_mapped().is_none() && cidr_v6_contains(*network, *prefix_len, v6),
+            _ => false,
+        }
+    }
+
+    pub fn matches_host(&self, host: &str) -> bool {
+        if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return inner
+                .parse::<Ipv6Addr>()
+                .is_ok_and(|v6| self.matches_ip(std::net::IpAddr::V6(v6)));
+        }
+        if host.contains('[') || host.contains(']') {
+            return false;
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return self.matches_ip(ip);
+        }
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        let Ok(normalized) = normalize_allowed_hostname(trimmed) else {
+            return false;
+        };
+        match &self.host {
+            AllowedHost::Any => true,
+            AllowedHost::Exact(expected) => normalized == *expected,
+            AllowedHost::Subdomain(suffix) => {
+                normalized.len() > suffix.len() + 1
+                    && normalized.ends_with(suffix.as_str())
+                    && normalized.as_bytes()[normalized.len() - suffix.len() - 1] == b'.'
+            }
+            AllowedHost::CidrV4 { .. } | AllowedHost::CidrV6 { .. } => false,
+        }
+    }
+}
+
+fn cidr_v4_contains(network: Ipv4Addr, prefix_len: u8, ip: Ipv4Addr) -> bool {
+    if prefix_len == 0 {
+        return true;
+    }
+    let mask = u32::MAX << (32 - prefix_len);
+    (u32::from(ip) & mask) == u32::from(network)
+}
+
+fn cidr_v6_contains(network: Ipv6Addr, prefix_len: u8, ip: Ipv6Addr) -> bool {
+    if prefix_len == 0 {
+        return true;
+    }
+    let mask = u128::MAX << (128 - prefix_len);
+    (u128::from(ip) & mask) == u128::from(network)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
@@ -739,6 +1131,11 @@ pub struct ServerConfig {
     pub fallback_addr: String,
     #[serde(default)]
     pub data_target: Option<String>,
+    /// Explicit forwarding-target allowlist used when `data_target` is unset.
+    /// A server config MUST declare either `data_target` or a non-empty
+    /// `allowed_targets` list (fail-closed against accidental open proxying).
+    #[serde(default)]
+    pub allowed_targets: Vec<AllowedTarget>,
     /// Every routed translator prefix, including more-specific prefixes inside
     /// 64:ff9b:1::/48. Explicit matches supersede the built-in layout defaults.
     #[serde(default)]
@@ -1438,6 +1835,20 @@ impl Config {
         out
     }
 
+    /// True when a server config explicitly allows unrestricted wildcard
+    /// forwarding (`"*:*"`). `plx check` surfaces an advisory warning so operators
+    /// do not accidentally run an all-ports forward proxy when a narrower
+    /// allowlist or fixed `data_target` was intended.
+    pub fn has_unrestricted_forwarding_target(&self) -> bool {
+        self.mode == Mode::Server
+            && self.server.as_ref().is_some_and(|server| {
+                server
+                    .allowed_targets
+                    .iter()
+                    .any(AllowedTarget::is_unrestricted_wildcard)
+            })
+    }
+
     /// Path parts of plaintext sidecars referenced via `{ file = "..." }` (the
     /// `#fragment` stripped), deduplicated. `plx seal` reports retained sidecars
     /// or selects the sidecar for explicit cleanup. Only meaningful on a freshly
@@ -1545,6 +1956,11 @@ impl Config {
                 if let Some(data_target) = &server.data_target {
                     require_host_port("server.data_target", data_target)?;
                     warn_if_outbound_literal_is_internal("server.data_target", data_target);
+                    if !server.allowed_targets.is_empty() {
+                        return Err(ConfigError::ConflictingForwardingPolicy);
+                    }
+                } else if server.allowed_targets.is_empty() {
+                    return Err(ConfigError::EmptyForwardingPolicy);
                 }
                 if server.authorized_sni.is_empty() {
                     return Err(ConfigError::EmptyAuthorizedSni);
@@ -2245,7 +2661,7 @@ pub fn decode_base64_secret_exact(
     Ok(decoded)
 }
 
-fn require_host_port(field: &'static str, value: &str) -> Result<(), ConfigError> {
+pub(crate) fn require_host_port(field: &'static str, value: &str) -> Result<(), ConfigError> {
     let Some((host, port)) = value.rsplit_once(':') else {
         return Err(ConfigError::InvalidSocket {
             field,
@@ -2361,7 +2777,7 @@ const fn default_cover_max_interval_ms() -> u16 {
 }
 
 const fn default_max_concurrent_streams() -> u8 {
-    4
+    16
 }
 
 const fn default_udp_probe_timeout_ms() -> u16 {
@@ -2495,6 +2911,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 pq_mode = "absolute"
 data_aead = "aes-256-gcm"
 "#,
@@ -2539,6 +2956,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 "#
         );
         for (section, raw) in [("client", client_raw), ("server", server_raw)] {
@@ -2587,6 +3005,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 "#
         );
         let mut cfg = toml::from_str::<Config>(&server_raw).unwrap();
@@ -2606,7 +3025,7 @@ authorized_sni = ["example.com"]
         assert_eq!(traffic.max_delay_ms, 0);
         assert_eq!(traffic.cover_min_interval_ms, 0);
         assert_eq!(traffic.cover_max_interval_ms, 0);
-        assert_eq!(traffic.max_concurrent_streams, 4);
+        assert_eq!(traffic.max_concurrent_streams, 16);
         assert_eq!(traffic.tcp_mux_record_profile, TcpMuxRecordProfile::Off);
         assert!(traffic.tls_in_tls_shaping);
         let disabled: TrafficConfig = toml::from_str("tls_in_tls_shaping = false").unwrap();
@@ -2691,6 +3110,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 "#
         );
         let mut config: Config = toml::from_str(&raw).unwrap();
@@ -3033,6 +3453,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 
 [udp]
 enabled = true
@@ -3206,6 +3627,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 "#
         );
         let cfg = toml::from_str::<Config>(&raw).unwrap();
@@ -3375,6 +3797,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 "#
         );
         fs::write(&path, raw).unwrap();
@@ -3442,6 +3865,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 "#
         );
         fs::write(&path, raw).unwrap();
@@ -3659,7 +4083,7 @@ authorized_sni = ["example.com"]
         let identity_secret_key = STANDARD.encode(vec![0_u8; mldsa::secret_key_bytes()]);
         let data_target_line = data_target
             .map(|t| format!("data_target = \"{t}\"\n"))
-            .unwrap_or_default();
+            .unwrap_or_else(|| "allowed_targets = [\"*:443\"]\n".to_owned());
         let raw = format!(
             r#"
 mode = "server"
@@ -3758,6 +4182,7 @@ private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 replay_cache_path = "state/replay.cache"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 "#
         );
         fs::write(&path, raw).unwrap();
@@ -3998,6 +4423,7 @@ private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 replay_cache_path = "replay.cache"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 "#
         );
         fs::write(&path, raw).unwrap();
@@ -4030,6 +4456,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["  "]
+allowed_targets = ["*:443"]
 "#
         );
         let cfg = toml::from_str::<Config>(&raw).unwrap();
@@ -4055,6 +4482,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 "#
         );
         let cfg = toml::from_str::<Config>(&raw).unwrap();
@@ -4081,6 +4509,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 "#
         );
         let cfg = toml::from_str::<Config>(&raw).unwrap();
@@ -4109,6 +4538,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 first_record_wait_floor_ms = 100
 "#
         );
@@ -4136,6 +4566,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 first_record_wait_floor_ms = {floor}
 "#
             )
@@ -4169,6 +4600,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 max_pading = 1500
 "#
         );
@@ -4294,6 +4726,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 fallback_idle_floor_ms = 1000
 "#
         );
@@ -4320,6 +4753,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 fallback_idle_jitter_ms = 999999999
 "#
         );
@@ -4347,6 +4781,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 tcp_congestion = {bogus}
 "#
             );
@@ -4377,6 +4812,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 tcp_congestion = "cubic"
 "#
         );
@@ -4401,6 +4837,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 replay_cache_capacity = 65536
 "#
         );
@@ -4425,6 +4862,7 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
+allowed_targets = ["*:443"]
 replay_cache_capacity = 0
 "#
         );
@@ -5049,5 +5487,215 @@ server_identity_public_key = "{identity}"
         let inline = SecretSource::Inline(String::from("sensitive-inline-secret"));
         assert!(inline.is_inline_secret());
         drop(inline);
+    }
+
+    #[test]
+    fn allowed_target_parses_and_matches_hosts_domains_cidrs_and_ports() {
+        let exact: AllowedTarget = "Example.COM:443".parse().unwrap();
+        assert_eq!(exact.to_string(), "example.com:443");
+        assert!(exact.matches_host("example.com") && exact.matches_port(443));
+        assert!(exact.matches_host("EXAMPLE.COM.") && !exact.matches_port(80));
+        assert!(!exact.matches_host("sub.example.com"));
+        assert!(!exact.is_unrestricted_wildcard());
+
+        let sub: AllowedTarget = "*.example.com:8000-8080".parse().unwrap();
+        assert!(sub.matches_host("api.example.com") && sub.matches_port(8000));
+        assert!(sub.matches_host("a.b.example.com") && sub.matches_port(8080));
+        assert!(!sub.matches_host("example.com"));
+        assert!(!sub.matches_host("badexample.com"));
+        assert!(!sub.matches_port(7999) && !sub.matches_port(8081));
+
+        let cidr4: AllowedTarget = "203.0.113.0/24:443".parse().unwrap();
+        assert!(cidr4.is_ip_or_cidr());
+        assert!(cidr4.matches_ip("203.0.113.42".parse().unwrap()));
+        assert!(cidr4.matches_ip("::ffff:203.0.113.42".parse().unwrap()));
+        assert!(!cidr4.matches_ip("203.0.114.1".parse().unwrap()));
+        assert!(cidr4.matches_host("203.0.113.5"));
+        assert!(!cidr4.matches_host("example.com"));
+
+        let cidr6: AllowedTarget = "[2001:db8::/32]:*".parse().unwrap();
+        assert!(cidr6.is_ip_or_cidr());
+        assert!(cidr6.matches_ip("2001:db8:abcd::1".parse().unwrap()) && cidr6.matches_port(22));
+        assert!(!cidr6.matches_ip("2001:db9::1".parse().unwrap()));
+        assert!(!cidr6.matches_port(0));
+
+        let any = AllowedTarget::any();
+        assert_eq!(any.to_string(), "*:*");
+        assert!(any.is_unrestricted_wildcard());
+        assert!(any.matches_host("anything.example") && any.matches_port(12345));
+
+        for bad in [
+            "",
+            "example.com",
+            "example.com:0",
+            "example.com:+443",
+            "example.com:+80-+443",
+            "example.com:443-80",
+            "example.com:0-80",
+            ":443",
+            "example.com:",
+            "*example.com:443",
+            "*.*.example.com:443",
+            "*.203.0.113.1:443",
+            "203.0.113.1/24:443",
+            "203.0.113.0/+24:443",
+            "203.0.113.0/33:443",
+            "2001:db8::1:443",
+            "[2001:db8::1/32]:443",
+            "[2001:db8::/+32]:443",
+            "[2001:db8::/129]:443",
+            "example..com:443",
+            ".example.com:443",
+        ] {
+            assert!(
+                bad.parse::<AllowedTarget>().is_err(),
+                "malformed allowed_target `{bad}` must be rejected"
+            );
+        }
+
+        // Fix #1: IPv6-only CIDRs must NOT match IPv4-mapped IPv6 addresses, while
+        // explicit `[::ffff:...]` literals/CIDRs canonicalize symmetrically to IPv4.
+        let v6_all: AllowedTarget = "[::/0]:443".parse().unwrap();
+        assert!(v6_all.matches_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!v6_all.matches_ip("::ffff:1.1.1.1".parse().unwrap()));
+        assert!(!v6_all.matches_host("[::ffff:1.1.1.1]"));
+
+        let v6_prefix64: AllowedTarget = "[::/64]:443".parse().unwrap();
+        assert!(!v6_prefix64.matches_ip("::ffff:1.1.1.1".parse().unwrap()));
+
+        let mapped_lit: AllowedTarget = "[::ffff:203.0.113.10]:443".parse().unwrap();
+        assert_eq!(mapped_lit.to_string(), "203.0.113.10:443");
+        assert!(mapped_lit.matches_ip("203.0.113.10".parse().unwrap()));
+        assert!(mapped_lit.matches_ip("::ffff:203.0.113.10".parse().unwrap()));
+
+        let mapped_cidr: AllowedTarget = "[::ffff:203.0.113.0/120]:443".parse().unwrap();
+        assert_eq!(mapped_cidr.to_string(), "203.0.113.0/24:443");
+        assert!(mapped_cidr.matches_ip("203.0.113.77".parse().unwrap()));
+        assert!(mapped_cidr.matches_ip("::ffff:203.0.113.77".parse().unwrap()));
+        assert!(!mapped_cidr.matches_ip("203.0.114.1".parse().unwrap()));
+
+        // Fix #2: equivalent all-ports wildcards are flagged as unrestricted.
+        for unrestricted in [
+            "*:*",
+            "*:1-65535",
+            "0.0.0.0/0:*",
+            "0.0.0.0/0:1-65535",
+            "[::/0]:*",
+            "[::/0]:1-65535",
+            "[::ffff:0:0/96]:*",
+        ] {
+            let parsed: AllowedTarget = unrestricted.parse().unwrap();
+            assert!(
+                parsed.is_unrestricted_wildcard(),
+                "`{unrestricted}` must be flagged as unrestricted"
+            );
+        }
+        for bounded in [
+            "*:80",
+            "*:443",
+            "0.0.0.0/0:443",
+            "[::/0]:443",
+            "example.com:*",
+        ] {
+            let parsed: AllowedTarget = bounded.parse().unwrap();
+            assert!(
+                !parsed.is_unrestricted_wildcard(),
+                "`{bounded}` must not be flagged as unrestricted"
+            );
+        }
+
+        // Fix #3: malformed hostnames and bracketed non-IPv6 inputs never match.
+        let any_https: AllowedTarget = "*:443".parse().unwrap();
+        for bad_host in [
+            "..example.com",
+            ".sub.example.com",
+            "a..example.com",
+            "foo bar.example.com",
+            "foo:25.example.com",
+            "example.com..",
+            "...",
+            "foo bar",
+            "[example.com]",
+            "[203.0.113.10]",
+            "[2001:db8::1",
+        ] {
+            assert!(
+                !AllowedTarget::is_valid_target_host(bad_host),
+                "malformed host `{bad_host}` must fail validation"
+            );
+            assert!(
+                !sub.matches_host(bad_host),
+                "malformed host `{bad_host}` must not match subdomain rule"
+            );
+            assert!(
+                !exact.matches_host(bad_host),
+                "malformed host `{bad_host}` must not match exact rule"
+            );
+            assert!(
+                !any_https.matches_host(bad_host),
+                "malformed host `{bad_host}` must not match wildcard host rule"
+            );
+            assert!(
+                !cidr4.matches_host(bad_host),
+                "malformed host `{bad_host}` must not match CIDR rule"
+            );
+        }
+    }
+
+    #[test]
+    fn server_validate_requires_explicit_forwarding_policy_and_rejects_conflict() {
+        let identity_secret_key = STANDARD.encode(vec![0_u8; mldsa::secret_key_bytes()]);
+        let make = |extra: &str| {
+            format!(
+                r#"
+mode = "server"
+
+[crypto]
+psk = "{STRONG_PSK}"
+
+[server]
+listen = "127.0.0.1:8443"
+fallback_addr = "example.com:443"
+{extra}
+private_key = "{KEY}"
+identity_secret_key = "{identity_secret_key}"
+authorized_sni = ["example.com"]
+"#
+            )
+        };
+
+        // Neither data_target nor allowed_targets -> fail-closed.
+        let empty_cfg = toml::from_str::<Config>(&make("")).unwrap();
+        assert!(matches!(
+            empty_cfg.validate().unwrap_err(),
+            ConfigError::EmptyForwardingPolicy
+        ));
+
+        // Both data_target and allowed_targets -> ambiguous conflict rejected.
+        let conflict_cfg = toml::from_str::<Config>(&make(
+            "data_target = \"127.0.0.1:9000\"\nallowed_targets = [\"*:443\"]",
+        ))
+        .unwrap();
+        assert!(matches!(
+            conflict_cfg.validate().unwrap_err(),
+            ConfigError::ConflictingForwardingPolicy
+        ));
+
+        // Explicit allowlist passes; wildcard detection reports accurately.
+        let web_cfg =
+            toml::from_str::<Config>(&make("allowed_targets = [\"*:80\", \"*:443\"]")).unwrap();
+        web_cfg.validate().unwrap();
+        assert!(!web_cfg.has_unrestricted_forwarding_target());
+
+        for rule in ["*:*", "*:1-65535", "0.0.0.0/0:*", "[::/0]:1-65535"] {
+            let wild_cfg =
+                toml::from_str::<Config>(&make(&format!("allowed_targets = [\"{rule}\"]")))
+                    .unwrap();
+            wild_cfg.validate().unwrap();
+            assert!(
+                wild_cfg.has_unrestricted_forwarding_target(),
+                "expected `{rule}` to trip unrestricted forwarding warning"
+            );
+        }
     }
 }

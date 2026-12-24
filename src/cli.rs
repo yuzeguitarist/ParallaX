@@ -17,7 +17,8 @@ use crate::{
     bench::{self, BenchmarkOptions},
     client::runtime,
     config::{
-        same_file, Config, Mode, ReplayCacheWritability, SecretSource, DEFAULT_REPLAY_CACHE_PATH,
+        require_host_port, same_file, AllowedTarget, Config, Mode, ReplayCacheWritability,
+        SecretSource, DEFAULT_REPLAY_CACHE_PATH,
     },
     crypto::{
         identity,
@@ -157,6 +158,17 @@ enum Command {
         /// Post-quantum mode for both profiles. Absolute requires a separate physical-entropy key.
         #[arg(long, value_enum, default_value = "standard", ignore_case = true)]
         pq_mode: PqMode,
+        /// Fixed upstream TCP forwarding target (host:port); disables client-selected targets.
+        #[arg(long, conflicts_with = "allow_targets")]
+        data_target: Option<String>,
+        /// Authorized forwarding target rule (<host-pattern>:<port-spec>, repeatable).
+        /// Defaults to ["*:80", "*:443"] when neither --data-target nor --allow-target is set.
+        #[arg(
+            long = "allow-target",
+            value_name = "RULE",
+            conflicts_with = "data_target"
+        )]
+        allow_targets: Vec<String>,
     },
     /// Machine-bind regular config secrets in a sealed bundle. The separate
     /// Absolute key remains in its independently provisioned file.
@@ -244,6 +256,8 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
             inline_secrets,
             enable_quic,
             pq_mode,
+            data_target,
+            allow_targets,
         } => write_init_config(
             &dest,
             &server_addr,
@@ -254,6 +268,8 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
                 inline_secrets,
                 enable_quic,
                 pq_mode,
+                data_target,
+                allow_targets,
             },
         )?,
         Command::Seal {
@@ -377,6 +393,28 @@ fn check_config(
              ensure this is intentional."
         );
     }
+    if cfg.mode == Mode::Server {
+        if let Some(server) = cfg.server.as_ref() {
+            if server.data_target.is_some() {
+                println!("forwarding policy: fixed server.data_target");
+            } else {
+                println!(
+                    "forwarding policy: allowlist ({} rule(s))",
+                    server.allowed_targets.len()
+                );
+                if cfg.has_unrestricted_forwarding_target() {
+                    println!(
+                        "warning: server.allowed_targets includes wildcard \"*:*\" (unrestricted \
+                         public forwarding on all ports; private/internal IPs stay blocked)."
+                    );
+                    println!(
+                        "         Prefer explicit host/port rules (e.g. [\"*:80\", \"*:443\"]) \
+                         or a fixed server.data_target unless arbitrary ports are required."
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -485,6 +523,53 @@ struct InitOptions {
     inline_secrets: bool,
     enable_quic: bool,
     pq_mode: PqMode,
+    data_target: Option<String>,
+    allow_targets: Vec<String>,
+}
+
+enum InitForwardingPolicy {
+    Fixed(String),
+    Allowlist(Vec<AllowedTarget>),
+}
+
+impl InitForwardingPolicy {
+    fn from_init_args(
+        data_target: Option<String>,
+        allow_targets: Vec<String>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !(data_target.is_some() && !allow_targets.is_empty()),
+            "--data-target and --allow-target cannot both be set"
+        );
+        if let Some(target) = data_target {
+            require_host_port("server.data_target", &target)?;
+            return Ok(Self::Fixed(target));
+        }
+        if allow_targets.is_empty() {
+            return Ok(Self::Allowlist(AllowedTarget::default_web_targets()));
+        }
+        let parsed = allow_targets
+            .into_iter()
+            .map(|raw| {
+                raw.parse::<AllowedTarget>()
+                    .map_err(|err| anyhow::anyhow!("invalid --allow-target `{raw}`: {err}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Self::Allowlist(parsed))
+    }
+
+    fn render_server_toml_line(&self) -> String {
+        match self {
+            Self::Fixed(target) => format!("data_target = {}\n", toml_basic_string(target)),
+            Self::Allowlist(rules) => {
+                let items: Vec<String> = rules
+                    .iter()
+                    .map(|rule| toml_basic_string(&rule.to_string()))
+                    .collect();
+                format!("allowed_targets = [{}]\n", items.join(", "))
+            }
+        }
+    }
 }
 
 fn write_init_config(
@@ -499,7 +584,10 @@ fn write_init_config(
         inline_secrets,
         enable_quic,
         pq_mode,
+        data_target,
+        allow_targets,
     } = options;
+    let forwarding = InitForwardingPolicy::from_init_args(data_target, allow_targets)?;
     let target = probe::ProbeTarget::parse(dest)?;
     let slh_keys = (pq_mode == PqMode::High)
         .then(slh::keypair)
@@ -515,6 +603,7 @@ fn write_init_config(
             &target.host,
             &km,
             pq_mode,
+            &forwarding,
         );
         if enable_quic {
             enable_quic_for_pair(&mut generated.server, &mut generated.client);
@@ -529,6 +618,7 @@ fn write_init_config(
             &target.host,
             &km,
             pq_mode,
+            &forwarding,
         );
         if enable_quic {
             enable_quic_for_pair(&mut generated.server, &mut generated.client);
@@ -1140,6 +1230,7 @@ fn generate_config_template(
     fallback_addr: &str,
     sni: &str,
 ) -> anyhow::Result<GeneratedConfig> {
+    let forwarding = InitForwardingPolicy::Allowlist(AllowedTarget::default_web_targets());
     Ok(render_inline_config(
         server_listen,
         client_listen,
@@ -1148,9 +1239,11 @@ fn generate_config_template(
         sni,
         &generate_init_key_material(None)?,
         PqMode::Legacy,
+        &forwarding,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_inline_config(
     server_listen: &str,
     client_listen: &str,
@@ -1159,6 +1252,7 @@ fn render_inline_config(
     sni: &str,
     km: &InitKeyMaterial,
     pq_mode: PqMode,
+    forwarding: &InitForwardingPolicy,
 ) -> GeneratedConfig {
     let psk = Zeroizing::new(toml_basic_string(&km.psk));
     let private = Zeroizing::new(toml_basic_string(&km.server_private));
@@ -1177,6 +1271,7 @@ fn render_inline_config(
         &identity_secret,
         &psk,
         pq_mode,
+        forwarding,
     )
 }
 
@@ -1244,12 +1339,14 @@ fn render_config_pair(
     identity_secret_key_rhs: &str,
     client_psk_rhs: &str,
     pq_mode: PqMode,
+    forwarding: &InitForwardingPolicy,
 ) -> GeneratedConfig {
     let server_listen = toml_basic_string(server_listen);
     let client_listen = toml_basic_string(client_listen);
     let server_addr = toml_basic_string(server_addr);
     let fallback_addr = toml_basic_string(fallback_addr);
     let sni = toml_basic_string(sni);
+    let forwarding_line = forwarding.render_server_toml_line();
     let pq_mode_line = match pq_mode {
         PqMode::Legacy => "",
         PqMode::Frodo => "pq_mode = \"fortress\"\n",
@@ -1274,12 +1371,12 @@ min_delay_ms = 0
 max_delay_ms = 0
 cover_min_interval_ms = 0
 cover_max_interval_ms = 0
-max_concurrent_streams = 4
+max_concurrent_streams = 16
 
 [server]
 listen = {server_listen}
 fallback_addr = {fallback_addr}
-{pq_mode_line}private_key = {private_key_rhs}
+{forwarding_line}{pq_mode_line}private_key = {private_key_rhs}
 identity_secret_key = {identity_secret_key_rhs}
 replay_cache_path = "{DEFAULT_REPLAY_CACHE_PATH}"
 authorized_sni = [{sni}]
@@ -1300,7 +1397,7 @@ min_delay_ms = 0
 max_delay_ms = 0
 cover_min_interval_ms = 0
 cover_max_interval_ms = 0
-max_concurrent_streams = 4
+max_concurrent_streams = 16
 
 [client]
 listen = {client_listen}
@@ -1439,6 +1536,7 @@ const ABSOLUTE_SECRETS_FILE: &str = "parallax.absolute.secrets.toml";
 
 /// Build paired configs whose secrets live in separate 0600 sidecar files that
 /// the configs only reference. A leaked config alone is then not a credential.
+#[allow(clippy::too_many_arguments)]
 fn generate_referenced_config(
     server_listen: &str,
     client_listen: &str,
@@ -1447,6 +1545,7 @@ fn generate_referenced_config(
     sni: &str,
     km: &InitKeyMaterial,
     pq_mode: PqMode,
+    forwarding: &InitForwardingPolicy,
 ) -> ReferencedConfig {
     let GeneratedConfig { server, client } = render_config_pair(
         server_listen,
@@ -1463,6 +1562,7 @@ fn generate_referenced_config(
         &format!(r#"{{ file = "{SERVER_SECRETS_FILE}#identity_secret_key" }}"#),
         &format!(r#"{{ file = "{CLIENT_SECRETS_FILE}#psk" }}"#),
         pq_mode,
+        forwarding,
     );
 
     let server_secrets = render_server_secrets(&km.psk, &km.server_private, &km.identity_secret);
@@ -2870,5 +2970,107 @@ mod tests {
         ));
         assert!(check_config(server_path.clone(), false, false).is_err());
         std::env::remove_var(crate::secret_store::HOST_KEY_ENV);
+    }
+
+    #[test]
+    fn write_init_config_emits_default_web_allowlist_and_supports_overrides() {
+        // Default: allowed_targets = ["*:80", "*:443"], no data_target.
+        let dir_default = tempfile::tempdir().unwrap();
+        write_init_config(
+            "example.com",
+            "203.0.113.10:443",
+            "127.0.0.1:8443",
+            "127.0.0.1:1080",
+            dir_default.path(),
+            InitOptions {
+                inline_secrets: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let default_cfg = Config::load(dir_default.path().join("parallax.server.toml")).unwrap();
+        let default_server = default_cfg.server.as_ref().unwrap();
+        assert!(default_server.data_target.is_none());
+        assert_eq!(
+            default_server.allowed_targets,
+            AllowedTarget::default_web_targets()
+        );
+        assert!(!default_cfg.has_unrestricted_forwarding_target());
+
+        // Fixed --data-target emits data_target and empty allowed_targets.
+        let dir_fixed = tempfile::tempdir().unwrap();
+        write_init_config(
+            "example.com",
+            "203.0.113.10:443",
+            "127.0.0.1:8443",
+            "127.0.0.1:1080",
+            dir_fixed.path(),
+            InitOptions {
+                inline_secrets: true,
+                data_target: Some("127.0.0.1:9000".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fixed_cfg = Config::load(dir_fixed.path().join("parallax.server.toml")).unwrap();
+        let fixed_server = fixed_cfg.server.as_ref().unwrap();
+        assert_eq!(fixed_server.data_target.as_deref(), Some("127.0.0.1:9000"));
+        assert!(fixed_server.allowed_targets.is_empty());
+
+        // Repeatable --allow-target emits exact custom rules.
+        let dir_custom = tempfile::tempdir().unwrap();
+        write_init_config(
+            "example.com",
+            "203.0.113.10:443",
+            "127.0.0.1:8443",
+            "127.0.0.1:1080",
+            dir_custom.path(),
+            InitOptions {
+                inline_secrets: true,
+                allow_targets: vec![
+                    "api.example.com:443".to_owned(),
+                    "*.cdn.example.com:8000-8443".to_owned(),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let custom_cfg = Config::load(dir_custom.path().join("parallax.server.toml")).unwrap();
+        assert_eq!(
+            custom_cfg.server.as_ref().unwrap().allowed_targets,
+            vec![
+                "api.example.com:443".parse::<AllowedTarget>().unwrap(),
+                "*.cdn.example.com:8000-8443"
+                    .parse::<AllowedTarget>()
+                    .unwrap(),
+            ]
+        );
+
+        // Conflicting CLI flags and invalid rules fail before writing files.
+        assert!(Cli::try_parse_from([
+            "plx",
+            "init",
+            "example.com",
+            "--data-target",
+            "127.0.0.1:9000",
+            "--allow-target",
+            "*:443",
+        ])
+        .is_err());
+        let dir_bad = tempfile::tempdir().unwrap();
+        assert!(write_init_config(
+            "example.com",
+            "203.0.113.10:443",
+            "127.0.0.1:8443",
+            "127.0.0.1:1080",
+            dir_bad.path(),
+            InitOptions {
+                inline_secrets: true,
+                allow_targets: vec!["not-valid-rule".to_owned()],
+                ..Default::default()
+            },
+        )
+        .is_err());
+        assert!(!dir_bad.path().join("parallax.server.toml").exists());
     }
 }

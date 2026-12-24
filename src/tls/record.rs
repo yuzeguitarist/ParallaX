@@ -133,6 +133,11 @@ impl<R> TlsRecordReader<R> {
         (self.reader, pending)
     }
 
+    /// Shared access to the underlying reader without consuming buffered bytes.
+    pub fn get_ref(&self) -> &R {
+        &self.reader
+    }
+
     /// Mutable access to the underlying reader, for a caller that must interleave
     /// a raw write on the same stream between record reads while holding this
     /// long-lived reader. Bytes already buffered in the reader are preserved.
