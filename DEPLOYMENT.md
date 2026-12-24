@@ -40,7 +40,7 @@ bash scripts/deploy-vps.sh root@YOUR_VPS_IP cloudflare.com
 
 That command will:
 
-1. Generate a fresh config pair under `target/parallax-deploy/`, grouped by SSH target, SSH port, and service name.
+1. Generate a fresh config pair under `target/parallax-deploy/`, grouped by SSH target, SSH port, and service name. Fresh server configs inherit `plx init`'s fail-closed default `allowed_targets = ["*:80", "*:443"]` (HTTP/HTTPS forwarding only; customize `allowed_targets` or set a fixed `data_target` if other egress ports or reverse-proxy mode are needed).
 2. Validate the server and client configs (`plx check`).
 3. Probe the camouflage target (`plx probe`).
 4. Build a Linux `plx` binary locally and use Python 3 to read Cargo's artifact path.
@@ -376,6 +376,13 @@ host-only directory. New generations preserve earlier config pairs. In a checkou
 one process at a time can deploy an instance. If SSH does not report the outcome,
 the candidate files remain available at the path printed by the script.
 
+> **Migration note (`--reuse-config`):** Server configs now fail closed unless
+> either `server.data_target` (fixed reverse-proxy) or a non-empty
+> `server.allowed_targets` list is configured, never both. Reusing an older
+> server config that omits both fields fails `plx check` with
+> `EmptyForwardingPolicy` until you add one (for example,
+> `allowed_targets = ["*:80", "*:443"]` or `data_target = "host:port"`).
+
 For unattended / CI use:
 
 ```bash
@@ -488,3 +495,12 @@ Run `bash scripts/uninstall-vps.sh --help` for the full list.
 - Server config files are installed with mode `0600` and are validated by
   `plx serve` on every start — incorrect ownership or permissions cause
   the service to refuse to start.
+- Startup and `plx check` enforce the fail-closed server forwarding policy
+  (either `server.data_target` or a non-empty `server.allowed_targets` list,
+  never both); `plx check` prints a warning when an unrestricted `"*:*"`
+  wildcard rule is present.
+- Carrier stall and fallback-saturation protections — post-connect Linux
+  `TCP_USER_TIMEOUT = 30 s`, the 60 s server mux write-stall cap, and the
+  16-slot per-source ceiling on the shared 64-slot fallback/cap-shed pool — are
+  applied automatically by `plx serve` with no additional `sysctl` or `systemd`
+  unit-file changes required.

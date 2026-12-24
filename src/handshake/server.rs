@@ -36,8 +36,9 @@ use crate::protocol::command::MUX_CARRIER_SUSPECT_AFTER;
 
 use crate::{
     config::{
-        decode_base64_secret, decode_key32_secret, Config, ConfigError, DataAeadPolicy, Mode,
-        Nat64Prefix, SecretSource, ServerConfig, TcpMuxRecordProfile, TrafficConfig, UdpConfig,
+        decode_base64_secret, decode_key32_secret, AllowedTarget, Config, ConfigError,
+        DataAeadPolicy, Mode, Nat64Prefix, SecretSource, ServerConfig, TcpMuxRecordProfile,
+        TrafficConfig, UdpConfig,
     },
     crypto::{
         auth::{
@@ -188,10 +189,17 @@ const FALLBACK_IDLE_TIMEOUT_JITTER: Duration = Duration::from_secs(60);
 /// fds, reserved by the server's connection budget, without splice pipes/clones
 /// or native per-relay threads.
 /// Admission happens before spawning, so the budget also bounds waiting readers
-/// and lingering closes. When full, the accept loop waits with just its current
-/// socket rather than spawning more tasks or closing unread sockets with a RST.
+/// and lingering closes. When full (or when a source reaches its per-source
+/// fallback share), the accept loop fast-closes only the rejected socket (FIN +
+/// bounded non-blocking drain) without spawning a task or parking other accepts.
 const MAX_CONCURRENT_CAP_SHED_FALLBACKS: usize =
     crate::transport::tcp::MAX_CONCURRENT_CAP_SHED_FALLBACKS;
+/// Per-source ceiling within the 64-slot fallback/cap-shed pool (25% = 16).
+/// Guarantees no single IPv4 `/32` or IPv6 `/48` can monopolize all 64 fallback
+/// slots via cap-shed flooding and starve unrelated peers of origin-spliced
+/// responses, while still allowing cap-shed splices when `source_limiter` hits
+/// small caps (preserving H-1).
+const MAX_CAP_SHED_FALLBACKS_PER_SOURCE: u32 = (MAX_CONCURRENT_CAP_SHED_FALLBACKS / 4) as u32;
 
 /// Replayed-ClientHello close is detected only AFTER the full PQ exchange, so a
 /// replay's teardown lands at a near-fixed moment in the handshake (no server PQ
@@ -302,6 +310,11 @@ const MAX_SPEED_TEST_SAMPLES: u16 = 32;
 /// totals well under 30 MiB, far below this.
 const MAX_SPEED_TEST_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 const SERVER_MUX_FRAME_BATCH_LIMIT: usize = 64;
+/// Backstop on one server->client mux write window (at most ~1 MiB, so >=17 KiB/s
+/// never trips it): mirrors `CLIENT_MUX_WRITE_STALL_TIMEOUT` so a silently dead
+/// or non-reading client sheds in 60s instead of pinning target sockets and
+/// admission slots for the full 600–660s idle backstop.
+const SERVER_MUX_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Hard cap on concurrent mux substreams per authenticated connection. Excess
 /// `Open` frames are answered with `Reset` and never establish an outbound
 /// connection. The fd-based carrier limit reserves this many target sockets,
@@ -1020,6 +1033,12 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         server.source_ipv6_prefix_len,
         connection_limit,
     );
+    let fallback_source_limiter = SourceLimiter::new(
+        MAX_CAP_SHED_FALLBACKS_PER_SOURCE,
+        MAX_CAP_SHED_FALLBACKS_PER_SOURCE,
+        server.source_ipv6_prefix_len,
+        MAX_CONCURRENT_CAP_SHED_FALLBACKS,
+    );
     tracing::info!(
         connection_limit,
         "ParallaX server listening on {}",
@@ -1068,9 +1087,17 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
                 );
                 // Relay to the camouflage origin (H-1) so a prober still sees the
                 // origin ServerHello and cannot count our cap by the missing one;
-                // bounded by the shared fallback pool. If that reserve is full,
-                // close this socket without parking unrelated accepts.
-                drop(spawn_cap_shed_fallback(client, &server.fallback_addr).await);
+                // bounded by the shared fallback pool and its per-source ceiling.
+                // If either reserve is full, close this socket without parking
+                // unrelated accepts.
+                drop(
+                    spawn_cap_shed_fallback_for_source(
+                        client,
+                        &server.fallback_addr,
+                        Some((Arc::clone(&fallback_source_limiter), peer.ip())),
+                    )
+                    .await,
+                );
                 continue;
             }
         };
@@ -1087,7 +1114,14 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
                 // Release the unused source admission before attempting the
                 // reserved fallback pool; saturation never waits in accept.
                 drop(source_permit);
-                drop(spawn_cap_shed_fallback(client, &server.fallback_addr).await);
+                drop(
+                    spawn_cap_shed_fallback_for_source(
+                        client,
+                        &server.fallback_addr,
+                        Some((Arc::clone(&fallback_source_limiter), peer.ip())),
+                    )
+                    .await,
+                );
                 continue;
             }
             Err(TryAcquireError::Closed) => {
@@ -1101,6 +1135,7 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         let psk = Arc::clone(&psk);
         let replay_cache = Arc::clone(&replay_cache);
         let secrets = secrets.clone();
+        let fallback_source = Some((Arc::clone(&fallback_source_limiter), peer.ip()));
         tokio::spawn(async move {
             let connection_permit = Arc::new(connection_permit);
             if let Err(err) = handle_connection_with_replay(
@@ -1114,6 +1149,7 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
                 cid,
                 connection_permit,
                 source_permit,
+                fallback_source,
             )
             .await
             {
@@ -1151,6 +1187,7 @@ pub async fn handle_connection(
         Some(replay_cache),
         &secrets,
         cid,
+        None,
         None,
         None,
     )
@@ -1232,6 +1269,7 @@ async fn handle_connection_with_replay(
     cid: u64,
     admission: Arc<OwnedSemaphorePermit>,
     source: SourcePermit,
+    fallback_source: Option<(Arc<SourceLimiter>, IpAddr)>,
 ) -> Result<(), HandshakeServerError> {
     handle_connection_inner(
         client,
@@ -1244,6 +1282,7 @@ async fn handle_connection_with_replay(
         cid,
         Some(admission),
         Some(source),
+        fallback_source,
     )
     .await
 }
@@ -1260,6 +1299,7 @@ async fn handle_connection_inner(
     cid: u64,
     mut admission: Option<Arc<OwnedSemaphorePermit>>,
     mut source_slot: Option<SourcePermit>,
+    fallback_source: Option<(Arc<SourceLimiter>, IpAddr)>,
 ) -> Result<(), HandshakeServerError> {
     tune_tcp_stream(&client)?;
     tracing::info!(
@@ -1288,6 +1328,7 @@ async fn handle_connection_inner(
                 prefix,
                 predialed_origin,
                 &mut admission,
+                fallback_source.as_ref(),
             )
             .await?;
             return Ok(());
@@ -1302,6 +1343,7 @@ async fn handle_connection_inner(
                 first_record,
                 predialed_origin,
                 &mut admission,
+                fallback_source.as_ref(),
             )
             .await?;
         }
@@ -1334,6 +1376,7 @@ async fn handle_connection_inner(
                         first_record,
                         predialed_origin,
                         &mut admission,
+                        fallback_source.as_ref(),
                     )
                     .await;
                 }
@@ -1377,6 +1420,7 @@ async fn handle_connection_inner(
                         pending_to_fallback,
                         Some(PredialedOrigin::Ready(fallback)),
                         &mut admission,
+                        fallback_source.as_ref(),
                     )
                     .await;
                 }
@@ -1390,6 +1434,7 @@ async fn handle_connection_inner(
             run_authenticated_data_mode(
                 handshake,
                 config.data_target.as_deref(),
+                &config.allowed_targets,
                 &config.nat64_prefixes,
                 secrets.identity_secret_key(),
                 config.pq_mode,
@@ -1401,6 +1446,7 @@ async fn handle_connection_inner(
                 cid,
                 admission.take(),
                 source_slot.take(),
+                fallback_source,
             )
             .await?;
         }
@@ -1964,34 +2010,80 @@ async fn relay_admitted_fallback(
     prefix: Vec<u8>,
     origin: Option<PredialedOrigin>,
     admission: &mut Option<Arc<OwnedSemaphorePermit>>,
+    fallback_source: Option<&(Arc<SourceLimiter>, IpAddr)>,
 ) -> Result<(), HandshakeServerError> {
-    // Fallback relays consume their reserved client/origin FD pool, leaving the
-    // authenticated session pool available even for indefinitely active probes.
-    let Ok(_slot) = CAP_SHED_FALLBACK_SLOTS.try_acquire() else {
-        if let Some(origin) = origin {
-            if let Some(origin) = origin.into_stream().await {
-                tokio::join!(
-                    graceful_close_tcp_stream(client),
-                    graceful_close_tcp_stream(origin)
-                );
+    // Fallback relays consume their reserved client/origin FD pool (bounded both
+    // globally at 64 and per-source at 16), leaving the authenticated session pool
+    // available even for indefinitely active probes and preventing one source from
+    // starving unrelated peers of origin-spliced responses.
+    let _fallback_source_permit = match fallback_source {
+        Some((limiter, ip)) => match Arc::clone(limiter).try_admit(*ip) {
+            Some(permit) => Some(permit),
+            None => {
+                close_saturated_admitted_fallback(client, origin).await;
                 return Ok(());
             }
-        }
-        graceful_close_tcp_stream(client).await;
+        },
+        None => None,
+    };
+    let Ok(_slot) = CAP_SHED_FALLBACK_SLOTS.try_acquire() else {
+        drop(_fallback_source_permit);
+        close_saturated_admitted_fallback(client, origin).await;
         return Ok(());
     };
     drop(admission.take());
     relay_fallback_reusing_origin(client, fallback_addr, prefix, origin).await
 }
 
+async fn close_saturated_admitted_fallback(client: TcpStream, origin: Option<PredialedOrigin>) {
+    match origin {
+        Some(PredialedOrigin::Ready(origin) | PredialedOrigin::Forwarded(origin, _)) => {
+            tokio::join!(
+                graceful_close_tcp_stream(client),
+                graceful_close_tcp_stream(origin),
+            );
+        }
+        // Drop an in-flight Pending dial BEFORE draining `client` so its connect
+        // future is cancelled immediately instead of lingering for up to
+        // HANDSHAKE_TIMEOUT (or GRACEFUL_FIN_DRAIN_BUDGET) while tearing down.
+        Some(PredialedOrigin::Pending(dial)) => {
+            drop(dial);
+            graceful_close_tcp_stream(client).await;
+        }
+        None => {
+            graceful_close_tcp_stream(client).await;
+        }
+    }
+}
+
+async fn write_first_record_to_origin(
+    mut fallback: TcpStream,
+    bytes: &[u8],
+    write_timeout: Duration,
+) -> Result<TcpStream, HandshakeServerError> {
+    if bytes.is_empty() {
+        return Ok(fallback);
+    }
+    match timeout(write_timeout, fallback.write_all(bytes)).await {
+        Ok(Ok(())) => Ok(fallback),
+        Ok(Err(err)) => {
+            graceful_close_tcp_stream(fallback).await;
+            Err(HandshakeServerError::Io(err))
+        }
+        Err(_) => {
+            graceful_close_tcp_stream(fallback).await;
+            Err(HandshakeServerError::Timeout)
+        }
+    }
+}
+
 async fn connect_and_forward_to_fallback(
     fallback_addr: &str,
     first_client_record: &[u8],
 ) -> Result<TcpStream, HandshakeServerError> {
-    let mut fallback = connect_fallback_with_timeout(fallback_addr).await?;
+    let fallback = connect_fallback_with_timeout(fallback_addr).await?;
     tune_tcp_stream(&fallback)?;
-    fallback.write_all(first_client_record).await?;
-    Ok(fallback)
+    write_first_record_to_origin(fallback, first_client_record, HANDSHAKE_TIMEOUT).await
 }
 
 /// Obtain the camouflage origin for a splice and replay the bytes already read,
@@ -2013,11 +2105,14 @@ async fn forward_first_record_to_origin(
     };
     match predialed_origin {
         // Already connected and tuned by the pre-dial; only the replay is left.
-        Some(mut fallback) => fallback
-            .write_all(&first_client_record[forwarded.min(first_client_record.len())..])
+        Some(fallback) => {
+            write_first_record_to_origin(
+                fallback,
+                &first_client_record[forwarded.min(first_client_record.len())..],
+                HANDSHAKE_TIMEOUT,
+            )
             .await
-            .map(|()| fallback)
-            .map_err(HandshakeServerError::Io),
+        }
         None => connect_and_forward_to_fallback(fallback_addr, first_client_record).await,
     }
 }
@@ -2103,26 +2198,50 @@ async fn graceful_close_tcp_stream(mut stream: TcpStream) {
     graceful_fin_then_drain_stream(&mut stream).await;
 }
 
+async fn fast_close_saturated_fallback_client(mut client: TcpStream) {
+    // Never park the listener behind a full fallback pool or per-source quota.
+    // FIN first; drain only bytes already ready, with a fixed work bound and no task.
+    let _ = client.shutdown().await;
+    let mut scratch = [0u8; 4096];
+    for _ in 0..4 {
+        match client.try_read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    drop(client);
+}
+
 /// Reserve the entire cap-shed lifetime before creating a task. Saturation
 /// closes only this socket with bounded work and never parks the accept loop.
+#[cfg(test)]
 async fn spawn_cap_shed_fallback(
-    mut client: TcpStream,
+    client: TcpStream,
     fallback_addr: &str,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    spawn_cap_shed_fallback_for_source(client, fallback_addr, None).await
+}
+
+async fn spawn_cap_shed_fallback_for_source(
+    client: TcpStream,
+    fallback_addr: &str,
+    fallback_source: Option<(Arc<SourceLimiter>, IpAddr)>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let source_permit = match fallback_source {
+        Some((limiter, ip)) => match Arc::clone(&limiter).try_admit(ip) {
+            Some(permit) => Some(permit),
+            None => {
+                fast_close_saturated_fallback_client(client).await;
+                return None;
+            }
+        },
+        None => None,
+    };
     let slot = match CAP_SHED_FALLBACK_SLOTS.try_acquire() {
         Ok(slot) => slot,
         Err(_) => {
-            // Never park the listener behind a full fallback pool. FIN first;
-            // drain only bytes already ready, with a fixed work bound and no task.
-            let _ = client.shutdown().await;
-            let mut scratch = [0u8; 4096];
-            for _ in 0..4 {
-                match client.try_read(&mut scratch) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-            drop(client);
+            drop(source_permit);
+            fast_close_saturated_fallback_client(client).await;
             return None;
         }
     };
@@ -2130,6 +2249,7 @@ async fn spawn_cap_shed_fallback(
         client,
         fallback_addr.to_owned(),
         slot,
+        source_permit,
     )))
 }
 
@@ -2157,6 +2277,7 @@ async fn cap_shed_fallback(
     mut client: TcpStream,
     fallback_addr: String,
     _slot: CapShedFallbackSlot,
+    _fallback_source_permit: Option<SourcePermit>,
 ) {
     // Tune the client socket exactly as the healthy path does (`run_server_connection`).
     // Without this a cap-shed splice ran with Nagle on, default buffers and no
@@ -3039,6 +3160,7 @@ impl PrePqOriginBoundary {
 async fn run_authenticated_data_mode(
     mut handshake: AuthenticatedHandshake,
     fixed_data_target: Option<&str>,
+    allowed_targets: &[AllowedTarget],
     nat64_prefixes: &[Nat64Prefix],
     identity_secret_key: Arc<crate::process_hardening::MaskedSecret>,
     pq_mode: PqMode,
@@ -3050,6 +3172,7 @@ async fn run_authenticated_data_mode(
     cid: u64,
     mut admission: Option<Arc<OwnedSemaphorePermit>>,
     mut source_slot: Option<SourcePermit>,
+    fallback_source: Option<(Arc<SourceLimiter>, IpAddr)>,
 ) -> Result<(), HandshakeServerError> {
     handshake.session_keys.protect_secret_memory();
     let padding = PaddingProfile::from_config(traffic)?;
@@ -3183,7 +3306,8 @@ async fn run_authenticated_data_mode(
                             }
                         }
                         return Box::pin(relay_admitted_fallback(client, "", pending,
-                            Some(PredialedOrigin::Ready(fallback)), &mut admission)).await;
+                            Some(PredialedOrigin::Ready(fallback)), &mut admission,
+                            fallback_source.as_ref())).await;
                     }
                     Err(err) if client_records.at_record_boundary() && is_clean_close(&err) => {
                         graceful_close_pre_pq(
@@ -3920,6 +4044,7 @@ async fn run_authenticated_data_mode(
                                             session_keys: &handshake.session_keys,
                                             traffic,
                                             fixed_data_target,
+                                            allowed_targets,
                                             nat64_prefixes,
                                             cid,
                                             admission: admission.as_ref(),
@@ -3946,6 +4071,7 @@ async fn run_authenticated_data_mode(
                                 first_frames,
                                 ServerMuxContext {
                                     fixed_data_target,
+                                    allowed_targets,
                                     nat64_prefixes,
                                     timing,
                                     cover,
@@ -3975,6 +4101,7 @@ async fn run_authenticated_data_mode(
                             let target = connect_outbound_target(
                                 &target_addr,
                                 target_source,
+                                allowed_targets,
                                 nat64_prefixes,
                             )
                             .await?;
@@ -4067,6 +4194,7 @@ async fn run_authenticated_data_mode(
                                     pending,
                                     Some(PredialedOrigin::Ready(fallback)),
                                     &mut admission,
+                                    fallback_source.as_ref(),
                                 ))
                                 .await;
                             }
@@ -4400,13 +4528,91 @@ fn resolve_single_stream_connect_target<'a>(
     }
 }
 
+/// Pre-DNS forwarding-target authorization check for a client-chosen `host:port`.
+///
+/// Fails closed if `allowed_targets` is empty, if no rule authorizes the port,
+/// or if the requested host matches no rule and no IP/CIDR rule authorizes the
+/// port (preventing unnecessary DNS lookups for unauthorized destinations).
+/// Returns `(port, host_matched)` for the post-DNS IP/CIDR check.
+fn authorize_client_target_pre_dns(
+    target_addr: &str,
+    allowed_targets: &[AllowedTarget],
+) -> Result<(u16, bool), HandshakeServerError> {
+    if allowed_targets.is_empty() {
+        return Err(HandshakeServerError::OutboundTargetDenied);
+    }
+    let Some((host_raw, port_raw)) = target_addr.rsplit_once(':') else {
+        return Err(HandshakeServerError::OutboundTargetDenied);
+    };
+    if port_raw.is_empty() || !port_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HandshakeServerError::OutboundTargetDenied);
+    }
+    let Ok(port) = port_raw.parse::<u16>() else {
+        return Err(HandshakeServerError::OutboundTargetDenied);
+    };
+    if port == 0 || !AllowedTarget::is_valid_target_host(host_raw) {
+        return Err(HandshakeServerError::OutboundTargetDenied);
+    }
+    let host_matched = allowed_targets
+        .iter()
+        .any(|rule| rule.matches_port(port) && rule.matches_host(host_raw));
+    if host_matched {
+        return Ok((port, true));
+    }
+    // If the host is an IP literal (bracketed IPv6 or bare IPv4/IPv6) and failed
+    // `matches_host` (which checks IP/CIDR rules directly), DNS cannot change it;
+    // fail closed immediately.
+    let is_ip_literal = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|inner| inner.parse::<Ipv6Addr>().is_ok())
+        || host_raw.parse::<IpAddr>().is_ok();
+    if is_ip_literal {
+        return Err(HandshakeServerError::OutboundTargetDenied);
+    }
+    let has_ip_rule_for_port = allowed_targets
+        .iter()
+        .any(|rule| rule.matches_port(port) && rule.is_ip_or_cidr());
+    if !has_ip_rule_for_port {
+        return Err(HandshakeServerError::OutboundTargetDenied);
+    }
+    Ok((port, false))
+}
+
+/// Post-DNS check for a client-chosen target: enforces the mandatory public-IP
+/// SSRF screen first (never weakened by `allowed_targets`, including `"*:*"`),
+/// then—when authorization depended on an IP/CIDR rule—requires EVERY resolved
+/// address to match an authorized IP/CIDR rule for `port` (fail-closed against
+/// split-DNS).
+fn authorize_client_target_addrs(
+    port: u16,
+    host_matched: bool,
+    addrs: &[SocketAddr],
+    allowed_targets: &[AllowedTarget],
+    nat64_prefixes: &[Nat64Prefix],
+) -> Result<(), HandshakeServerError> {
+    validate_public_target_addrs_with_nat64(addrs, nat64_prefixes)?;
+    if !host_matched
+        && !addrs.iter().all(|addr| {
+            allowed_targets
+                .iter()
+                .any(|rule| rule.matches_port(port) && rule.matches_ip(addr.ip()))
+        })
+    {
+        return Err(HandshakeServerError::OutboundTargetDenied);
+    }
+    Ok(())
+}
+
 async fn connect_outbound_target(
     target_addr: &str,
     source: TargetSource,
+    allowed_targets: &[AllowedTarget],
     nat64_prefixes: &[Nat64Prefix],
 ) -> Result<TcpStream, HandshakeServerError> {
     // Only an operator-fixed destination may reach a private/loopback address; a
-    // client-chosen target is always screened against the public-address policy.
+    // client-chosen target is always screened against both the forwarding target
+    // allowlist and the public-address SSRF policy.
     if matches!(source, TargetSource::OperatorFixed) {
         return connect_tcp_with_timeout(target_addr).await;
     }
@@ -4417,7 +4623,7 @@ async fn connect_outbound_target(
     // already `HANDSHAKE_TIMEOUT`-bounded below.
     let addrs = timeout(
         HANDSHAKE_TIMEOUT,
-        resolve_public_target_addrs(target_addr, nat64_prefixes),
+        resolve_public_target_addrs(target_addr, allowed_targets, nat64_prefixes),
     )
     .await
     .map_err(|_| {
@@ -4436,8 +4642,10 @@ async fn connect_outbound_target(
 
 async fn resolve_public_target_addrs(
     target_addr: &str,
+    allowed_targets: &[AllowedTarget],
     nat64_prefixes: &[Nat64Prefix],
 ) -> Result<Vec<SocketAddr>, HandshakeServerError> {
+    let (port, host_matched) = authorize_client_target_pre_dns(target_addr, allowed_targets)?;
     // Map the resolver error to a host-free message too: std's getaddrinfo
     // wrapper does not normally echo the queried host, but the raw error would
     // otherwise be the one decrypted-target path left unscrubbed (this is logged
@@ -4457,7 +4665,7 @@ async fn resolve_public_target_addrs(
         )
         .into());
     }
-    validate_public_target_addrs_with_nat64(&addrs, nat64_prefixes)?;
+    authorize_client_target_addrs(port, host_matched, &addrs, allowed_targets, nat64_prefixes)?;
     Ok(addrs)
 }
 
@@ -5210,6 +5418,7 @@ const QUIC_RELAY_DONE_BACKSTOP: Duration = Duration::from_secs(120);
 #[derive(Clone, Copy)]
 struct ServerMuxContext<'a> {
     fixed_data_target: Option<&'a str>,
+    allowed_targets: &'a [AllowedTarget],
     nat64_prefixes: &'a [Nat64Prefix],
     timing: TimingProfile,
     cover: CoverTrafficProfile,
@@ -5255,6 +5464,16 @@ struct ServerMuxStreams {
     /// `PX1A` datagram streams: a full upload channel drops the datagram instead
     /// of waiting (and never sheds the stream), as a full UDP socket buffer would.
     datagrams: std::collections::HashSet<u32>,
+    /// Live streams whose supervisor task was just aborted (`Reset` / `shed`) and
+    /// is finishing synchronous cancellation/drop. Reclaimed one-shot before `Open`
+    /// at capacity in `server_mux_client_reader_loop` without ever bypassing
+    /// `MuxResetKeepsSlotUntilExit`.
+    aborted: std::collections::HashSet<u32>,
+    /// Live streams that just received their first client `Fin` and may finish
+    /// within a few scheduler polls. Cleared one-shot if the session remains at
+    /// capacity so long-lived half-closed downloads cannot amplify yields on
+    /// excess `Open` frames.
+    closing_fin: std::collections::HashSet<u32>,
 }
 
 impl ServerMuxStreams {
@@ -5263,6 +5482,14 @@ impl ServerMuxStreams {
             uploads: HashMap::new(),
             tasks: HashMap::new(),
             datagrams: std::collections::HashSet::new(),
+            aborted: std::collections::HashSet::new(),
+            closing_fin: std::collections::HashSet::new(),
+        }
+    }
+
+    fn note_fin(&mut self, stream_id: u32) {
+        if self.tasks.contains_key(&stream_id) {
+            self.closing_fin.insert(stream_id);
         }
     }
 
@@ -5272,6 +5499,8 @@ impl ServerMuxStreams {
         self.tasks.retain(|_, h| !h.is_finished());
         self.uploads.retain(|id, _| self.tasks.contains_key(id));
         self.datagrams.retain(|id| self.tasks.contains_key(id));
+        self.aborted.retain(|id| self.tasks.contains_key(id));
+        self.closing_fin.retain(|id| self.tasks.contains_key(id));
     }
 
     /// Number of substreams still holding a target fd (the `max_streams` admission
@@ -5288,6 +5517,8 @@ impl ServerMuxStreams {
     async fn teardown(&mut self) {
         self.uploads.clear();
         self.datagrams.clear();
+        self.aborted.clear();
+        self.closing_fin.clear();
         for handle in self.tasks.values() {
             handle.abort();
         }
@@ -5327,11 +5558,13 @@ enum DownlinkControl {
 /// and reaps the closed queue, purges it, or drops.
 struct RetainedQueueGuard {
     retained: Arc<AtomicUsize>,
+    reaped: Arc<Notify>,
 }
 
 impl Drop for RetainedQueueGuard {
     fn drop(&mut self) {
         self.retained.fetch_sub(1, Ordering::AcqRel);
+        self.reaped.notify_waiters();
     }
 }
 
@@ -5379,6 +5612,7 @@ struct ServerMuxDownlink {
     wake: Arc<Notify>,
     stream_queue_depth: usize,
     retained_queues: Arc<AtomicUsize>,
+    reaped: Arc<Notify>,
     bulk_feedback_enabled: bool,
     bulk_feedback_pending: Arc<AtomicBool>,
 }
@@ -5418,6 +5652,7 @@ impl ServerMuxDownlink {
         self.retained_queues.fetch_add(1, Ordering::AcqRel);
         RetainedQueueGuard {
             retained: Arc::clone(&self.retained_queues),
+            reaped: Arc::clone(&self.reaped),
         }
     }
 
@@ -5778,6 +6013,7 @@ fn server_mux_downlink_with_feedback(
             wake: Arc::clone(&wake),
             stream_queue_depth,
             retained_queues: Arc::new(AtomicUsize::new(0)),
+            reaped: Arc::new(Notify::new()),
             bulk_feedback_enabled,
             bulk_feedback_pending: Arc::clone(&bulk_feedback_pending),
         },
@@ -5798,6 +6034,7 @@ fn server_mux_downlink_with_feedback(
 /// task, which outlives the borrowed reader-loop context.
 struct ServerMuxStreamContext {
     fixed_data_target: Option<String>,
+    allowed_targets: Vec<AllowedTarget>,
     nat64_prefixes: Vec<Nat64Prefix>,
     timing: TimingProfile,
     chunk_size: usize,
@@ -5845,19 +6082,25 @@ async fn server_mux_upstream_task(
         drop(connect_payload);
         crate::process_hardening::exclude_from_core_dump("mux.upstream.initial_payload", &initial);
 
-        let mut target =
-            match connect_outbound_target(&target_addr, target_source, &ctx.nat64_prefixes).await {
-                Ok(target) => target,
-                Err(_) => {
-                    tracing::debug!(
-                        cid = ctx.cid,
-                        stream_id,
-                        "mux outbound connect failed; resetting stream"
-                    );
-                    let _ = downlink.reset().await;
-                    return;
-                }
-            };
+        let mut target = match connect_outbound_target(
+            &target_addr,
+            target_source,
+            &ctx.allowed_targets,
+            &ctx.nat64_prefixes,
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(_) => {
+                tracing::debug!(
+                    cid = ctx.cid,
+                    stream_id,
+                    "mux outbound connect failed; resetting stream"
+                );
+                let _ = downlink.reset().await;
+                return;
+            }
+        };
         if tune_tcp_stream(&target).is_err() {
             tracing::debug!(
                 cid = ctx.cid,
@@ -6492,6 +6735,7 @@ struct ServerMuxQuicContext<'a> {
     session_keys: &'a crate::crypto::session::SessionKeys,
     traffic: TrafficConfig,
     fixed_data_target: Option<&'a str>,
+    allowed_targets: &'a [AllowedTarget],
     nat64_prefixes: &'a [Nat64Prefix],
     cid: u64,
     admission: Option<&'a Arc<OwnedSemaphorePermit>>,
@@ -6622,6 +6866,7 @@ async fn run_authenticated_mux_quic_data_mode(
             };
         let traffic = context.traffic;
         let fixed_data_target = context.fixed_data_target.map(str::to_owned);
+        let allowed_targets = context.allowed_targets.to_vec();
         let nat64_prefixes = context.nat64_prefixes.to_vec();
         let cid = context.cid;
         let substream_conn = conn.clone();
@@ -6637,6 +6882,7 @@ async fn run_authenticated_mux_quic_data_mode(
                 server_seal,
                 traffic,
                 fixed_data_target.as_deref(),
+                &allowed_targets,
                 &nat64_prefixes,
                 cid,
                 stream_id,
@@ -6711,6 +6957,7 @@ async fn serve_mux_quic_substream(
     server_seal: DataRecordCodec,
     traffic: TrafficConfig,
     fixed_data_target: Option<&str>,
+    allowed_targets: &[AllowedTarget],
     nat64_prefixes: &[Nat64Prefix],
     cid: u64,
     stream_id: u64,
@@ -6723,6 +6970,7 @@ async fn serve_mux_quic_substream(
         server_seal,
         traffic,
         fixed_data_target,
+        allowed_targets,
         nat64_prefixes,
         cid,
         stream_id,
@@ -6741,6 +6989,7 @@ async fn serve_mux_quic_substream_with_timeouts(
     server_seal: DataRecordCodec,
     traffic: TrafficConfig,
     fixed_data_target: Option<&str>,
+    allowed_targets: &[AllowedTarget],
     nat64_prefixes: &[Nat64Prefix],
     cid: u64,
     stream_id: u64,
@@ -6760,6 +7009,7 @@ async fn serve_mux_quic_substream_with_timeouts(
         server_seal,
         traffic,
         fixed_data_target,
+        allowed_targets,
         nat64_prefixes,
         cid,
         stream_id,
@@ -6787,6 +7037,7 @@ async fn serve_mux_quic_substream_inner(
     server_seal: DataRecordCodec,
     traffic: TrafficConfig,
     fixed_data_target: Option<&str>,
+    allowed_targets: &[AllowedTarget],
     nat64_prefixes: &[Nat64Prefix],
     cid: u64,
     stream_id: u64,
@@ -6849,7 +7100,9 @@ async fn serve_mux_quic_substream_inner(
     }
     let (target_addr, target_source, initial_payload) =
         resolve_connect_target(&mut first_record[first_range], fixed_data_target)?;
-    let target = connect_outbound_target(&target_addr, target_source, nat64_prefixes).await?;
+    let target =
+        connect_outbound_target(&target_addr, target_source, allowed_targets, nat64_prefixes)
+            .await?;
     tune_tcp_stream(&target)?;
     let (target_read, target_write) =
         write_initial_target_payload(target, initial_payload, target_write_timeout).await?;
@@ -6936,6 +7189,9 @@ where
             && bulk_feedback.observe_payload_bytes(frame.payload.len(), &mut feedback_rng)
         {
             downlink.request_bulk_feedback();
+        }
+        if frame.kind == MuxFrameKind::Open {
+            reclaim_closing_mux_slots(&mut streams, &downlink, context.max_streams).await;
         }
         let dispatch = process_server_mux_frame(
             MuxFrameRef {
@@ -7071,9 +7327,81 @@ where
             {
                 downlink.request_bulk_feedback();
             }
+            if frame.kind == MuxFrameKind::Open {
+                reclaim_closing_mux_slots(&mut streams, &downlink, context.max_streams).await;
+            }
             process_server_mux_frame(frame, &mut streams, &downlink, context, &payload_pool)
                 .await?;
             frames = &frames[used..];
+        }
+    }
+}
+
+/// Gives recently aborted (`Reset` / `shed`) or first-`Fin` substreams and
+/// purged download queues a short, bounded opportunity to finish dropping
+/// before `Open` enforces `max_streams`.
+///
+/// Called from `server_mux_client_reader_loop` ahead of `process_server_mux_frame`:
+/// this eliminates spurious `Reset`s on immediate `Reset`/`Fin` -> `Open` slot
+/// reuse under matching `client == server` caps without ever weakening
+/// `MuxResetKeepsSlotUntilExit` (admission inside `process_server_mux_frame`
+/// still strictly requires both `live_count` and `retained_queues` `< max_streams`).
+async fn reclaim_closing_mux_slots(
+    streams: &mut ServerMuxStreams,
+    downlink: &ServerMuxDownlink,
+    max_streams: usize,
+) {
+    const MAX_RECLAIM_YIELDS: usize = 8;
+    const ABORTED_RECLAIM_WAIT: Duration = Duration::from_millis(5);
+
+    let aborted_before = streams.aborted.len();
+    let mut live = streams.live_count();
+    let mut reclaimed_aborted = streams.aborted.len() < aborted_before && live < max_streams;
+    if live >= max_streams && !streams.aborted.is_empty() {
+        // Pop one-shot so an aborted task that does not exit promptly can never
+        // be awaited again on subsequent excess Opens.
+        if let Some(&aborted_id) = streams.aborted.iter().next() {
+            streams.aborted.remove(&aborted_id);
+            if let Some(handle) = streams.tasks.get_mut(&aborted_id) {
+                let _ = timeout(ABORTED_RECLAIM_WAIT, handle).await;
+                live = streams.live_count();
+                reclaimed_aborted = live < max_streams;
+            }
+        }
+    }
+    if live >= max_streams && !streams.closing_fin.is_empty() {
+        downlink.wake.notify_one();
+        for _ in 0..MAX_RECLAIM_YIELDS {
+            tokio::task::yield_now().await;
+            live = streams.live_count();
+            if live < max_streams || streams.closing_fin.is_empty() {
+                break;
+            }
+        }
+        // One-shot guard: if live tasks still fill the session after yielding
+        // (e.g. long-lived half-closed downloads after client Fin), clear
+        // `closing_fin` so excess Opens cannot amplify yields.
+        if live >= max_streams {
+            streams.closing_fin.clear();
+        }
+    }
+
+    if live < max_streams && downlink.retained_queues() >= max_streams {
+        downlink.wake.notify_one();
+        for _ in 0..MAX_RECLAIM_YIELDS {
+            tokio::task::yield_now().await;
+            if downlink.retained_queues() < max_streams {
+                break;
+            }
+        }
+        if reclaimed_aborted && downlink.retained_queues() >= max_streams {
+            let reaped = downlink.reaped.notified();
+            tokio::pin!(reaped);
+            reaped.as_mut().enable();
+            downlink.wake.notify_one();
+            if downlink.retained_queues() >= max_streams {
+                let _ = timeout(ABORTED_RECLAIM_WAIT, reaped).await;
+            }
         }
     }
 }
@@ -7155,6 +7483,7 @@ async fn process_server_mux_frame(
                 let request = Zeroizing::new(frame.payload.to_vec());
                 let udp_ctx = ServerMuxUdpContext {
                     fixed_data_target: context.fixed_data_target.is_some(),
+                    allowed_targets: context.allowed_targets.to_vec(),
                     nat64_prefixes: context.nat64_prefixes.to_vec(),
                     max_datagram: MuxFrame::max_payload_len(context.chunk_size),
                     cid: context.cid,
@@ -7188,6 +7517,7 @@ async fn process_server_mux_frame(
                 mpsc::channel::<Zeroizing<Vec<u8>>>(SERVER_MUX_UPLOAD_CHANNEL);
             let stream_ctx = ServerMuxStreamContext {
                 fixed_data_target: context.fixed_data_target.map(str::to_owned),
+                allowed_targets: context.allowed_targets.to_vec(),
                 nat64_prefixes: context.nat64_prefixes.to_vec(),
                 timing: context.timing,
                 chunk_size: context.chunk_size,
@@ -7286,7 +7616,9 @@ async fn process_server_mux_frame(
             // channel closes and the substream's task half-closes the target write
             // (the target can keep streaming back). The task (and its slot) stays live
             // until the target->client direction also finishes.
-            streams.uploads.remove(&frame.stream_id);
+            if streams.uploads.remove(&frame.stream_id).is_some() {
+                streams.note_fin(frame.stream_id);
+            }
         }
         MuxFrameKind::Reset => {
             // Full stream teardown: drop the upload sender AND abort the task.
@@ -7297,6 +7629,7 @@ async fn process_server_mux_frame(
             streams.uploads.remove(&frame.stream_id);
             if let Some(handle) = streams.tasks.get(&frame.stream_id) {
                 handle.abort();
+                streams.aborted.insert(frame.stream_id);
             }
             downlink.purge(frame.stream_id).await?;
         }
@@ -7318,6 +7651,7 @@ async fn shed_server_mux_substream(
     streams.uploads.remove(&stream_id);
     if let Some(handle) = streams.tasks.get(&stream_id) {
         handle.abort();
+        streams.aborted.insert(stream_id);
     }
     downlink.purge(stream_id).await?;
     downlink.reset_unregistered(stream_id).await
@@ -7363,6 +7697,7 @@ impl UdpAssociationIdle {
 struct ServerMuxUdpContext {
     /// An operator-fixed `data_target` is a TCP service: UDP is refused outright.
     fixed_data_target: bool,
+    allowed_targets: Vec<AllowedTarget>,
     nat64_prefixes: Vec<Nat64Prefix>,
     /// Largest datagram one DATA frame can carry on this session.
     max_datagram: usize,
@@ -7389,6 +7724,7 @@ pub(crate) fn allow_udp_test_target(addr: SocketAddr) {
 /// address.
 async fn connect_udp_association_target(
     target_addr: &str,
+    allowed_targets: &[AllowedTarget],
     nat64_prefixes: &[Nat64Prefix],
 ) -> Result<(tokio::net::UdpSocket, SocketAddr), HandshakeServerError> {
     #[cfg(test)]
@@ -7405,10 +7741,13 @@ async fn connect_udp_association_target(
     #[cfg(not(test))]
     let test_allowed: Option<Vec<SocketAddr>> = None;
     let addrs = match test_allowed {
-        Some(addrs) => addrs,
+        Some(addrs) => {
+            authorize_client_target_pre_dns(target_addr, allowed_targets)?;
+            addrs
+        }
         None => timeout(
             HANDSHAKE_TIMEOUT,
-            resolve_public_target_addrs(target_addr, nat64_prefixes),
+            resolve_public_target_addrs(target_addr, allowed_targets, nat64_prefixes),
         )
         .await
         .map_err(|_| {
@@ -7472,7 +7811,13 @@ async fn server_mux_udp_task(
             }
         };
         drop(request);
-        let socket = match connect_udp_association_target(&target_addr, &ctx.nat64_prefixes).await {
+        let socket = match connect_udp_association_target(
+            &target_addr,
+            &ctx.allowed_targets,
+            &ctx.nat64_prefixes,
+        )
+        .await
+        {
             Ok((socket, _)) => socket,
             Err(_) => {
                 tracing::debug!(cid = ctx.cid, stream_id, "UDP associate target refused");
@@ -7844,6 +8189,7 @@ where
     let mut cover_sleep = Box::pin(sleep(cover.sample_interval(&mut rng)));
     let mut batch = Vec::with_capacity(SERVER_MUX_FRAME_BATCH_LIMIT);
     let mut record_budget = MuxRecordBudget::new(record_profile);
+    let write_stall = idle.min(SERVER_MUX_WRITE_STALL_TIMEOUT);
     // While set and in the future, the client link is the bottleneck: write
     // fair-sized batches (see `SERVER_MUX_FAIR_BATCH_BYTES`).
     let mut link_bound_until: Option<Instant> = None;
@@ -7851,7 +8197,7 @@ where
     loop {
         if cover.is_enabled() && cover_sleep.is_elapsed() {
             match timeout(
-                idle,
+                write_stall,
                 write_server_mux_frame(
                     client_write,
                     &mut server_seal,
@@ -7891,7 +8237,7 @@ where
             }
             if downlink.take_bulk_feedback() {
                 match timeout(
-                    idle,
+                    write_stall,
                     write_server_mux_bulk_feedback(
                         client_write,
                         &mut server_seal,
@@ -7928,7 +8274,7 @@ where
             RelayWriteLog::new(cid, "server->client", "server-mux-writer"),
             &payload_pool,
             &mut record_budget,
-            (idle, Some(&activity)),
+            (write_stall, Some(&activity)),
         )
         .await?;
         if waited >= SERVER_MUX_LINK_BOUND_WAIT {
@@ -11273,9 +11619,16 @@ mod tests {
         let admissions = Arc::new(Semaphore::new(1));
         let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
         let relay = tokio::spawn(async move {
-            relay_admitted_fallback(server, &fallback, Vec::new(), None, &mut Some(admission))
-                .await
-                .unwrap();
+            relay_admitted_fallback(
+                server,
+                &fallback,
+                Vec::new(),
+                None,
+                &mut Some(admission),
+                None,
+            )
+            .await
+            .unwrap();
         });
         let (origin, _) = timeout(Duration::from_secs(1), origin_listener.accept())
             .await
@@ -11345,6 +11698,7 @@ mod tests {
                 handshake,
                 None,
                 &[],
+                &[],
                 Arc::new(crate::process_hardening::MaskedSecret::new(&[1; 32])),
                 PqMode::Legacy,
                 DataAeadPolicy::Auto,
@@ -11354,6 +11708,7 @@ mod tests {
                 Some(pending),
                 1,
                 Some(admission),
+                None,
                 None,
             )
             .await
@@ -11466,6 +11821,7 @@ mod tests {
                     handshake,
                     None,
                     &[],
+                    &[],
                     identity_secret,
                     PqMode::Legacy,
                     DataAeadPolicy::Auto,
@@ -11475,6 +11831,7 @@ mod tests {
                     Some(pending),
                     1,
                     Some(admission),
+                    None,
                     None,
                 )
                 .await
@@ -13614,6 +13971,7 @@ mod tests {
         let idle = Duration::from_millis(100);
         let context = ServerMuxContext {
             fixed_data_target: None,
+            allowed_targets: &[],
             nat64_prefixes: &[],
             timing: TimingProfile::from_config(traffic),
             cover: CoverTrafficProfile::from_config(traffic),
@@ -13744,6 +14102,7 @@ mod tests {
                 stream,
                 ServerMuxStreamContext {
                     fixed_data_target: Some(listener.local_addr().unwrap().to_string()),
+                    allowed_targets: vec![],
                     nat64_prefixes: vec![],
                     timing: TimingProfile::from_config(traffic),
                     chunk_size: max_plaintext_len(0),
@@ -13838,6 +14197,7 @@ mod tests {
     fn udp_ctx(max_datagram: usize, idle: Duration) -> ServerMuxUdpContext {
         ServerMuxUdpContext {
             fixed_data_target: false,
+            allowed_targets: vec![AllowedTarget::any()],
             nat64_prefixes: Vec::new(),
             max_datagram,
             cid: 1,
@@ -14244,6 +14604,7 @@ mod tests {
                 stream,
                 ServerMuxStreamContext {
                     fixed_data_target: Some(listener.local_addr().unwrap().to_string()),
+                    allowed_targets: vec![],
                     nat64_prefixes: vec![],
                     timing: TimingProfile::from_config(traffic),
                     chunk_size: max_plaintext_len(0),
@@ -14306,6 +14667,7 @@ mod tests {
             stream,
             ServerMuxStreamContext {
                 fixed_data_target: Some(target),
+                allowed_targets: vec![],
                 nat64_prefixes: vec![],
                 timing: TimingProfile::from_config(TrafficConfig::default()),
                 chunk_size: max_plaintext_len(0),
@@ -14405,6 +14767,7 @@ mod tests {
             stream,
             ServerMuxStreamContext {
                 fixed_data_target: Some(listener.local_addr().unwrap().to_string()),
+                allowed_targets: vec![],
                 nat64_prefixes: vec![],
                 timing: TimingProfile::from_config(traffic),
                 chunk_size: max_plaintext_len(traffic.max_padding),
@@ -14473,6 +14836,7 @@ mod tests {
             stream_downlink,
             ServerMuxStreamContext {
                 fixed_data_target: Some(target_addr),
+                allowed_targets: vec![],
                 nat64_prefixes: vec![],
                 timing: TimingProfile::from_config(traffic),
                 chunk_size: max_plaintext_len(traffic.max_padding),
@@ -14538,6 +14902,7 @@ mod tests {
         // live outbound target is needed to prove the refusal path.
         let context = ServerMuxContext {
             fixed_data_target: None,
+            allowed_targets: &[],
             nat64_prefixes: &[],
             timing: TimingProfile::from_config(traffic),
             cover: CoverTrafficProfile::from_config(traffic),
@@ -14582,6 +14947,7 @@ mod tests {
         let traffic = TrafficConfig::default();
         let context = ServerMuxContext {
             fixed_data_target: None,
+            allowed_targets: &[],
             nat64_prefixes: &[],
             timing: TimingProfile::from_config(traffic),
             cover: CoverTrafficProfile::from_config(traffic),
@@ -14628,6 +14994,7 @@ mod tests {
         let traffic = TrafficConfig::default();
         let context = ServerMuxContext {
             fixed_data_target: None,
+            allowed_targets: &[],
             nat64_prefixes: &[],
             timing: TimingProfile::from_config(traffic),
             cover: CoverTrafficProfile::from_config(traffic),
@@ -14689,21 +15056,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mux_reclaim_closing_slots_reaps_aborted_and_bounds_half_closed_fin() {
+        let traffic = TrafficConfig::default();
+        let context = ServerMuxContext {
+            fixed_data_target: None,
+            allowed_targets: &[],
+            nat64_prefixes: &[],
+            timing: TimingProfile::from_config(traffic),
+            cover: CoverTrafficProfile::from_config(traffic),
+            chunk_size: max_plaintext_len(traffic.max_padding),
+            max_streams: 1,
+            admission: None,
+            cid: 1,
+            target_write_timeout: MUX_TARGET_WRITE_TIMEOUT,
+            idle_timeout: fallback_idle_timeout(),
+        };
+        let (downlink, mut scheduler) = server_mux_downlink(1);
+        let pool = MuxPayloadPool::with_capacity(1024);
+        let mut streams = ServerMuxStreams::new();
+
+        // Unknown Reset/Fin must never populate aborted/closing_fin.
+        process_server_mux_frame(
+            MuxFrameRef {
+                stream_id: 99,
+                kind: MuxFrameKind::Reset,
+                payload: &[],
+            },
+            &mut streams,
+            &downlink,
+            context,
+            &pool,
+        )
+        .await
+        .unwrap();
+        process_server_mux_frame(
+            MuxFrameRef {
+                stream_id: 99,
+                kind: MuxFrameKind::Fin,
+                payload: &[],
+            },
+            &mut streams,
+            &downlink,
+            context,
+            &pool,
+        )
+        .await
+        .unwrap();
+        assert!(streams.aborted.is_empty());
+        assert!(streams.closing_fin.is_empty());
+
+        // 1) Aborted live task + retained queue: reclaim waits for cancellation &
+        //    writer purge so an immediate replacement Open succeeds at cap=1.
+        let _tx = downlink.register(1).await.unwrap();
+        streams
+            .tasks
+            .insert(1, tokio::spawn(std::future::pending()));
+        let writer = tokio::spawn(async move {
+            loop {
+                scheduler.drain_control();
+                if !scheduler.control_open {
+                    break;
+                }
+                tokio::select! {
+                    control = scheduler.control.recv() => match control {
+                        Some(ctrl) => scheduler.apply_queued(ctrl),
+                        None => break,
+                    },
+                    _ = scheduler.wake.notified() => {}
+                }
+            }
+        });
+        process_server_mux_frame(
+            MuxFrameRef {
+                stream_id: 1,
+                kind: MuxFrameKind::Reset,
+                payload: &[],
+            },
+            &mut streams,
+            &downlink,
+            context,
+            &pool,
+        )
+        .await
+        .unwrap();
+        assert!(streams.aborted.contains(&1));
+        reclaim_closing_mux_slots(&mut streams, &downlink, context.max_streams).await;
+        assert_eq!(streams.live_count(), 0);
+        assert_eq!(downlink.retained_queues(), 0);
+        assert!(streams.aborted.is_empty());
+
+        // 2) Long-lived half-closed Fin: first Fin populates closing_fin, duplicate
+        //    Fin does not, and one reclaim attempt at capacity clears closing_fin
+        //    one-shot so excess Opens cannot amplify yields.
+        let (upload_tx, _upload_rx) = mpsc::channel(1);
+        streams.uploads.insert(3, upload_tx);
+        streams
+            .tasks
+            .insert(3, tokio::spawn(std::future::pending()));
+        process_server_mux_frame(
+            MuxFrameRef {
+                stream_id: 3,
+                kind: MuxFrameKind::Fin,
+                payload: &[],
+            },
+            &mut streams,
+            &downlink,
+            context,
+            &pool,
+        )
+        .await
+        .unwrap();
+        assert!(streams.closing_fin.contains(&3));
+        reclaim_closing_mux_slots(&mut streams, &downlink, context.max_streams).await;
+        assert_eq!(streams.live_count(), 1);
+        assert!(
+            streams.closing_fin.is_empty(),
+            "long-lived half-closed download must clear closing_fin one-shot"
+        );
+        // Duplicate Fin on the same half-closed stream must not re-insert into closing_fin.
+        process_server_mux_frame(
+            MuxFrameRef {
+                stream_id: 3,
+                kind: MuxFrameKind::Fin,
+                payload: &[],
+            },
+            &mut streams,
+            &downlink,
+            context,
+            &pool,
+        )
+        .await
+        .unwrap();
+        assert!(streams.closing_fin.is_empty());
+
+        streams.teardown().await;
+        drop(downlink);
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires loopback TCP sockets"]
-    async fn mux_four_targets_keep_carrier_admission_until_cancelled_tasks_drop() {
+    async fn mux_default_targets_keep_carrier_admission_until_cancelled_tasks_drop() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_addr = listener.local_addr().unwrap().to_string();
         let admissions = Arc::new(Semaphore::new(1));
         let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
         let traffic = TrafficConfig::default();
-        assert_eq!(traffic.max_concurrent_streams, 4);
+        assert_eq!(traffic.max_concurrent_streams, 16);
+        let max_streams = traffic.max_concurrent_streams as usize;
         let context = ServerMuxContext {
             fixed_data_target: Some(&target_addr),
+            allowed_targets: &[],
             nat64_prefixes: &[],
             timing: TimingProfile::from_config(traffic),
             cover: CoverTrafficProfile::from_config(traffic),
             chunk_size: max_plaintext_len(traffic.max_padding),
-            max_streams: traffic.max_concurrent_streams as usize,
+            max_streams,
             admission: Some(&admission),
             cid: 1,
             target_write_timeout: MUX_TARGET_WRITE_TIMEOUT,
@@ -14713,7 +15221,7 @@ mod tests {
         let pool = MuxPayloadPool::with_capacity(1024);
         let mut streams = ServerMuxStreams::new();
         let mut targets = Vec::new();
-        for stream_id in 1..=4 {
+        for stream_id in 1..=(max_streams as u32) {
             let payload = ConnectRequest {
                 host: "example.com".into(),
                 port: 443,
@@ -14743,10 +15251,11 @@ mod tests {
             assert_eq!(initial, [stream_id as u8]);
             targets.push(target);
         }
-        assert_eq!(streams.live_count(), 4);
+        assert_eq!(streams.live_count(), max_streams);
+        let excess_id = (max_streams as u32) + 1;
         process_server_mux_frame(
             MuxFrameRef {
-                stream_id: 5,
+                stream_id: excess_id,
                 kind: MuxFrameKind::Open,
                 payload: &[],
             },
@@ -14757,10 +15266,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!streams.tasks.contains_key(&5));
+        assert!(!streams.tasks.contains_key(&excess_id));
         assert!(drain_downlink(&mut scheduler)
             .iter()
-            .any(|frame| { frame.stream_id == 5 && frame.kind == MuxFrameKind::Reset }));
+            .any(|frame| { frame.stream_id == excess_id && frame.kind == MuxFrameKind::Reset }));
 
         // This is the reader's cancellation path: Drop aborts the children but
         // must not return the carrier's reserved fds before those children close.
@@ -15408,6 +15917,7 @@ mod tests {
         let traffic = TrafficConfig::default();
         let context = ServerMuxContext {
             fixed_data_target: None,
+            allowed_targets: &[],
             nat64_prefixes: &[],
             timing: TimingProfile::from_config(traffic),
             cover: CoverTrafficProfile::from_config(traffic),
@@ -15661,6 +16171,7 @@ mod tests {
                 session_keys: &session_keys,
                 traffic: TrafficConfig::default(),
                 fixed_data_target: Some(&target_addr),
+                allowed_targets: &[],
                 nat64_prefixes: &[],
                 cid: 1,
                 admission: Some(&admission),
@@ -17217,6 +17728,7 @@ mod tests {
                 1,
                 None,
                 Some(slot),
+                None,
             )
             .await
             .unwrap();
@@ -17261,6 +17773,7 @@ mod tests {
             listen: "127.0.0.1:0".parse().unwrap(),
             fallback_addr: fallback_addr.to_string(),
             data_target: None,
+            allowed_targets: vec![],
             nat64_prefixes: vec![],
             private_key: STANDARD.encode(server_keys.private).into(),
             identity_secret_key: STANDARD.encode(&server_identity_keys.secret).into(),
@@ -18617,6 +19130,111 @@ mod tests {
         drop((stream, downlink));
     }
 
+    #[tokio::test]
+    async fn mux_writer_caps_write_stall_below_600s_idle_across_all_write_paths() {
+        use crate::crypto::session::{AeadCodec, KEY_LEN, NONCE_LEN};
+        use crate::protocol::data::{max_plaintext_len, DataRecordCodec};
+
+        struct StalledWriter(Arc<Notify>);
+        impl LegWriter for StalledWriter {
+            async fn write_records(&mut self, _bytes: &[u8]) -> io::Result<()> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+            async fn shutdown(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Path {
+            Data,
+            BulkFeedback,
+            Cover,
+        }
+
+        for path in [Path::Data, Path::BulkFeedback, Path::Cover] {
+            tokio::time::pause();
+            let codec = DataRecordCodec::new(
+                AeadCodec::new([0x52_u8; KEY_LEN], [0x63_u8; NONCE_LEN]),
+                PaddingProfile::new(0, 0).unwrap(),
+                SERVER_TO_CLIENT_AAD,
+            );
+            let chunk_size = max_plaintext_len(0);
+            let payload_pool = MuxPayloadPool::with_capacity(MuxFrame::max_payload_len(chunk_size));
+            let (downlink, scheduler) =
+                server_mux_downlink_with_feedback(4, matches!(path, Path::BulkFeedback));
+            let _keep_stream = match path {
+                Path::Data => {
+                    let s = downlink.register(1).await.unwrap();
+                    s.send(MuxFrameKind::Data, b"payload".to_vec())
+                        .await
+                        .unwrap();
+                    Some(s)
+                }
+                Path::BulkFeedback => {
+                    downlink.request_bulk_feedback();
+                    None
+                }
+                Path::Cover => None,
+            };
+            let cover = match path {
+                Path::Cover => CoverTrafficProfile::from_config(TrafficConfig {
+                    cover_min_interval_ms: 10,
+                    cover_max_interval_ms: 10,
+                    ..TrafficConfig::default()
+                }),
+                _ => CoverTrafficProfile::from_config(TrafficConfig::default()),
+            };
+            let entered = Arc::new(Notify::new());
+            let task = tokio::spawn({
+                let entered = Arc::clone(&entered);
+                async move {
+                    let mut writer = StalledWriter(entered);
+                    server_mux_writer_loop(
+                        &mut writer,
+                        codec,
+                        scheduler,
+                        cover,
+                        9,
+                        payload_pool,
+                        Duration::from_secs(600),
+                        Arc::new(AtomicU64::new(relay_now_millis())),
+                        TcpMuxRecordProfile::Off,
+                    )
+                    .await
+                }
+            });
+
+            // Wait until the write path has actually entered `write_records` (for
+            // Cover, paused time auto-advances past the 10ms cover timer).
+            entered.notified().await;
+            tokio::time::advance(SERVER_MUX_WRITE_STALL_TIMEOUT - Duration::from_secs(1)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !task.is_finished(),
+                "{path:?} write must not shed before SERVER_MUX_WRITE_STALL_TIMEOUT"
+            );
+            tokio::time::advance(Duration::from_secs(2)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                task.is_finished(),
+                "{path:?} write must shed at SERVER_MUX_WRITE_STALL_TIMEOUT (60s), not 600s"
+            );
+            tokio::time::resume();
+            let res = task.await.unwrap();
+            assert!(
+                matches!(res, Err(HandshakeServerError::Timeout)),
+                "{path:?} expected Timeout, got {res:?}"
+            );
+            drop((_keep_stream, downlink));
+        }
+    }
+
     fn hrr_fixture_echoing_session_id(session_id: &[u8]) -> Vec<u8> {
         let mut hrr = vec![
             0x16, 0x03, 0x03, 0x00, 0x58, 0x02, 0x00, 0x00, 0x54, 0x03, 0x03,
@@ -18981,6 +19599,7 @@ mod tests {
         let traffic = TrafficConfig::default();
         let context = ServerMuxContext {
             fixed_data_target: None,
+            allowed_targets: &[],
             nat64_prefixes: &[],
             timing: TimingProfile::from_config(traffic),
             cover: CoverTrafficProfile::from_config(traffic),
@@ -19296,6 +19915,7 @@ mod tests {
                 server_seal,
                 traffic,
                 Some(&target_addr),
+                &[],
                 &[],
                 27,
                 stream_id,
@@ -19799,6 +20419,7 @@ mod tests {
                 handshake,
                 None,
                 &[],
+                &[],
                 identity_secret,
                 PqMode::Legacy,
                 DataAeadPolicy::Auto,
@@ -19807,6 +20428,7 @@ mod tests {
                 &UdpConfig::default(),
                 Some(pending),
                 77,
+                None,
                 None,
                 None,
             )
@@ -19933,6 +20555,7 @@ mod tests {
                     Vec::new(),
                     ServerMuxContext {
                         fixed_data_target: None,
+                        allowed_targets: &[],
                         nat64_prefixes: &[],
                         timing: TimingProfile::from_config(TrafficConfig::default()),
                         cover: CoverTrafficProfile::from_config(TrafficConfig::default()),
@@ -20257,6 +20880,7 @@ mod tests {
                 Vec::new(),
                 ServerMuxContext {
                     fixed_data_target: Some(target_str.as_str()),
+                    allowed_targets: &[],
                     nat64_prefixes: &[],
                     timing: TimingProfile::from_config(TrafficConfig::default()),
                     cover: CoverTrafficProfile::from_config(TrafficConfig::default()),
@@ -20501,5 +21125,317 @@ mod tests {
             .unwrap();
         writer.shutdown().await.unwrap();
         assert_eq!(reader_task.await.unwrap(), expected);
+    }
+
+    #[test]
+    fn client_target_authorization_enforces_allowlist_split_dns_and_never_weakens_ssrf() {
+        // Defense-in-depth: empty allowlist fails closed.
+        assert!(matches!(
+            authorize_client_target_pre_dns("example.com:443", &[]),
+            Err(HandshakeServerError::OutboundTargetDenied)
+        ));
+
+        // Exact + subdomain + port-range rules reject disallowed hosts/ports pre-DNS.
+        let rules: Vec<AllowedTarget> = vec![
+            "example.com:443".parse().unwrap(),
+            "*.cdn.example.com:8000-8443".parse().unwrap(),
+        ];
+        assert_eq!(
+            authorize_client_target_pre_dns("EXAMPLE.COM:443", &rules).unwrap(),
+            (443, true)
+        );
+        assert_eq!(
+            authorize_client_target_pre_dns("edge.cdn.example.com:8443", &rules).unwrap(),
+            (8443, true)
+        );
+        for denied in [
+            "example.com:25",
+            "example.com:80",
+            "example.com:+443",
+            "cdn.example.com:8443",
+            "evil.example:443",
+            "203.0.113.10:443",
+            "[example.com]:443",
+            "..cdn.example.com:8443",
+            "foo bar.cdn.example.com:8443",
+        ] {
+            assert!(
+                matches!(
+                    authorize_client_target_pre_dns(denied, &rules),
+                    Err(HandshakeServerError::OutboundTargetDenied)
+                ),
+                "target `{denied}` must be rejected pre-DNS"
+            );
+        }
+
+        // CIDR rule: literal outside CIDR fails pre-DNS; malformed hosts fail
+        // pre-DNS without invoking DNS; hostname defers to post-DNS and split-DNS
+        // (any resolved IP outside CIDR) fails closed.
+        let cidr_rules: Vec<AllowedTarget> = vec!["1.1.1.0/24:443".parse().unwrap()];
+        for denied in [
+            "8.8.8.8:443",
+            "[203.0.113.10]:443",
+            "[example.com]:443",
+            "..example.com:443",
+            "foo bar:443",
+            "dns.example:+443",
+        ] {
+            assert!(
+                matches!(
+                    authorize_client_target_pre_dns(denied, &cidr_rules),
+                    Err(HandshakeServerError::OutboundTargetDenied)
+                ),
+                "target `{denied}` must be rejected pre-DNS under CIDR policy"
+            );
+        }
+        let (port, host_matched) =
+            authorize_client_target_pre_dns("dns.example:443", &cidr_rules).unwrap();
+        assert_eq!((port, host_matched), (443, false));
+        let all_allowed = vec![
+            "1.1.1.1:443".parse().unwrap(),
+            "1.1.1.2:443".parse().unwrap(),
+        ];
+        authorize_client_target_addrs(port, host_matched, &all_allowed, &cidr_rules, &[]).unwrap();
+        let split_dns = vec![
+            "1.1.1.1:443".parse().unwrap(),
+            "8.8.8.8:443".parse().unwrap(),
+        ];
+        assert!(matches!(
+            authorize_client_target_addrs(port, host_matched, &split_dns, &cidr_rules, &[]),
+            Err(HandshakeServerError::OutboundTargetDenied)
+        ));
+
+        // IPv6-only CIDR policy must deny IPv4-mapped IPv6 literals and resolved IPs.
+        let v6_only: Vec<AllowedTarget> = vec!["[::/0]:443".parse().unwrap()];
+        assert!(matches!(
+            authorize_client_target_pre_dns("[::ffff:1.1.1.1]:443", &v6_only),
+            Err(HandshakeServerError::OutboundTargetDenied)
+        ));
+        let mapped_resolved: SocketAddr = "[::ffff:1.1.1.1]:443".parse().unwrap();
+        assert!(matches!(
+            authorize_client_target_addrs(443, false, &[mapped_resolved], &v6_only, &[]),
+            Err(HandshakeServerError::OutboundTargetDenied)
+        ));
+
+        // Wildcard "*:*" NEVER weakens the mandatory SSRF denylist.
+        let wildcard = vec![AllowedTarget::any()];
+        for ssrf_addr in [
+            "127.0.0.1:443",
+            "10.0.0.1:443",
+            "169.254.169.254:80",
+            "[::1]:443",
+            "[fc00::1]:443",
+            "[64:ff9b::10.0.0.1]:443",
+        ] {
+            let parsed: SocketAddr = ssrf_addr.parse().unwrap();
+            assert!(
+                matches!(
+                    authorize_client_target_addrs(parsed.port(), true, &[parsed], &wildcard, &[]),
+                    Err(HandshakeServerError::OutboundTargetDenied)
+                ),
+                "wildcard must never allow SSRF target {ssrf_addr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_association_enforces_allowed_targets_before_binding() {
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = target.local_addr().unwrap();
+        allow_udp_test_target(addr);
+
+        // Policy permits only port 443; ephemeral UDP test port must be Refused + Reset.
+        let (tx, mut frames) = mux_receipt_channel(16).await;
+        let (_up_tx, up_rx) = mpsc::channel(4);
+        let mut ctx = udp_ctx(1200, Duration::from_secs(2));
+        ctx.allowed_targets = vec!["*:443".parse().unwrap()];
+        let req = UdpAssociateRequest {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        }
+        .encode()
+        .unwrap();
+        server_mux_udp_task(
+            9,
+            Zeroizing::new(req.clone()),
+            up_rx,
+            tx,
+            ctx,
+            MuxPayloadPool::with_capacity(1200),
+        )
+        .await;
+        let status = next_frame(&mut frames).await;
+        assert_eq!(status.kind, MuxFrameKind::Data);
+        assert_eq!(
+            UdpAssociateStatus::decode(&status.payload).unwrap(),
+            UdpAssociateStatus::Refused
+        );
+        let reset = next_frame(&mut frames).await;
+        assert_eq!(reset.kind, MuxFrameKind::Reset);
+
+        // Explicitly authorizing the exact address:port succeeds with Accepted.
+        let (tx2, mut frames2) = mux_receipt_channel(16).await;
+        let (up_tx2, up_rx2) = mpsc::channel(4);
+        let mut ctx2 = udp_ctx(1200, Duration::from_secs(2));
+        ctx2.allowed_targets = vec![addr.to_string().parse().unwrap()];
+        drop(up_tx2);
+        server_mux_udp_task(
+            10,
+            Zeroizing::new(req),
+            up_rx2,
+            tx2,
+            ctx2,
+            MuxPayloadPool::with_capacity(1200),
+        )
+        .await;
+        let accepted = next_frame(&mut frames2).await;
+        assert_eq!(accepted.kind, MuxFrameKind::Data);
+        assert_eq!(
+            UdpAssociateStatus::decode(&accepted.payload).unwrap(),
+            UdpAssociateStatus::Accepted
+        );
+    }
+
+    #[test]
+    fn fallback_source_limiter_caps_single_source_and_preserves_other_sources() {
+        let limiter = SourceLimiter::new(
+            MAX_CAP_SHED_FALLBACKS_PER_SOURCE,
+            MAX_CAP_SHED_FALLBACKS_PER_SOURCE,
+            64,
+            MAX_CONCURRENT_CAP_SHED_FALLBACKS,
+        );
+        let source_a: IpAddr = "198.51.100.1".parse().unwrap();
+        let source_b: IpAddr = "198.51.100.2".parse().unwrap();
+        let mut held_a = Vec::new();
+        for _ in 0..MAX_CAP_SHED_FALLBACKS_PER_SOURCE {
+            held_a.push(
+                Arc::clone(&limiter)
+                    .try_admit(source_a)
+                    .expect("source A within 16-slot per-source share"),
+            );
+        }
+        assert!(
+            Arc::clone(&limiter).try_admit(source_a).is_none(),
+            "single IPv4 source must not exceed 16/64 fallback slots"
+        );
+        // Distinct source B is unaffected.
+        let permit_b = Arc::clone(&limiter)
+            .try_admit(source_b)
+            .expect("distinct source B must still be admitted");
+        drop(permit_b);
+        drop(held_a);
+        assert!(
+            Arc::clone(&limiter).try_admit(source_a).is_some(),
+            "source A must recover after releasing its slots"
+        );
+
+        // IPv6 rotating /64s within the same /48 are also bounded to 16/64.
+        let mut held_v6 = Vec::new();
+        for subnet in 0..MAX_CAP_SHED_FALLBACKS_PER_SOURCE {
+            let ip = IpAddr::V6(Ipv6Addr::new(
+                0x2001,
+                0x0db8,
+                0x1234,
+                subnet as u16,
+                0,
+                0,
+                0,
+                1,
+            ));
+            held_v6.push(Arc::clone(&limiter).try_admit(ip).unwrap());
+        }
+        let extra_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x1234, 0x00ff, 0, 0, 0, 1));
+        assert!(
+            Arc::clone(&limiter).try_admit(extra_v6).is_none(),
+            "IPv6 /48 rollup must cap rotating /64s at 16/64 fallback slots"
+        );
+        drop(held_v6);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback TCP sockets + mutates the process-global cap-shed budget"]
+    async fn saturated_relay_admitted_fallback_cancels_pending_predial_immediately() {
+        let slots: Vec<_> = (0..MAX_CONCURRENT_CAP_SHED_FALLBACKS)
+            .map(|_| try_enter_cap_shed_fallback().expect("free fallback slot"))
+            .collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let admissions = Arc::new(Semaphore::new(1));
+        let mut admission = Some(Arc::new(admissions.clone().try_acquire_owned().unwrap()));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct DropTracker(Arc<AtomicBool>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let tracker = DropTracker(Arc::clone(&dropped));
+        let pending_origin = PredialedOrigin::Pending(Box::pin(async move {
+            let _tracker = tracker;
+            std::future::pending::<Result<TcpStream, HandshakeServerError>>().await
+        }));
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // Close peer write half after reading server FIN so graceful_close finishes promptly.
+        let peer_task = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            let _ = peer.read(&mut buf).await;
+            let _ = peer.shutdown().await;
+        });
+
+        let started = Instant::now();
+        timeout(
+            Duration::from_secs(1),
+            relay_admitted_fallback(
+                server,
+                "127.0.0.1:9",
+                Vec::new(),
+                Some(pending_origin),
+                &mut admission,
+                None,
+            ),
+        )
+        .await
+        .expect("saturated relay_admitted_fallback must not wait on Pending predial")
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must return promptly instead of awaiting HANDSHAKE_TIMEOUT"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "Pending predial future must be dropped/cancelled immediately on saturation"
+        );
+        drop(admission);
+        assert_eq!(admissions.available_permits(), 1);
+        peer_task.await.unwrap();
+        drop(slots);
+    }
+
+    #[tokio::test]
+    async fn write_first_record_to_origin_times_out_on_stalled_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_stalled_origin, _) = listener.accept().await.unwrap();
+        // Keep buffers small so a single payload overflows kernel send/recv queues
+        // against a peer that never reads.
+        let sock = socket2::SockRef::from(&stream);
+        let _ = sock.set_send_buffer_size(4096);
+        let big = vec![0xab_u8; 4 * 1024 * 1024];
+        let started = Instant::now();
+        let err = write_first_record_to_origin(stream, &big, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HandshakeServerError::Timeout),
+            "expected Timeout on stalled origin write, got {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

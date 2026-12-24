@@ -25,7 +25,7 @@ Single-binary Rust censorship-resistance proxy with Safari 27 TLS 1.3 camouflage
 <p>
   <a href="#build"><img alt="Rust 1.89+" src="https://img.shields.io/badge/Rust-1.89%2B-0f4c81?style=flat-square&labelColor=1e293b" /></a>
   <a href="#post-quantum-modes"><img alt="Post-Quantum" src="https://img.shields.io/badge/PQ-ML--KEM--1024%20%7C%20ML--DSA--87-0f4c81?style=flat-square&labelColor=1e293b" /></a>
-  <a href="./EMBEDDING.md"><img alt="Apple Embed API v12" src="https://img.shields.io/badge/Embed-iOS%20%2F%20macOS%20API%20v12-334155?style=flat-square&labelColor=1e293b" /></a>
+  <a href="./EMBEDDING.md"><img alt="Apple Embed API v13" src="https://img.shields.io/badge/Embed-iOS%20%2F%20macOS%20API%20v13-334155?style=flat-square&labelColor=1e293b" /></a>
   <a href="./LICENSE"><img alt="PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-475569?style=flat-square&labelColor=1e293b" /></a>
   <a href="./AI_USAGE.md"><img alt="No AI or ML training" src="https://img.shields.io/badge/AI%20%2F%20ML%20Training-Prohibited-7f1d1d?style=flat-square&labelColor=1e293b" /></a>
 </p>
@@ -93,7 +93,7 @@ flowchart LR
 | **Probe-safe splicing** | Malformed records, unauthenticated handshakes, unauthorized SNIs, replays, and partial probe prefixes splice directly to `fallback_addr` instead of returning a proxy-shaped rejection. | [`src/handshake/server.rs`](./src/handshake/server.rs) |
 | **Post-quantum cryptography** | Transcript-bound X25519 + ML-KEM-1024 + PSK sandwich rekey and hand-rolled FIPS 204 ML-DSA-87 server identity proof (zeroized Keccak sponge, ACVP and AWS-LC differential verified). Optional FrodoKEM-1344-AES and SLH-DSA-SHA2-256f tiers. | [`src/crypto/pq.rs`](./src/crypto/pq.rs)<br/>[`src/crypto/mldsa/`](./src/crypto/mldsa/) |
 | **Multiplexed data plane** | Server-negotiated AES-256-GCM or ChaCha20-Poly1305 records inside TLS `ApplicationData` with 96-bit counter nonces, per-direction rekeying, multiplexed TCP streams, UDP datagram associations (`PX1A`), optional padding/timing/cover traffic, and a shared multi-core crypto pool. | [`src/crypto/session.rs`](./src/crypto/session.rs)<br/>[`src/protocol/data.rs`](./src/protocol/data.rs) |
-| **Apple and TUN embedding** | In-process library crate API (`parallax::embed`, API v12) for iOS/macOS packet tunnels and desktop TUN engines with `MemoryProfile::Constrained`, `DirectWriter`, `ServerCertVerifier`, and zero process-global side effects. | [`src/embed.rs`](./src/embed.rs)<br/>[`EMBEDDING.md`](./EMBEDDING.md) |
+| **Apple and TUN embedding** | In-process library crate API (`parallax::embed`, API v13) for iOS/macOS packet tunnels and desktop TUN engines with `MemoryProfile::Constrained`, `DirectWriter`, `ServerCertVerifier`, and zero process-global side effects. | [`src/embed.rs`](./src/embed.rs)<br/>[`EMBEDDING.md`](./EMBEDDING.md) |
 | **Host and secret hardening** | Separated `0600` sidecar secrets by default, host-bound `plx seal` encrypted bundles, `mlock`, `MADV_DONTDUMP`, `PT_DENY_ATTACH`, no-core-dump setup, Linux `seccomp-BPF` syscall denylist, and strict config ownership/mode checks. | [`src/secret_store.rs`](./src/secret_store.rs)<br/>[`src/process_hardening.rs`](./src/process_hardening.rs) |
 | **Binary-only deployment** | Local Linux build, binary-only VPS upload, hardened `systemd` service unit, automatic secret sealing, optional TCP BBR + `fq`, and optional Polar Signals / `parca-agent` profiling. | [`scripts/deploy-vps.sh`](./scripts/deploy-vps.sh)<br/>[`DEPLOYMENT.md`](./DEPLOYMENT.md) |
 
@@ -144,7 +144,7 @@ By default, `plx init` keeps secret bytes out of the main configs and writes fou
 - `parallax.server.toml` and `parallax.client.toml` (public parameters plus secret references)
 - `parallax.server.secrets.toml` and `parallax.client.secrets.toml` (git-ignored sidecars holding the 32-byte PSK, X25519 key pair, and ML-DSA-87 identity keys)
 
-Pass `--inline-secrets` to embed secrets directly, `--pq-mode fortress` or `--pq-mode absolute` to select a stronger post-quantum profile, or `--enable-quic` to opt into the experimental QUIC plane.
+Pass `--inline-secrets` to embed secrets directly, `--pq-mode fortress` or `--pq-mode absolute` to select a stronger post-quantum profile, or `--enable-quic` to opt into the experimental QUIC plane. Generated server configs write a fail-closed default `allowed_targets = ["*:80", "*:443"]` (HTTP/HTTPS forwarding only); customize with repeatable `--allow-target <RULE>` flags or switch to fixed reverse-proxy mode with `--data-target <HOST:PORT>`.
 
 To bind server secrets to the VPS hardware at rest, seal the config under a host-local key (see [Secret handling and config threat model](./SECURITY.md#secret-handling--config-threat-model)):
 
@@ -183,9 +183,11 @@ Every command supports `--help`.
 ```text
 plx check [-c parallax.toml] [--require-secrets] [--server-listener]
     Validate config syntax, required sections, key lengths, traffic bounds,
-    loopback-only client listen addresses, server SNI allowlist, and Unix
+    loopback-only client listen addresses, server SNI allowlist, server
+    forwarding policy (data_target or non-empty allowed_targets), and Unix
     secret-file permissions. Reports the configured crypto profile, data AEAD
-    policy, and QUIC setting. With --require-secrets, unresolved references
+    policy, active forwarding policy (warning if an unrestricted "*:*" wildcard
+    is present), and QUIC setting. With --require-secrets, unresolved references
     exit nonzero. With --server-listener, prints only bind address and UDP flag.
 
 plx keygen
@@ -226,9 +228,11 @@ plx probe [DEST] [-c parallax.toml]
 
 plx init <DEST> [--server-addr ...] [--server-listen ...]
                 [--client-listen ...] [--pq-mode standard|fortress|absolute]
+                [--data-target HOST:PORT | --allow-target RULE ...]
                 [-o DIR] [--inline-secrets] [--enable-quic]
     Generate paired configs with fresh key material. Writes 0600 sidecar
-    secret files by default.
+    secret files by default and defaults server.allowed_targets to
+    ["*:80", "*:443"] unless --data-target or --allow-target is specified.
 
 plx seal [-c parallax.toml] [--output BUNDLE] [--host-key PATH]
          [--remove-generated-sidecar]
@@ -260,11 +264,12 @@ min_delay_ms = 0
 max_delay_ms = 0
 cover_min_interval_ms = 0
 cover_max_interval_ms = 0
-max_concurrent_streams = 4
+max_concurrent_streams = 16
 
 [server]
 listen = "0.0.0.0:443"
 fallback_addr = "cloudflare.com:443"
+allowed_targets = ["*:80", "*:443"]
 private_key = { file = "parallax.server.secrets.toml#private_key" }
 identity_secret_key = { file = "parallax.server.secrets.toml#identity_secret_key" }
 replay_cache_path = "/var/lib/parallax/parallax-replay.cache"
@@ -287,7 +292,7 @@ min_delay_ms = 0
 max_delay_ms = 0
 cover_min_interval_ms = 0
 cover_max_interval_ms = 0
-max_concurrent_streams = 4
+max_concurrent_streams = 16
 
 [client]
 listen = "127.0.0.1:1080"
@@ -310,6 +315,7 @@ psk = { sealed = "parallax.toml.secrets.enc#config-<hash>.psk" }  # written by `
 
 #### Operational notes
 
+- **Fail-closed forwarding policy (upgrade note):** Server configs must configure either `server.data_target` (fixed reverse-proxy) or a non-empty `server.allowed_targets` allowlist (default `["*:80", "*:443"]`), never both. Pre-existing server configs that omit both now fail `plx check` and `plx serve` (`EmptyForwardingPolicy`) until updated; `allowed_targets` never weakens the built-in private/NAT64 SSRF denylist.
 - **Durable replay journal:** On Unix, `replay_cache_path` must live on a writable local filesystem that supports syncing both the journal file and its parent directory. Any sync failure rejects the authenticated handshake.
 - **Custom NAT64 prefixes:** If your network uses an operator-specific NAT64 prefix (including a more-specific prefix inside `64:ff9b:1::/48`), set `nat64_prefixes = ["2606:4700:1234::/96"]` in `[server]` so embedded IPv4 private/metadata checks apply. Supported prefix lengths are 32, 40, 48, 56, 64, and 96.
 - See the complete schema in [`ParallaX-DeepWiki/Configuration-Reference.md`](./ParallaX-DeepWiki/Configuration-Reference.md).
@@ -372,7 +378,7 @@ For zero-downtime key or tier migration, bring up a second server endpoint with 
 
 ## Embedding
 
-`parallax::embed` (API v12) runs the same client handshake, multiplexer (`relay_mux_stream`), and wire framing inside an iOS or macOS `NEPacketTunnelProvider`, desktop TUN engine, or test harness, without the CLI's SOCKS5 listener, config files, signal handling, or process-global side effects.
+`parallax::embed` (API v13) runs the same client handshake, multiplexer (`relay_mux_stream`), and wire framing inside an iOS or macOS `NEPacketTunnelProvider`, desktop TUN engine, or test harness, without the CLI's SOCKS5 listener, config files, signal handling, or process-global side effects.
 
 ```rust
 use parallax::embed::{Client, ClientOptions, ClientProfile, MemoryProfile, Target};
@@ -466,7 +472,7 @@ plx netmatrix -c parallax.client.toml --json
 |---|---|
 | [`SPEC.md`](./SPEC.md) | Normative wire protocol, cryptographic schedule, framing, and recovery specification |
 | [`DEPLOYMENT.md`](./DEPLOYMENT.md) | Local-build VPS rollout, `systemd` hardening, secret sealing, QUIC firewalling, rollback |
-| [`EMBEDDING.md`](./EMBEDDING.md) | `parallax::embed` API v12 contract for iOS/macOS packet tunnels and TUN hosts |
+| [`EMBEDDING.md`](./EMBEDDING.md) | `parallax::embed` API v13 contract for iOS/macOS packet tunnels and TUN hosts |
 | [`SECURITY.md`](./SECURITY.md) | Vulnerability disclosure scope, secret handling, and configuration threat model |
 | [`docs/security/threat-model.md`](./docs/security/threat-model.md) | Adversary model, distinguishability boundaries, and residual assumptions |
 | [`docs/security/crypto-readiness.md`](./docs/security/crypto-readiness.md) | Cryptographic inventory, cipher pinning, and staged migration guide |
@@ -482,7 +488,7 @@ plx netmatrix -c parallax.client.toml --json
 src/
   cli.rs                  CLI commands and generated config templates
   config.rs               TOML schema, validation, permission checks
-  embed.rs                In-process Apple / TUN embedding API (v12)
+  embed.rs                In-process Apple / TUN embedding API (v13)
   secret_store.rs         Sidecar, env, and host-bound sealed secret resolution
   process_hardening.rs    mlock, MADV_DONTDUMP, PT_DENY_ATTACH, Linux seccomp-BPF
   client/                 SOCKS5 parser, local stream traits, mux relay runtime

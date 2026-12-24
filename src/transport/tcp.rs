@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use std::time::Duration;
 use std::{
     future::{poll_fn, Future},
@@ -161,6 +161,13 @@ fn try_enter_kernel_splice_relay_with_budget(
 const TCP_NOTSENT_LOWAT_BYTES: libc::c_uint = 256 * 1024;
 #[cfg(target_os = "linux")]
 const SOCKET_BUSY_POLL_MICROS: libc::c_int = 50;
+/// Bounds how long unacknowledged transmitted TCP data may retransmit before
+/// the kernel fails a silently dead connection (RFC 5482 `TCP_USER_TIMEOUT` on
+/// Linux; `TCP_RXT_CONNDROPTIME` on Apple). Applied post-connect only (zero SYN
+/// fingerprint impact, zero extra packets when idle), sitting cleanly above
+/// `MUX_CARRIER_DEAD_AFTER` (25 s) and matching `MUX_TARGET_WRITE_TIMEOUT`.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+const TCP_RETRANSMIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn connect_tuned_tcp_host(addr: &str, deadline: Instant) -> io::Result<TcpStream> {
     let addrs = timeout_at(deadline, resolve_tcp_host(addr))
@@ -419,6 +426,7 @@ pub fn tune_tcp_stream(stream: &TcpStream) -> io::Result<()> {
     set_busy_poll(stream);
     set_incoming_cpu(stream);
     set_quick_ack(stream);
+    set_retransmit_timeout(stream);
     Ok(())
 }
 
@@ -1095,6 +1103,45 @@ fn set_quick_ack(stream: &TcpStream) {
 
 #[cfg(not(target_os = "linux"))]
 fn set_quick_ack(_stream: &TcpStream) {}
+
+#[cfg(target_os = "linux")]
+fn set_retransmit_timeout(stream: &TcpStream) {
+    use socket2::SockRef;
+
+    if SockRef::from(stream)
+        .set_tcp_user_timeout(Some(TCP_RETRANSMIT_TIMEOUT))
+        .is_err()
+    {
+        tracing::trace!("TCP_USER_TIMEOUT is unavailable; keeping kernel retransmit defaults");
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn set_retransmit_timeout(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    // XNU `netinet/tcp.h`: `TCP_RXT_CONNDROPTIME` (0x80), in whole seconds.
+    // Not re-exported by `libc` 0.2 on Apple targets.
+    const APPLE_TCP_RXT_CONNDROPTIME: libc::c_int = 0x80;
+    let secs = TCP_RETRANSMIT_TIMEOUT.as_secs() as libc::c_int;
+    // SAFETY: setsockopt with a pointer to a stack-local c_int of matching length
+    // on the borrowed stream's fd; it only changes this socket's option state.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            APPLE_TCP_RXT_CONNDROPTIME,
+            (&secs as *const libc::c_int).cast(),
+            std::mem::size_of_val(&secs) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        tracing::trace!("TCP_RXT_CONNDROPTIME is unavailable; keeping kernel retransmit defaults");
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn set_retransmit_timeout(_stream: &TcpStream) {}
 
 #[cfg(target_os = "linux")]
 mod kernel_splice {
@@ -2315,5 +2362,24 @@ mod tests {
             .unwrap()
             .unwrap();
         drain.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires loopback TCP sockets"]
+    async fn tune_tcp_stream_applies_retransmit_timeout() {
+        use socket2::SockRef;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, _server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let client = client.unwrap();
+        tune_tcp_stream(&client).unwrap();
+        assert_eq!(
+            SockRef::from(&client).tcp_user_timeout().unwrap(),
+            Some(TCP_RETRANSMIT_TIMEOUT)
+        );
     }
 }
