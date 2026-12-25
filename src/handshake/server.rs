@@ -246,6 +246,12 @@ const CLIENT_RESIDUAL_CAMOUFLAGE_BYTE_BUDGET: usize = super::MAX_PRE_KEY_EXCHANG
 /// client->fallback stream. Bound to the shared
 /// [`super::MAX_PRE_KEY_EXCHANGE_CAMOUFLAGE_RECORDS`].
 const PRE_PQ_FALLBACK_FORWARD_RECORD_LIMIT: usize = super::MAX_PRE_KEY_EXCHANGE_CAMOUFLAGE_RECORDS;
+/// How long after the client's last record its PX1Q may still arrive once the
+/// origin has closed. A client sends PX1Q about one round trip after its Finished,
+/// so this covers a slow link. See [`PrePqExchange::px1q_deadline`].
+const PX1Q_AFTER_ORIGIN_CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// An encrypted TLS 1.3 alert: header, two alert bytes, inner type and AEAD tag.
+const TLS13_ALERT_RECORD_LEN: usize = TLS_HEADER_LEN + 2 + 1 + 16;
 /// Byte ceiling on the origin->client camouflage forward in the authenticated
 /// pre-PQ phase (D5). That direction now forwards the origin's bytes VERBATIM —
 /// preserving its native TCP segmentation — instead of re-framing each TLS record
@@ -3035,6 +3041,33 @@ where
         .map_err(HandshakeServerError::Io)
 }
 
+/// Tells whether a PX1Q can still follow once the origin has closed. The server
+/// cannot read the TLS records it bridges, so their order and size must do.
+struct PrePqExchange {
+    /// The client's first record came after origin flight bytes, as its Finished
+    /// must. What follows an earlier record may be just the rest of that flight.
+    answered_flight: bool,
+    /// Bytes the origin sent since the client's last record.
+    origin_bytes: usize,
+    last_client_record: Instant,
+}
+
+impl PrePqExchange {
+    /// Until when to wait for PX1Q after the origin's close.
+    ///
+    /// An origin that rejects the client sends an alert at most, and the client
+    /// must see that close when a direct connection would. Session tickets or
+    /// HTTP/2 SETTINGS mean that the origin accepted the client's Finished: this
+    /// may be a real client whose PX1Q crossed the close on a slow link.
+    fn px1q_deadline(&self) -> Instant {
+        if self.answered_flight && self.origin_bytes > 2 * TLS13_ALERT_RECORD_LEN {
+            self.last_client_record + PX1Q_AFTER_ORIGIN_CLOSE_GRACE
+        } else {
+            self.last_client_record
+        }
+    }
+}
+
 /// Tracks framing without buffering or re-segmenting the origin byte pump.
 #[derive(Default)]
 struct PrePqOriginBoundary {
@@ -3124,7 +3157,7 @@ async fn run_authenticated_data_mode(
 
     let (client_read, mut client_write) = handshake.client.into_split();
     let (fallback_read, mut fallback_write) = handshake.fallback.into_split();
-    let mut client_records = TlsRecordReader::buffered(client_read);
+    let mut client_records = TlsRecordReader::buffered(client_read).tls13_only();
     let mut fallback_records = TlsRecordReader::buffered(fallback_read);
     // #1 (shrink the residency window): client->target plaintext is decrypted in
     // place into this buffer, so wrap it in `Zeroizing` to scrub on drop at every
@@ -3154,7 +3187,19 @@ async fn run_authenticated_data_mode(
     // leaving the client to read a FIN where it expects PX1K. `false` disables the
     // fallback->client select arm (mirroring the byte-limit pause already there),
     // so the loop proceeds on the client and deadline arms with no busy-spin.
+    // The wait lasts only while a PX1Q can still be under way: anyone else must see
+    // the origin's close when the origin closes, see `PrePqExchange`.
     let mut fallback_open = true;
+    // A failed forward write ends only that direction: what the origin sent before
+    // it closed, and the close itself, still arrive on the fallback->client arm.
+    let mut fallback_writable = true;
+    let mut origin_reset = false;
+    let mut px1q_started = false;
+    let mut exchange = PrePqExchange {
+        answered_flight: false,
+        origin_bytes: 0,
+        last_client_record: Instant::now(),
+    };
     // Reassembles the client's PQ rekey (PX1Q), now split across several
     // variable-length FramedChunk records (PAR-21). On this direction no
     // camouflage interleaves after the handshake — the client writes all chunks
@@ -3179,59 +3224,27 @@ async fn run_authenticated_data_mode(
     // Anchored as an absolute Instant so it also bounds a BLOCKED forward write
     // (via timeout_at below), not only an idle wait inside the select.
     let pre_pq_deadline = Instant::now() + fallback_idle_timeout();
+    let mut px1q_deadline = pre_pq_deadline;
 
-    loop {
+    // Leaves with the client bytes the origin has not seen, once this connection can
+    // only be a plain one: it then goes back to the bare origin splice below.
+    let mut unforwarded = loop {
         tokio::select! {
-            _ = sleep_until(pre_pq_deadline) => {
-                tracing::debug!(
-                    cid,
-                    "pre-PQ deadline reached before client PQ rekey; tearing down"
-                );
-                // Close both halves with a graceful drain->FIN, not a bare drop.
-                // The pre-PQ phase is still forwarding camouflage records to the
-                // fallback origin, so a stalled-but-trickling client may have
-                // unread RX buffered; dropping the sockets would make close() emit
-                // a RST — exactly the FIN/RST tell the relay-teardown gate forbids.
-                graceful_close_pre_pq(
-                    client_records,
-                    client_write,
-                    fallback_records,
-                    fallback_write,
-                )
-                .await;
-                return Ok(());
-            }
+            // A PX1Q that has arrived counts, whatever the origin did meanwhile, and
+            // a record sent ahead of the origin's flight is seen ahead of it.
+            biased;
             read = client_records.read_record_into(&mut client_record) => {
                 match read {
                     Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                        let (client_buffer, mut pending) = client_records.into_pending_parts();
-                        pending.extend_from_slice(client_buffer.buffer());
-                        let mut client = client_buffer.into_inner().reunite(client_write)
-                            .expect("paired client halves");
-                        let (fallback_buffer, mut reply) = fallback_records.into_pending_parts();
-                        reply.extend_from_slice(fallback_buffer.buffer());
-                        let fallback = fallback_buffer.into_inner().reunite(fallback_write)
-                            .expect("paired origin halves");
-                        // Drop/zeroize epoch-0 session keys and codecs one-way before
-                        // splicing to the origin, and release provisional replay admission.
-                        drop(handshake.session_keys);
-                        drop(client_open);
-                        drop(server_seal);
-                        drop(pending_replay.take());
-                        if !reply.is_empty() {
-                            if let Err(err) =
-                                write_all_with_handshake_timeout(&mut client, &reply).await
-                            {
-                                tokio::join!(
-                                    graceful_close_tcp_stream(client),
-                                    graceful_close_tcp_stream(fallback),
-                                );
-                                return Err(err);
-                            }
-                        }
-                        return Box::pin(relay_admitted_fallback(client, "", pending,
-                            Some(PredialedOrigin::Ready(fallback)), &mut admission)).await;
+                    // Not TLS framing, or the client's half-close: a client that has
+                    // PX1Q left to send does neither, and the origin must react to it.
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        break Vec::new();
                     }
                     Err(err) if client_records.at_record_boundary() && is_clean_close(&err) => {
                         graceful_close_pre_pq(
@@ -3274,7 +3287,12 @@ async fn run_authenticated_data_mode(
                             .push(&chunk_payload, pq_mode.request_frame_limit())
                         {
                             Ok(Some(payload)) => payload,
-                            Ok(None) => continue,
+                            Ok(None) => {
+                                // Only a real client can seal a chunk; the rest follows.
+                                px1q_started = true;
+                                px1q_deadline = pre_pq_deadline;
+                                continue;
+                            }
                             Err(err) => {
                                 tracing::debug!(cid, error = %err, "malformed PX1Q chunk framing; graceful teardown");
                                 graceful_close_pre_pq(
@@ -4073,67 +4091,21 @@ async fn run_authenticated_data_mode(
                             // TLS records against the origin must NOT elicit an early
                             // close distinguishing ParallaX from bare origin. Drop and
                             // zeroize epoch-0 keys/codecs + release pending_replay, and
-                            // hand off one-way to the fallback splice if origin is open.
-                            if fallback_open {
-                                let (client_buffer, mut pending_tail) =
-                                    client_records.into_pending_parts();
-                                pending_tail.extend_from_slice(client_buffer.buffer());
-                                let mut pending = Vec::with_capacity(
-                                    client_record.len().saturating_add(pending_tail.len()),
-                                );
-                                pending.extend_from_slice(&client_record);
-                                pending.extend_from_slice(&pending_tail);
-                                let mut client = client_buffer
-                                    .into_inner()
-                                    .reunite(client_write)
-                                    .expect("paired client halves");
-                                let (fallback_buffer, mut reply) =
-                                    fallback_records.into_pending_parts();
-                                reply.extend_from_slice(fallback_buffer.buffer());
-                                let fallback = fallback_buffer
-                                    .into_inner()
-                                    .reunite(fallback_write)
-                                    .expect("paired origin halves");
-                                drop(handshake.session_keys);
-                                drop(client_open);
-                                drop(server_seal);
-                                drop(pending_replay.take());
-                                if !reply.is_empty() {
-                                    if let Err(err) =
-                                        write_all_with_handshake_timeout(&mut client, &reply).await
-                                    {
-                                        tokio::join!(
-                                            graceful_close_tcp_stream(client),
-                                            graceful_close_tcp_stream(fallback),
-                                        );
-                                        return Err(err);
-                                    }
-                                }
-                                return Box::pin(relay_admitted_fallback(
-                                    client,
-                                    "",
-                                    pending,
-                                    Some(PredialedOrigin::Ready(fallback)),
-                                    &mut admission,
-                                ))
-                                .await;
-                            }
+                            // hand off one-way to the fallback splice.
                             tracing::debug!(
                                 cid,
                                 client_camouflage_records_before_pq,
                                 client_camouflage_bytes_before_pq,
                                 pre_pq_forward_limit = PRE_PQ_FALLBACK_FORWARD_RECORD_LIMIT,
-                                "client camouflage record cap reached before PQ rekey; tearing down"
+                                "client camouflage record cap reached before PQ rekey; handing off"
                             );
-                            graceful_close_pre_pq(
-                                client_records,
-                                client_write,
-                                fallback_records,
-                                fallback_write,
-                            )
-                            .await;
-                            return Ok(());
+                            break client_record.to_vec();
                         }
+                        if client_camouflage_records_before_pq == 1 {
+                            exchange.answered_flight = fallback_bytes_before_pq > 0;
+                        }
+                        exchange.origin_bytes = 0;
+                        exchange.last_client_record = Instant::now();
                         if client_camouflage_records_before_pq == 1
                             || client_camouflage_records_before_pq == 8
                         {
@@ -4145,7 +4117,7 @@ async fn run_authenticated_data_mode(
                                 "forwarding client camouflage record before ParallaX PQ rekey"
                             );
                         }
-                        if !fallback_open {
+                        if !fallback_writable {
                             continue;
                         }
                         match timeout_at(
@@ -4156,13 +4128,13 @@ async fn run_authenticated_data_mode(
                         {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) if is_write_peer_close(&err) => {
-                                let _ = err;
                                 tracing::debug!(
                                     cid,
-                                    "fallback origin closed on forward write before client PQ rekey; \
-                                     pausing fallback, still awaiting PX1Q"
+                                    error = %err,
+                                    "fallback origin closed on forward write before client PQ rekey"
                                 );
-                                fallback_open = false;
+                                fallback_writable = false;
+                                origin_reset |= err.kind() == io::ErrorKind::ConnectionReset;
                                 continue;
                             }
                             Ok(Err(err)) => {
@@ -4193,6 +4165,29 @@ async fn run_authenticated_data_mode(
                     }
                 }
             }
+            _ = sleep_until(px1q_deadline) => {
+                if !fallback_open {
+                    // No PX1Q can follow any more: end like the origin did.
+                    break Vec::new();
+                }
+                tracing::debug!(
+                    cid,
+                    "pre-PQ deadline reached before client PQ rekey; tearing down"
+                );
+                // Close both halves with a graceful drain->FIN, not a bare drop.
+                // The pre-PQ phase is still forwarding camouflage records to the
+                // fallback origin, so a stalled-but-trickling client may have
+                // unread RX buffered; dropping the sockets would make close() emit
+                // a RST — exactly the FIN/RST tell the relay-teardown gate forbids.
+                graceful_close_pre_pq(
+                    client_records,
+                    client_write,
+                    fallback_records,
+                    fallback_write,
+                )
+                .await;
+                return Ok(());
+            }
             // D5: forward the origin's camouflage handshake to the client as a
             // VERBATIM byte stream, preserving its native TCP segmentation — the
             // same byte-pump shape `relay_fallback_userspace_loop` produces on the
@@ -4214,36 +4209,8 @@ async fn run_authenticated_data_mode(
             }),
                 if fallback_open && fallback_bytes_before_pq < PRE_PQ_FALLBACK_STREAM_BYTE_LIMIT => {
                 let n = match read {
-                    // Origin half-closed (FIN) or reset before PX1Q arrived. This is
-                    // expected camouflage debris, not a failure: a real origin closes
-                    // a finished session on its own schedule. Disable this arm and keep
-                    // waiting for the client's PX1Q on the client arm; the splice was
-                    // only ever covering the camouflage handshake, and the server drops
-                    // the origin on PX1Q regardless. Bounded by `pre_pq_deadline` if
-                    // PX1Q never comes (an authenticated client that never rekeys hits
-                    // the existing graceful teardown).
-                    Ok(0) => {
-                        tracing::debug!(
-                            cid,
-                            fallback_bytes_before_pq,
-                            "fallback origin closed before client PQ rekey; pausing fallback reads, \
-                             still awaiting PX1Q"
-                        );
-                        fallback_open = false;
-                        continue;
-                    }
-                    Ok(n) => n,
-                    Err(ref err) if is_clean_close(err) => {
-                        tracing::debug!(
-                            cid,
-                            fallback_bytes_before_pq,
-                            "fallback origin closed before client PQ rekey; pausing fallback reads, \
-                             still awaiting PX1Q"
-                        );
-                        fallback_open = false;
-                        continue;
-                    }
-                    Err(err) => {
+                    Ok(n) if n > 0 => n,
+                    Err(err) if !is_clean_close(&err) => {
                         graceful_close_pre_pq(
                             client_records,
                             client_write,
@@ -4253,7 +4220,33 @@ async fn run_authenticated_data_mode(
                         .await;
                         return Err(HandshakeServerError::Io(err));
                     }
+                    // Origin half-closed (FIN) or reset before PX1Q arrived. This is
+                    // expected camouflage debris, not a failure: a real origin closes
+                    // a finished session on its own schedule. Disable this arm and keep
+                    // waiting for the client's PX1Q on the client arm; the splice was
+                    // only ever covering the camouflage handshake, and the server drops
+                    // the origin on PX1Q regardless. Bounded by `px1q_deadline`, which
+                    // has already passed if no PX1Q can be under way.
+                    closed => {
+                        fallback_open = false;
+                        origin_reset |= matches!(
+                            closed,
+                            Err(err) if err.kind() == io::ErrorKind::ConnectionReset
+                        );
+                        if !px1q_started {
+                            px1q_deadline = exchange.px1q_deadline();
+                        }
+                        tracing::debug!(
+                            cid,
+                            fallback_bytes_before_pq,
+                            origin_reset,
+                            px1q_wait = ?px1q_deadline.saturating_duration_since(Instant::now()),
+                            "fallback origin closed before client PQ rekey"
+                        );
+                        continue;
+                    }
                 };
+                exchange.origin_bytes += n;
                 let before = fallback_bytes_before_pq;
                 fallback_bytes_before_pq += n;
                 if before == 0 {
@@ -4330,7 +4323,52 @@ async fn run_authenticated_data_mode(
                 }
             }
         }
+    };
+
+    // An ordinary visitor of the origin from here on. Drop/zeroize epoch-0 session
+    // keys and codecs one-way before splicing to the origin, and release provisional
+    // replay admission.
+    drop(handshake.session_keys);
+    drop(client_open);
+    drop(server_seal);
+    drop(pending_replay.take());
+    let (client_buffer, partial_record) = client_records.into_pending_parts();
+    unforwarded.extend_from_slice(&partial_record);
+    unforwarded.extend_from_slice(client_buffer.buffer());
+    let mut client = client_buffer
+        .into_inner()
+        .reunite(client_write)
+        .expect("paired client halves");
+    let (fallback_buffer, mut reply) = fallback_records.into_pending_parts();
+    reply.extend_from_slice(fallback_buffer.buffer());
+    let fallback = fallback_buffer
+        .into_inner()
+        .reunite(fallback_write)
+        .expect("paired origin halves");
+    if origin_reset {
+        // The bridge consumed the origin's RST, so the splice could not see it.
+        let _ = socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO));
+        drop(client);
+        graceful_close_tcp_stream(fallback).await;
+        return Ok(());
     }
+    if !reply.is_empty() {
+        if let Err(err) = write_all_with_handshake_timeout(&mut client, &reply).await {
+            tokio::join!(
+                graceful_close_tcp_stream(client),
+                graceful_close_tcp_stream(fallback),
+            );
+            return Err(err);
+        }
+    }
+    Box::pin(relay_admitted_fallback(
+        client,
+        "",
+        unforwarded,
+        Some(PredialedOrigin::Ready(fallback)),
+        &mut admission,
+    ))
+    .await
 }
 
 /// Who chose the egress target, so the outbound path's private-address policy is
@@ -20051,6 +20089,250 @@ mod tests {
         drop(client);
         origin_task.await.unwrap();
         server_task.await.unwrap();
+    }
+
+    /// An authenticated connection waiting for PX1Q: the client's end, the origin's
+    /// end and the server task between them. The ServerHello is already forwarded.
+    async fn pre_pq_bridge() -> (
+        TcpStream,
+        TcpStream,
+        tokio::task::JoinHandle<Result<(), HandshakeServerError>>,
+    ) {
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (near, far) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            (near.unwrap(), far.unwrap().0)
+        }
+        let (peer, client) = pair().await;
+        let (fallback, origin) = pair().await;
+        let handshake = AuthenticatedHandshake {
+            client,
+            fallback,
+            client_hello: AuthenticatedHello {
+                sni: "example.com".into(),
+                x25519_key_share: [2; 32],
+                timestamp: current_unix_timestamp().unwrap(),
+                nonce: [0x93; 8],
+                transcript_fingerprint: [0x94; 32],
+            },
+            server_hello: ServerHello {
+                record_len: 0,
+                random: [0; 32],
+                session_id_range: 0..0,
+                tls13_selected: true,
+            },
+            session_keys: expand_epoch_keys([9; 32], 0, [10; 32], [11; 32]).unwrap(),
+            server_public_key: [6; 32],
+        };
+        let server = tokio::spawn(async move {
+            run_authenticated_data_mode(
+                handshake,
+                None,
+                &[],
+                Arc::new(crate::process_hardening::MaskedSecret::new(&[1; 32])),
+                PqMode::Legacy,
+                DataAeadPolicy::Auto,
+                PSK,
+                TrafficConfig::default(),
+                &UdpConfig::default(),
+                None,
+                78,
+                None,
+                None,
+            )
+            .await
+        });
+        (peer, origin, server)
+    }
+
+    /// `len` bytes of application-data records, as the origin's encrypted flight.
+    fn opaque_records(len: usize) -> Vec<u8> {
+        let mut record = vec![0x17, 3, 3];
+        record.extend_from_slice(&u16::try_from(len - TLS_HEADER_LEN).unwrap().to_be_bytes());
+        record.resize(len, 0xA5);
+        record
+    }
+
+    /// Everything `peer` receives until the connection ends, and how it ends.
+    async fn read_until_closed(peer: &mut TcpStream) -> (Vec<u8>, Result<(), io::ErrorKind>) {
+        let mut received = Vec::new();
+        let end = peer.read_to_end(&mut received).await;
+        (received, end.map(drop).map_err(|err| err.kind()))
+    }
+
+    #[tokio::test]
+    async fn pre_pq_origin_that_rejects_the_client_closes_it_at_once() {
+        let flight = opaque_records(3000);
+        let alert = opaque_records(24);
+        // What the client sends, what the origin still answers, whether it resets.
+        for (sent, answer, reset) in [
+            (opaque_records(58), alert.as_slice(), false),
+            (vec![0x15, 3, 3, 0, 2, 2, 40], &[], false),
+            (opaque_records(58), alert.as_slice(), true),
+            (Vec::new(), &[], false),
+        ] {
+            let (mut peer, mut origin, server) = pre_pq_bridge().await;
+            origin.write_all(&flight).await.unwrap();
+            let mut received = vec![0; flight.len()];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, flight);
+            if !sent.is_empty() {
+                peer.write_all(&sent).await.unwrap();
+                let mut forwarded = vec![0; sent.len()];
+                origin.read_exact(&mut forwarded).await.unwrap();
+                assert_eq!(forwarded, sent);
+            }
+            origin.write_all(answer).await.unwrap();
+            if reset {
+                // Let the answer leave before the abort discards the send queue.
+                sleep(Duration::from_millis(50)).await;
+                socket2::SockRef::from(&origin)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+            }
+            drop(origin);
+
+            let (rest, end) = timeout(Duration::from_secs(1), read_until_closed(&mut peer))
+                .await
+                .expect("the client must see the origin's close when the origin does");
+            assert_eq!(rest, answer);
+            let expected = if reset {
+                Err(io::ErrorKind::ConnectionReset)
+            } else {
+                Ok(())
+            };
+            assert_eq!(end, expected);
+            drop(peer);
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_pq_record_sent_before_the_origin_flight_earns_no_wait() {
+        // A client cannot answer a flight it has not received. The flight that
+        // follows such a record is no sign that the origin accepted it.
+        let (mut peer, mut origin, server) = pre_pq_bridge().await;
+        let early = opaque_records(58);
+        peer.write_all(&early).await.unwrap();
+        let mut forwarded = vec![0; early.len()];
+        origin.read_exact(&mut forwarded).await.unwrap();
+        let answer = [opaque_records(3000), opaque_records(24)].concat();
+        origin.write_all(&answer).await.unwrap();
+        drop(origin);
+
+        let (received, end) = timeout(Duration::from_secs(1), read_until_closed(&mut peer))
+            .await
+            .expect("the origin's close must reach the client at once");
+        assert_eq!((received, end), (answer, Ok(())));
+        drop(peer);
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_pq_origin_close_after_accepting_the_client_waits_briefly_for_px1q() {
+        let (mut peer, mut origin, server) = pre_pq_bridge().await;
+        let flight = opaque_records(3000);
+        origin.write_all(&flight).await.unwrap();
+        let mut received = vec![0; flight.len()];
+        peer.read_exact(&mut received).await.unwrap();
+        let finished = opaque_records(58);
+        peer.write_all(&finished).await.unwrap();
+        let mut forwarded = vec![0; finished.len()];
+        origin.read_exact(&mut forwarded).await.unwrap();
+        // Session tickets, then a close: PX1Q may be on its way already.
+        let tickets = opaque_records(400);
+        origin.write_all(&tickets).await.unwrap();
+        drop(origin);
+
+        let started = Instant::now();
+        let (rest, end) = timeout(
+            PX1Q_AFTER_ORIGIN_CLOSE_GRACE + Duration::from_secs(2),
+            read_until_closed(&mut peer),
+        )
+        .await
+        .expect("without a PX1Q the origin's close must reach the client");
+        assert_eq!((rest, end), (tickets, Ok(())));
+        assert!(started.elapsed() >= PX1Q_AFTER_ORIGIN_CLOSE_GRACE / 2);
+        drop(peer);
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_pq_foreign_record_header_reaches_the_origin_without_its_payload() {
+        // An origin rejects a wrong version or type from the header alone.
+        for header in [[0x17, 5, 5, 0, 32], [0x99, 3, 3, 0, 32]] {
+            let (mut peer, mut origin, server) = pre_pq_bridge().await;
+            for byte in header {
+                peer.write_all(&[byte]).await.unwrap();
+            }
+            let mut forwarded = [0; 5];
+            timeout(Duration::from_secs(1), origin.read_exact(&mut forwarded))
+                .await
+                .expect("the origin must see the header it would reject")
+                .unwrap();
+            assert_eq!(forwarded, header);
+            let alert = opaque_records(24);
+            origin.write_all(&alert).await.unwrap();
+            drop(origin);
+            let (received, end) = timeout(Duration::from_secs(1), read_until_closed(&mut peer))
+                .await
+                .expect("the origin's close must reach the client at once");
+            assert_eq!((received, end), (alert, Ok(())));
+            drop(peer);
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_pq_client_half_close_still_receives_the_whole_origin_reply() {
+        // At a record boundary, and in the middle of a record.
+        for sent in [opaque_records(58), opaque_records(58)[..20].to_vec()] {
+            let (mut peer, mut origin, server) = pre_pq_bridge().await;
+            peer.write_all(&sent).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut forwarded = Vec::new();
+            timeout(Duration::from_secs(1), origin.read_to_end(&mut forwarded))
+                .await
+                .expect("the origin must see the client's half-close")
+                .unwrap();
+            assert_eq!(forwarded, sent);
+            // The origin answers after the half-close, in two parts.
+            let reply = opaque_records(822);
+            origin.write_all(&reply[..127]).await.unwrap();
+            sleep(Duration::from_millis(50)).await;
+            origin.write_all(&reply[127..]).await.unwrap();
+            drop(origin);
+
+            let (received, end) = timeout(Duration::from_secs(1), read_until_closed(&mut peer))
+                .await
+                .expect("the reply must end when the origin closes");
+            assert_eq!((received, end), (reply, Ok(())));
+            drop(peer);
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
     }
 
     #[tokio::test]
