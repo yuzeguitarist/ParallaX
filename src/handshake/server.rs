@@ -5320,10 +5320,13 @@ impl ServerMuxStreams {
     /// Reset, so the next Open often arrives in the same record, before the ended
     /// stream's task has run. Refusing that Open would reset a connection the
     /// client was entitled to open. The cap itself is unchanged: a stream still
-    /// relaying after its Fin keeps its slot, and the Open is then refused.
+    /// relaying after its Fin keeps its slot, and the Open is then refused. This
+    /// runs on the shared reader, so it returns at once if no stream has ended.
     async fn wait_for_ended_stream(&mut self, max_streams: usize) {
         let deadline = Instant::now() + SERVER_MUX_ENDED_STREAM_GRACE;
-        while self.live_count() >= max_streams {
+        while self.live_count() >= max_streams
+            && self.tasks.keys().any(|id| !self.uploads.contains_key(id))
+        {
             let ended = std::future::poll_fn(|cx| {
                 for (id, task) in &mut self.tasks {
                     if !self.uploads.contains_key(id) && Pin::new(task).poll(cx).is_ready() {
@@ -14732,6 +14735,26 @@ mod tests {
         );
         assert_eq!(frames[1].kind, MuxFrameKind::Reset);
         assert_eq!(frames[1].stream_id, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mux_open_at_the_cap_pauses_the_reader_only_for_an_ended_stream() {
+        let mut streams = ServerMuxStreams::new();
+        streams
+            .tasks
+            .insert(1, tokio::spawn(std::future::pending()));
+        streams.uploads.insert(1, mpsc::channel(1).0);
+        let started = Instant::now();
+
+        // The client has ended nothing, so no slot is about to come free and the
+        // other streams on this carrier must not wait for the refusal.
+        streams.wait_for_ended_stream(1).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        streams.uploads.clear();
+        streams.wait_for_ended_stream(1).await;
+        assert!(started.elapsed() >= SERVER_MUX_ENDED_STREAM_GRACE);
+        streams.teardown().await;
     }
 
     #[tokio::test]
