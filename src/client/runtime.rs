@@ -8951,7 +8951,7 @@ mod tests {
         let (active, _active_slot) = pool.acquire().await.unwrap();
         assert!(Arc::ptr_eq(&active.stream_slots, &original.stream_slots));
         let mut cx = Context::from_waker(Waker::noop());
-        let mut recovery = Box::pin(pool.ensure_warm());
+        let mut recovery = std::pin::pin!(pool.ensure_warm());
         assert!(recovery.as_mut().poll(&mut cx).is_pending());
         assert!(!pool.reachability.recovery_due());
         pool.ensure_warm().await.unwrap();
@@ -9027,8 +9027,8 @@ mod tests {
         let flag = Arc::new(WakeFlag::default());
         let waker = Waker::from(flag.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut builder = Box::pin(pool.acquire());
-        let mut waiter = Box::pin(pool.acquire());
+        let mut builder = std::pin::pin!(pool.acquire());
+        let mut waiter = std::pin::pin!(pool.acquire());
         assert!(builder.as_mut().poll(&mut cx).is_pending());
         assert!(waiter.as_mut().poll(&mut cx).is_pending());
         drop(slot);
