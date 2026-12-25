@@ -92,9 +92,10 @@ use crate::{
             LegWriter, TcpLegReader, TcpLegWriter,
         },
         tcp::{
-            connect_tuned_tcp_any, connect_tuned_tcp_host, drain_ready_tcp_read,
+            connect_tuned_tcp_any, connect_tuned_tcp_host, drain_ready_tcp_read, has_unsent_data,
             is_fd_exhaustion_error, is_transient_accept_error, min_rtt, resolve_tcp_host,
-            server_relay_limits, tune_tcp_stream, MIN_FALLBACK_POOL,
+            server_relay_limits, try_enter_kernel_splice_relay, tune_tcp_stream, KernelSpliceSlot,
+            MIN_FALLBACK_POOL,
         },
         udp::{quic::endpoint::ZeroRttKeys, zero_rtt::ReplayCacheGuard},
     },
@@ -2076,7 +2077,15 @@ pub async fn relay_fallback(
     fallback_addr: &str,
     first_client_record: Vec<u8>,
 ) -> Result<(), HandshakeServerError> {
-    relay_fallback_reusing_origin(client, fallback_addr, first_client_record, None).await
+    let splice_slot = try_enter_kernel_splice_relay();
+    relay_fallback_reusing_origin(
+        client,
+        fallback_addr,
+        first_client_record,
+        None,
+        splice_slot,
+    )
+    .await
 }
 
 /// [`relay_fallback`], optionally adopting an origin connection that was already
@@ -2091,6 +2100,7 @@ async fn relay_fallback_reusing_origin(
     fallback_addr: &str,
     first_client_record: Vec<u8>,
     predialed_origin: Option<PredialedOrigin>,
+    splice_slot: Option<KernelSpliceSlot>,
 ) -> Result<(), HandshakeServerError> {
     // Acquire the camouflage origin and replay the bytes we already read. If any
     // of this fails we must not just drop `client`: a bare drop with bytes still
@@ -2106,7 +2116,7 @@ async fn relay_fallback_reusing_origin(
             return Err(err);
         }
     };
-    relay_fallback_with_idle_timeout(client, fallback, fallback_idle_timeout()).await
+    relay_fallback_with_idle_timeout(client, fallback, fallback_idle_timeout(), splice_slot).await
 }
 
 async fn relay_admitted_fallback(
@@ -2116,6 +2126,14 @@ async fn relay_admitted_fallback(
     origin: Option<PredialedOrigin>,
     admission: &mut Option<Arc<OwnedSemaphorePermit>>,
 ) -> Result<(), HandshakeServerError> {
+    // A kernel-splice slot covers all descriptors of its relay. Its workers could not be
+    // evicted anyway, so such a relay stays out of the pool below.
+    let splice_slot = try_enter_kernel_splice_relay();
+    if splice_slot.is_some() {
+        drop(admission.take());
+        return relay_fallback_reusing_origin(client, fallback_addr, prefix, origin, splice_slot)
+            .await;
+    }
     // Fallback relays consume their reserved client/origin FD pool, leaving the
     // authenticated session pool available even for indefinitely active probes.
     // With that pool full, this connection keeps the admission it already holds:
@@ -2126,7 +2144,8 @@ async fn relay_admitted_fallback(
     if slot.is_none() {
         let share = ADMITTED_FALLBACK_SLOTS.get();
         if let Some(_slot) = share.and_then(|share| share.try_acquire().ok()) {
-            return relay_fallback_reusing_origin(client, fallback_addr, prefix, origin).await;
+            return relay_fallback_reusing_origin(client, fallback_addr, prefix, origin, None)
+                .await;
         }
         slot = enter_cap_shed_fallback().await;
     }
@@ -2144,7 +2163,7 @@ async fn relay_admitted_fallback(
         return Ok(());
     };
     drop(admission.take());
-    let relay = relay_fallback_reusing_origin(client, fallback_addr, prefix, origin);
+    let relay = relay_fallback_reusing_origin(client, fallback_addr, prefix, origin, None);
     slot.run(relay).await.unwrap_or(Ok(()))
 }
 
@@ -2380,15 +2399,16 @@ async fn relay_fallback_with_idle_timeout(
     client: TcpStream,
     fallback: TcpStream,
     idle_timeout: Duration,
+    splice_slot: Option<KernelSpliceSlot>,
 ) -> Result<(), HandshakeServerError> {
     #[cfg(target_os = "linux")]
     {
         if crate::transport::tcp::kernel_splice_available() {
-            // Reserve all 8 splice fds from the shared optional pool as well as
-            // a native-thread slot. Blocking workers retain that reservation if
+            // The slot reserves all 8 splice fds from the shared optional pool as
+            // well as native threads. Blocking workers retain that reservation if
             // the async caller is cancelled and releases its base admission.
             // Without headroom, use the userspace socket pair instead.
-            if let Some(splice_slot) = crate::transport::tcp::try_enter_kernel_splice_relay() {
+            if let Some(splice_slot) = splice_slot {
                 tracing::debug!("using Linux splice(2) kernel relay for fallback TCP tunnel");
                 crate::transport::tcp::record_kernel_splice_relay();
                 return crate::transport::tcp::relay_kernel_splice_bidirectional_with_idle_timeout(
@@ -2408,7 +2428,10 @@ async fn relay_fallback_with_idle_timeout(
     }
 
     #[cfg(not(target_os = "linux"))]
-    crate::transport::tcp::record_userspace_non_linux_relay();
+    {
+        let _ = splice_slot;
+        crate::transport::tcp::record_userspace_non_linux_relay();
+    }
 
     relay_fallback_userspace_with_idle_timeout(client, fallback, idle_timeout).await
 }
@@ -2445,7 +2468,7 @@ async fn relay_fallback_userspace_with_idle_timeout(
         // Propagate the origin's explicit TCP RST to the client (matching bare
         // origin behavior on non-TLS garbage probes), while closing the origin
         // halves cleanly.
-        let _ = socket2::SockRef::from(client_write.as_ref()).set_linger(Some(Duration::ZERO));
+        close_with_rst_once_sent(client_write.as_ref()).await;
         // Dropping an `OwnedWriteHalf` shuts it down first, which would put a FIN
         // in front of the RST; the origin sent only the RST.
         client_write.forget();
@@ -2567,6 +2590,19 @@ async fn graceful_close_fallback_halves(
         graceful_fin_then_drain(client_read, client_write),
         graceful_fin_then_drain(fallback_read, fallback_write),
     );
+}
+
+/// Makes the coming close of `client` an RST, because its origin ended with one. That
+/// discards unsent data, so first let the kernel transmit what the origin delivered
+/// before its RST (bounded; not waiting for ACKs), as the kernel splice does.
+async fn close_with_rst_once_sent(client: &TcpStream) {
+    let _ = timeout(GRACEFUL_FIN_DRAIN_BUDGET, async {
+        while has_unsent_data(client) {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    let _ = socket2::SockRef::from(client).set_linger(Some(Duration::ZERO));
 }
 
 /// Pre-PQ teardown: consume the buffered readers to recover the raw read halves,
@@ -3078,7 +3114,7 @@ async fn handle_predialed_origin_read_error(
 ) -> HandshakeServerError {
     if err.kind() == io::ErrorKind::ConnectionReset {
         // Propagate the origin's explicit TCP RST to the client.
-        let _ = socket2::SockRef::from(&*client).set_linger(Some(Duration::ZERO));
+        close_with_rst_once_sent(client).await;
         if let Some(stream) = origin {
             graceful_close_tcp_stream(stream).await;
         }
@@ -4478,18 +4514,26 @@ async fn run_authenticated_data_mode(
         .reunite(fallback_write)
         .expect("paired origin halves");
     if fallback_writable {
-        let sent = write_all_with_handshake_timeout(&mut fallback, &unforwarded).await;
-        origin_reset |= matches!(
-            sent,
-            Err(HandshakeServerError::Io(err)) if err.kind() == io::ErrorKind::ConnectionReset
-        );
+        match timeout_at(pre_pq_deadline, fallback.write_all(&unforwarded)).await {
+            Ok(sent) => {
+                origin_reset |= sent.is_err_and(|err| err.kind() == io::ErrorKind::ConnectionReset);
+            }
+            // Nothing may follow a record that went out in part.
+            Err(_) => {
+                tokio::join!(
+                    graceful_close_tcp_stream(client),
+                    graceful_close_tcp_stream(fallback),
+                );
+                return Ok(());
+            }
+        }
     }
     if origin_reset {
         // The bridge consumed the origin's RST, so the splice could not see it. What
         // the origin sent before that still belongs to the client.
         let _ = timeout(HANDSHAKE_TIMEOUT, fallback.read_to_end(&mut reply)).await;
         let _ = write_all_with_handshake_timeout(&mut client, &reply).await;
-        let _ = socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO));
+        close_with_rst_once_sent(&client).await;
         drop(client);
         graceful_close_tcp_stream(fallback).await;
         return Ok(());
@@ -11573,9 +11617,45 @@ mod tests {
             .unwrap();
     }
 
+    /// Nothing could end such a relay early, so it must not count as one that can.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
+    async fn admitted_fallback_on_the_kernel_splice_takes_no_pool_slot() {
+        crate::transport::tcp::server_relay_limits(false, 1).unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = origin_listener.local_addr().unwrap().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let admissions = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
+        let relay = tokio::spawn(async move {
+            relay_admitted_fallback(server, &fallback, Vec::new(), None, &mut Some(admission))
+                .await
+                .unwrap();
+        });
+        let (origin, _) = timeout(Duration::from_secs(5), origin_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!relay.is_finished());
+        assert_eq!(active_cap_shed_fallbacks(), 0);
+        assert_eq!(admissions.available_permits(), 1);
+        drop(peer);
+        drop(origin);
+        timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
     async fn full_fallback_pool_still_relays_an_admitted_connection() {
+        let _splices: Vec<_> = std::iter::from_fn(try_enter_kernel_splice_relay).collect();
         let slots: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
         assert!(!slots.is_empty());
         let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -11617,6 +11697,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
     async fn admitted_fallbacks_beyond_their_share_release_the_admission() {
+        let _splices: Vec<_> = std::iter::from_fn(try_enter_kernel_splice_relay).collect();
         let pool: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
         let share = ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(1));
         let held: Vec<_> = std::iter::from_fn(|| share.try_acquire().ok()).collect();
@@ -11657,6 +11738,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
     async fn admitted_fallback_beyond_the_share_takes_the_slot_of_an_idle_relay() {
+        let _splices: Vec<_> = std::iter::from_fn(try_enter_kernel_splice_relay).collect();
         let idle = try_enter_cap_shed_fallback().unwrap();
         let idle = tokio::spawn(idle.run(std::future::pending::<()>()));
         sleep(FALLBACK_MIN_AGE).await;
@@ -17330,9 +17412,14 @@ mod tests {
         let relay_task = tokio::spawn(async move {
             let (server_side, _) = parallax_listener.accept().await.unwrap();
             let fallback = TcpStream::connect(origin_addr).await.unwrap();
-            relay_fallback_with_idle_timeout(server_side, fallback, Duration::from_millis(30))
-                .await
-                .unwrap();
+            relay_fallback_with_idle_timeout(
+                server_side,
+                fallback,
+                Duration::from_millis(30),
+                try_enter_kernel_splice_relay(),
+            )
+            .await
+            .unwrap();
         });
 
         let mut client = TcpStream::connect(parallax_addr).await.unwrap();
@@ -20273,6 +20360,42 @@ mod tests {
             origin_task.await.unwrap();
             server_task.await.unwrap();
         }
+    }
+
+    /// Closing with an RST discards unsent data, and the client would miss what its
+    /// origin had delivered before the RST.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rst_waits_until_the_kernel_has_sent_what_came_before_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // A small window at the client keeps most of the data in the server's kernel.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(16 * 1024).unwrap();
+        let mut peer = socket
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut client, _) = listener.accept().await.unwrap();
+        let data = vec![7; 256 * 1024];
+        client.write_all(&data).await.unwrap();
+
+        {
+            let closing = close_with_rst_once_sent(&client);
+            tokio::pin!(closing);
+            assert!(
+                timeout(Duration::from_millis(50), &mut closing)
+                    .await
+                    .is_err(),
+                "the client has not taken the data yet"
+            );
+            let mut received = vec![0; data.len()];
+            let ((), read) = tokio::join!(closing, peer.read_exact(&mut received));
+            read.unwrap();
+            assert_eq!(received, data);
+        }
+        drop(client);
+        let end = peer.read(&mut [0]).await.unwrap_err();
+        assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
     }
 
     #[tokio::test]

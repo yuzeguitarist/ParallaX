@@ -140,11 +140,17 @@ impl Drop for KernelSpliceSlot {
     }
 }
 
+/// No other platform has a kernel splice.
+#[cfg(not(target_os = "linux"))]
+pub enum KernelSpliceSlot {}
+
 /// Reserves a kernel-splice relay slot and all its fds, or returns `None` when
 /// either budget is full (signalling the caller to use the userspace relay).
-#[cfg(target_os = "linux")]
 pub fn try_enter_kernel_splice_relay() -> Option<KernelSpliceSlot> {
-    try_enter_kernel_splice_relay_with_budget(EXTRA_FD_BUDGET.get()?)
+    #[cfg(target_os = "linux")]
+    return try_enter_kernel_splice_relay_with_budget(EXTRA_FD_BUDGET.get()?);
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -460,12 +466,25 @@ pub(crate) fn set_read_threshold(_stream: &TcpStream, _bytes: usize) -> io::Resu
 /// The shortest round trip the kernel has seen on this connection, or zero where it
 /// does not tell.
 pub(crate) fn min_rtt(stream: &TcpStream) -> std::time::Duration {
+    // `tcpi_min_rtt`. All ones means that there is no sample yet.
+    let micros = tcp_info(stream).map_or(0, |info| info[37]);
+    std::time::Duration::from_micros(if micros == u32::MAX { 0 } else { micros.into() })
+}
+
+/// Whether the kernel holds data of this connection that it has yet to send, as far as
+/// it tells.
+pub(crate) fn has_unsent_data(stream: &TcpStream) -> bool {
+    // `tcpi_notsent_bytes`.
+    tcp_info(stream).is_some_and(|info| info[36] > 0)
+}
+
+/// The kernel's `struct tcp_info` up to `tcpi_min_rtt`, as 32-bit words. The one in libc
+/// ends before the last fields except for musl.
+fn tcp_info(stream: &TcpStream) -> Option<[u32; 38]> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
 
-        // `struct tcp_info` up to `tcpi_min_rtt`, its 38th word, in microseconds. The
-        // definition in libc ends before that field except for musl.
         let mut info = [0_u32; 38];
         let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
         // SAFETY: the descriptor is open, and the kernel writes at most `len` bytes to
@@ -480,14 +499,13 @@ pub(crate) fn min_rtt(stream: &TcpStream) -> std::time::Duration {
             )
         };
         let complete = len as usize == std::mem::size_of_val(&info);
-        // All ones means that there is no sample yet.
-        if result == 0 && complete && info[37] != u32::MAX {
-            return Duration::from_micros(info[37].into());
-        }
+        (result == 0 && complete).then_some(info)
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = stream;
-    std::time::Duration::ZERO
+    {
+        let _ = stream;
+        None
+    }
 }
 
 pub fn drain_ready_tcp_read(
@@ -664,7 +682,7 @@ fn fallback_pool_size(nofile: usize, heap_budget: usize, sessions_fds: usize) ->
 
 /// What no session may use: the process's own descriptors, the client/origin pairs
 /// of the fallback pool and one accepted socket that is being turned away. Pool
-/// relays use userspace, or reserve their kernel-splice descriptors separately.
+/// relays run in userspace, and relays on the kernel splice take no pool slot.
 fn reserved_server_fds(fallback_pool: usize) -> usize {
     RESERVED_PROCESS_FDS + fallback_pool * FDS_PER_RELAY_CONNECTION + 1
 }

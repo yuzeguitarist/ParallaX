@@ -2228,14 +2228,13 @@ pool's client/origin socket pairs plus the one socket being turned away separate
 from its ordinary process headroom. Cap-shed relays always use the userspace
 splice, including on Linux, so this reservation covers their two sockets without
 kernel-splice descriptor clones, pipes or native per-relay threads. An admitted
-connection that falls back while this pool is full keeps the admission it
-already holds and is relayed all the same. Such connections hold at most half of
+connection that falls back releases its admission. It is relayed on the kernel
+splice, which reserves its descriptors separately (64 relays at most), or else in a
+pool slot. With neither free, it keeps the admission it already holds and is relayed
+all the same. Such connections hold at most half of
 the global limit, so probes cannot take the other half from clients that
 authenticate; past that share the connection takes the slot of an idle relay too,
-and releases its admission. An admitted relay on the kernel splice (64 at most)
-has reserved its descriptors separately, so it goes on without its slot and no
-longer counts against its source. TCP
-teardown on the splice path is
+and releases its admission. TCP teardown on the splice path is
 FIN-only, with one exception: an RST the origin itself sent reaches the client as
 an RST, as on a direct connection. ParallaX never originates one. A splice
 direction that cannot make progress while data is buffered reports a truncation
