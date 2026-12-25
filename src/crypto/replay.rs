@@ -3628,11 +3628,41 @@ mod tests {
             .expect("whitespace-only cache file must heal");
     }
 
+    /// Makes every journal open fail with `EISDIR`, for root as well as for
+    /// ordinary users: a permission bit would be bypassed by CAP_DAC_OVERRIDE.
+    /// Dropping the guard puts the untouched journal inode back.
+    #[cfg(unix)]
+    struct JournalOpenBlocked {
+        path: PathBuf,
+        parked: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl JournalOpenBlocked {
+        fn new(path: &Path) -> Self {
+            let mut parked = path.as_os_str().to_os_string();
+            parked.push(".parked");
+            let parked = PathBuf::from(parked);
+            fs::rename(path, &parked).unwrap();
+            fs::create_dir(path).unwrap();
+            Self {
+                path: path.to_path_buf(),
+                parked,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for JournalOpenBlocked {
+        fn drop(&mut self) {
+            fs::remove_dir(&self.path).unwrap();
+            fs::rename(&self.parked, &self.path).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn persist_failure_rolls_back_in_memory_state() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("replay-rollback.cache");
         let key = b"0123456789abcdef0123456789abcdef";
@@ -3651,18 +3681,20 @@ mod tests {
         let mut cache = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
         assert!(cache.insert_new(entry1.clone(), now).unwrap());
 
-        // Force the NEXT persist to fail at the OS level: make the journal file
-        // unwritable so open_cache_file_for_append(.write(true)) returns EACCES.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        // Force the NEXT persist to fail at the OS level, in
+        // open_cache_file_for_append, before any journal byte is written.
+        let committed = fs::read(&path).unwrap();
+        let blocked = JournalOpenBlocked::new(&path);
         assert!(matches!(
             cache.insert_new_outcome(entry2.clone(), now),
-            Err(ReplayCacheError::Io(_))
+            Err(ReplayCacheError::Io(err)) if err.kind() == io::ErrorKind::IsADirectory
         ));
+        drop(blocked);
+        assert_eq!(fs::read(&path).unwrap(), committed);
 
-        // Restore writability and retry the SAME entry. Pre-fix this returned
+        // Retry the SAME entry on the restored journal. Pre-fix this returned
         // Replayed (Ok(false)) because the nonce was left in memory after the
         // failed persist; post-fix the rollback lets the legitimate retry insert.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(
             cache.insert_new(entry2.clone(), now).unwrap(),
             "rolled-back entry must be re-insertable, not falsely Replayed"
@@ -4003,8 +4035,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn deferred_persist_failure_keeps_entry_queued_for_retry() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("replay-deferred-retry.cache");
         let key = b"0123456789abcdef0123456789abcdef";
@@ -4023,15 +4053,16 @@ mod tests {
         let mut cache = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
         assert!(cache.insert_new(committed, now).unwrap());
 
-        // Queue an entry, then make the journal unwritable so the drain fails.
+        // Queue an entry, then block the journal so the drain fails.
         assert_eq!(
             cache.insert_new_outcome_deferred(queued.clone(), now),
             ReplayInsertOutcome::Inserted
         );
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let committed_bytes = fs::read(&path).unwrap();
+        let blocked = JournalOpenBlocked::new(&path);
         assert!(matches!(
             cache.persist_pending(),
-            Err(ReplayCacheError::Io(_))
+            Err(ReplayCacheError::Io(err)) if err.kind() == io::ErrorKind::IsADirectory
         ));
         // Unlike the immediate path there is no rollback: the in-memory record
         // still gates a replay while durability is pending.
@@ -4040,9 +4071,10 @@ mod tests {
             ReplayInsertOutcome::Replayed
         );
 
-        // Restore writability: the retained queue drains on the next call and the
+        // Restore the journal: the retained queue drains on the next call and the
         // entry becomes durable.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(blocked);
+        assert_eq!(fs::read(&path).unwrap(), committed_bytes);
         cache.persist_pending().unwrap();
         drop(cache);
         let mut loaded = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();

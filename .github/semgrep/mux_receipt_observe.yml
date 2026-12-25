@@ -24,6 +24,11 @@ rules:
     severity: INFO
     message: At most one fallback publication after reservation.
     pattern: 'async fn send_receipt_if_unanswered(...) { ... }'
+  - id: observe-mux-receipt-paired
+    languages: [rust]
+    severity: INFO
+    message: Last Data and Fin publish together after reserving both slots.
+    pattern: 'async fn send_data_and_fin(...) { ... }'
   - id: observe-mux-receipt-drive
     languages: [rust]
     severity: INFO
@@ -38,7 +43,7 @@ rules:
     languages: [rust]
     severity: INFO
     message: Shared per-incarnation state and copied absolute deadline.
-    pattern: 'struct ServerMuxStreamTx { stream_id: $ID, frames: $FRAMES, wake: $WAKE, first_publication: $FIRST, receipt_deadline: $TIME }'
+    pattern: 'struct ServerMuxStreamTx { stream_id: $ID, frames: $FRAMES, wake: $WAKE, first_publication: $FIRST, receipt_deadline: $TIME, request_sent: $SENT }'
   - id: observe-mux-receipt-stream-impl
     languages: [rust]
     severity: INFO
@@ -79,9 +84,14 @@ rules:
     languages: [rust]
     severity: INFO
     message: Every explicit stream-state construction has a reviewed owner.
-    pattern: 'ServerMuxStreamTx { stream_id: $ID, frames: $FRAMES, wake: $WAKE, first_publication: $FIRST, receipt_deadline: $TIME }'
+    pattern: 'ServerMuxStreamTx { stream_id: $ID, frames: $FRAMES, wake: $WAKE, first_publication: $FIRST, receipt_deadline: $TIME, request_sent: $SENT }'
   - id: observe-mux-receipt-test-owner
     languages: [rust]
     severity: INFO
-    message: The one existing test-only stream construction.
+    message: The shared test-only stream construction.
     pattern: 'async fn mux_tail_test_reader(...) { ... }'
+  - id: observe-mux-receipt-hint-test-owner
+    languages: [rust]
+    severity: INFO
+    message: The request-hint test's own construction, shared by its reader and upload drain.
+    pattern: 'async fn mux_tail_reply_to_a_request_sends_at_once_and_later_reads_are_held(...) { ... }'

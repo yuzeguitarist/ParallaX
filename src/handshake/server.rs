@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -97,6 +98,7 @@ use crate::{
         },
         udp::{quic::endpoint::ZeroRttKeys, zero_rtt::ReplayCacheGuard},
     },
+    util::wipe::{wipe, wipe_vec, WipeOnDrop},
 };
 
 /// Fixed timeout for origin-facing handshake operations (dialing the camouflage
@@ -209,6 +211,12 @@ const REPLAY_CLOSE_DELAY_FLOOR: Duration = Duration::from_secs(0);
 const REPLAY_CLOSE_DELAY_JITTER: Duration = Duration::from_secs(60);
 
 static CAP_SHED_FALLBACK_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_CAP_SHED_FALLBACKS);
+
+/// Admitted connections that fall back while the pool above is full and therefore
+/// keep their connection slot. Holds half of the listener's connection limit, set
+/// at startup: probes from many sources may fill that half, never the other one,
+/// which stays with clients that authenticate.
+static ADMITTED_FALLBACK_SLOTS: OnceLock<Semaphore> = OnceLock::new();
 
 /// RAII slot for a cap-shed fallback relay; releases the budget on drop.
 type CapShedFallbackSlot = tokio::sync::SemaphorePermit<'static>;
@@ -881,6 +889,31 @@ fn marker_replay_cache_path(auth_cache_path: &std::path::Path) -> std::path::Pat
     auth_cache_path.with_file_name(name)
 }
 
+/// Creates the replay journal's directory if it is missing, as `plx check`
+/// announces. Without it the server would listen and then refuse every
+/// authenticated session at its first journal write.
+fn create_replay_cache_dir(journal: &std::path::Path) -> io::Result<()> {
+    let Some(dir) = journal
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+    else {
+        return Ok(());
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "cannot create replay-cache directory {}: {err}",
+                dir.display()
+            ),
+        )
+    })
+}
+
 pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
     if config.mode != Mode::Server {
         return Err(HandshakeServerError::WrongMode);
@@ -938,6 +971,7 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
     drop(config);
     crate::process_hardening::protect_secret_bytes("runtime.crypto.psk", psk.as_slice());
     let psk = Arc::new(psk);
+    create_replay_cache_dir(&server.replay_cache_path)?;
     let replay_cache = Arc::new(Mutex::new(
         ReplayCache::load_or_create_authenticated_with_window(
             &server.replay_cache_path,
@@ -1014,6 +1048,7 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         (traffic.max_concurrent_streams as usize).min(SERVER_MUX_MAX_STREAMS),
     )?;
     let connection_slots = Arc::new(Semaphore::new(connection_limit));
+    ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(connection_limit / 2));
     let source_limiter = SourceLimiter::new(
         server.max_concurrent_per_source_v4,
         server.max_concurrent_per_source_v6,
@@ -1967,7 +2002,18 @@ async fn relay_admitted_fallback(
 ) -> Result<(), HandshakeServerError> {
     // Fallback relays consume their reserved client/origin FD pool, leaving the
     // authenticated session pool available even for indefinitely active probes.
-    let Ok(_slot) = CAP_SHED_FALLBACK_SLOTS.try_acquire() else {
+    // With that pool full, this connection keeps the admission it already holds:
+    // the origin must still answer it, since a bare FIN is no origin's reply.
+    // Such connections may hold only their share of the limit; the rest close.
+    let _slot = if let Ok(slot) = CAP_SHED_FALLBACK_SLOTS.try_acquire() {
+        drop(admission.take());
+        slot
+    } else if let Some(slot) = ADMITTED_FALLBACK_SLOTS
+        .get()
+        .and_then(|share| share.try_acquire().ok())
+    {
+        slot
+    } else {
         if let Some(origin) = origin {
             if let Some(origin) = origin.into_stream().await {
                 tokio::join!(
@@ -1980,7 +2026,6 @@ async fn relay_admitted_fallback(
         graceful_close_tcp_stream(client).await;
         return Ok(());
     };
-    drop(admission.take());
     relay_fallback_reusing_origin(client, fallback_addr, prefix, origin).await
 }
 
@@ -2293,7 +2338,10 @@ async fn relay_fallback_userspace_with_idle_timeout(
         // origin behavior on non-TLS garbage probes), while closing the origin
         // halves cleanly.
         let _ = socket2::SockRef::from(client_write.as_ref()).set_linger(Some(Duration::ZERO));
-        drop((client_read, client_write));
+        // Dropping an `OwnedWriteHalf` shuts it down first, which would put a FIN
+        // in front of the RST; the origin sent only the RST.
+        client_write.forget();
+        drop(client_read);
         graceful_fin_then_drain(&mut fallback_read, &mut fallback_write).await;
         return Ok(());
     }
@@ -3085,7 +3133,7 @@ async fn run_authenticated_data_mode(
     // (plaintext) buffer un-scrubbed, and a truncate leaves a stale capacity tail.
     // It removes the dominant exposure (the last record sitting in a long-lived
     // named buffer), not every fragment. See the realloc-scrub follow-up.
-    let mut client_record = Zeroizing::new(Vec::new());
+    let mut client_record = WipeOnDrop::default();
     // Raw byte scratch for the origin->client camouflage forward (D5). The origin
     // direction is now a verbatim byte pump (preserving the origin's native TCP
     // segmentation) rather than a per-record re-frame, so it reads into a fixed
@@ -4757,6 +4805,10 @@ async fn commit_pending_replay_entry(
         pending.source,
     )
     .await
+    .inspect_err(|err| {
+        // Every session fails while this lasts, so say so at the default level.
+        tracing::error!(error = %err, "replay journal write failed; refusing the authenticated session");
+    })
 }
 
 fn apply_server_pq_rekey(
@@ -5190,6 +5242,9 @@ const SERVER_MUX_UPLOAD_CHANNEL: usize = 32;
 /// to connect may see that substream reset (and retried) rather than the reader
 /// parking the whole carrier on it — the deliberate non-HOL tradeoff.
 const SERVER_MUX_STALL_RESET_GRACE: Duration = Duration::from_secs(2);
+/// Longest an Open at the stream cap waits for a stream the client already ended.
+/// The ended task normally exits within one scheduler turn.
+const SERVER_MUX_ENDED_STREAM_GRACE: Duration = Duration::from_millis(100);
 
 /// Brief grace, applied AFTER the teardown DONE `select!` returns its
 /// `conn.closed()` sentinel, for the reliable TCP DONE to arrive. The peer sends
@@ -5250,7 +5305,7 @@ struct ServerMuxStreams {
     /// so decrypted plaintext is scrubbed when the task drops each frame after
     /// writing it (and when queued frames are dropped on shed/teardown), matching
     /// the reader's own `Zeroizing` plaintext buffers.
-    uploads: HashMap<u32, mpsc::Sender<Zeroizing<Vec<u8>>>>,
+    uploads: HashMap<u32, mpsc::Sender<WipeOnDrop>>,
     tasks: HashMap<u32, tokio::task::JoinHandle<()>>,
     /// `PX1A` datagram streams: a full upload channel drops the datagram instead
     /// of waiting (and never sheds the stream), as a full UDP socket buffer would.
@@ -5282,6 +5337,35 @@ impl ServerMuxStreams {
     fn live_count(&mut self) -> usize {
         self.prune_finished();
         self.tasks.len()
+    }
+
+    /// Gives streams the client has already ended a moment to release their slot.
+    ///
+    /// The client reuses a slot as soon as it has queued the old stream's Fin or
+    /// Reset, so the next Open often arrives in the same record, before the ended
+    /// stream's task has run. Refusing that Open would reset a connection the
+    /// client was entitled to open. The cap itself is unchanged: a stream still
+    /// relaying after its Fin keeps its slot, and the Open is then refused. This
+    /// runs on the shared reader, so it returns at once if no stream has ended.
+    async fn wait_for_ended_stream(&mut self, max_streams: usize) {
+        let deadline = Instant::now() + SERVER_MUX_ENDED_STREAM_GRACE;
+        while self.live_count() >= max_streams
+            && self.tasks.keys().any(|id| !self.uploads.contains_key(id))
+        {
+            let ended = std::future::poll_fn(|cx| {
+                for (id, task) in &mut self.tasks {
+                    if !self.uploads.contains_key(id) && Pin::new(task).poll(cx).is_ready() {
+                        return Poll::Ready(*id);
+                    }
+                }
+                Poll::Pending
+            });
+            let Ok(id) = timeout_at(deadline, ended).await else {
+                return;
+            };
+            // A finished handle must not be polled again, so drop it here.
+            self.tasks.remove(&id);
+        }
     }
 
     /// Tear down every substream and wait until aborted tasks close their targets.
@@ -5404,6 +5488,7 @@ impl ServerMuxDownlink {
             wake: Arc::clone(&self.wake),
             first_publication: Arc::new(AtomicBool::new(false)),
             receipt_deadline,
+            request_sent: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -5460,6 +5545,9 @@ struct ServerMuxStreamTx {
     wake: Arc<Notify>,
     first_publication: Arc<AtomicBool>,
     receipt_deadline: Instant,
+    /// Set when client data reaches the target, taken by the next target read:
+    /// that read answers a request, so its reply must not wait for more bytes.
+    request_sent: Arc<AtomicBool>,
 }
 
 /// Linearization point for the first queued response/receipt. Queue capacity
@@ -5817,8 +5905,8 @@ struct ServerMuxStreamContext {
 /// target socket drops).
 async fn server_mux_upstream_task(
     stream_id: u32,
-    mut connect_payload: Zeroizing<Vec<u8>>,
-    upload_rx: mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    mut connect_payload: WipeOnDrop,
+    upload_rx: mpsc::Receiver<WipeOnDrop>,
     downlink: ServerMuxStreamTx,
     ctx: ServerMuxStreamContext,
     payload_pool: MuxPayloadPool,
@@ -5831,7 +5919,7 @@ async fn server_mux_upstream_task(
             connect_payload.as_mut_slice(),
             ctx.fixed_data_target.as_deref(),
         ) {
-            Ok((addr, source, initial)) => (addr, source, Zeroizing::new(initial.to_vec())),
+            Ok((addr, source, initial)) => (addr, source, WipeOnDrop::new(initial.to_vec())),
             Err(_) => {
                 tracing::debug!(
                     cid = ctx.cid,
@@ -5926,7 +6014,7 @@ async fn server_mux_upstream_task(
 /// streaming back (the paired reader stays live).
 async fn write_all_vectored_chunks(
     writer: &mut OwnedWriteHalf,
-    chunks: &[Zeroizing<Vec<u8>>],
+    chunks: &[WipeOnDrop],
 ) -> io::Result<()> {
     let mut chunk_idx = 0usize;
     let mut byte_off = 0usize;
@@ -5970,7 +6058,7 @@ async fn write_all_vectored_chunks(
 }
 
 async fn server_mux_upload_drain(
-    mut upload_rx: mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    mut upload_rx: mpsc::Receiver<WipeOnDrop>,
     mut target_write: OwnedWriteHalf,
     stream_id: u32,
     cid: u64,
@@ -5978,7 +6066,7 @@ async fn server_mux_upload_drain(
     downlink: &ServerMuxStreamTx,
     activity: RelayActivity,
 ) -> Result<(), HandshakeServerError> {
-    let mut batch: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(16);
+    let mut batch: Vec<WipeOnDrop> = Vec::with_capacity(16);
     while let Some(payload) = upload_rx.recv().await {
         batch.clear();
         if !payload.is_empty() {
@@ -6008,7 +6096,10 @@ async fn server_mux_upload_drain(
         };
         batch.clear();
         match write_res {
-            Ok(Ok(())) => bump_relay_activity(&activity),
+            Ok(Ok(())) => {
+                bump_relay_activity(&activity);
+                downlink.request_sent.store(true, Ordering::Relaxed);
+            }
             Ok(Err(err)) => {
                 tracing::debug!(cid, stream_id, "mux target write failed; resetting stream");
                 let _ = downlink.reset().await;
@@ -6962,10 +7053,10 @@ where
     // (no per-record zeroize). Best-effort: only the final buffer's live `[0..len)`
     // is wiped — reallocated-and-freed buffers and post-truncate capacity tails are
     // not scrubbed (tracked follow-up).
-    let mut client_record = Zeroizing::new(Vec::new());
-    let mut extra_record = Zeroizing::new(Vec::new());
-    let mut batch_records = Zeroizing::new(Vec::new());
-    let mut batch_plaintext = Zeroizing::new(Vec::new());
+    let mut client_record = WipeOnDrop::default();
+    let mut extra_record = WipeOnDrop::default();
+    let mut batch_records = WipeOnDrop::default();
+    let mut batch_plaintext = WipeOnDrop::default();
     let mut deferred_read_error: Option<io::Error> = None;
     // The whole session is idle only when neither client direction moves real
     // frames. Downloads renew this clock in the writer; cover does not.
@@ -7097,6 +7188,7 @@ async fn process_server_mux_frame(
                 downlink.reset_unregistered(frame.stream_id).await?;
                 return Ok(());
             }
+            streams.wait_for_ended_stream(context.max_streams).await;
             if streams.live_count() < context.max_streams
                 && downlink.retained_queues() >= context.max_streams
             {
@@ -7148,11 +7240,11 @@ async fn process_server_mux_frame(
             // upload policy.
             if is_udp {
                 let (upload_tx, upload_rx) =
-                    mpsc::channel::<Zeroizing<Vec<u8>>>(SERVER_MUX_UDP_UPLOAD_CHANNEL);
+                    mpsc::channel::<WipeOnDrop>(SERVER_MUX_UDP_UPLOAD_CHANNEL);
                 let stream_id = frame.stream_id;
                 let stream_downlink = downlink.register(stream_id).await?;
                 let admission = context.admission.cloned();
-                let request = Zeroizing::new(frame.payload.to_vec());
+                let request = WipeOnDrop::new(frame.payload.to_vec());
                 let udp_ctx = ServerMuxUdpContext {
                     fixed_data_target: context.fixed_data_target.is_some(),
                     nat64_prefixes: context.nat64_prefixes.to_vec(),
@@ -7184,8 +7276,7 @@ async fn process_server_mux_frame(
             // reader. This is the fix: a slow/blackholed/unreachable target can no
             // longer head-of-line-block the carrier's other concurrent substreams —
             // the reader only ever `try_send`s upload frames and spawns the task.
-            let (upload_tx, upload_rx) =
-                mpsc::channel::<Zeroizing<Vec<u8>>>(SERVER_MUX_UPLOAD_CHANNEL);
+            let (upload_tx, upload_rx) = mpsc::channel::<WipeOnDrop>(SERVER_MUX_UPLOAD_CHANNEL);
             let stream_ctx = ServerMuxStreamContext {
                 fixed_data_target: context.fixed_data_target.map(str::to_owned),
                 nat64_prefixes: context.nat64_prefixes.to_vec(),
@@ -7200,7 +7291,7 @@ async fn process_server_mux_frame(
             // the task can send on it.
             let stream_downlink = downlink.register(stream_id).await?;
             let admission = context.admission.cloned();
-            let open_payload = Zeroizing::new(frame.payload.to_vec());
+            let open_payload = WipeOnDrop::new(frame.payload.to_vec());
             let stream_payload_pool = payload_pool.clone();
             let handle = tokio::spawn(async move {
                 let _admission = admission;
@@ -7228,26 +7319,28 @@ async fn process_server_mux_frame(
                 enum UploadOutcome {
                     Delivered,
                     Shed,
-                    Grace(mpsc::Sender<Zeroizing<Vec<u8>>>, Zeroizing<Vec<u8>>),
+                    Grace(mpsc::Sender<WipeOnDrop>, WipeOnDrop),
                 }
                 let datagram = streams.datagrams.contains(&frame.stream_id);
                 let outcome = match streams.uploads.get(&frame.stream_id) {
-                    Some(sender) => match sender.try_send(Zeroizing::new(frame.payload.to_vec())) {
-                        Ok(()) => UploadOutcome::Delivered,
-                        // Task gone (setup failed / relay ended): shed this stream.
-                        Err(TrySendError::Closed(_)) => UploadOutcome::Shed,
-                        // A datagram stream drops on a full queue, like a full UDP
-                        // socket buffer; it never holds the shared reader.
-                        Err(TrySendError::Full(_)) if datagram => UploadOutcome::Delivered,
-                        // Full: the target is draining slower than this burst (or has not
-                        // finished connecting). Wait UP TO the SHORT grace for a slot
-                        // instead of shedding at once — but never longer, so one substream
-                        // can hold the shared reader only briefly (client-parity with
-                        // `dispatch_client_mux_frame`), never for the whole connect budget.
-                        Err(TrySendError::Full(payload)) => {
-                            UploadOutcome::Grace(sender.clone(), payload)
+                    Some(sender) => {
+                        match sender.try_send(WipeOnDrop::new(frame.payload.to_vec())) {
+                            Ok(()) => UploadOutcome::Delivered,
+                            // Task gone (setup failed / relay ended): shed this stream.
+                            Err(TrySendError::Closed(_)) => UploadOutcome::Shed,
+                            // A datagram stream drops on a full queue, like a full UDP
+                            // socket buffer; it never holds the shared reader.
+                            Err(TrySendError::Full(_)) if datagram => UploadOutcome::Delivered,
+                            // Full: the target is draining slower than this burst (or has not
+                            // finished connecting). Wait UP TO the SHORT grace for a slot
+                            // instead of shedding at once — but never longer, so one substream
+                            // can hold the shared reader only briefly (client-parity with
+                            // `dispatch_client_mux_frame`), never for the whole connect budget.
+                            Err(TrySendError::Full(payload)) => {
+                                UploadOutcome::Grace(sender.clone(), payload)
+                            }
                         }
-                    },
+                    }
                     // Unknown / already-Fin'd stream: ignore (matches half-close).
                     None => UploadOutcome::Delivered,
                 };
@@ -7445,8 +7538,8 @@ async fn connect_udp_association_target(
 /// counted instead, so a busy association cannot stall the session.
 async fn server_mux_udp_task(
     stream_id: u32,
-    request: Zeroizing<Vec<u8>>,
-    mut upload_rx: mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    request: WipeOnDrop,
+    mut upload_rx: mpsc::Receiver<WipeOnDrop>,
     downlink: ServerMuxStreamTx,
     ctx: ServerMuxUdpContext,
     payload_pool: MuxPayloadPool,
@@ -7499,7 +7592,7 @@ async fn server_mux_udp_task(
 
         let idle = ctx.idle.for_port(port);
         let activity: RelayActivity = Arc::new(AtomicU64::new(relay_now_millis()));
-        let mut datagram = Zeroizing::new(vec![0_u8; UDP_ASSOCIATION_RECV_BUFFER]);
+        let mut datagram = WipeOnDrop::new(vec![0_u8; UDP_ASSOCIATION_RECV_BUFFER]);
         let mut dropped: u64 = 0;
         loop {
             tokio::select! {
@@ -7670,6 +7763,7 @@ async fn server_mux_target_reader_loop(
     let mut tail = payload_pool.take();
     let mut tail_deadline = None;
     let mut first_reply = true;
+    let mut past_first_exchange = false;
     loop {
         // The supervisor bounds silence across BOTH target directions. A
         // per-read timeout would truncate a sustained upload-only stream.
@@ -7764,11 +7858,19 @@ async fn server_mux_target_reader_loop(
             payload_pool.put(tail);
             return Ok(());
         }
-        // Let an opening reply or an isolated control-sized reply advance the
-        // other direction promptly. Ready bytes still drain into one buffer.
+        // Let an opening reply, the reply to a request, or an isolated
+        // control-sized reply advance the other direction promptly. Ready bytes
+        // still drain into one buffer, and a reply's later reads are held, so
+        // bulk data keeps filling whole records. The first exchange after the
+        // opening reply usually ends an inner TLS handshake, the part a traffic
+        // classifier looks at, so it keeps the held timing and record sizes.
+        let answers_request = downlink.request_sent.swap(false, Ordering::Relaxed) && !first_reply;
         let flush_short_reply = tail.is_empty()
             && n < max_payload_len
-            && (first_reply || n <= SERVER_MUX_SHORT_REPLY_MAX);
+            && (first_reply
+                || (answers_request && past_first_exchange)
+                || n <= SERVER_MUX_SHORT_REPLY_MAX);
+        past_first_exchange |= answers_request;
         first_reply = false;
         if timing.is_enabled() || flush_short_reply {
             for chunk in target_buf.as_slice()[..n].chunks(max_payload_len) {
@@ -8920,7 +9022,7 @@ where
     // #1: speed-test upload carries throwaway measurement bytes, but wrap the
     // buffer in `Zeroizing` anyway so every relay-reader call site is uniformly
     // scrub-on-drop (the reader's internal buffer is already `Zeroizing`).
-    let mut client_record = Zeroizing::new(Vec::new());
+    let mut client_record = WipeOnDrop::default();
     let idle = fallback_idle_timeout();
     let phase_start = Instant::now();
     while uploaded < bytes {
@@ -9060,13 +9162,13 @@ where
     // `batch_records`/`extra_record` stage the ciphertext records opened in place.
     // Best-effort (same caveat as the mux loop): only the final buffer's live bytes
     // are wiped; reallocated/truncated remnants are not (tracked follow-up).
-    let mut client_record = Zeroizing::new(Vec::new());
+    let mut client_record = WipeOnDrop::default();
     // Scratch reused across iterations for the opportunistic batch-open path
     // (mirrors the mux reader): extra-record staging, concatenated records, and
     // concatenated plaintext.
-    let mut extra_record = Zeroizing::new(Vec::new());
-    let mut batch_records = Zeroizing::new(Vec::new());
-    let mut batch_plaintext = Zeroizing::new(Vec::new());
+    let mut extra_record = WipeOnDrop::default();
+    let mut batch_records = WipeOnDrop::default();
+    let mut batch_plaintext = WipeOnDrop::default();
     let mut deferred_read_error: Option<io::Error> = None;
     let require_auth_eof = client_records.requires_authenticated_eof();
 
@@ -9359,7 +9461,7 @@ impl std::ops::DerefMut for ZeroizePrefixBuf {
 
 impl Drop for ZeroizePrefixBuf {
     fn drop(&mut self) {
-        self.buf[..self.written].zeroize();
+        wipe(&mut self.buf[..self.written]);
     }
 }
 
@@ -9860,8 +9962,8 @@ impl Drop for RelaySealScratch {
     /// un-scrubbed, so this is residency reduction, not a guarantee every byte is
     /// gone. `records`/`record_lens` are offset/length bookkeeping, not secret.
     fn drop(&mut self) {
-        self.plaintext_buf.zeroize();
-        self.records_buf.zeroize();
+        wipe_vec(&mut self.plaintext_buf);
+        wipe_vec(&mut self.records_buf);
     }
 }
 
@@ -11289,6 +11391,87 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
+    async fn full_fallback_pool_still_relays_an_admitted_connection() {
+        let slots: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
+        assert!(!slots.is_empty());
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = origin_listener.local_addr().unwrap().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let share = ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(1));
+        let free = share.available_permits();
+        let admissions = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
+        let relay = tokio::spawn(async move {
+            relay_admitted_fallback(server, &fallback, Vec::new(), None, &mut Some(admission))
+                .await
+                .unwrap();
+        });
+        let (origin, _) = timeout(Duration::from_secs(5), origin_listener.accept())
+            .await
+            .expect("a full pool must not keep the origin from answering")
+            .unwrap();
+        assert_eq!(
+            admissions.available_permits(),
+            0,
+            "without a pool slot the connection keeps its own admission"
+        );
+        assert_eq!(share.available_permits(), free - 1);
+        drop(peer);
+        drop(origin);
+        timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admissions.available_permits(), 1);
+        assert_eq!(share.available_permits(), free);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
+    async fn admitted_fallbacks_beyond_their_share_release_the_admission() {
+        let pool: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
+        let share = ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(1));
+        let held: Vec<_> = std::iter::from_fn(|| share.try_acquire().ok()).collect();
+        assert!(!pool.is_empty() && !held.is_empty());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = origin_listener.local_addr().unwrap().to_string();
+        let admissions = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
+        let relay = tokio::spawn(async move {
+            relay_admitted_fallback(server, &fallback, Vec::new(), None, &mut Some(admission))
+                .await
+                .unwrap();
+        });
+        let mut reply = Vec::new();
+        timeout(Duration::from_secs(5), peer.read_to_end(&mut reply))
+            .await
+            .expect("a connection beyond the share must be closed, not relayed")
+            .unwrap();
+        drop(peer);
+        timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admissions.available_permits(), 1);
+        assert!(
+            timeout(Duration::from_millis(50), origin_listener.accept())
+                .await
+                .is_err(),
+            "the origin must not be dialed"
+        );
     }
 
     #[tokio::test]
@@ -13731,7 +13914,7 @@ mod tests {
             let (upload_tx, upload_rx) = mpsc::channel(4);
             let task = tokio::spawn(server_mux_upstream_task(
                 1,
-                Zeroizing::new(
+                WipeOnDrop::new(
                     ConnectRequest {
                         host: "example.com".to_owned(),
                         port: 443,
@@ -13767,7 +13950,7 @@ mod tests {
                 tokio::time::resume();
                 if upload_only {
                     upload_tx
-                        .send(Zeroizing::new(b"payload".to_vec()))
+                        .send(WipeOnDrop::new(b"payload".to_vec()))
                         .await
                         .unwrap();
                     let mut bytes = [0_u8; 7];
@@ -13824,8 +14007,8 @@ mod tests {
         (addr, task)
     }
 
-    fn udp_request(target: SocketAddr) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(
+    fn udp_request(target: SocketAddr) -> WipeOnDrop {
+        WipeOnDrop::new(
             UdpAssociateRequest {
                 host: target.ip().to_string(),
                 port: target.port(),
@@ -13877,7 +14060,7 @@ mod tests {
         );
         for datagram in [&b"one"[..], &[0xAB; 1200][..], &b"three"[..]] {
             upload_tx
-                .send(Zeroizing::new(datagram.to_vec()))
+                .send(WipeOnDrop::new(datagram.to_vec()))
                 .await
                 .unwrap();
             let echoed = next_frame(&mut frames).await;
@@ -13941,7 +14124,7 @@ mod tests {
         let (_upload_tx, upload_rx) = mpsc::channel(1);
         server_mux_udp_task(
             1,
-            Zeroizing::new(b"PX1A\x00\x00".to_vec()),
+            WipeOnDrop::new(b"PX1A\x00\x00".to_vec()),
             upload_rx,
             stream,
             udp_ctx(16_370, Duration::from_secs(60)),
@@ -13999,9 +14182,9 @@ mod tests {
             Ok(UdpAssociateStatus::Accepted)
         );
         // The echo of a 20-byte datagram cannot fit an 8-byte frame: dropped.
-        upload_tx.send(Zeroizing::new(vec![7; 20])).await.unwrap();
+        upload_tx.send(WipeOnDrop::new(vec![7; 20])).await.unwrap();
         upload_tx
-            .send(Zeroizing::new(b"tiny".to_vec()))
+            .send(WipeOnDrop::new(b"tiny".to_vec()))
             .await
             .unwrap();
         let frame = next_frame(&mut frames).await;
@@ -14239,7 +14422,7 @@ mod tests {
             let (upload_tx, upload_rx) = mpsc::channel(4);
             let task = tokio::spawn(server_mux_upstream_task(
                 1,
-                Zeroizing::new(request),
+                WipeOnDrop::new(request),
                 upload_rx,
                 stream,
                 ServerMuxStreamContext {
@@ -14258,7 +14441,7 @@ mod tests {
                 // A partial preface does not elicit a target response. The rest
                 // must arrive through the upload drain before ANY receipt/data.
                 upload_tx
-                    .send(Zeroizing::new(b" remainder".to_vec()))
+                    .send(WipeOnDrop::new(b" remainder".to_vec()))
                     .await
                     .unwrap();
                 let mut bytes = [0; 17];
@@ -14301,7 +14484,7 @@ mod tests {
         let (_, upload_rx) = mpsc::channel(1);
         server_mux_upstream_task(
             1,
-            Zeroizing::new(request),
+            WipeOnDrop::new(request),
             upload_rx,
             stream,
             ServerMuxStreamContext {
@@ -14400,7 +14583,7 @@ mod tests {
         let (upload_tx, upload_rx) = mpsc::channel(4);
         let upstream = tokio::spawn(server_mux_upstream_task(
             1,
-            Zeroizing::new(request),
+            WipeOnDrop::new(request),
             upload_rx,
             stream,
             ServerMuxStreamContext {
@@ -14468,7 +14651,7 @@ mod tests {
         let (upload_tx, upload_rx) = mpsc::channel(4);
         let upstream = tokio::spawn(server_mux_upstream_task(
             1,
-            Zeroizing::new(request),
+            WipeOnDrop::new(request),
             upload_rx,
             stream_downlink,
             ServerMuxStreamContext {
@@ -14623,6 +14806,26 @@ mod tests {
         assert_eq!(frames[1].stream_id, 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn mux_open_at_the_cap_pauses_the_reader_only_for_an_ended_stream() {
+        let mut streams = ServerMuxStreams::new();
+        streams
+            .tasks
+            .insert(1, tokio::spawn(std::future::pending()));
+        streams.uploads.insert(1, mpsc::channel(1).0);
+        let started = Instant::now();
+
+        // The client has ended nothing, so no slot is about to come free and the
+        // other streams on this carrier must not wait for the refusal.
+        streams.wait_for_ended_stream(1).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        streams.uploads.clear();
+        streams.wait_for_ended_stream(1).await;
+        assert!(started.elapsed() >= SERVER_MUX_ENDED_STREAM_GRACE);
+        streams.teardown().await;
+    }
+
     #[tokio::test]
     async fn mux_reset_keeps_slot_until_aborted_task_closes() {
         let traffic = TrafficConfig::default();
@@ -14664,7 +14867,8 @@ mod tests {
                 .await
                 .unwrap();
             }
-            // No scheduler turn has run the aborted task's destructors yet.
+            // No scheduler turn has run the aborted task's destructors yet. The
+            // client already reuses the slot, so the Open waits for them.
             assert_eq!(streams.live_count(), 1);
             process_server_mux_frame(
                 MuxFrameRef {
@@ -14679,12 +14883,42 @@ mod tests {
             )
             .await
             .unwrap();
+            assert!(!streams.tasks.contains_key(&1));
+            assert!(streams.tasks.contains_key(&2));
+            streams.teardown().await;
+            assert_eq!(streams.live_count(), 0);
+            let _ = drain_downlink(&mut scheduler);
+        }
+
+        // A stream that ended its upload but still relays keeps its slot, and so
+        // does one the client has not ended: neither may be displaced.
+        for half_closed in [true, false] {
+            let mut streams = ServerMuxStreams::new();
+            streams
+                .tasks
+                .insert(1, tokio::spawn(std::future::pending()));
+            if !half_closed {
+                streams.uploads.insert(1, mpsc::channel(1).0);
+            }
+            process_server_mux_frame(
+                MuxFrameRef {
+                    stream_id: 2,
+                    kind: MuxFrameKind::Open,
+                    payload: &[],
+                },
+                &mut streams,
+                &downlink,
+                context,
+                &pool,
+            )
+            .await
+            .unwrap();
+            assert!(streams.tasks.contains_key(&1));
             assert!(!streams.tasks.contains_key(&2));
             assert!(drain_downlink(&mut scheduler)
                 .iter()
                 .any(|frame| { frame.stream_id == 2 && frame.kind == MuxFrameKind::Reset }));
             streams.teardown().await;
-            assert_eq!(streams.live_count(), 0);
         }
     }
 
@@ -14877,6 +15111,7 @@ mod tests {
             wake: Arc::new(Notify::new()),
             first_publication: Arc::new(AtomicBool::new(false)),
             receipt_deadline: Instant::now() + MUX_CARRIER_SUSPECT_AFTER / 2,
+            request_sent: Arc::new(AtomicBool::new(false)),
         };
         let activity = Arc::new(AtomicU64::new(u64::MAX));
         let task = tokio::spawn(server_mux_target_reader_loop(
@@ -14949,6 +15184,87 @@ mod tests {
         assert_eq!(frame.payload, reply);
         task.abort();
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback TCP sockets"]
+    async fn mux_tail_reply_to_a_request_sends_at_once_and_later_reads_are_held() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, target) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let mut peer = peer.unwrap();
+        peer.set_nodelay(true).unwrap();
+        let (read, write) = target.unwrap().0.into_split();
+        let (frames_tx, mut frames) = mpsc::channel(16);
+        let downlink = ServerMuxStreamTx {
+            stream_id: 1,
+            frames: frames_tx,
+            wake: Arc::new(Notify::new()),
+            first_publication: Arc::new(AtomicBool::new(false)),
+            receipt_deadline: Instant::now() + MUX_CARRIER_SUSPECT_AFTER / 2,
+            request_sent: Arc::new(AtomicBool::new(false)),
+        };
+        let activity = Arc::new(AtomicU64::new(u64::MAX));
+        let reader = tokio::spawn(server_mux_target_reader_loop(
+            read,
+            downlink.clone(),
+            1,
+            TimingProfile::from_config(TrafficConfig::default()),
+            MuxFrame::encoded_len(128).unwrap(),
+            1,
+            MuxPayloadPool::with_capacity(128),
+            activity.clone(),
+        ));
+        let (upload_tx, upload_rx) = mpsc::channel(4);
+        let drain = tokio::spawn(async move {
+            server_mux_upload_drain(
+                upload_rx,
+                write,
+                1,
+                1,
+                MUX_TARGET_WRITE_TIMEOUT,
+                &downlink,
+                Arc::new(AtomicU64::new(0)),
+            )
+            .await
+        });
+        send_mux_target_full_first_reply(&mut peer, &mut frames, &activity, 128).await;
+
+        for reply in [[0x41; 80], [0x42; 80]] {
+            upload_tx
+                .send(WipeOnDrop::new(b"GET".to_vec()))
+                .await
+                .unwrap();
+            let mut request = [0; 3];
+            peer.read_exact(&mut request).await.unwrap();
+            tokio::time::pause();
+            activity.store(u64::MAX, Ordering::Relaxed);
+            peer.write_all(&reply).await.unwrap();
+            wait_for_mux_target_read(&activity).await;
+            if reply[0] == 0x41 {
+                // The first exchange after the opening reply keeps its hold.
+                assert!(frames.try_recv().is_err());
+                tokio::time::advance(Duration::from_millis(6)).await;
+                tokio::task::yield_now().await;
+            }
+            let frame = frames
+                .try_recv()
+                .expect("a later reply to a request must not wait for the tail hold");
+            assert_eq!(frame.payload, reply);
+            // Without a new request the next read coalesces as before.
+            activity.store(u64::MAX, Ordering::Relaxed);
+            peer.write_all(&[0x43; 80]).await.unwrap();
+            wait_for_mux_target_read(&activity).await;
+            assert!(frames.try_recv().is_err());
+            tokio::time::advance(Duration::from_millis(6)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(frames.try_recv().unwrap().payload, [0x43; 80]);
+            tokio::time::resume();
+        }
+        reader.abort();
+        drain.abort();
     }
 
     #[test]
@@ -20484,11 +20800,11 @@ mod tests {
         let (_cr, mut writer) = client.unwrap().into_split();
         let mut reader = server.unwrap().0;
 
-        let chunks: Vec<Zeroizing<Vec<u8>>> = vec![
-            Zeroizing::new(vec![0x11; 16_370]),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(vec![0x22; 16_370]),
-            Zeroizing::new(vec![0x33; 1_024]),
+        let chunks: Vec<WipeOnDrop> = vec![
+            WipeOnDrop::new(vec![0x11; 16_370]),
+            WipeOnDrop::default(),
+            WipeOnDrop::new(vec![0x22; 16_370]),
+            WipeOnDrop::new(vec![0x33; 1_024]),
         ];
         let expected: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
         let reader_task = tokio::spawn(async move {

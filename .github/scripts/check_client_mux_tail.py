@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Blocking AST pins and actual-source mutants for the private TCP mux tail.
 
-The full producer body is a deliberately narrow syntactic ratchet. It does not
-prove async scheduling, real delivery latency, cryptography or camouflage.
+The full producer body, and the relay up to its producer call, are deliberately
+narrow syntactic ratchets. They do not prove async scheduling, real delivery
+latency, cryptography or camouflage.
 Separate AST observations enforce one production call inside the TCP dispatcher.
 """
 
@@ -147,6 +148,42 @@ def mutations(semgrep):
     ):
         variants[name + ".rs"] = (replace_once(owner, call, extra), POLICY)
 
+    # A carrier found dead before Open is replaced once, with the request that
+    # already holds the application's first bytes. Every retry site repeats the
+    # same statements, so scope each anchor to its own block.
+    for site, anchor in (
+        ("quic_carrier", "if conn.is_closed()"),
+        ("tcp_writer", "let open_slot = match frame_tx.reserve().await {"),
+        ("tcp_reader", "let register_slot = match register_tx.reserve().await {"),
+        ("tcp_carrier", "if frame_tx.is_closed()"),
+    ):
+        scope = fragment(owner, anchor)
+        for fault, old, new in (
+            ("retry_not_counted", "retried = true;", ""),
+            ("retry_unbounded", "!retried && ", ""),
+            ("retry_after_shutdown", " && !mux_pool.is_shut_down()", ""),
+            ("retry_loses_consumed_bytes", "connect_request = Some(req);", ""),
+        ):
+            add(f"{site}_{fault}", owner, scope, replace_once(scope, old, new), "tcp-boundary")
+        if "carrier" in site:
+            stale = "|| mux_pool.signals.current_epoch() != mux.epoch"
+            add(f"{site}_open_on_retired_network", owner, scope, replace_once(scope, stale, ""), "tcp-boundary")
+        else:
+            add(f"{site}_retry_without_local_writer", owner, scope,
+                replace_once(scope, "if !retried", "abort_local_writer(&mut local_write);\nif !retried"), "tcp-boundary")
+    add("retry_bound_reset_per_attempt", replace_once(owner, "    let mut retried = false;\n", ""),
+        "= loop {\n", "= loop {\n        let mut retried = false;\n", "tcp-boundary")
+    add("retry_reads_local_bytes_again", owner, "match connect_request.take() {", "match None::<ConnectRequest> {", "tcp-boundary")
+    open_sent = "        open_slot.send(open_frame);\n"
+    add("retry_after_open_sent", replace_once(owner, "        drop(req);\n", ""), open_sent, open_sent
+        + "        if frame_tx.is_closed() && !retried {\n            connect_request = Some(req);\n"
+        "            retried = true;\n            continue;\n        }\n", "tcp-boundary")
+    add("upload_started_before_open_sent", replace_once(owner, call, ""), open_sent, call + open_sent, "tcp-boundary")
+    register_start = owner.index("        register_slot.send(")
+    register = owner[register_start:owner.index(open_sent, register_start)]
+    add("open_sent_before_registration", owner, register + open_sent, open_sent + register, "tcp-boundary")
+    add("stream_permit_not_held_by_teardown", owner, "Some(stream_permit),", "None,", "tcp-boundary")
+
     reserve_start = flush.index("        let slot =")
     reserve_end = flush.index("        let payload", reserve_start)
     reserve = flush[reserve_start:reserve_end]
@@ -191,16 +228,58 @@ def mutations(semgrep):
     mutate_producer("read_error_sends_its_own_reset", read_error, "Err(err) => { send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Reset, Vec::new()).await?;\n" + read_error.removeprefix("Err(err) => {"))
     eof = fragment(producer, "if n == 0 {")
     mutate_producer("eof_fin_before_data", eof, "if n == 0 { send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Fin, Vec::new()).await?;\n" + eof.removeprefix("if n == 0 {"))
+    mutate_producer("eof_fin_without_data", eof, "if n == 0 { send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Fin, Vec::new()).await?;\nreturn Ok(()); }")
+    # A buffered tail and Fin leave together through two slots reserved at once.
+    pair = fragment(eof, "if !tail.bytes.is_empty() && frame_tx.max_capacity() >= 2 {")
+    slots = pair[pair.index("                let mut slots ="):pair.index("                let payload =")]
+    taken = pair[pair.index("                let payload ="):pair.index('                slots.next().expect("reserved data slot")')]
+    data = pair[pair.index('                slots.next().expect("reserved data slot")'):pair.index('                slots.next().expect("reserved fin slot")')]
+    fin = pair[pair.index('                slots.next().expect("reserved fin slot")'):pair.index("                return Ok(());")]
+    single = replace_once(slots, "reserve_many(2)", "reserve_many(1)")
+    for name, old, new in (
+        ("eof_pair_fin_before_data", data + fin, fin + data),
+        ("eof_pair_reserved_separately", slots + taken + data + fin, single + taken + data + single + fin),
+        ("eof_pair_without_data", data, "                drop(payload);\n"),
+        ("eof_pair_without_fin", fin, ""),
+        ("eof_pair_reserve_failure_is_success", slots,
+         "                let Ok(mut slots) = frame_tx.reserve_many(2).await else { return Ok(()); };\n"),
+        ("eof_pair_reserve_failure_ignored", ".map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?", ".unwrap()"),
+        ("eof_pair_tail_moved_before_reserve", slots + taken, taken + slots),
+        ("eof_pair_needs_more_slots_than_queue", " && frame_tx.max_capacity() >= 2", ""),
+        ("eof_pair_sends_empty_data", "!tail.bytes.is_empty() && ", ""),
+        ("eof_pair_followed_by_second_fin", "                return Ok(());\n", ""),
+    ):
+        mutate_producer(name, pair, replace_once(pair, old, new))
+    # One-slot queues cannot hold the pair and keep the ordered fallback.
+    fallback = eof[eof.index(pair) + len(pair):]
+    fallback_fin = "send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Fin, Vec::new()).await?;"
+    fallback_flush = fallback[:fallback.index("            " + fallback_fin)]
+    for name, old, new in (
+        ("eof_fallback_fin_before_data", fallback_flush + "            " + fallback_fin, "\n            " + fallback_fin + fallback_flush),
+        ("eof_fallback_without_data", fallback_flush, "\n"),
+        ("eof_fallback_without_fin", fallback_fin, ""),
+    ):
+        mutate_producer(name, pair + fallback, pair + replace_once(fallback, old, new))
 
+    # run() stops a scan after 180 seconds, and one complete-runtime file costs
+    # as much as the whole production scan. Scan those a few at a time, so that
+    # a growing source cannot turn the mutation proof into a timeout.
+    complete = [name for name in variants if name.endswith("_full_runtime.rs")]
+    batches = [[name for name in variants if name not in complete]]
+    batches += [complete[start:start + 3] for start in range(0, len(complete), 3)]
     with tempfile.TemporaryDirectory(prefix="parallax-client-mux-tail-") as temporary:
-        for name, (content, _) in variants.items():
-            (Path(temporary) / name).write_text(content)
         found = {}
-        for item in findings(semgrep, temporary):
-            found.setdefault(Path(item["path"]).name, set()).add(item["check_id"].split(".")[-1])
-        observed = cardinality(semgrep, temporary)
-        for name, policies in observed.items():
-            found.setdefault(name, set()).update(policies)
+        for index, names in enumerate(batches):
+            batch = Path(temporary) / str(index)
+            batch.mkdir()
+            for name in names:
+                (batch / name).write_text(variants[name][0])
+            for item in findings(semgrep, batch):
+                found.setdefault(Path(item["path"]).name, set()).add(item["check_id"].split(".")[-1])
+            # The observations only ever report POLICY.
+            if any(variants[name][1] == POLICY for name in names):
+                for name, policies in cardinality(semgrep, batch).items():
+                    found.setdefault(name, set()).update(policies)
         for name, (_, expected) in variants.items():
             if expected not in found.get(name, set()):
                 raise RuntimeError(f"Client mux tail mutation escaped: {name} ({expected}); detected={sorted(found.get(name, set()))}")

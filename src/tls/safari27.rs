@@ -8697,7 +8697,7 @@ mod tests {
 
             // ML-KEM-768 public key (first 1152 bytes) must carry valid FIPS 203
             // 12-bit polynomial coefficients strictly < 3329 (matching Safari 27).
-            for triple in hybrid[..1152].chunks_exact(3) {
+            for triple in hybrid[..1152].as_chunks::<3>().0 {
                 let c0 = u16::from(triple[0]) | ((u16::from(triple[1]) & 0x0f) << 8);
                 let c1 = (u16::from(triple[1]) >> 4) | (u16::from(triple[2]) << 4);
                 assert!(c0 < 3329 && c1 < 3329, "invalid ML-KEM-768 coefficient");

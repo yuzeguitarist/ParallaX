@@ -124,3 +124,4 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/util/fs.rs` | not-exhaustive | OS file opening flags and filesystem metadata checks |
 | `src/util/hex.rs` | not-exhaustive | hex encoding of arbitrary bytes |
 | `src/util/mod.rs` | not-exhaustive | module wiring |
+| `src/util/wipe.rs` | not-exhaustive | clearing of plaintext buffers of any length |

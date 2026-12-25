@@ -30,8 +30,20 @@ fn fsync_parent_dir(path: &Path) -> io::Result<()> {
     let _ = directory.sync_all();
     Ok(())
 }
-fn compact_authenticated_journal(path: &Path) -> io::Result<()> {
+fn compact_authenticated_entries(path: &Path) -> io::Result<()> {
     // ruleid: parallax-replay-no-ignored-compaction-sync
     let _ = fsync_parent_dir(path);
     Ok(())
+}
+impl ReplayCache {
+    fn persist_authenticated_entry(&mut self, path: &Path, mac_key: &CacheMacKey) -> Result<(), ReplayCacheError> {
+        let mut journal_io = self.sync_io.journal.lock().unwrap();
+        // ok: parallax-replay-compaction-callers
+        journal_io.compact_authenticated_entries(path, mac_key, &self.order)?;
+        // ruleid: parallax-replay-compaction-callers
+        let _ = journal_io.compact_authenticated_entries(path, mac_key, &self.order);
+        // ruleid: parallax-replay-compaction-callers
+        journal_io.compact_authenticated_entries(path, mac_key, &VecDeque::new())?;
+        Ok(())
+    }
 }

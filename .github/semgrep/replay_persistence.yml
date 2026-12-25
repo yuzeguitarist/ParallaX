@@ -10,9 +10,17 @@ rules:
     languages: [rust]
     severity: ERROR
     message: Compaction must propagate directory-sync failure before publication.
+    pattern: 'let _ = fsync_parent_dir(...);'
+  - id: parallax-replay-compaction-callers
+    languages: [rust]
+    severity: ERROR
+    message: Compaction callers must pass the reviewed entries and propagate every failure.
     patterns:
-      - pattern-inside: 'fn compact_authenticated_journal(...) { ... }'
-      - pattern: 'let _ = fsync_parent_dir(...);'
+      - pattern: '$JOURNAL.compact_authenticated_entries(...)'
+      # The checker pins this wrapper completely.
+      - pattern-not-inside: 'fn compact_authenticated_journal(...) { ... }'
+      - pattern-not-inside: '$JOURNAL.compact_authenticated_entries(path, mac_key, &self.order)?'
+      - pattern-not-inside: '$JOURNAL.compact_authenticated_entries(path, mac_key, &snapshot)?'
   - id: parallax-replay-copy-and-wipe
     languages: [rust]
     severity: ERROR

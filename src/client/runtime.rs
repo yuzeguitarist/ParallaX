@@ -1335,6 +1335,8 @@ struct StreamTerminal(Arc<StreamProgress>);
 struct StreamProgress {
     outcome: AtomicU8,
     unwritten: AtomicUsize,
+    /// Wakes a download task parked on an application that stopped reading.
+    stalled: Notify,
 }
 
 impl StreamTerminal {
@@ -1346,7 +1348,16 @@ impl StreamTerminal {
         Self(Arc::new(StreamProgress {
             outcome: AtomicU8::new(Self::NONE),
             unwritten: AtomicUsize::new(0),
+            stalled: Notify::new(),
         }))
+    }
+
+    /// Resets a stream whose application stopped reading. Its download task is
+    /// parked on a write to that application, so the stamp alone would never reach
+    /// the server, which would keep sending bytes nobody takes.
+    fn reset_stalled(&self) {
+        self.set(DownloadOutcome::Reset);
+        self.0.stalled.notify_one();
     }
 
     /// The reader is about to queue one payload.
@@ -5902,6 +5913,7 @@ async fn client_mux_download_loop(
         biased;
         () = retired => DownloadOutcome::Reset,
         () = cancelled => DownloadOutcome::Reset,
+        () = terminal.0.stalled.notified() => DownloadOutcome::Reset,
         outcome = drain => outcome,
     };
     if matches!(outcome, DownloadOutcome::Fin) {
@@ -6354,7 +6366,7 @@ async fn dispatch_client_mux_frame(
                                         "client mux download stalled; resetting the stream"
                                     );
                                     if let Some(stream) = local_writes.remove(&frame.stream_id) {
-                                        stream.terminal.set(DownloadOutcome::Reset);
+                                        stream.terminal.reset_stalled();
                                     }
                                 }
                             }
@@ -8939,7 +8951,7 @@ mod tests {
         let (active, _active_slot) = pool.acquire().await.unwrap();
         assert!(Arc::ptr_eq(&active.stream_slots, &original.stream_slots));
         let mut cx = Context::from_waker(Waker::noop());
-        let mut recovery = Box::pin(pool.ensure_warm());
+        let mut recovery = std::pin::pin!(pool.ensure_warm());
         assert!(recovery.as_mut().poll(&mut cx).is_pending());
         assert!(!pool.reachability.recovery_due());
         pool.ensure_warm().await.unwrap();
@@ -9015,8 +9027,8 @@ mod tests {
         let flag = Arc::new(WakeFlag::default());
         let waker = Waker::from(flag.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut builder = Box::pin(pool.acquire());
-        let mut waiter = Box::pin(pool.acquire());
+        let mut builder = std::pin::pin!(pool.acquire());
+        let mut waiter = std::pin::pin!(pool.acquire());
         assert!(builder.as_mut().poll(&mut cx).is_pending());
         assert!(waiter.as_mut().poll(&mut cx).is_pending());
         drop(slot);
@@ -10288,6 +10300,31 @@ mod tests {
         feeder.abort();
         drop(app_side);
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn client_mux_stalled_download_reports_reset_while_its_write_is_parked() {
+        let (_app, local) = tokio::io::duplex(16);
+        let (events_tx, events_rx) = mpsc::channel(1);
+        let terminal = StreamTerminal::new();
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        tokio::spawn(client_mux_download_loop(
+            MuxDownloadWriter::new(local),
+            events_rx,
+            terminal.clone(),
+            outcome_tx,
+            Duration::from_secs(600),
+            None,
+            None,
+        ));
+        events_tx.send(DownloadEvent(vec![0; 1024])).await.unwrap();
+        tokio::task::yield_now().await;
+        terminal.reset_stalled();
+        let outcome = timeout(Duration::from_secs(5), outcome_rx)
+            .await
+            .expect("a parked local write must not hide the reset")
+            .unwrap();
+        assert!(matches!(outcome, DownloadOutcome::Reset));
     }
 
     #[tokio::test]

@@ -158,7 +158,7 @@ The `/etc/sysctl.d/99-parallax-bbr.conf` file contains:
 ```text
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
-net.ipv4.tcp_rmem=4096 87380 67108864
+net.ipv4.tcp_rmem=4096 131072 67108864
 net.ipv4.tcp_wmem=4096 65536 67108864
 net.ipv4.tcp_mtu_probing=1
 ```

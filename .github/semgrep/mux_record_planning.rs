@@ -273,7 +273,7 @@ async fn write_server_mux_frames_planned() {
     // ok: parallax-mux-record-exact-sealer-branch
     if planned_budget.profile == TcpMuxRecordProfile::CloudflareDynamic {
         codec.seal_records_into_exact_padded(&scratch.plaintext_buf, &scratch.record_lens, &scratch.exact_pad_lens, rng, &mut scratch.records_buf)?;
-    } else if should_parallelize_aead(scratch.record_lens.len(), scratch.plaintext_buf.len()) {
+    } else if codec.should_parallelize_seal(scratch.record_lens.len(), scratch.plaintext_buf.len()) {
         codec.seal_records_into_parallel(parallel::global(), &scratch.plaintext_buf, &scratch.record_lens, rng, &mut scratch.records_buf)?;
     } else {
         codec.seal_records_into(&scratch.plaintext_buf, &scratch.record_lens, rng, &mut scratch.records_buf)?;
@@ -283,8 +283,10 @@ async fn write_server_mux_frames_planned() {
 }
 
 async fn server_mux_writer_loop() {
+    // ok: parallax-mux-record-writer-loop-timeout-boundary
+    timeout(idle, write_server_mux_bulk_feedback(client_write, &mut server_seal, &mut rng, &mut seal_scratch, cid)).await;
     // ok: parallax-mux-record-no-whole-batch-timeout
-    let waited = write_server_mux_frames_planned(&mut client_write, &mut server_seal, &mut batch, &mut rng, &mut seal_scratch, RelayWriteLog::new(cid, "server->client", "server-mux-writer"), &payload_pool, &mut record_budget, (idle, Some(&activity))).await?;
+    let waited = write_server_mux_frames_planned(client_write, &mut server_seal, &mut batch, &mut rng, &mut seal_scratch, RelayWriteLog::new(cid, "server->client", "server-mux-writer"), &payload_pool, &mut record_budget, (idle, Some(&activity))).await?;
     // ruleid: parallax-mux-record-no-whole-batch-timeout, parallax-mux-record-writer-loop-timeout-boundary
     let waited = timeout(idle, write_server_mux_frames_planned(&mut client_write, &mut server_seal, &mut batch, &mut rng, &mut seal_scratch, RelayWriteLog::new(cid, "server->client", "server-mux-writer"), &payload_pool, &mut record_budget, (idle, Some(&activity)))).await??;
 }

@@ -68,7 +68,10 @@ elif name == "runuser":
     os.execvp(args[args.index("--") + 1], args[args.index("--") + 1:])
 elif name == "id":
     if args == ["-un"]: print("plxfuzz")
-    else: print(os.getuid() if args == ["-u", "plxfuzz"] or os.environ.get("TEST_DROPPED") else "0")
+    # The mocked runuser cannot change the uid, so a root test run must still see
+    # a nonzero id here or drain.sh drops privilege and re-executes forever.
+    elif os.environ.get("TEST_DROPPED"): print(os.getuid() or 65534)
+    else: print(os.getuid() if args == ["-u", "plxfuzz"] else "0")
 elif name == "stat":
     stat = pathlib.Path(args[-1]).stat()
     if args[1] == "%u": print(0 if "operator" in str(pathlib.Path(args[-1])) else stat.st_uid)

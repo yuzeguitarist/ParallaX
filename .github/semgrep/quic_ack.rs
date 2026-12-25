@@ -36,8 +36,12 @@ impl Connection {
     fn pending_data_ack_deadline() { self.spaces[SPACE_DATA].ack_deadline }
     // ruleid: parallax-quic-ack-timeout-connected
     fn next_timeout() { None }
-    // ruleid: parallax-quic-ack-poll-before-congestion
+    // ruleid: parallax-quic-ack-poll-before-congestion, parallax-quic-ack-piggyback-connected
     fn poll_transmit_inner() { None }
+    // ruleid: parallax-quic-ack-piggyback-connected
+    fn can_piggyback_data_ack() { true }
+    // ruleid: parallax-quic-ack-builder-fresh-current-key
+    fn clear_ack_pending() { self.spaces[space].ack_pending = false; }
     // ruleid: parallax-quic-ack-builder-fresh-current-key
     fn build_ack_packet() {
         // ruleid: parallax-quic-ack-retain-largest-stamp, parallax-quic-ack-wire-delay
