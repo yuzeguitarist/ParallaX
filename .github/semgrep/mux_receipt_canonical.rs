@@ -18,6 +18,9 @@ struct ServerMuxStreamTx {
     wake: Arc<Notify>,
     first_publication: Arc<AtomicBool>,
     receipt_deadline: Instant,
+    /// Set when client data reaches the target, taken by the next target read:
+    /// that read answers a request, so its reply must not wait for more bytes.
+    request_sent: Arc<AtomicBool>,
 }
 
 impl ServerMuxDownlink {
@@ -34,6 +37,7 @@ impl ServerMuxDownlink {
             wake: Arc::clone(&self.wake),
             first_publication: Arc::new(AtomicBool::new(false)),
             receipt_deadline,
+            request_sent: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -79,6 +83,40 @@ impl ServerMuxStreamTx {
             self.wake.notify_one();
         }
         Ok(())
+    }
+
+    /// Queues a final non-empty `Data` frame and its trailing `Fin` back-to-back
+    /// without yielding between them when the channel holds at least 2 slots,
+    /// letting the writer pack both into a single outer TLS record (avoiding a
+    /// standalone `31B` `Fin` record). Falls back to sequential sends if the
+    /// queue capacity is 1.
+    async fn send_data_and_fin(&self, payload: Vec<u8>) -> Result<(), HandshakeServerError> {
+        if self.frames.max_capacity() >= 2 {
+            let mut permits = self
+                .frames
+                .reserve_many(2)
+                .await
+                .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
+            claim_mux_publication(&self.first_publication);
+            if let Some(data_permit) = permits.next() {
+                data_permit.send(MuxFrame {
+                    stream_id: self.stream_id,
+                    kind: MuxFrameKind::Data,
+                    payload,
+                });
+            }
+            if let Some(fin_permit) = permits.next() {
+                fin_permit.send(MuxFrame {
+                    stream_id: self.stream_id,
+                    kind: MuxFrameKind::Fin,
+                    payload: Vec::new(),
+                });
+            }
+            self.wake.notify_one();
+            return Ok(());
+        }
+        self.send(MuxFrameKind::Data, payload).await?;
+        self.send(MuxFrameKind::Fin, Vec::new()).await
     }
 
     /// Resets this substream (empty-payload Reset, queued after its data).
@@ -136,8 +174,8 @@ async fn with_mux_open_receipt(downlink: &ServerMuxStreamTx, upstream: impl Futu
 
 async fn server_mux_upstream_task(
     stream_id: u32,
-    mut connect_payload: Zeroizing<Vec<u8>>,
-    upload_rx: mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    mut connect_payload: WipeOnDrop,
+    upload_rx: mpsc::Receiver<WipeOnDrop>,
     downlink: ServerMuxStreamTx,
     ctx: ServerMuxStreamContext,
     payload_pool: MuxPayloadPool,
@@ -150,7 +188,7 @@ async fn server_mux_upstream_task(
             connect_payload.as_mut_slice(),
             ctx.fixed_data_target.as_deref(),
         ) {
-            Ok((addr, source, initial)) => (addr, source, Zeroizing::new(initial.to_vec())),
+            Ok((addr, source, initial)) => (addr, source, WipeOnDrop::new(initial.to_vec())),
             Err(_) => {
                 tracing::debug!(
                     cid = ctx.cid,
@@ -243,8 +281,22 @@ async fn client_mux_reader_loop() {
                 if frame.kind != MuxFrameKind::Cover {
                     bump_client_relay_activity(&health.relay_activity);
                 }
+                if health.bulk_feedback_enabled
+                    && frame.kind == MuxFrameKind::Data
+                    && !frame.payload.is_empty()
+                    && bulk_feedback
+                        .observe_payload_bytes(frame.payload.len(), &mut feedback_rng)
+                {
+                    health.request_bulk_feedback();
+                }
                 unanswered_opens.remove(&frame.stream_id);
-                dispatch_client_mux_frame(&mut local_writes, frame, cid).await;
+                dispatch_client_mux_frame(
+                    &mut local_writes,
+                    &mut half_closed_uploads,
+                    frame,
+                    cid,
+                )
+                .await;
                 frames = &frames[used..];
             }
 }
@@ -277,6 +329,7 @@ mod tests {
             wake: Arc::new(Notify::new()),
             first_publication: Arc::new(AtomicBool::new(false)),
             receipt_deadline: Instant::now() + MUX_CARRIER_SUSPECT_AFTER / 2,
+            request_sent: Arc::new(AtomicBool::new(false)),
         };
         let activity = Arc::new(AtomicU64::new(u64::MAX));
         let task = tokio::spawn(server_mux_target_reader_loop(
@@ -290,5 +343,86 @@ mod tests {
             activity.clone(),
         ));
         (peer, receiver, task, activity)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback TCP sockets"]
+    async fn mux_tail_reply_to_a_request_sends_at_once_and_later_reads_are_held() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, target) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let mut peer = peer.unwrap();
+        peer.set_nodelay(true).unwrap();
+        let (read, write) = target.unwrap().0.into_split();
+        let (frames_tx, mut frames) = mpsc::channel(16);
+        let downlink = ServerMuxStreamTx {
+            stream_id: 1,
+            frames: frames_tx,
+            wake: Arc::new(Notify::new()),
+            first_publication: Arc::new(AtomicBool::new(false)),
+            receipt_deadline: Instant::now() + MUX_CARRIER_SUSPECT_AFTER / 2,
+            request_sent: Arc::new(AtomicBool::new(false)),
+        };
+        let activity = Arc::new(AtomicU64::new(u64::MAX));
+        let reader = tokio::spawn(server_mux_target_reader_loop(
+            read,
+            downlink.clone(),
+            1,
+            TimingProfile::from_config(TrafficConfig::default()),
+            MuxFrame::encoded_len(128).unwrap(),
+            1,
+            MuxPayloadPool::with_capacity(128),
+            activity.clone(),
+        ));
+        let (upload_tx, upload_rx) = mpsc::channel(4);
+        let drain = tokio::spawn(async move {
+            server_mux_upload_drain(
+                upload_rx,
+                write,
+                1,
+                1,
+                MUX_TARGET_WRITE_TIMEOUT,
+                &downlink,
+                Arc::new(AtomicU64::new(0)),
+            )
+            .await
+        });
+        send_mux_target_full_first_reply(&mut peer, &mut frames, &activity, 128).await;
+
+        for reply in [[0x41; 80], [0x42; 80]] {
+            upload_tx
+                .send(WipeOnDrop::new(b"GET".to_vec()))
+                .await
+                .unwrap();
+            let mut request = [0; 3];
+            peer.read_exact(&mut request).await.unwrap();
+            tokio::time::pause();
+            activity.store(u64::MAX, Ordering::Relaxed);
+            peer.write_all(&reply).await.unwrap();
+            wait_for_mux_target_read(&activity).await;
+            if reply[0] == 0x41 {
+                // The first exchange after the opening reply keeps its hold.
+                assert!(frames.try_recv().is_err());
+                tokio::time::advance(Duration::from_millis(6)).await;
+                tokio::task::yield_now().await;
+            }
+            let frame = frames
+                .try_recv()
+                .expect("a later reply to a request must not wait for the tail hold");
+            assert_eq!(frame.payload, reply);
+            // Without a new request the next read coalesces as before.
+            activity.store(u64::MAX, Ordering::Relaxed);
+            peer.write_all(&[0x43; 80]).await.unwrap();
+            wait_for_mux_target_read(&activity).await;
+            assert!(frames.try_recv().is_err());
+            tokio::time::advance(Duration::from_millis(6)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(frames.try_recv().unwrap().payload, [0x43; 80]);
+            tokio::time::resume();
+        }
+        reader.abort();
+        drain.abort();
     }
 }

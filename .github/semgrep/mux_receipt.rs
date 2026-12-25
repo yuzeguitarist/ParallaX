@@ -29,6 +29,25 @@ impl ServerMuxStreamTx {
     }
     // ruleid: parallax-mux-receipt-fallback-publication
     async fn send_receipt_if_unanswered() { self.frames.send(frame).await; }
+    // ok: parallax-mux-receipt-paired-publication
+    async fn send_data_and_fin() {
+        if self.frames.max_capacity() >= 2 {
+            let mut permits = self.frames.reserve_many(2).await.map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
+            claim_mux_publication(&self.first_publication);
+            if let Some(data_permit) = permits.next() {
+                data_permit.send(MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Data, payload });
+            }
+            if let Some(fin_permit) = permits.next() {
+                fin_permit.send(MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Fin, payload: Vec::new() });
+            }
+            self.wake.notify_one();
+            return Ok(());
+        }
+        self.send(MuxFrameKind::Data, payload).await?;
+        self.send(MuxFrameKind::Fin, Vec::new()).await
+    }
+    // ruleid: parallax-mux-receipt-paired-publication
+    async fn send_data_and_fin() { self.frames.reserve_many(2).await?.next().unwrap().send(frame); }
     fn bypass() {
         // ruleid: parallax-mux-receipt-no-state-bypass
         self.first_publication.store(false, Ordering::Release);

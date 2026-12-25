@@ -23,13 +23,14 @@ CANONICAL = ROOT / ".github/semgrep/mux_receipt_canonical.rs"
 SOURCES = {"server": ROOT / "src/handshake/server.rs", "client": ROOT / "src/client/runtime.rs",
            "command": ROOT / "src/protocol/command.rs"}
 COUNTS = {
-    "server": {"claim": 1, "register": 1, "send": 1, "fallback": 1, "drive": 1,
+    "server": {"claim": 1, "register": 1, "send": 1, "fallback": 1, "paired": 1, "drive": 1,
                "upstream": 1, "stream": 1, "stream-impl": 2, "import": 1,
-               "constructor": 2, "test-owner": 1},
+               "constructor": 3, "test-owner": 1, "hint-test-owner": 1},
     "client": {"dead": 1, "watchdog": 1, "client-loop": 1, "import": 1},
     "command": {"budget": 1},
 }
 KINDS = set().union(*(counts for counts in COUNTS.values()))
+HINT_TEST = "mux_tail_reply_to_a_request_sends_at_once_and_later_reads_are_held"
 
 
 def findings(semgrep, config, *targets):
@@ -127,12 +128,13 @@ def test_module_violations(path, role):
             argument = args[0].get("Arg", {}).get("N", {}) if len(args) == 1 else {}
             valid = len(attribute) == 3 and name(attribute[1]) == "cfg" and name(argument) == "test"
             body = definition["ModuleDef"]["mbody"]["ModuleStruct"][1]
-            owners = [node for node in definitions if entity_name(node) == "mux_tail_test_reader"
-                      and "FuncDef" in node["DefStmt"][1]]
             # Match identity in the parsed tree, not merely a copied function
             # name/source. Whole-function AST pins and constructor spans below
-            # still verify this exact owner's contents and its one literal.
-            valid = valid and len(owners) == 1 and any(owners[0] is child for child in body)
+            # still verify each exact owner's contents and its one literal.
+            for owner in ("mux_tail_test_reader", HINT_TEST):
+                owners = [node for node in definitions if entity_name(node) == owner
+                          and "FuncDef" in node["DefStmt"][1]]
+                valid = valid and len(owners) == 1 and any(owners[0] is child for child in body)
             # Use actual parser token byte offsets, not a textual search for a
             # module header or brace. As with the previous observer, the module
             # AST retains its final child's closing brace, then exactly the
@@ -185,17 +187,18 @@ def scope_violations(semgrep, roles, canonical):
         if role == "server":
             key = str(Path(path).resolve())
             owners = nodes.get((key, "test-owner"), set())
+            hint_owners = nodes.get((key, "hint-test-owner"), set())
             registers = nodes.get((key, "register"), set())
             constructors = nodes.get((key, "constructor"), set())
 
             def contains(outer, inner):
                 return outer[0] <= inner[0] and inner[1] <= outer[1]
 
-            for owner_kind, owner_spans in (("register", registers), ("test", owners)):
+            for owner_kind, owner_spans in (("register", registers), ("test", owners), ("hint-test", hint_owners)):
                 owned = [ctor for ctor in constructors if any(contains(owner, ctor) for owner in owner_spans)]
                 if len(owned) != 1:
                     violations.setdefault(Path(path).name, set()).add("receipt-" + owner_kind + "-constructor-count")
-            if any(not any(contains(owner, ctor) for owner in registers | owners) for ctor in constructors):
+            if any(not any(contains(owner, ctor) for owner in registers | owners | hint_owners) for ctor in constructors):
                 violations.setdefault(Path(path).name, set()).add("receipt-constructor-owner")
     return violations
 
@@ -204,9 +207,9 @@ def mutations(semgrep, canonical):
     texts = {role: path.read_text() for role, path in SOURCES.items()}
     server, client, command = (texts[role] for role in ("server", "client", "command"))
     methods = {name: method(server, name) for name in (
-        "claim_mux_publication", "register", "send", "send_receipt_if_unanswered",
+        "claim_mux_publication", "register", "send", "send_receipt_if_unanswered", "send_data_and_fin",
         "with_mux_open_receipt", "server_mux_upstream_task", "server_mux_target_reader_loop",
-        "server_mux_upload_drain", "mux_tail_test_reader")}
+        "server_mux_upload_drain", "mux_tail_test_reader", HINT_TEST)}
     variants = {}
 
     def add(name, role, old, new, policy):
@@ -226,7 +229,7 @@ def mutations(semgrep, canonical):
     for name, old, new in (
         ("relative_registration_budget", "MUX_CARRIER_SUSPECT_AFTER / 2", "Duration::from_millis(500)"),
         ("reset_deadline_after_registration_wait", "        Ok(ServerMuxStreamTx {", "        let receipt_deadline = Instant::now() + MUX_CARRIER_SUSPECT_AFTER / 2;\n        Ok(ServerMuxStreamTx {"),
-        ("initial_claim_true", "AtomicBool::new(false)", "AtomicBool::new(true)"),
+        ("initial_claim_true", "first_publication: Arc::new(AtomicBool::new(false))", "first_publication: Arc::new(AtomicBool::new(true))"),
     ):
         edit(name, "register", old, new, "receipt-register-scope")
     for name, old, new in (
@@ -243,6 +246,23 @@ def mutations(semgrep, canonical):
         ("fallback_canonical_extra_frame", "        Ok(())", "        let _ = self.frames.try_send(MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Data, payload: Vec::new() });\n        Ok(())"),
     ):
         edit(name, "send_receipt_if_unanswered", old, new, "receipt-fallback-scope")
+    paired = methods["send_data_and_fin"]
+    data_at, fin_at, wake_at = (paired.index(anchor) for anchor in (
+        "            if let Some(data_permit)", "            if let Some(fin_permit)", "            self.wake.notify_one();"))
+    data_frame, fin_frame = paired[data_at:fin_at], paired[fin_at:wake_at]
+    paired_claim = "            claim_mux_publication(&self.first_publication);\n"
+    for name, old, new in (
+        ("paired_early_claim", "            let mut permits =", paired_claim + "            let mut permits ="),
+        ("paired_never_claims", paired_claim, ""),
+        ("paired_dropped_after_receipt", paired_claim, "            if !claim_mux_publication(&self.first_publication) { return Ok(()); }\n"),
+        ("paired_yields_after_claim", paired_claim, paired_claim + "            tokio::task::yield_now().await;\n"),
+        ("paired_yields_before_fin", fin_frame, "            tokio::task::yield_now().await;\n" + fin_frame),
+        ("paired_omits_fin", fin_frame, ""),
+        ("paired_omits_data", data_frame, ""),
+        ("paired_fin_before_data", data_frame + fin_frame, fin_frame + data_frame),
+        ("paired_one_slot_omits_fin", "        self.send(MuxFrameKind::Data, payload).await?;\n        self.send(MuxFrameKind::Fin, Vec::new()).await", "        self.send(MuxFrameKind::Data, payload).await"),
+    ):
+        edit(name, "send_data_and_fin", old, new, "receipt-paired-scope")
     for name, old, new in (
         ("driver_restarts_deadline", "sleep_until(downlink.receipt_deadline)", "sleep(MUX_CARRIER_SUSPECT_AFTER / 2)"),
         ("driver_blocks_before_upstream", "    tokio::pin!(upstream, receipt);", "    receipt.await.ok();\n    upstream.await;\n    return;\n    tokio::pin!(upstream, receipt);"),
@@ -261,6 +281,7 @@ def mutations(semgrep, canonical):
         wake: downlink.wake.clone(),
         first_publication: Arc::new(AtomicBool::new(false)),
         receipt_deadline: downlink.receipt_deadline,
+        request_sent: downlink.request_sent.clone(),
     }"""
     reader_anchor = "    let max_payload_len ="
     edit("reader_forks_publication_state", "server_mux_target_reader_loop", reader_anchor,
@@ -270,12 +291,25 @@ def mutations(semgrep, canonical):
     edit("upload_producer_forks_publication_state", "server_mux_upload_drain",
          "    while let Some(payload)", "    let downlink = " + forked_tx + ";\n    while let Some(payload)",
          "receipt-constructor-count")
+    # request_sent is only a latency hint: it may neither carry nor reset the claim.
+    edit("registration_aliases_claim_and_request_hint", "register",
+         methods["register"][methods["register"].index("        Ok(ServerMuxStreamTx {"):],
+         "        let shared = Arc::new(AtomicBool::new(false));\n        Ok(ServerMuxStreamTx { stream_id, frames, wake: Arc::clone(&self.wake), first_publication: Arc::clone(&shared), receipt_deadline, request_sent: shared })\n    }",
+         "receipt-register-scope")
+    hint_set = "                downlink.request_sent.store(true, Ordering::Relaxed);"
+    edit("upload_producer_resets_claim_beside_request_hint", "server_mux_upload_drain", hint_set,
+         hint_set + "\n                downlink.first_publication.store(false, Ordering::Relaxed);", "parallax-mux-receipt-no-state-bypass")
+    hint_taken = "        let answers_request ="
+    edit("reader_resets_claim_beside_request_hint", "server_mux_target_reader_loop", hint_taken,
+         "        downlink.first_publication.swap(false, Ordering::Relaxed);\n" + hint_taken, "parallax-mux-receipt-no-state-bypass")
     test_helper = methods["mux_tail_test_reader"]
-    without_test_helper = replace_once(server, test_helper, "")
-    variants["same_test_owner_moved_to_production.rs"] = (
-        "server", replace_once(without_test_helper, "#[cfg(test)]\nmod tests {",
-                               test_helper + "\n\n#[cfg(test)]\nmod tests {"),
-        "receipt-test-constructor-owner")
+    hint_test = "    #[tokio::test]\n    #[ignore = \"requires loopback TCP sockets\"]\n" + methods[HINT_TEST]
+    for name, owner in (("same_test_owner_moved_to_production", test_helper),
+                        ("same_hint_test_owner_moved_to_production", hint_test)):
+        variants[name + ".rs"] = (
+            "server", replace_once(replace_once(server, owner, ""), "#[cfg(test)]\nmod tests {",
+                                   owner + "\n\n#[cfg(test)]\nmod tests {"),
+            "receipt-test-constructor-owner")
     add("test_namespace_without_test_attribute", "server", "#[cfg(test)]\nmod tests {",
         "#[cfg(any(test, not(test)))]\nmod tests {", "receipt-test-constructor-owner")
     add("test_namespace_nested_in_another_module", "server", "#[cfg(test)]\nmod tests {",
@@ -287,7 +321,7 @@ def mutations(semgrep, canonical):
         "receipt-test-constructor-owner")
     add("clone_replaces_shared_state", "server", "#[derive(Clone)]\nstruct ServerMuxStreamTx", "struct ServerMuxStreamTx", "receipt-stream-impl-count")
     role, clone_source, policy = variants["clone_replaces_shared_state.rs"]
-    variants["clone_replaces_shared_state.rs"] = (role, clone_source + "\nimpl Clone for ServerMuxStreamTx { fn clone(&self) -> Self { Self { stream_id: self.stream_id, frames: self.frames.clone(), wake: self.wake.clone(), first_publication: Arc::new(AtomicBool::new(false)), receipt_deadline: self.receipt_deadline } } }\n", policy)
+    variants["clone_replaces_shared_state.rs"] = (role, clone_source + "\nimpl Clone for ServerMuxStreamTx { fn clone(&self) -> Self { Self { stream_id: self.stream_id, frames: self.frames.clone(), wake: self.wake.clone(), first_publication: Arc::new(AtomicBool::new(false)), receipt_deadline: self.receipt_deadline, request_sent: self.request_sent.clone() } } }\n", policy)
     for role, declaration in (("server", "static"), ("client", "const")):
         altered = replace_once(texts[role], "use crate::protocol::command::MUX_CARRIER_SUSPECT_AFTER;\n", "")
         variants[role + "_budget_rebind.rs"] = (role, altered + "\n" + declaration + " MUX_CARRIER_SUSPECT_AFTER: Duration = Duration::from_secs(5);\n", "receipt-budget-count")
