@@ -212,6 +212,12 @@ const REPLAY_CLOSE_DELAY_JITTER: Duration = Duration::from_secs(60);
 
 static CAP_SHED_FALLBACK_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_CAP_SHED_FALLBACKS);
 
+/// Admitted connections that fall back while the pool above is full and therefore
+/// keep their connection slot. Holds half of the listener's connection limit, set
+/// at startup: probes from many sources may fill that half, never the other one,
+/// which stays with clients that authenticate.
+static ADMITTED_FALLBACK_SLOTS: OnceLock<Semaphore> = OnceLock::new();
+
 /// RAII slot for a cap-shed fallback relay; releases the budget on drop.
 type CapShedFallbackSlot = tokio::sync::SemaphorePermit<'static>;
 
@@ -1042,6 +1048,7 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         (traffic.max_concurrent_streams as usize).min(SERVER_MUX_MAX_STREAMS),
     )?;
     let connection_slots = Arc::new(Semaphore::new(connection_limit));
+    ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(connection_limit / 2));
     let source_limiter = SourceLimiter::new(
         server.max_concurrent_per_source_v4,
         server.max_concurrent_per_source_v6,
@@ -1997,10 +2004,28 @@ async fn relay_admitted_fallback(
     // authenticated session pool available even for indefinitely active probes.
     // With that pool full, this connection keeps the admission it already holds:
     // the origin must still answer it, since a bare FIN is no origin's reply.
-    let slot = CAP_SHED_FALLBACK_SLOTS.try_acquire().ok();
-    if slot.is_some() {
+    // Such connections may hold only their share of the limit; the rest close.
+    let _slot = if let Ok(slot) = CAP_SHED_FALLBACK_SLOTS.try_acquire() {
         drop(admission.take());
-    }
+        slot
+    } else if let Some(slot) = ADMITTED_FALLBACK_SLOTS
+        .get()
+        .and_then(|share| share.try_acquire().ok())
+    {
+        slot
+    } else {
+        if let Some(origin) = origin {
+            if let Some(origin) = origin.into_stream().await {
+                tokio::join!(
+                    graceful_close_tcp_stream(client),
+                    graceful_close_tcp_stream(origin)
+                );
+                return Ok(());
+            }
+        }
+        graceful_close_tcp_stream(client).await;
+        return Ok(());
+    };
     relay_fallback_reusing_origin(client, fallback_addr, prefix, origin).await
 }
 
@@ -11380,6 +11405,8 @@ mod tests {
             .await
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
+        let share = ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(1));
+        let free = share.available_permits();
         let admissions = Arc::new(Semaphore::new(1));
         let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
         let relay = tokio::spawn(async move {
@@ -11396,6 +11423,7 @@ mod tests {
             0,
             "without a pool slot the connection keeps its own admission"
         );
+        assert_eq!(share.available_permits(), free - 1);
         drop(peer);
         drop(origin);
         timeout(Duration::from_secs(5), relay)
@@ -11403,6 +11431,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(admissions.available_permits(), 1);
+        assert_eq!(share.available_permits(), free);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
+    async fn admitted_fallbacks_beyond_their_share_release_the_admission() {
+        let pool: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
+        let share = ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(1));
+        let held: Vec<_> = std::iter::from_fn(|| share.try_acquire().ok()).collect();
+        assert!(!pool.is_empty() && !held.is_empty());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = origin_listener.local_addr().unwrap().to_string();
+        let admissions = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
+        let relay = tokio::spawn(async move {
+            relay_admitted_fallback(server, &fallback, Vec::new(), None, &mut Some(admission))
+                .await
+                .unwrap();
+        });
+        let mut reply = Vec::new();
+        timeout(Duration::from_secs(5), peer.read_to_end(&mut reply))
+            .await
+            .expect("a connection beyond the share must be closed, not relayed")
+            .unwrap();
+        drop(peer);
+        timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admissions.available_permits(), 1);
+        assert!(
+            timeout(Duration::from_millis(50), origin_listener.accept())
+                .await
+                .is_err(),
+            "the origin must not be dialed"
+        );
     }
 
     #[tokio::test]

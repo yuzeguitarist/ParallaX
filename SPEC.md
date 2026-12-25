@@ -2206,7 +2206,10 @@ including on Linux, so this reservation covers their two sockets without
 kernel-splice descriptor clones, pipes or native per-relay threads. Once a slot
 opens, the waiting connection uses that splice and FIN/drain path. An admitted
 connection that falls back while this budget is full keeps the admission it
-already holds and is relayed all the same. TCP teardown on the splice path is
+already holds and is relayed all the same. Such connections hold at most half of
+the global limit, so probes cannot take the other half from clients that
+authenticate; past that share the connection is closed and its admission
+released. TCP teardown on the splice path is
 FIN-only, with one exception: an RST the origin itself sent reaches the client as
 an RST, as on a direct connection. ParallaX never originates one. A splice
 direction that cannot make progress while data is buffered reports a truncation
