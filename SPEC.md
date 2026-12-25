@@ -1405,10 +1405,8 @@ server moves it to `ORIGIN_SPLICE` with every client byte the origin has not see
 The origin's close can cross the `PX1Q` of a real client. The server therefore
 waits for it if the origin has accepted the client: the client's first record came
 at least half a round trip after the origin's flight, as a Finished must, and the
-origin replied with more than an alert (48 bytes on the wire). The wait ends 2 s
-after the client's last record, for a slow link. If the origin has sent no more than
-an alert since that record, it ends 100 ms after it, because `PX1Q` directly follows
-the SETTINGS acknowledgement, which has no reply.
+origin has sent more than 48 bytes since, the size of two alerts. The wait ends 2 s
+after the client's last record, which covers a slow link.
 
 **Fail-closed rule (I3).** In any state ≥ KEYS_DERIVED, an AEAD open failure,
 nonce exhaustion, transcript mismatch, malformed inner message, or policy
@@ -2216,25 +2214,24 @@ origin's idle clock starts on the same schedule), applies the same client-socket
 tuning, uses the same idle distribution (`fallback_idle_*`, §13.1), and — when the
 read fails — awaits cleanup of its speculative origin dial before releasing its
 admission slot. Cap-shed relays draw from a separate pool, reserved before
-spawning. It has 64 to 512 slots, as many as a quarter of the host's memory
-(256 KiB a relay) and half of the descriptors that the sessions leave over allow.
-When it is full, the relay idle for longest closes at once, without a drain, and
-its slot goes to the new connection, as nginx closes idle connections when it runs
-out of them. The accept loop waits for this local hand-over only, never for the
-network. No relay has to give way in its first 250 ms, in which the origin answers
-it: a connection that finds only such new relays is closed without that answer, as
-by an origin out of connections. The server's main connection budget reserves the
-pool's client/origin socket pairs plus the one socket being turned away separately
-from its ordinary process headroom. Cap-shed relays always use the userspace
-splice, including on Linux, so this reservation covers their two sockets without
-kernel-splice descriptor clones, pipes or native per-relay threads. An admitted
-connection that falls back releases its admission. It is relayed on the kernel
-splice, which reserves its descriptors separately (64 relays at most), or else in a
-pool slot. With neither free, it keeps the admission it already holds and is relayed
-all the same. Such connections hold at most half of
-the global limit, so probes cannot take the other half from clients that
-authenticate; past that share the connection takes the slot of an idle relay too,
-and releases its admission. TCP teardown on the splice path is
+spawning. It has 64 to 512 slots, as many as fit into a quarter of the host's
+memory (256 KiB a relay) without taking descriptors from sessions. When it is full,
+the relay idle for longest closes at once, without a drain, and its slot goes to the
+new connection, as nginx closes idle connections when it runs out of them. The
+accept loop waits for this local hand-over only, never for the network. No relay has
+to give way in its first 250 ms, in which the origin answers it: a connection that
+finds only such new relays is closed without that answer, as by an origin out of
+connections. The server's main connection budget reserves the pool's client/origin
+socket pairs plus the one socket being turned away separately from its ordinary
+process headroom. Cap-shed relays always use the userspace splice, including on
+Linux, so this reservation covers their two sockets without kernel-splice descriptor
+clones, pipes or native per-relay threads. An admitted connection that falls back
+releases its admission. It is relayed on the kernel splice, which reserves its
+descriptors separately (64 relays at most), or else in a pool slot. With neither
+free, it keeps the admission it already holds and is relayed all the same. Such
+connections hold at most half of the global limit, so probes cannot take the other
+half from clients that authenticate; past that share the connection takes the slot
+of an idle relay too, and releases its admission. TCP teardown on the splice path is
 FIN-only, with one exception: an RST the origin itself sent reaches the client as
 an RST, as on a direct connection. ParallaX never originates one. A splice
 direction that cannot make progress while data is buffered reports a truncation

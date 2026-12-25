@@ -350,11 +350,9 @@ const CLIENT_RESIDUAL_CAMOUFLAGE_BYTE_BUDGET: usize = super::MAX_PRE_KEY_EXCHANG
 const PRE_PQ_FALLBACK_FORWARD_RECORD_LIMIT: usize = super::MAX_PRE_KEY_EXCHANGE_CAMOUFLAGE_RECORDS;
 /// How long after the client's last record its PX1Q may still arrive once the
 /// origin has closed. A client sends PX1Q about one round trip after its Finished,
-/// so this covers a slow link. See [`PrePqExchange::px1q_deadline`].
+/// or 250 ms after its request if no SETTINGS arrive, so this covers a slow link. See
+/// [`PrePqExchange::px1q_deadline`].
 const PX1Q_AFTER_ORIGIN_CLOSE_GRACE: Duration = Duration::from_secs(2);
-/// The same if the origin has not answered that record: the client's SETTINGS
-/// acknowledgement gets no answer, and PX1Q follows it within a millisecond or so.
-const PX1Q_AFTER_LAST_RECORD_GRACE: Duration = Duration::from_millis(100);
 /// An encrypted TLS 1.3 alert: header, two alert bytes, inner type and AEAD tag.
 const TLS13_ALERT_RECORD_LEN: usize = TLS_HEADER_LEN + 2 + 1 + 16;
 /// Byte ceiling on the origin->client camouflage forward in the authenticated
@@ -3197,18 +3195,16 @@ struct PrePqExchange {
     last_client_record: Option<Instant>,
     /// The client's first record can be a Finished, which answers the whole flight.
     answered_flight: bool,
-    /// The origin replied to that with more than an alert, say with session tickets or
-    /// HTTP/2 SETTINGS. So it accepted the Finished, and the client is a real one.
-    accepted: bool,
-    /// Bytes the origin sent since the client's last record.
-    origin_bytes: usize,
+    /// Bytes the origin sent after such a record.
+    reply_bytes: usize,
 }
 
 impl PrePqExchange {
     fn origin_data(&mut self, now: Instant, len: usize) {
         self.last_origin_data = Some(now);
-        self.origin_bytes += len;
-        self.accepted |= self.answered_flight && self.origin_answered();
+        if self.answered_flight {
+            self.reply_bytes += len;
+        }
     }
 
     fn client_record(&mut self, now: Instant, min_rtt: Duration) {
@@ -3221,24 +3217,19 @@ impl PrePqExchange {
                 .is_some_and(|sent| now.duration_since(sent) >= min_rtt / 2);
         }
         self.last_client_record = Some(now);
-        self.origin_bytes = 0;
     }
 
-    fn origin_answered(&self) -> bool {
-        self.origin_bytes > 2 * TLS13_ALERT_RECORD_LEN
-    }
-
-    /// Until when to wait for PX1Q after the origin's close at `now`.
+    /// Until when to wait for PX1Q once the origin has closed.
     ///
-    /// A client that the origin has not accepted must see that close when a direct
-    /// connection would. An accepted one may have a PX1Q under way that crossed the
-    /// close.
+    /// An origin that rejects the client sends two alerts at most, and the client must
+    /// see that close when a direct connection would. More, say session tickets or
+    /// HTTP/2 SETTINGS, means that the origin accepted the client's Finished: this is a
+    /// real client, whose PX1Q may have crossed the close.
     fn px1q_deadline(&self, now: Instant) -> Instant {
         match self.last_client_record {
-            Some(record) if self.accepted && self.origin_answered() => {
+            Some(record) if self.reply_bytes > 2 * TLS13_ALERT_RECORD_LEN => {
                 record + PX1Q_AFTER_ORIGIN_CLOSE_GRACE
             }
-            Some(record) if self.accepted => record + PX1Q_AFTER_LAST_RECORD_GRACE,
             _ => now,
         }
     }
@@ -4274,6 +4265,10 @@ async fn run_authenticated_data_mode(
                             break client_record.to_vec();
                         }
                         exchange.client_record(Instant::now(), min_rtt(client_write.as_ref()));
+                        if !fallback_open && !px1q_started {
+                            px1q_deadline =
+                                exchange.px1q_deadline(Instant::now()).min(pre_pq_deadline);
+                        }
                         if client_camouflage_records_before_pq == 1
                             || client_camouflage_records_before_pq == 8
                         {
@@ -4402,7 +4397,8 @@ async fn run_authenticated_data_mode(
                             Err(err) if err.kind() == io::ErrorKind::ConnectionReset
                         );
                         if !px1q_started {
-                            px1q_deadline = exchange.px1q_deadline(Instant::now());
+                            px1q_deadline =
+                                exchange.px1q_deadline(Instant::now()).min(pre_pq_deadline);
                         }
                         tracing::debug!(
                             cid,
@@ -20633,10 +20629,11 @@ mod tests {
 
     #[tokio::test]
     async fn pre_pq_origin_close_after_accepting_the_client_waits_briefly_for_px1q() {
-        for (acknowledges, grace) in [
-            (false, PX1Q_AFTER_ORIGIN_CLOSE_GRACE),
-            (true, PX1Q_AFTER_LAST_RECORD_GRACE),
-        ] {
+        // The client may acknowledge the origin's SETTINGS before or after the close.
+        // PX1Q follows its last record, so the wait starts there.
+        async fn case(before_close: bool, after_close: bool) {
+            let grace = PX1Q_AFTER_ORIGIN_CLOSE_GRACE;
+            let acknowledgement = opaque_records(31);
             let (mut peer, mut origin, server) = pre_pq_bridge().await;
             let flight = opaque_records(3000);
             origin.write_all(&flight).await.unwrap();
@@ -20652,19 +20649,22 @@ mod tests {
             peer.read_exact(&mut received[..tickets.len()])
                 .await
                 .unwrap();
-            if acknowledges {
-                // A SETTINGS acknowledgement, which PX1Q follows directly.
-                peer.write_all(&opaque_records(31)).await.unwrap();
+            if before_close {
+                peer.write_all(&acknowledgement).await.unwrap();
                 origin.read_exact(&mut forwarded[..31]).await.unwrap();
             }
             drop(origin);
+            if after_close {
+                sleep(grace / 2).await;
+                peer.write_all(&acknowledgement).await.unwrap();
+            }
 
             let started = Instant::now();
             let end = timeout(grace * 2, read_until_closed(&mut peer))
                 .await
                 .expect("without a PX1Q the origin's close must reach the client");
             assert_eq!(end, (Vec::new(), Ok(())));
-            assert!(started.elapsed() >= grace / 2);
+            assert!(started.elapsed() >= grace * 3 / 4);
             drop(peer);
             timeout(Duration::from_secs(5), server)
                 .await
@@ -20672,6 +20672,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+        tokio::join!(case(false, false), case(true, false), case(false, true));
     }
 
     #[test]
@@ -20688,8 +20689,13 @@ mod tests {
                 &[(0, 3000), (80, CLIENT)][..],
                 80,
             ),
-            ("an alert", &[(0, 3000), (80, CLIENT), (90, 24)], 90),
+            ("two alerts", &[(0, 3000), (80, CLIENT), (90, 48)], 90),
             ("tickets", &[(0, 3000), (80, CLIENT), (90, 400)], 80 + 2000),
+            (
+                "a reply on both sides of a client record",
+                &[(0, 3000), (80, CLIENT), (81, 33), (82, CLIENT), (83, 34)],
+                82 + 2000,
+            ),
             ("a record before the flight", &[(0, CLIENT), (5, 3000)], 5),
             (
                 "a record within the flight",
@@ -20702,9 +20708,9 @@ mod tests {
                 80 + 2000,
             ),
             (
-                "a SETTINGS acknowledgement",
+                "a client record without a reply",
                 &[(0, 3000), (80, CLIENT), (90, 400), (170, CLIENT), (171, 24)],
-                170 + 100,
+                170 + 2000,
             ),
         ] {
             let mut exchange = PrePqExchange::default();

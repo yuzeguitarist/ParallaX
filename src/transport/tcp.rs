@@ -661,7 +661,7 @@ pub(crate) fn server_relay_limits(
             )
         })?;
     let session_fds = server_fds_per_relay(udp_enabled, max_streams);
-    let pool = fallback_pool_size(nofile, heap_budget, heap_limit.saturating_mul(session_fds));
+    let pool = fallback_pool_size(nofile, heap_budget, session_fds, heap_limit);
     let reserved = reserved_server_fds(pool);
     let fd_limit = configure_relay_fd_budget(nofile, session_fds, reserved).ok_or_else(|| {
         io::Error::other(format!(
@@ -671,13 +671,25 @@ pub(crate) fn server_relay_limits(
     Ok((fd_limit.min(heap_limit), pool))
 }
 
-/// Lets the fallback pool take up to half of the sessions' heap budget, a quarter of
-/// the host's memory, and up to half of the descriptors those sessions leave over.
-fn fallback_pool_size(nofile: usize, heap_budget: usize, sessions_fds: usize) -> usize {
-    let spare_fds = nofile.saturating_sub(RESERVED_PROCESS_FDS + sessions_fds);
-    (heap_budget / 2 / FALLBACK_RELAY_HEAP)
-        .min(spare_fds / 2 / FDS_PER_RELAY_CONNECTION)
-        .clamp(MIN_FALLBACK_POOL, MAX_FALLBACK_POOL)
+/// Sizes the fallback pool to half of the sessions' heap budget, a quarter of the
+/// host's memory, or to as much of that as costs no session its descriptors.
+fn fallback_pool_size(
+    nofile: usize,
+    heap_budget: usize,
+    session_fds: usize,
+    heap_limit: usize,
+) -> usize {
+    let sessions = |pool| {
+        relay_fd_budget_from_nofile(nofile, session_fds, reserved_server_fds(pool))
+            .map(|budget| budget.relay_limit.min(heap_limit))
+    };
+    let largest =
+        (heap_budget / 2 / FALLBACK_RELAY_HEAP).clamp(MIN_FALLBACK_POOL, MAX_FALLBACK_POOL);
+    let most_sessions = sessions(MIN_FALLBACK_POOL);
+    (MIN_FALLBACK_POOL + 1..=largest)
+        .rev()
+        .find(|&pool| most_sessions.is_some() && sessions(pool) == most_sessions)
+        .unwrap_or(MIN_FALLBACK_POOL)
 }
 
 /// What no session may use: the process's own descriptors, the client/origin pairs
@@ -1806,25 +1818,36 @@ mod tests {
     }
 
     #[test]
-    fn fallback_pool_grows_with_heap_and_descriptors_within_its_bounds() {
+    fn fallback_pool_grows_with_the_host_and_never_costs_a_session() {
         const MIB: usize = 1024 * 1024;
-        // Four mux streams without UDP: 28 sessions with 6 descriptors each.
-        let sessions = 28 * 6;
-        for (nofile, heap_budget, expected) in [
-            (1_048_576, 1024 * MIB, 512), // 2 GiB host or larger
-            (1_048_576, 256 * MIB, 512),  // 512 MiB host
-            (1_048_576, 128 * MIB, 256),  // 256 MiB host
-            (1_048_576, 16 * MIB, 64),
-            (1024, 1024 * MIB, 198), // a quarter of the descriptors left over
-            (256, 1024 * MIB, 64),
+        // The pool, and the sessions with the smallest pool and with this one.
+        let limits = |nofile, heap_budget, streams| {
+            let session_fds = server_fds_per_relay(false, streams);
+            let heap_limit = server_relay_heap_limit(false, streams, heap_budget).unwrap();
+            let pool = fallback_pool_size(nofile, heap_budget, session_fds, heap_limit);
+            let [least, own] = [MIN_FALLBACK_POOL, pool].map(|pool| {
+                relay_fd_budget_from_nofile(nofile, session_fds, reserved_server_fds(pool))
+                    .map(|budget| budget.relay_limit.min(heap_limit))
+            });
+            (pool, least, own)
+        };
+        for (nofile, heap_budget, streams, pool, sessions) in [
+            (1_048_576, 1024 * MIB, 4, 512, 28), // 2 GiB host or larger
+            (1_048_576, 256 * MIB, 4, 512, 7),   // 512 MiB host
+            (1_048_576, 128 * MIB, 4, 256, 3),   // 256 MiB host
+            (1024, 1024 * MIB, 4, 368, 28),
+            (1250, 1024 * MIB, 255, 79, 3),
+            (300, 1024 * MIB, 4, 66, 13), // the descriptors already limit the sessions
         ] {
-            assert_eq!(fallback_pool_size(nofile, heap_budget, sessions), expected);
+            let expected = (pool, Some(sessions), Some(sessions));
+            assert_eq!(limits(nofile, heap_budget, streams), expected);
         }
-        // The pool never costs a session.
-        for nofile in [512, 1024, 4096, 65_536, usize::MAX] {
-            let pool = fallback_pool_size(nofile, 1024 * MIB, sessions);
-            let budget = relay_fd_budget_from_nofile(nofile, 6, reserved_server_fds(pool)).unwrap();
-            assert!(budget.relay_limit >= 28, "nofile {nofile}");
+        for nofile in (190..5000).step_by(7).chain([65_536, usize::MAX]) {
+            for streams in [1, 4, 32, 255] {
+                let (pool, least, own) = limits(nofile, 1024 * MIB, streams);
+                assert!((MIN_FALLBACK_POOL..=MAX_FALLBACK_POOL).contains(&pool));
+                assert_eq!(own, least, "nofile {nofile}, {streams} streams");
+            }
         }
     }
 
