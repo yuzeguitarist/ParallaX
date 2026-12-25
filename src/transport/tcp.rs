@@ -21,12 +21,14 @@ use super::fd_budget::{ExtraFdBudget, ExtraFdReservation};
 
 const RESERVED_PROCESS_FDS: usize = 64;
 const FDS_PER_RELAY_CONNECTION: usize = 2;
-pub(crate) const MAX_CONCURRENT_CAP_SHED_FALLBACKS: usize = 64;
-// The server may hold the 64 cap-shed client/origin pairs plus one accepted
-// socket waiting for a slot. Cap-shed always uses userspace (no splice clones or
-// pipes). Keep this separate from the client's fd budget.
-const RESERVED_CAP_SHED_FDS: usize =
-    MAX_CONCURRENT_CAP_SHED_FALLBACKS * FDS_PER_RELAY_CONNECTION + 1;
+/// Fallback relays the server can always hold. [`fallback_pool_size`] adds more.
+pub(crate) const MIN_FALLBACK_POOL: usize = 64;
+/// A probe can count this limit, so it must exceed what one opens without standing
+/// out. It stays below the 768 connections per worker that a small origin allows
+/// (nginx on Debian), so that a flood cannot use up the origin through this server.
+pub(crate) const MAX_FALLBACK_POOL: usize = 512;
+/// A userspace fallback relay moves data in one direction at a time, in one buffer.
+const FALLBACK_RELAY_HEAP: usize = crate::protocol::data::RELAY_READ_BUFFER_TARGET;
 const MAX_RELAY_CONNECTION_LIMIT: usize = 16_384;
 const MAX_PARALLEL_CONNECT_ATTEMPTS: usize = 4;
 /// Aggregate cap on the *extra* (beyond the first) parallel connect sockets held
@@ -83,8 +85,9 @@ impl Drop for ExtraConnectGuard {
 /// the shared budget too: cancelling the async caller releases admission while
 /// its blocking splice workers can still hold both original sockets.
 /// Beyond either cap, callers use the userspace async relay (2 fds, no native
-/// threads).
-const MAX_CONCURRENT_KERNEL_SPLICE_RELAYS: usize = 256;
+/// threads). With the blocking caller, 64 relays are 192 threads, while systemd
+/// allows a service about 570 tasks on a 512 MiB host.
+const MAX_CONCURRENT_KERNEL_SPLICE_RELAYS: usize = 64;
 #[cfg(target_os = "linux")]
 static ACTIVE_KERNEL_SPLICE_RELAYS: AtomicUsize = AtomicUsize::new(0);
 const RESERVED_FDS_PER_KERNEL_SPLICE: usize = 8;
@@ -592,29 +595,45 @@ pub fn relay_connection_limit(udp_enabled: bool) -> io::Result<usize> {
     })
 }
 
-pub(crate) fn server_relay_connection_limit(
+/// The server's session limit and the size of its fallback pool.
+pub(crate) fn server_relay_limits(
     udp_enabled: bool,
     max_streams: usize,
-) -> io::Result<usize> {
-    let fd_limit = configure_relay_fd_budget(
-        nofile_soft_limit()?,
-        server_fds_per_relay(udp_enabled, max_streams),
-        RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
-    )
-    .ok_or_else(|| {
-        io::Error::other(format!(
-            "RLIMIT_NOFILE soft limit is too low; need more than {} file descriptors",
-            RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
-        ))
-    })?;
-    let heap_limit = server_relay_heap_limit(udp_enabled, max_streams, relay_heap_budget())
-        .ok_or_else(|| {
+) -> io::Result<(usize, usize)> {
+    let nofile = nofile_soft_limit()?;
+    let heap_budget = relay_heap_budget();
+    let heap_limit =
+        server_relay_heap_limit(udp_enabled, max_streams, heap_budget).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "server stream limit exceeds the relay heap budget; lower max_concurrent_streams",
             )
         })?;
-    Ok(fd_limit.min(heap_limit))
+    let session_fds = server_fds_per_relay(udp_enabled, max_streams);
+    let pool = fallback_pool_size(nofile, heap_budget, heap_limit.saturating_mul(session_fds));
+    let reserved = reserved_server_fds(pool);
+    let fd_limit = configure_relay_fd_budget(nofile, session_fds, reserved).ok_or_else(|| {
+        io::Error::other(format!(
+            "RLIMIT_NOFILE soft limit is too low; need more than {reserved} file descriptors"
+        ))
+    })?;
+    Ok((fd_limit.min(heap_limit), pool))
+}
+
+/// Lets the fallback pool take up to half of the sessions' heap budget, a quarter of
+/// the host's memory, and up to half of the descriptors those sessions leave over.
+fn fallback_pool_size(nofile: usize, heap_budget: usize, sessions_fds: usize) -> usize {
+    let spare_fds = nofile.saturating_sub(RESERVED_PROCESS_FDS + sessions_fds);
+    (heap_budget / 2 / FALLBACK_RELAY_HEAP)
+        .min(spare_fds / 2 / FDS_PER_RELAY_CONNECTION)
+        .clamp(MIN_FALLBACK_POOL, MAX_FALLBACK_POOL)
+}
+
+/// What no session may use: the process's own descriptors, the client/origin pairs
+/// of the fallback pool and one accepted socket that is being turned away. Pool
+/// relays use userspace, or reserve their kernel-splice descriptors separately.
+fn reserved_server_fds(fallback_pool: usize) -> usize {
+    RESERVED_PROCESS_FDS + fallback_pool * FDS_PER_RELAY_CONNECTION + 1
 }
 
 /// Bound the aggregate worst-case relay queues as well as socket descriptors.
@@ -735,7 +754,7 @@ fn server_relay_connection_limit_from_nofile(
     relay_fd_budget_from_nofile(
         nofile_soft_limit,
         server_fds_per_relay(udp_enabled, max_streams),
-        RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
+        reserved_server_fds(MIN_FALLBACK_POOL),
     )
     .map(|budget| budget.relay_limit)
 }
@@ -1687,7 +1706,7 @@ mod tests {
 
     #[test]
     fn server_connection_limit_reserves_cap_shed_pairs_and_waiting_socket() {
-        let reserved = RESERVED_PROCESS_FDS + MAX_CONCURRENT_CAP_SHED_FALLBACKS * 2 + 1;
+        let reserved = RESERVED_PROCESS_FDS + MIN_FALLBACK_POOL * 2 + 1;
         assert_eq!(
             server_relay_connection_limit_from_nofile(reserved, false, 1),
             None
@@ -1707,8 +1726,31 @@ mod tests {
     }
 
     #[test]
+    fn fallback_pool_grows_with_heap_and_descriptors_within_its_bounds() {
+        const MIB: usize = 1024 * 1024;
+        // Four mux streams without UDP: 28 sessions with 6 descriptors each.
+        let sessions = 28 * 6;
+        for (nofile, heap_budget, expected) in [
+            (1_048_576, 1024 * MIB, 512), // 2 GiB host or larger
+            (1_048_576, 256 * MIB, 512),  // 512 MiB host
+            (1_048_576, 128 * MIB, 256),  // 256 MiB host
+            (1_048_576, 16 * MIB, 64),
+            (1024, 1024 * MIB, 198), // a quarter of the descriptors left over
+            (256, 1024 * MIB, 64),
+        ] {
+            assert_eq!(fallback_pool_size(nofile, heap_budget, sessions), expected);
+        }
+        // The pool never costs a session.
+        for nofile in [512, 1024, 4096, 65_536, usize::MAX] {
+            let pool = fallback_pool_size(nofile, 1024 * MIB, sessions);
+            let budget = relay_fd_budget_from_nofile(nofile, 6, reserved_server_fds(pool)).unwrap();
+            assert!(budget.relay_limit >= 28, "nofile {nofile}");
+        }
+    }
+
+    #[test]
     fn server_fd_budget_reserves_all_mux_targets_at_saturation() {
-        let reserved = RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS;
+        let reserved = reserved_server_fds(MIN_FALLBACK_POOL);
         for max_streams in [1, 4, 255, 256] {
             for udp_enabled in [false, true] {
                 let fds_per_relay = server_fds_per_relay(udp_enabled, max_streams);
@@ -1739,10 +1781,7 @@ mod tests {
 
     #[test]
     fn relay_fd_budget_covers_relays_cap_shed_racers_and_splice() {
-        for reserved in [
-            RESERVED_PROCESS_FDS,
-            RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
-        ] {
+        for reserved in [RESERVED_PROCESS_FDS, reserved_server_fds(MIN_FALLBACK_POOL)] {
             for udp_enabled in [false, true] {
                 let fds_per_relay = if udp_enabled { 3 } else { 2 };
                 for nofile in [66, 67, 195, 196, 256, 1024, 4096, 65_536, usize::MAX] {
@@ -1816,17 +1855,11 @@ mod tests {
     #[test]
     fn reused_process_reserves_the_already_configured_optional_pool() {
         let nofile = 1024;
-        for first_reserved in [
-            RESERVED_PROCESS_FDS,
-            RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
-        ] {
+        for first_reserved in [RESERVED_PROCESS_FDS, reserved_server_fds(MIN_FALLBACK_POOL)] {
             let shared = relay_fd_budget_from_nofile(nofile, 2, first_reserved)
                 .unwrap()
                 .extra_fds;
-            for reserved in [
-                RESERVED_PROCESS_FDS,
-                RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
-            ] {
+            for reserved in [RESERVED_PROCESS_FDS, reserved_server_fds(MIN_FALLBACK_POOL)] {
                 for udp_enabled in [false, true] {
                     let fds_per_relay = client_fds_per_relay(udp_enabled);
                     let limit = relay_limit_with_extra_fds(nofile, fds_per_relay, reserved, shared)
@@ -2214,7 +2247,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn test_kernel_splice_slot() -> KernelSpliceSlot {
-        server_relay_connection_limit(false, 1).unwrap();
+        server_relay_limits(false, 1).unwrap();
         try_enter_kernel_splice_relay().expect("test fd budget has splice headroom")
     }
 

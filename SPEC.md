@@ -1391,6 +1391,20 @@ connection over.
 Note `BRIDGE_UNTIL_PX1Q` and `ORIGIN_SPLICE` are byte-identical to an observer
 until a valid `PX1Q` arrives — only an authenticated client can produce one.
 
+They also end alike. Once a bridged connection can no longer produce a `PX1Q`, the
+server moves it to `ORIGIN_SPLICE` with every client byte the origin has not seen:
+
+- at the client's half-close, so that it still receives the origin's whole reply;
+- at a record header that no TLS 1.3 client sends after its hello (type outside
+  20–23, version other than `0x0303`, oversized length), without waiting for the
+  payload it announces;
+- at the origin's close. An RST from the origin reaches the client as an RST.
+
+The origin's close can cross the `PX1Q` of a real client on a slow link. If the
+client's first record came after the origin's flight, and more than an alert
+(48 bytes on the wire) followed the client's last record, the origin accepted the
+client: the server then waits for `PX1Q` until 2 s after that last record.
+
 **Fail-closed rule (I3).** In any state ≥ KEYS_DERIVED, an AEAD open failure,
 nonce exhaustion, transcript mismatch, malformed inner message, or policy
 rejection MUST move the session to CLOSED/ABORT and tear down the carrier
@@ -2196,20 +2210,26 @@ splice: it reads its first record with the same pre-dialing reader (§13, so the
 origin's idle clock starts on the same schedule), applies the same client-socket
 tuning, uses the same idle distribution (`fallback_idle_*`, §13.1), and — when the
 read fails — awaits cleanup of its speculative origin dial before releasing its
-admission slot. Cap-shed relays draw from a small separate budget (64 concurrent),
-reserved before spawning. When full, the accept loop waits for a slot with only
-its current accepted socket, applying listener backpressure without spawning a
-close task or dropping unread input. The server's main connection budget reserves
-the 64 client/origin socket pairs plus that one waiting socket separately from its
-ordinary process headroom. Cap-shed relays always use the userspace splice,
-including on Linux, so this reservation covers their two sockets without
-kernel-splice descriptor clones, pipes or native per-relay threads. Once a slot
-opens, the waiting connection uses that splice and FIN/drain path. An admitted
-connection that falls back while this budget is full keeps the admission it
+admission slot. Cap-shed relays draw from a separate pool, reserved before
+spawning. It has 64 to 512 slots, as many as a quarter of the host's memory
+(256 KiB a relay) and half of the descriptors that the sessions leave over allow.
+When it is full, the relay idle for longest closes at once, without a drain, and
+its slot goes to the new connection, as nginx closes idle connections when it runs
+out of them. The accept loop waits for this local hand-over only, never for the
+network. No relay has to give way in its first 250 ms, in which the origin answers
+it: a connection that finds only such new relays is closed without that answer, as
+by an origin out of connections. The server's main connection budget reserves the
+pool's client/origin socket pairs plus the one socket being turned away separately
+from its ordinary process headroom. Cap-shed relays always use the userspace
+splice, including on Linux, so this reservation covers their two sockets without
+kernel-splice descriptor clones, pipes or native per-relay threads. An admitted
+connection that falls back while this pool is full keeps the admission it
 already holds and is relayed all the same. Such connections hold at most half of
 the global limit, so probes cannot take the other half from clients that
-authenticate; past that share the connection is closed and its admission
-released. TCP teardown on the splice path is
+authenticate; past that share the connection takes the slot of an idle relay too,
+and releases its admission. An admitted relay on the kernel splice (64 at most)
+has reserved its descriptors separately, so it goes on without its slot. TCP
+teardown on the splice path is
 FIN-only, with one exception: an RST the origin itself sent reaches the client as
 an RST, as on a direct connection. ParallaX never originates one. A splice
 direction that cannot make progress while data is buffered reports a truncation

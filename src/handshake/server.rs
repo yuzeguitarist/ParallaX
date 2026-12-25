@@ -25,7 +25,7 @@ use tokio::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
         TcpListener, TcpStream,
     },
-    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError},
+    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError},
     task::JoinSet,
     time::{sleep, sleep_until, timeout, timeout_at, Instant},
 };
@@ -94,7 +94,7 @@ use crate::{
         tcp::{
             connect_tuned_tcp_any, connect_tuned_tcp_host, drain_ready_tcp_read,
             is_fd_exhaustion_error, is_transient_accept_error, resolve_tcp_host,
-            server_relay_connection_limit, tune_tcp_stream,
+            server_relay_limits, tune_tcp_stream, MIN_FALLBACK_POOL,
         },
         udp::{quic::endpoint::ZeroRttKeys, zero_rtt::ReplayCacheGuard},
     },
@@ -175,25 +175,34 @@ const FALLBACK_IDLE_TIMEOUT_JITTER: Duration = Duration::from_secs(60);
 /// Bounds concurrent cap-shed fallback relays (H-1). When the per-source or global
 /// connection cap rejects a connection we must still look like the origin (relay
 /// its ServerHello) rather than emit a bare ServerHello-less FIN, which a prober
-/// could use to count our cap. Cap-shed relays draw from this small SEPARATE budget
+/// could use to count our cap. Cap-shed relays draw from this SEPARATE budget
 /// (the main slots are already exhausted). This hard concurrency ceiling — NOT a
 /// tightened idle bound — is the real anti-amplification backstop: it bounds the
-/// number of concurrent cap-shed origin connections at 64 regardless of flood
-/// volume, so even though each relay now uses the SAME idle distribution as a
-/// healthy splice ([`fallback_idle_timeout`], [600s, 660s]) the worst case is 64
-/// idle origin connections — negligible for any real origin, bounded, no growth.
+/// number of concurrent cap-shed origin connections regardless of flood volume, so
+/// each relay can use the SAME idle distribution as a healthy splice
+/// ([`fallback_idle_timeout`], [600s, 660s]).
 /// Unifying the idle band (vs. the prior tight [10s, 90s] band, which was disjoint
 /// from the healthy [600s, 660s] band and thus a probe-separable "box at cap" state
 /// tell) is what keeps a cap-shed close's IDLE TIME indistinguishable from a healthy
 /// one (a pre-existing handshake-start dial-RTT difference is separate and unchanged).
-/// Cap-shed relays always use userspace, including on Linux: 64 relays ~= 128
-/// fds, reserved by the server's connection budget, without splice pipes/clones
-/// or native per-relay threads.
+/// Cap-shed relays always use userspace, including on Linux: two fds each, reserved
+/// by the server's connection budget, without splice pipes/clones or native
+/// per-relay threads.
 /// Admission happens before spawning, so the budget also bounds waiting readers
-/// and lingering closes. When full, the accept loop waits with just its current
-/// socket rather than spawning more tasks or closing unread sockets with a RST.
-const MAX_CONCURRENT_CAP_SHED_FALLBACKS: usize =
-    crate::transport::tcp::MAX_CONCURRENT_CAP_SHED_FALLBACKS;
+/// and lingering closes. When full, the relay idle for longest gives its slot to
+/// the new connection, as nginx closes idle connections when it runs out of them.
+/// [`run`] adds the slots that the host allows beyond [`MIN_FALLBACK_POOL`].
+static CAP_SHED_FALLBACK_SLOTS: Semaphore = Semaphore::const_new(MIN_FALLBACK_POOL);
+
+/// Holders of the slots above, for finding the one idle for longest.
+static FALLBACK_RELAYS: Mutex<Vec<Arc<FallbackRelay>>> = Mutex::new(Vec::new());
+
+/// Orders the activity of those relays.
+static FALLBACK_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+/// No relay is evicted before this age, so that the origin can answer it. Without it,
+/// a burst larger than the pool would have its connections evict each other unanswered.
+const FALLBACK_MIN_AGE: Duration = Duration::from_millis(250);
 
 /// Replayed-ClientHello close is detected only AFTER the full PQ exchange, so a
 /// replay's teardown lands at a near-fixed moment in the handshake (no server PQ
@@ -210,26 +219,104 @@ const MAX_CONCURRENT_CAP_SHED_FALLBACKS: usize =
 const REPLAY_CLOSE_DELAY_FLOOR: Duration = Duration::from_secs(0);
 const REPLAY_CLOSE_DELAY_JITTER: Duration = Duration::from_secs(60);
 
-static CAP_SHED_FALLBACK_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_CAP_SHED_FALLBACKS);
-
 /// Admitted connections that fall back while the pool above is full and therefore
 /// keep their connection slot. Holds half of the listener's connection limit, set
 /// at startup: probes from many sources may fill that half, never the other one,
 /// which stays with clients that authenticate.
 static ADMITTED_FALLBACK_SLOTS: OnceLock<Semaphore> = OnceLock::new();
 
+struct FallbackRelay {
+    since: Instant,
+    last_active: AtomicU64,
+    evicted: Notify,
+}
+
+impl FallbackRelay {
+    fn touch(&self) {
+        let now = FALLBACK_CLOCK.fetch_add(1, Ordering::Relaxed);
+        self.last_active.store(now, Ordering::Relaxed);
+    }
+}
+
 /// RAII slot for a cap-shed fallback relay; releases the budget on drop.
-type CapShedFallbackSlot = tokio::sync::SemaphorePermit<'static>;
+struct CapShedFallbackSlot {
+    relay: Arc<FallbackRelay>,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl CapShedFallbackSlot {
+    fn new(permit: SemaphorePermit<'static>) -> Self {
+        let relay = Arc::new(FallbackRelay {
+            since: Instant::now(),
+            last_active: AtomicU64::new(0),
+            evicted: Notify::new(),
+        });
+        relay.touch();
+        fallback_relays().push(Arc::clone(&relay));
+        Self {
+            relay,
+            _permit: permit,
+        }
+    }
+
+    /// Drives `relay` until it ends or a new connection needs its slot. Only its
+    /// sockets and timers wake it, so it is idle from one poll to the next.
+    async fn run<F: Future>(self, relay: F) -> Option<F::Output> {
+        tokio::pin!(relay);
+        tokio::select! {
+            biased;
+            () = self.relay.evicted.notified() => None,
+            output = std::future::poll_fn(|cx| {
+                self.relay.touch();
+                relay.as_mut().poll(cx)
+            }) => Some(output),
+        }
+    }
+}
+
+impl Drop for CapShedFallbackSlot {
+    fn drop(&mut self) {
+        fallback_relays().retain(|relay| !Arc::ptr_eq(relay, &self.relay));
+    }
+}
+
+fn fallback_relays() -> std::sync::MutexGuard<'static, Vec<Arc<FallbackRelay>>> {
+    FALLBACK_RELAYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Takes a cap-shed fallback slot if the budget allows, else `None`.
-#[cfg(test)]
 fn try_enter_cap_shed_fallback() -> Option<CapShedFallbackSlot> {
-    CAP_SHED_FALLBACK_SLOTS.try_acquire().ok()
+    CAP_SHED_FALLBACK_SLOTS
+        .try_acquire()
+        .ok()
+        .map(CapShedFallbackSlot::new)
+}
+
+/// Takes a cap-shed fallback slot, if need be from the relay idle for longest. `None`
+/// if the pool is full of connections that have only just arrived.
+async fn enter_cap_shed_fallback() -> Option<CapShedFallbackSlot> {
+    if let Some(slot) = try_enter_cap_shed_fallback() {
+        return Some(slot);
+    }
+    {
+        let now = Instant::now();
+        let mut relays = fallback_relays();
+        let longest_idle = (0..relays.len())
+            .filter(|&relay| now.duration_since(relays[relay].since) >= FALLBACK_MIN_AGE)
+            .min_by_key(|&relay| relays[relay].last_active.load(Ordering::Relaxed))?;
+        relays.swap_remove(longest_idle).evicted.notify_one();
+    }
+    // Not a wait for the network: the evicted relay leaves as soon as it is polled,
+    // and every connection in this queue has evicted one.
+    let permit = CAP_SHED_FALLBACK_SLOTS.acquire().await.ok()?;
+    Some(CapShedFallbackSlot::new(permit))
 }
 
 #[cfg(test)]
 fn active_cap_shed_fallbacks() -> usize {
-    MAX_CONCURRENT_CAP_SHED_FALLBACKS - CAP_SHED_FALLBACK_SLOTS.available_permits()
+    MIN_FALLBACK_POOL - CAP_SHED_FALLBACK_SLOTS.available_permits()
 }
 const SERVER_IDENTITY_CHUNK_MIN_DELAY: Duration = Duration::from_millis(45);
 // The client's residual-skip byte budget, mirrored here only for the
@@ -1049,12 +1136,16 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         }
     }
     let listener = TcpListener::bind(server.listen).await?;
-    let connection_limit = server_relay_connection_limit(
+    let (connection_limit, fallback_pool) = server_relay_limits(
         udp.enabled,
         (traffic.max_concurrent_streams as usize).min(SERVER_MUX_MAX_STREAMS),
     )?;
     let connection_slots = Arc::new(Semaphore::new(connection_limit));
-    ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(connection_limit / 2));
+    // Both fallback budgets belong to the process, so only its first listener sets them.
+    ADMITTED_FALLBACK_SLOTS.get_or_init(|| {
+        CAP_SHED_FALLBACK_SLOTS.add_permits(fallback_pool - MIN_FALLBACK_POOL);
+        Semaphore::new(connection_limit / 2)
+    });
     let source_limiter = SourceLimiter::new(
         server.max_concurrent_per_source_v4,
         server.max_concurrent_per_source_v6,
@@ -1063,6 +1154,7 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
     );
     tracing::info!(
         connection_limit,
+        fallback_pool,
         "ParallaX server listening on {}",
         listener.local_addr()?
     );
@@ -2010,16 +2102,17 @@ async fn relay_admitted_fallback(
     // authenticated session pool available even for indefinitely active probes.
     // With that pool full, this connection keeps the admission it already holds:
     // the origin must still answer it, since a bare FIN is no origin's reply.
-    // Such connections may hold only their share of the limit; the rest close.
-    let _slot = if let Ok(slot) = CAP_SHED_FALLBACK_SLOTS.try_acquire() {
-        drop(admission.take());
-        slot
-    } else if let Some(slot) = ADMITTED_FALLBACK_SLOTS
-        .get()
-        .and_then(|share| share.try_acquire().ok())
-    {
-        slot
-    } else {
+    // Such connections may hold only their share of the limit; the rest take the
+    // slot of an idle relay.
+    let mut slot = try_enter_cap_shed_fallback();
+    if slot.is_none() {
+        let share = ADMITTED_FALLBACK_SLOTS.get();
+        if let Some(_slot) = share.and_then(|share| share.try_acquire().ok()) {
+            return relay_fallback_reusing_origin(client, fallback_addr, prefix, origin).await;
+        }
+        slot = enter_cap_shed_fallback().await;
+    }
+    let Some(slot) = slot else {
         if let Some(origin) = origin {
             if let Some(origin) = origin.into_stream().await {
                 tokio::join!(
@@ -2032,7 +2125,9 @@ async fn relay_admitted_fallback(
         graceful_close_tcp_stream(client).await;
         return Ok(());
     };
-    relay_fallback_reusing_origin(client, fallback_addr, prefix, origin).await
+    drop(admission.take());
+    let relay = relay_fallback_reusing_origin(client, fallback_addr, prefix, origin);
+    slot.run(relay).await.unwrap_or(Ok(()))
 }
 
 async fn connect_and_forward_to_fallback(
@@ -2159,41 +2254,35 @@ async fn graceful_close_tcp_stream(mut stream: TcpStream) {
 async fn spawn_cap_shed_fallback(
     mut client: TcpStream,
     fallback_addr: &str,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let slot = match CAP_SHED_FALLBACK_SLOTS.try_acquire() {
-        Ok(slot) => slot,
-        Err(_) => {
-            // Never park the listener behind a full fallback pool. FIN first;
-            // drain only bytes already ready, with a fixed work bound and no task.
-            let _ = client.shutdown().await;
-            let mut scratch = [0u8; 4096];
-            for _ in 0..4 {
-                match client.try_read(&mut scratch) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
+) -> Option<tokio::task::JoinHandle<Option<()>>> {
+    let Some(slot) = enter_cap_shed_fallback().await else {
+        // Never park the listener behind a full fallback pool. FIN first;
+        // drain only bytes already ready, with a fixed work bound and no task.
+        let _ = client.shutdown().await;
+        let mut scratch = [0u8; 4096];
+        for _ in 0..4 {
+            match client.try_read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
-            drop(client);
-            return None;
         }
+        drop(client);
+        return None;
     };
-    Some(tokio::spawn(cap_shed_fallback(
-        client,
-        fallback_addr.to_owned(),
-        slot,
-    )))
+    let relay = cap_shed_fallback(client, fallback_addr.to_owned());
+    Some(tokio::spawn(slot.run(relay)))
 }
 
-/// Cap-rejection relay that stays indistinguishable from the origin (H-1) while
-/// inside the 64-slot budget: relay the real ServerHello and use the healthy
-/// splice's idle band. The slot covers first-read, origin dial, relay and teardown.
+/// Cap-rejection relay that stays indistinguishable from the origin (H-1): relay the
+/// real ServerHello and use the healthy splice's idle band. Its slot covers
+/// first-read, origin dial, relay and teardown.
 ///
 /// L8: read the client's first record BEFORE dialing the origin, then forward it —
 /// mirroring the healthy splice's dial-AFTER-read ordering. Dialing upfront with an
 /// empty prefix (the old behavior) made a cap-shed connection's handshake-start
 /// timing observably different from a healthy splice to a keyless prober that could
 /// drive the box to its cap; reading first removes that establishment-ordering tell.
-/// The read is bounded by `first_record_wait_timeout` and the whole path by the 64
+/// The read is bounded by `first_record_wait_timeout` and the whole path by the
 /// cap-shed slots, so it cannot be amplified into a resource exhaustion.
 ///
 /// The read uses the SAME pre-dialing reader as the healthy path (#197), not a plain
@@ -2204,11 +2293,7 @@ async fn spawn_cap_shed_fallback(
 /// this path pre-auth simply by tripping the connection cap from its own address, so
 /// the difference is externally selectable; sharing the reader keeps both paths on
 /// one origin-dial schedule.
-async fn cap_shed_fallback(
-    mut client: TcpStream,
-    fallback_addr: String,
-    _slot: CapShedFallbackSlot,
-) {
+async fn cap_shed_fallback(mut client: TcpStream, fallback_addr: String) {
     // Tune the client socket exactly as the healthy path does (`run_server_connection`).
     // Without this a cap-shed splice ran with Nagle on, default buffers and no
     // quickack while every other connection did not, so its ACK cadence, advertised
@@ -2252,13 +2337,12 @@ async fn cap_shed_fallback(
             // reads the first record first (L8), so both paths dial-after-read.
             //
             // The cap-as-DoS-amplifier concern is still defused by construction: the
-            // hard [`MAX_CONCURRENT_CAP_SHED_FALLBACKS`] (64) ceiling bounds the
-            // CONCURRENCY of cap-shed relays regardless of flood volume (the idle
-            // resets on every byte, so a trickling prober can hold a slot past 660s —
-            // exactly as a healthy splice can — but never more than 64 at once). 64
-            // idle origin connections is negligible for any real origin: bounded, no
-            // growth. That fixed concurrency bound, not a tightened idle, is the
-            // actual resource backstop.
+            // hard [`CAP_SHED_FALLBACK_SLOTS`] ceiling bounds the CONCURRENCY of
+            // cap-shed relays regardless of flood volume (the idle resets on every
+            // byte, so a trickling prober can hold a slot past 660s — exactly as a
+            // healthy splice can — but never more than the pool at once). That fixed
+            // concurrency bound, not a tightened idle, is the actual resource
+            // backstop.
             // The cap-shed fd reservation covers exactly the client/origin pair.
             // Bypass the Linux kernel-splice selector: its cloned descriptors,
             // pipes and native threads would exceed that two-fd reservation.
@@ -2271,7 +2355,6 @@ async fn cap_shed_fallback(
         }
         Err(_) => graceful_close_tcp_stream(client).await,
     }
-    // `_slot` drops here, releasing the cap-shed budget.
 }
 
 async fn relay_fallback_with_idle_timeout(
@@ -2366,6 +2449,19 @@ async fn relay_fallback_userspace_with_idle_timeout(
     outcome.map(|_| ())
 }
 
+/// Reads what has arrived; empty at the end of the stream. Allocates only then, because
+/// a pool full of idle relays would otherwise hold hundreds of MiB of buffers.
+async fn read_arrived(reader: &OwnedReadHalf) -> io::Result<Vec<u8>> {
+    loop {
+        reader.readable().await?;
+        let mut arrived = Vec::with_capacity(relay_read_buffer_len(max_plaintext_len(0)));
+        match reader.try_read_buf(&mut arrived) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            read => return read.map(|_| arrived),
+        }
+    }
+}
+
 async fn relay_fallback_userspace_loop(
     client_read: &mut OwnedReadHalf,
     client_write: &mut OwnedWriteHalf,
@@ -2373,9 +2469,6 @@ async fn relay_fallback_userspace_loop(
     fallback_write: &mut OwnedWriteHalf,
     idle_timeout: Duration,
 ) -> Result<FallbackRelayEnd, HandshakeServerError> {
-    let fallback_buffer_len = relay_read_buffer_len(max_plaintext_len(0));
-    let mut client_buf = vec![0_u8; fallback_buffer_len];
-    let mut fallback_buf = vec![0_u8; fallback_buffer_len];
     let idle_sleep = sleep(idle_timeout);
     tokio::pin!(idle_sleep);
     let mut client_closed = false;
@@ -2390,9 +2483,9 @@ async fn relay_fallback_userspace_loop(
             _ = &mut idle_sleep => {
                 break;
             }
-            read = client_read.read(&mut client_buf), if !client_closed => {
-                let n = read?;
-                if n == 0 {
+            read = read_arrived(client_read), if !client_closed => {
+                let arrived = read?;
+                if arrived.is_empty() {
                     client_closed = true;
                     // Propagate the half-close promptly; best-effort so a
                     // shutdown error never skips the final graceful teardown.
@@ -2405,7 +2498,7 @@ async fn relay_fallback_userspace_loop(
                     // `write_all` forever and pin the connection permit. The
                     // kernel splice path already polls the write fd against this
                     // idle bound; on elapse, break so the relay tears down.
-                    match timeout(idle_timeout, fallback_write.write_all(&client_buf[..n])).await {
+                    match timeout(idle_timeout, fallback_write.write_all(&arrived)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset => {
                             return Ok(FallbackRelayEnd::OriginReset);
@@ -2416,20 +2509,20 @@ async fn relay_fallback_userspace_loop(
                     idle_sleep.as_mut().reset(Instant::now() + idle_timeout);
                 }
             }
-            read = fallback_read.read(&mut fallback_buf), if !fallback_closed => {
-                let n = match read {
-                    Ok(n) => n,
+            read = read_arrived(fallback_read), if !fallback_closed => {
+                let arrived = match read {
+                    Ok(arrived) => arrived,
                     Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {
                         return Ok(FallbackRelayEnd::OriginReset);
                     }
                     Err(err) => return Err(err.into()),
                 };
-                if n == 0 {
+                if arrived.is_empty() {
                     fallback_closed = true;
                     let _ = client_write.shutdown().await;
                 } else {
                     // Same write-side idle bound as the client->fallback arm.
-                    match timeout(idle_timeout, client_write.write_all(&fallback_buf[..n])).await {
+                    match timeout(idle_timeout, client_write.write_all(&arrived)).await {
                         Ok(result) => result?,
                         Err(_) => break,
                     }
@@ -2701,7 +2794,7 @@ fn fallback_idle_timeout() -> Duration {
 /// Idle backstop for a cap-shed fallback relay. Deliberately the SAME distribution
 /// as a healthy splice ([`fallback_idle_timeout`]) so a cap-shed close time is not a
 /// probe-separable "box at cap" tell (the anti-amplification bound is carried by the
-/// [`MAX_CONCURRENT_CAP_SHED_FALLBACKS`] concurrency ceiling, not a tighter idle).
+/// [`CAP_SHED_FALLBACK_SLOTS`] concurrency ceiling, not a tighter idle).
 /// A named indirection so the test pins THIS — a future revert to a separate tight
 /// band fails the guard instead of silently re-opening the disjoint-band tell.
 fn cap_shed_fallback_idle() -> Duration {
@@ -11514,6 +11607,44 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
+    async fn admitted_fallback_beyond_the_share_takes_the_slot_of_an_idle_relay() {
+        let idle = try_enter_cap_shed_fallback().unwrap();
+        let idle = tokio::spawn(idle.run(std::future::pending::<()>()));
+        sleep(FALLBACK_MIN_AGE).await;
+        let pool: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
+        let share = ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(1));
+        let held: Vec<_> = std::iter::from_fn(|| share.try_acquire().ok()).collect();
+        assert!(!pool.is_empty() && !held.is_empty());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = origin_listener.local_addr().unwrap().to_string();
+        let admissions = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
+        let relay = tokio::spawn(async move {
+            relay_admitted_fallback(server, &fallback, Vec::new(), None, &mut Some(admission))
+                .await
+                .unwrap();
+        });
+        let (origin, _) = timeout(Duration::from_secs(5), origin_listener.accept())
+            .await
+            .expect("the origin must answer every connection")
+            .unwrap();
+        assert_eq!(idle.await.unwrap(), None, "its slot must change hands");
+        assert_eq!(admissions.available_permits(), 1);
+        drop(peer);
+        drop(origin);
+        timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
     async fn malformed_pre_pq_fallback_releases_replay_and_authenticated_admission() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut peer = TcpStream::connect(listener.local_addr().unwrap())
@@ -16834,7 +16965,7 @@ mod tests {
     async fn cap_shed_fallback_relays_serverhello_not_bare_fin() {
         #[cfg(target_os = "linux")]
         let kernel_paths_before = {
-            crate::transport::tcp::server_relay_connection_limit(false, 1).unwrap();
+            crate::transport::tcp::server_relay_limits(false, 1).unwrap();
             // Prove the kernel selector could admit us: staying in userspace
             // must not pass merely because the kernel-splice budget is full.
             let slot = crate::transport::tcp::try_enter_kernel_splice_relay()
@@ -16890,12 +17021,70 @@ mod tests {
         relay_task.await.unwrap();
     }
 
+    /// An older relay must give way before a connection goes without the origin's reply.
+    #[tokio::test]
+    #[ignore = "requires loopback TCP sockets + mutates the process-global cap-shed budget"]
+    async fn full_cap_shed_pool_replaces_the_relay_idle_for_longest() {
+        async fn echo(peer: &mut TcpStream, bytes: &[u8]) {
+            let mut echoed = vec![0; bytes.len()];
+            timeout(Duration::from_secs(1), async {
+                peer.write_all(bytes).await.unwrap();
+                peer.read_exact(&mut echoed).await.unwrap();
+            })
+            .await
+            .expect("the origin must answer");
+            assert_eq!(echoed, bytes);
+        }
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (mut origin, _) = origin_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut read, mut write) = origin.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hello = client_hello_fixture_with_key_share("example.com", &[0x22; 32]);
+        let connect = || async {
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server_side, _) = listener.accept().await.unwrap();
+            let relay = timeout(
+                Duration::from_millis(100),
+                spawn_cap_shed_fallback(server_side, &origin_addr),
+            )
+            .await
+            .expect("a full fallback pool must not park accept");
+            echo(&mut peer, &hello).await;
+            (peer, relay)
+        };
+
+        let (mut active, _active_relay) = connect().await;
+        let (mut idle, idle_relay) = connect().await;
+        echo(&mut active, b"request").await;
+        let _newer: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
+        sleep(FALLBACK_MIN_AGE).await;
+
+        let (mut newcomer, _newcomer_relay) = connect().await;
+        let evicted = timeout(Duration::from_secs(1), idle_relay.unwrap());
+        assert_eq!(evicted.await.expect("not the longest idle").unwrap(), None);
+        assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
+        echo(&mut active, b"request").await;
+        echo(&mut newcomer, b"request").await;
+        assert_eq!(active_cap_shed_fallbacks(), MIN_FALLBACK_POOL);
+    }
+
     /// Saturation must neither spawn an over-budget relay nor park accept.
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires loopback TCP sockets + mutates the process-global cap-shed budget"]
     async fn cap_shed_saturation_does_not_block_the_listener() {
-        let slots: Vec<_> = (0..MAX_CONCURRENT_CAP_SHED_FALLBACKS)
+        let slots: Vec<_> = (0..MIN_FALLBACK_POOL)
             .map(|_| try_enter_cap_shed_fallback().expect("free fallback slot"))
             .collect();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -17037,7 +17226,8 @@ mod tests {
         }
         // The anti-DoS-amplification backstop is the hard concurrency ceiling, not a
         // tightened idle; pin it so a future edit cannot quietly remove it.
-        assert_eq!(MAX_CONCURRENT_CAP_SHED_FALLBACKS, 64);
+        assert_eq!(MIN_FALLBACK_POOL, 64);
+        assert_eq!(crate::transport::tcp::MAX_FALLBACK_POOL, 512);
     }
 
     #[tokio::test]
@@ -18306,8 +18496,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "mutates the process-global cap-shed budget"]
     fn cap_shed_fallback_admission_enforces_budget_and_releases_on_drop() {
-        // The only non-ignored test that reserves the process-global semaphore.
         let baseline = active_cap_shed_fallbacks();
         assert_eq!(baseline, 0, "test fixture expects a quiescent counter");
 
@@ -18324,25 +18514,19 @@ mod tests {
             "dropping a slot must release the budget"
         );
 
-        // Saturate the budget: MAX_CONCURRENT_CAP_SHED_FALLBACKS slots are grantable,
-        // the next is refused (None), and the counter never exceeds the cap.
+        // Saturate the budget: MIN_FALLBACK_POOL slots are grantable, the next is
+        // refused (None), and the counter never exceeds the cap.
         let mut slots = Vec::new();
-        for _ in 0..MAX_CONCURRENT_CAP_SHED_FALLBACKS {
+        for _ in 0..MIN_FALLBACK_POOL {
             slots.push(try_enter_cap_shed_fallback().expect("within budget -> Some"));
         }
-        assert_eq!(
-            active_cap_shed_fallbacks(),
-            MAX_CONCURRENT_CAP_SHED_FALLBACKS
-        );
+        assert_eq!(active_cap_shed_fallbacks(), MIN_FALLBACK_POOL);
         assert!(
             try_enter_cap_shed_fallback().is_none(),
             "at the cap a further entry must be refused"
         );
         // A refused attempt must not consume a permit.
-        assert_eq!(
-            active_cap_shed_fallbacks(),
-            MAX_CONCURRENT_CAP_SHED_FALLBACKS
-        );
+        assert_eq!(active_cap_shed_fallbacks(), MIN_FALLBACK_POOL);
 
         // Release everything; the counter returns to baseline.
         drop(slots);
