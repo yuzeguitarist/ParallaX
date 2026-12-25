@@ -60,13 +60,8 @@ async fn server_mux_target_reader_loop() {
             payload_pool.put(tail);
             return Ok(());
         }
-        let (n, eof_ready) = match drain_ready_tcp_read_detecting_eof(&target_read, &mut target_buf, n) {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = downlink.reset().await;
-                return Err(HandshakeServerError::Io(err));
-            }
-        };
+        let limit = target_buf.len();
+        let (n, eof_ready) = target_read.top_up(&mut target_buf, limit, n);
         let delay = timing.sample_delay(&mut rng);
         if !delay.is_zero() {
             sleep(delay).await;
@@ -137,26 +132,29 @@ async fn server_mux_target_reader_loop() {
 }
 
 // ok: parallax-mux-tail-eof-detection
-fn drain_ready_tcp_read_detecting_eof() {
-    while filled < buf.len() {
-        match reader.try_read(&mut buf.as_mut_slice()[filled..]) {
-            Ok(0) => return Ok((filled, true)),
+fn top_up() {
+    while filled < limit {
+        match self.half.try_read(&mut buf.as_mut_slice()[filled..limit]) {
+            Ok(0) => return (filled, true),
             Ok(n) => {
                 filled += n;
                 buf.note_written(filled);
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-            Err(err) => return Err(err),
+            Err(err) => {
+                self.deferred = Some(err);
+                break;
+            }
         }
     }
-    Ok((filled, false))
+    (filled, false)
 }
 // ruleid: parallax-mux-tail-eof-detection
-fn drain_ready_tcp_read_detecting_eof() {
-    match reader.try_read(&mut buf.as_mut_slice()[filled..]) {
-        Ok(0) => Ok((filled, true)),
-        Ok(n) => Ok((filled + n, false)),
-        Err(_) => Ok((filled, true)),
+fn top_up() {
+    match self.half.try_read(&mut buf.as_mut_slice()[filled..limit]) {
+        Ok(0) => (filled, true),
+        Ok(n) => (filled + n, false),
+        Err(_) => (filled, true),
     }
 }
 

@@ -46,7 +46,7 @@ def mutations(semgrep):
     zero_read = fragment(reader, "if n == 0 {")
     ready_eof = fragment(reader, "if eof_ready {")
     steady = fragment(reader, "while !input.is_empty() {")
-    drain = fragment(source, "fn drain_ready_tcp_read_detecting_eof(")
+    drain = fragment(source, "fn top_up(")
     pair = "downlink.send_data_and_fin(payload).await?;"
     fin = "downlink.send(MuxFrameKind::Fin, Vec::new()).await?;"
 
@@ -89,7 +89,9 @@ def mutations(semgrep):
         "eof_flag_rebound.rs": (replace_once(reader, "        if eof_ready {",
             "        let eof_ready = n < max_payload_len;\n        if eof_ready {"),
             "parallax-mux-tail-eof-source"),
-        "eof_flag_ignores_drain.rs": (replace_once(reader, "Ok(pair) => pair,", "Ok((n, _)) => (n, true),"),
+        "eof_flag_ignores_drain.rs": (replace_once(reader,
+            "= target_read.top_up(&mut target_buf, limit, n);",
+            "= (target_read.top_up(&mut target_buf, limit, n).0, true);"),
             "parallax-mux-tail-eof-source"),
         "ready_eof_fin_before_data.rs": (within(ready_eof, "            let mut chunks =",
             "            " + fin + "\n            let mut chunks ="), "parallax-mux-tail-ready-eof"),
@@ -106,13 +108,15 @@ def mutations(semgrep):
             "parallax-mux-tail-ready-eof"),
         "ready_eof_ignores_queue_failure.rs": (within(ready_eof, pair,
             "let _ = downlink.send_data_and_fin(payload).await;"), "parallax-mux-tail-ready-eof"),
-        "would_block_is_eof.rs": (replace_once(drain, "WouldBlock => break,", "WouldBlock => return Ok((filled, true)),"),
+        "would_block_is_eof.rs": (replace_once(drain, "WouldBlock => break,", "WouldBlock => return (filled, true),"),
             "parallax-mux-tail-eof-detection"),
-        "drain_error_is_eof.rs": (replace_once(drain, "Err(err) => return Err(err),", "Err(_) => return Ok((filled, true)),"),
+        "drain_error_is_eof.rs": (replace_once(drain, "self.deferred = Some(err);", "return (filled, true);"),
             "parallax-mux-tail-eof-detection"),
-        "full_buffer_is_eof.rs": (replace_once(drain, "Ok((filled, false))", "Ok((filled, filled == buf.len()))"),
+        "drain_error_is_lost.rs": (replace_once(drain, "self.deferred = Some(err);", ""),
             "parallax-mux-tail-eof-detection"),
-        "eof_drops_drained_bytes.rs": (replace_once(drain, "Ok(0) => return Ok((filled, true)),", "Ok(0) => return Ok((0, true)),"),
+        "full_buffer_is_eof.rs": (replace_once(drain, "(filled, false)", "(filled, filled == limit)"),
+            "parallax-mux-tail-eof-detection"),
+        "eof_drops_drained_bytes.rs": (replace_once(drain, "Ok(0) => return (filled, true),", "Ok(0) => return (0, true),"),
             "parallax-mux-tail-eof-detection"),
         "unbounded_append.rs": (within(steady,
             "tail.extend_from_slice(&input[..take]);", "tail.extend_from_slice(input);"),

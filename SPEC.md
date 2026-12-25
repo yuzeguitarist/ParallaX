@@ -1292,10 +1292,10 @@ command. Verification failure aborts the session.
 
 The replay gate has two stages. Once the carrier auth tag verifies (§7.2), the
 server first tries a **pending admission reservation**: freshness, an already
-committed nonce or transcript, a duplicate pending transcript, pending capacity,
-or a busy cache lock can refuse admission. Refused connections immediately use
-the ordinary origin splice and do not install epoch-0 keys or enter the
-authenticated pre-PQ bridge. The server extracts
+committed nonce or transcript, pending capacity, a busy cache lock, or a copy of a
+hello in flight without a free slot can refuse admission. Refused connections
+immediately use the ordinary origin splice and do not install epoch-0 keys or enter
+the authenticated pre-PQ bridge. The server extracts
 `(timestamp, nonce)` from the recovered `tail` plus a transcript fingerprint of
 the ClientHello, and consults the replay cache (capacity/semantics §13.1,
 on-disk journal §18):
@@ -1307,8 +1307,12 @@ on-disk journal §18):
   that becomes stale before commit instead closes after data proof.
 - The `(nonce, transcript_fingerprint)` MUST be unseen within the window.
   A previously committed nonce **or** transcript fingerprint refuses admission
-  through the origin splice. Pending transcripts also prevent duplicate
-  simultaneous reservations.
+  through the origin splice.
+- Several connections in flight may carry the same nonce, for a copy of a hello can
+  arrive ahead of the original. Which one is the client shows only in its `PX1Q`, and
+  only one of them can commit. Every connection but the first to arrive holds a slot
+  until then, from the half of the global limit that connections without a session may
+  occupy (§13.2). Without a free slot it is refused admission.
 - A pending reservation is not a durable journal insertion. Only an admitted
   connection that decrypts and reassembles a valid first `PX1Q` reaches
   **persistent commit**, before the PQ ratchet. Commit rechecks freshness and
@@ -1389,7 +1393,9 @@ connection over.
 ```
 
 Note `BRIDGE_UNTIL_PX1Q` and `ORIGIN_SPLICE` are byte-identical to an observer
-until a valid `PX1Q` arrives — only an authenticated client can produce one.
+until a valid `PX1Q` arrives — only an authenticated client can produce one. In both,
+what one read from the origin returns goes to the client in one write, from the first
+byte on; the server takes the ServerHello from a copy.
 
 They also end alike. Once a bridged connection can no longer produce a `PX1Q`, the
 server moves it to `ORIGIN_SPLICE` with every client byte the origin has not seen:
@@ -2229,13 +2235,13 @@ clones, pipes or native per-relay threads. An admitted connection that falls bac
 releases its admission. It is relayed on the kernel splice, which reserves its
 descriptors separately (64 relays at most), or else in a pool slot. With neither
 free, it keeps the admission it already holds and is relayed all the same. Such
-connections hold at most half of the global limit, so probes cannot take the other
-half from clients that authenticate; past that share the connection takes the slot
-of an idle relay too, and releases its admission. TCP teardown on the splice path is
-FIN-only, with one exception: an RST the origin itself sent reaches the client as
-an RST, as on a direct connection. ParallaX never originates one. A splice
-direction that cannot make progress while data is buffered reports a truncation
-rather than success.
+connections and copies of a ClientHello in flight (§7.4) hold at most half of the
+global limit, so probes cannot take the other half from clients that authenticate;
+past that share the connection takes the slot of an idle relay too, and releases its
+admission. TCP teardown on the splice path is FIN-only, with one exception: an RST
+the origin itself sent reaches the client as an RST, as on a direct connection.
+ParallaX never originates one. A splice direction that cannot make progress while
+data is buffered reports a truncation rather than success.
 
 ---
 

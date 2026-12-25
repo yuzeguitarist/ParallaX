@@ -332,8 +332,8 @@ fn combined_inbound_read_census_is_pinned() {
         server.iter().filter(|s| s.timed).count() + runtime.iter().filter(|s| s.timed).count();
     let untimed = total - timed;
 
-    // Total inbound-read call sites across both production files today: 28
-    // (server) + 15 (runtime) = 43. This catches a *removed* read site too,
+    // Total inbound-read call sites across both production files today: 29
+    // (server) + 15 (runtime) = 44. This catches a *removed* read site too,
     // which would otherwise slip past the per-file untimed-only assertions.
     // (+2 server vs the mux-over-QUIC baseline of 28: the speed QUIC-run request
     // read and the speed QUIC-run TCP DONE read — both TIMED. +5 for the
@@ -359,11 +359,13 @@ fn combined_inbound_read_census_is_pinned() {
     // baselines remain unchanged.)
     // (+1 runtime vs 41: the lifetime-canceled QUIC mux control observer.)
     // (+1 runtime vs 42: one bounded pre-response read from the local app.)
-    const EXPECTED_TOTAL_SITES: usize = 43;
-    // Timed sites: 14 (server) + 3 (runtime) = 17. The three existing TCP mux
+    // (+1 server vs 43: the origin's flight up to its ServerHello is read as it
+    // arrives, under the handshake timeout that bounded its records before.)
+    const EXPECTED_TOTAL_SITES: usize = 44;
+    // Timed sites: 15 (server) + 3 (runtime) = 18. The three existing TCP mux
     // reads moved from per-read timeouts to shared idle watchdogs, not new reads;
     // `mux_structural_idle_bounds_are_pinned` guards their enclosing boundaries.
-    const EXPECTED_TIMED_SITES: usize = 17;
+    const EXPECTED_TIMED_SITES: usize = 18;
 
     assert_eq!(
         total, EXPECTED_TOTAL_SITES,

@@ -728,12 +728,14 @@ def session_machine() -> Machine:
     """TCP camouflage session, from the first record through reconnect.
 
     Replay admission has two phases. After auth/SNI, ``reserve_pending`` can
-    refuse an already committed, stale, duplicate-pending, or pending-full
-    hello; a busy lock also refuses it. This early refusal splices without
-    epoch-0 keys. Admission success reserves only an in-flight transcript,
-    not a durable journal entry. A missing optional cache skips reservation.
-    ``derive_keys_from_shared`` then rejects an all-zero X25519 secret without
-    splicing. Epoch-0 keys exist only after admission and that check.
+    refuse an already committed, stale, or pending-full hello, and a copy of
+    one in flight that finds no slot (``duplicate_pending``); a busy lock also
+    refuses it. This early refusal splices without epoch-0 keys. Admission
+    success reserves only an in-flight nonce, not a durable journal entry.
+    Admitted copies of one hello race for the late commit, which takes one. A
+    missing optional cache skips reservation. ``derive_keys_from_shared`` then
+    rejects an all-zero X25519 secret without splicing. Epoch-0 keys exist only
+    after admission and that check.
     The replay cache is committed only after a valid PQ rekey frame arrives;
     a race, newly stale timestamp, full journal/source quota, or missing cache
     closes before ``apply_server_pq_rekey``. ``hybrid_sandwich_rekey`` rejects an
@@ -4119,7 +4121,7 @@ def _parse_ledger(text: str) -> dict[str, tuple[str, str]]:
 MACHINE_ANCHORS: dict[str, dict[str, tuple[str, ...]]] = {
     "ParallaXSession": {
         "src/handshake/server.rs": (
-            "cache.reserve_pending(&entry, now)",
+            "cache.reserve_pending(&entry, now, admit_copy)",
             "if !fresh",
             "if !commit_pending_replay_entry",
             "apply_server_pq_rekey(",
@@ -4143,7 +4145,7 @@ MACHINE_ANCHORS: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "src/crypto/replay.rs": (
             "fn reserve_pending(",
-            "self.pending_transcripts.len() >= self.capacity.max(1)",
+            "self.pending_nonces.len() >= self.capacity.max(1)",
             "self.is_fresh(entry.timestamp, now)",
         ),
     },
@@ -4670,9 +4672,11 @@ def correspond(root: Path = ROOT) -> None:
 
     inbound = _extract_fn(server, "handle_connection_inner")
     authenticated = _extract_at(inbound, "ConnectionDecision::Authenticated(authenticated) =>")
-    _order(authenticated, ("cache.try_lock()", "cache.reserve_pending(&entry, now)",
+    _order(authenticated, ("ADMITTED_FALLBACK_SLOTS.get()", "copy_slot.is_some()", "cache.try_lock()",
+                            "cache.reserve_pending(&entry, now, admit_copy)",
                             "if !fresh", "return relay_admitted_fallback(",
-                            "Some(PendingReplayEntry", "reserved: true", "accept_authenticated_with_origin("),
+                            "Some(PendingReplayEntry", "reserved: true", "_copy_slot: copy_slot",
+                            "accept_authenticated_with_origin("),
            "early pending admission refuses through origin splice before authenticated establishment", problems)
     refuse_pending = _extract_at(authenticated, "if !fresh")
     if "return relay_admitted_fallback(" not in refuse_pending:
@@ -4681,11 +4685,12 @@ def correspond(root: Path = ROOT) -> None:
         problems.append("a busy replay-cache lock must refuse early pending admission")
     pending_gate = _extract_fn(replay, "reserve_pending")
     _order(pending_gate, ("self.prune_expired(now)",
-                          "self.pending_transcripts.len() >= self.capacity.max(1)", "return false",
+                          "self.pending_nonces.len() >= self.capacity.max(1)", "return false",
                           "self.is_fresh(entry.timestamp, now)", "!self.nonces.contains(&entry.nonce)",
                           "!self.transcripts.contains(&entry.transcript_fingerprint)",
-                          ".pending_transcripts", ".insert(entry.transcript_fingerprint)"),
-           "pending gate checks capacity, freshness, committed replay, then reserves a unique in-flight transcript", problems)
+                          "self.pending_nonces.contains_key(&entry.nonce) && !admit_copy()", "return false",
+                          "self.pending_nonces.entry(entry.nonce)"),
+           "pending gate checks capacity, freshness, committed replay, then the slot of a copy in flight", problems)
 
     inner = _extract_fn(runtime, "establish_authenticated_data_session_inner")
     _order(
