@@ -1122,14 +1122,29 @@ mod kernel_splice {
         Sink,
     }
 
-    /// Origin close state shared by the two directions. `reset` is set by
-    /// whichever direction consumed the socket error; `ended` once everything the
-    /// origin sent has been relayed. Each side stores its own flag before loading
-    /// the other (`SeqCst`), so at least one of them aborts the client.
+    /// Origin close state shared by the two directions. Each side stores its own
+    /// flags before loading the other's (`SeqCst`), so at least one of them aborts
+    /// the client.
     #[derive(Default)]
     struct OriginClose {
+        /// Everything the origin sent has been relayed.
         ended: AtomicBool,
+        /// The origin's FIN was read.
+        fin: AtomicBool,
+        /// Either direction got ECONNRESET from the origin.
         reset: AtomicBool,
+        /// A write to the origin failed with EPIPE.
+        broken: AtomicBool,
+    }
+
+    impl OriginClose {
+        /// Whether the origin sent an RST. The kernel reports one that follows the
+        /// origin's FIN as EPIPE, but also returns EPIPE after any other failure,
+        /// such as a timeout, whose error the sibling direction consumed first.
+        fn origin_reset(&self) -> bool {
+            self.reset.load(Ordering::SeqCst)
+                || (self.broken.load(Ordering::SeqCst) && self.fin.load(Ordering::SeqCst))
+        }
     }
 
     pub(super) fn splice_bidirectional_with_idle_timeout(
@@ -1203,7 +1218,7 @@ mod kernel_splice {
         // surface the first error via `and`.
         let left_result = join_splice_thread(left_to_right);
         let right_result = join_splice_thread(right_to_left);
-        if origin_close.reset.load(Ordering::SeqCst) {
+        if origin_close.origin_reset() {
             // The origin aborted and the client saw the same abort: a complete
             // relay outcome, exactly like the userspace path's `OriginReset`.
             return Ok(());
@@ -1256,12 +1271,11 @@ mod kernel_splice {
         let (client, abort) = match origin_end {
             OriginEnd::Source => {
                 origin_close.ended.store(true, Ordering::SeqCst);
-                (&write_stream, origin_close.reset.load(Ordering::SeqCst))
+                (&write_stream, origin_close.origin_reset())
             }
             OriginEnd::Sink => (
                 &read_stream,
-                origin_close.reset.load(Ordering::SeqCst)
-                    && origin_close.ended.load(Ordering::SeqCst),
+                origin_close.origin_reset() && origin_close.ended.load(Ordering::SeqCst),
             ),
         };
         if abort {
@@ -1291,13 +1305,14 @@ mod kernel_splice {
         origin_end: OriginEnd,
         origin_close: &OriginClose,
     ) -> io::Result<()> {
-        // Reading the origin fails with ECONNRESET; writing to it fails with
-        // ECONNRESET, or EPIPE when the RST followed the origin's FIN.
-        let note_origin_reset = |end: OriginEnd, err: &io::Error| {
-            let reset = err.kind() == io::ErrorKind::ConnectionReset
-                || (end == OriginEnd::Sink && err.kind() == io::ErrorKind::BrokenPipe);
-            if end == origin_end && reset {
-                origin_close.reset.store(true, Ordering::SeqCst);
+        let note_origin_error = |end: OriginEnd, err: &io::Error| {
+            if end != origin_end {
+                return;
+            }
+            match err.kind() {
+                io::ErrorKind::ConnectionReset => origin_close.reset.store(true, Ordering::SeqCst),
+                io::ErrorKind::BrokenPipe => origin_close.broken.store(true, Ordering::SeqCst),
+                _ => {}
             }
         };
         let pipe = Pipe::new()?;
@@ -1315,11 +1330,14 @@ mod kernel_splice {
                 return Ok(()); // read-side idle timeout
             }
             let Some(moved) = splice_fd(read_stream.as_fd(), pipe.write_fd.as_fd(), SPLICE_CHUNK)
-                .inspect_err(|err| note_origin_reset(OriginEnd::Source, err))?
+                .inspect_err(|err| note_origin_error(OriginEnd::Source, err))?
             else {
                 continue;
             };
             if moved == 0 {
+                if origin_end == OriginEnd::Source {
+                    origin_close.fin.store(true, Ordering::SeqCst);
+                }
                 return Ok(()); // read EOF (peer half-closed)
             }
             last_progress = Instant::now();
@@ -1343,7 +1361,7 @@ mod kernel_splice {
                 }
                 let Some(written) =
                     splice_fd(pipe.read_fd.as_fd(), write_stream.as_fd(), remaining)
-                        .inspect_err(|err| note_origin_reset(OriginEnd::Sink, err))?
+                        .inspect_err(|err| note_origin_error(OriginEnd::Sink, err))?
                 else {
                     continue;
                 };
@@ -1509,6 +1527,65 @@ mod kernel_splice {
             // OwnedFd closes each end on drop, so `Pipe` needs no manual `Drop`.
             let (read_fd, write_fd) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
             Ok(Self { read_fd, write_fd })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        fn pair() -> (StdTcpStream, StdTcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (listener.accept().unwrap().0, peer)
+        }
+
+        // Once the sibling direction has consumed the error of a dead origin
+        // connection, writes to it fail with EPIPE whatever killed it. Only after
+        // the origin's FIN does that mean an RST, and only then may the client see one.
+        #[test]
+        fn broken_origin_pipe_aborts_the_client_only_after_the_origins_fin() {
+            for fin in [false, true] {
+                let (origin_side, origin) = pair();
+                (&origin_side).write_all(b"unread").unwrap();
+                origin.peek(&mut [0]).unwrap();
+                drop(origin);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while origin_side.take_error().unwrap().is_none() {
+                    assert!(Instant::now() < deadline, "origin connection still alive");
+                    thread::yield_now();
+                }
+                let (client_side, mut client) = pair();
+                client.write_all(b"more").unwrap();
+                client.shutdown(Shutdown::Write).unwrap();
+                client_side.set_nonblocking(true).unwrap();
+                origin_side.set_nonblocking(true).unwrap();
+                let origin_close = OriginClose::default();
+                origin_close.fin.store(fin, Ordering::SeqCst);
+                origin_close.ended.store(true, Ordering::SeqCst);
+
+                let result = splice_one_direction(
+                    client_side,
+                    origin_side,
+                    Duration::from_secs(5),
+                    OriginEnd::Sink,
+                    &origin_close,
+                );
+
+                let seen = client.read(&mut [0]).map_err(|err| err.kind());
+                let expected = if fin {
+                    Err(io::ErrorKind::ConnectionReset)
+                } else {
+                    Ok(0)
+                };
+                assert_eq!(seen, expected, "origin FIN seen: {fin}");
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!(origin_close.origin_reset(), fin);
+            }
         }
     }
 }
