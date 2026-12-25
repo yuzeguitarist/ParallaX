@@ -2,13 +2,14 @@
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct CacheMacKey([u8; 32]);
 
-impl ReplayCache {
-    fn compact_authenticated_journal(
+impl JournalIoState {
+    fn compact_authenticated_entries(
         &mut self,
         path: &Path,
         mac_key: &CacheMacKey,
+        entries: &VecDeque<ReplayEntry>,
     ) -> Result<(), ReplayCacheError> {
-        let (raw, journal) = serialize_authenticated_journal(&self.order, mac_key);
+        let (raw, journal) = serialize_authenticated_journal(entries, mac_key);
         self.auth_journal = None;
         let tmp = cache_tmp_path(path);
         write_cache_file(&tmp, raw.as_bytes())?;
@@ -20,6 +21,21 @@ impl ReplayCache {
         )?;
         self.auth_journal = Some(journal);
         Ok(())
+    }
+}
+
+impl ReplayCache {
+    fn compact_authenticated_journal(
+        &mut self,
+        path: &Path,
+        mac_key: &CacheMacKey,
+    ) -> Result<(), ReplayCacheError> {
+        let mut journal_io = self
+            .sync_io
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        journal_io.compact_authenticated_entries(path, mac_key, &self.order)
     }
 }
 
