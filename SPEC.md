@@ -283,7 +283,7 @@ Carried as the trailing byte of `SERVER_KEY_EXCHANGE` (§5.6).
 | `MAX_INITIAL_PAYLOAD_CAPTURE` | 4096 | max 0-RTT initial-payload bytes captured at the SOCKS front-end (§15.1) |
 | `INITIAL_PAYLOAD_CAPTURE_TIMEOUT` | 2 ms | fixed capture window for the 0-RTT payload (no jitter) |
 | `POST_HANDSHAKE_DRAIN_LIMIT` | 4 | max origin post-handshake records the client drains before Phase B (§7.3) |
-| `H2_SETTINGS_TIMEOUT` | 250 ms | longest wait for the origin's HTTP/2 SETTINGS before Phase B (§7.3) |
+| `H2_SETTINGS_TIMEOUT` | 250 ms | per-record wait for the origin's HTTP/2 SETTINGS before Phase B (§7.3) |
 
 ### 3.7 Record-size shaping centers
 
@@ -1261,8 +1261,9 @@ records and desync. The reference drains at most `POST_HANDSHAKE_DRAIN_LIMIT = 4
 records, only as far as they are already readable: it never waits for a ticket
 that has not arrived. A record that has begun must complete (a mid-record stall is
 a hard error, to avoid handing a desynced stream to the data phase). With `h2`
-negotiated it then sends its HTTP/2 preface and waits up to
-`H2_SETTINGS_TIMEOUT = 250 ms` for the origin's SETTINGS, which it acknowledges as
+negotiated the opening flight (§12.4) is already on the wire before this drain
+starts; after it the client waits for the origin's SETTINGS, at most
+`H2_SETTINGS_TIMEOUT = 250 ms` per record and 8 records, and acknowledges them as
 a browser would. A reimplemented client needs equivalent draining; the ParallaX
 server, having dropped the origin on `PX1Q`, never sends these.
 
