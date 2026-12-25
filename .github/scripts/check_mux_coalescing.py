@@ -11,6 +11,7 @@ from pathlib import Path
 import tempfile
 
 from check_crypto_rules import replace_once, run
+from check_mux_record_planning import fragment
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,6 +42,17 @@ def mutations(semgrep):
     append_start = "                let take = mux_tail_append_len(tail.len(), input.len(), max_payload_len);\n"
     append_end = ("                if tail.len() == max_payload_len {\n"
                   "                    " + flush + "\n                        .await?;\n                }\n")
+    # The EOF block has its own bounded append, so scope each anchor to a block.
+    zero_read = fragment(reader, "if n == 0 {")
+    ready_eof = fragment(reader, "if eof_ready {")
+    steady = fragment(reader, "while !input.is_empty() {")
+    drain = fragment(source, "fn drain_ready_tcp_read_detecting_eof(")
+    pair = "downlink.send_data_and_fin(payload).await?;"
+    fin = "downlink.send(MuxFrameKind::Fin, Vec::new()).await?;"
+
+    def within(scope, old, new):
+        return replace_once(reader, scope, replace_once(scope, old, new))
+
     variants = {
         "unbounded_capacity.rs": (replace_once(source, "available.min(capacity - buffered)", "available"),
                                   "parallax-mux-tail-capacity"),
@@ -62,33 +74,67 @@ def mutations(semgrep):
             "Err(_) => {\n                    " + flush + "\n                        .await?;",
             "Err(_) => {\n                    tail.clear();"),
             "parallax-mux-tail-ready-deadline"),
-        "fin_before_tail.rs": (replace_once(reader,
-            "            " + flush + ".await?;\n            downlink.send(MuxFrameKind::Fin, Vec::new()).await?;",
-            "            downlink.send(MuxFrameKind::Fin, Vec::new()).await?;\n            " + flush + ".await?;"),
+        "fin_before_tail.rs": (within(zero_read, pair,
+            fin + "\n                downlink.send(MuxFrameKind::Data, payload).await?;"),
             "parallax-mux-tail-eof-order"),
-        "missing_eof_flush.rs": (replace_once(reader,
-            "            " + flush + ".await?;\n", ""), "parallax-mux-tail-eof-order"),
-        "unbounded_append.rs": (replace_once(reader,
+        "missing_eof_flush.rs": (replace_once(reader, zero_read,
+            "if n == 0 {\n            " + fin + "\n            payload_pool.put(tail);\n            return Ok(());\n        }"),
+            "parallax-mux-tail-eof-order"),
+        "eof_ignores_queue_failure.rs": (within(zero_read, pair,
+            "let _ = downlink.send_data_and_fin(payload).await;"), "parallax-mux-tail-eof-order"),
+        "zero_read_without_fin.rs": (replace_once(reader, zero_read,
+            "if n == 0 {\n            return Ok(());\n        }"), "parallax-mux-tail-eof-source"),
+        "eof_assumed_without_zero_read.rs": (replace_once(reader, "if eof_ready {", "if true {"),
+            "parallax-mux-tail-eof-order"),
+        "eof_flag_rebound.rs": (replace_once(reader, "        if eof_ready {",
+            "        let eof_ready = n < max_payload_len;\n        if eof_ready {"),
+            "parallax-mux-tail-eof-source"),
+        "eof_flag_ignores_drain.rs": (replace_once(reader, "Ok(pair) => pair,", "Ok((n, _)) => (n, true),"),
+            "parallax-mux-tail-eof-source"),
+        "ready_eof_fin_before_data.rs": (within(ready_eof, "            let mut chunks =",
+            "            " + fin + "\n            let mut chunks ="), "parallax-mux-tail-ready-eof"),
+        "ready_eof_fin_after_first_payload.rs": (within(ready_eof, "if chunks.peek().is_none() {", "if true {"),
+            "parallax-mux-tail-ready-eof"),
+        "ready_eof_without_fin.rs": (within(ready_eof, "if chunks.peek().is_none() {", "if false {"),
+            "parallax-mux-tail-ready-eof"),
+        "ready_eof_unbounded_append.rs": (within(ready_eof,
+            "tail.extend_from_slice(&input[..take]);", "tail.extend_from_slice(input);"),
+            "parallax-mux-tail-ready-eof"),
+        "ready_eof_lost_suffix.rs": (within(ready_eof, "input = &input[take..];", "input = &[];"),
+            "parallax-mux-tail-ready-eof"),
+        "ready_eof_discards_full_tail.rs": (within(ready_eof, flush + "\n                    .await?;", "tail.clear();"),
+            "parallax-mux-tail-ready-eof"),
+        "ready_eof_ignores_queue_failure.rs": (within(ready_eof, pair,
+            "let _ = downlink.send_data_and_fin(payload).await;"), "parallax-mux-tail-ready-eof"),
+        "would_block_is_eof.rs": (replace_once(drain, "WouldBlock => break,", "WouldBlock => return Ok((filled, true)),"),
+            "parallax-mux-tail-eof-detection"),
+        "drain_error_is_eof.rs": (replace_once(drain, "Err(err) => return Err(err),", "Err(_) => return Ok((filled, true)),"),
+            "parallax-mux-tail-eof-detection"),
+        "full_buffer_is_eof.rs": (replace_once(drain, "Ok((filled, false))", "Ok((filled, filled == buf.len()))"),
+            "parallax-mux-tail-eof-detection"),
+        "eof_drops_drained_bytes.rs": (replace_once(drain, "Ok(0) => return Ok((filled, true)),", "Ok(0) => return Ok((0, true)),"),
+            "parallax-mux-tail-eof-detection"),
+        "unbounded_append.rs": (within(steady,
             "tail.extend_from_slice(&input[..take]);", "tail.extend_from_slice(input);"),
             "parallax-mux-tail-bounded-append"),
-        "lost_input_suffix.rs": (replace_once(reader,
+        "lost_input_suffix.rs": (within(steady,
             "input = &input[take..];", "input = &[];"), "parallax-mux-tail-bounded-append"),
-        "extra_append_before_canonical.rs": (replace_once(reader, append_start,
+        "extra_append_before_canonical.rs": (within(steady, append_start,
             "                tail.extend_from_slice(input);\n" + append_start),
             "parallax-mux-tail-bounded-append"),
-        "extra_append_after_canonical.rs": (replace_once(reader, append_end,
+        "extra_append_after_canonical.rs": (within(steady, append_end,
             append_end + "                tail.extend_from_slice(input);\n"),
             "parallax-mux-tail-bounded-append"),
-        "nested_append_before_canonical.rs": (replace_once(reader, append_start,
+        "nested_append_before_canonical.rs": (within(steady, append_start,
             "                if !input.is_empty() { tail.extend_from_slice(input); }\n" + append_start),
             "parallax-mux-tail-bounded-append"),
-        "failed_branch_append_after_canonical.rs": (replace_once(reader, append_end,
+        "failed_branch_append_after_canonical.rs": (within(steady, append_end,
             append_end + "                if let Err(_) = Err::<(), ()>(()) { tail.extend_from_slice(input); }\n"),
             "parallax-mux-tail-bounded-append"),
-        "duplicate_bounded_append_after_canonical.rs": (replace_once(reader, append_end,
+        "duplicate_bounded_append_after_canonical.rs": (within(steady, append_end,
             append_end + "                if !input.is_empty() { tail.extend_from_slice(&input[..take]); }\n"),
             "parallax-mux-tail-bounded-append"),
-        "interleaved_failed_append.rs": (replace_once(reader, append_start,
+        "interleaved_failed_append.rs": (within(steady, append_start,
             append_start + "                if let Err(_) = Err::<(), ()>(()) { tail.extend_from_slice(input); }\n"),
             "parallax-mux-tail-bounded-append"),
         "hold_full_frame.rs": (replace_once(reader,

@@ -140,6 +140,7 @@ rules:
             self.pump_write();
             self.apply_authenticated_peer_ack_params()?;
             self.maybe_queue_handshake_done();
+            if was_handshaking && !self.tls.is_handshaking() { self.wake_events.conn_event = true; }
             Ok(())
           }
 
@@ -166,7 +167,11 @@ rules:
     severity: ERROR
     message: Sent ACKs do not erase the receive timestamp while the receive ranges still retain their largest PN.
     patterns:
-      - pattern-inside: 'fn build_ack_packet(...) { ... }'
+      - pattern-either:
+          - pattern-inside: 'fn build_ack_packet(...) { ... }'
+          - pattern-inside: 'fn build_ack_frame(...) { ... }'
+          - pattern-inside: 'fn clear_ack_pending(...) { ... }'
+          - pattern-inside: 'fn build_stream_packet(...) { ... }'
       - pattern: 'self.spaces[$SPACE].largest_recv_time = ...'
 
   - id: parallax-quic-ack-builder-fresh-current-key
@@ -174,20 +179,85 @@ rules:
     severity: ERROR
     message: Each due ACK reserves one protected PN and is recorded as non-eliciting after current-key sealing; only scheduler debt is cleared.
     patterns:
-      - pattern: 'fn build_ack_packet(...) { ... }'
-      - pattern-not: |
-          fn build_ack_packet(...) {
-            let pn = self.allocate_packet_number(space);
-            ...
-            let header = self.make_header(space, pn, pn_len);
-            let datagram = { ... };
-            self.spaces[space].ack_pending = false;
-            self.spaces[space].ack_eliciting_count = 0;
-            self.spaces[space].ack_deadline = None;
-            if space == SPACE_DATA { self.key_phase.update_ack_pending = false; }
-            self.record_sent(space, pn, datagram.len(), false, SentContent::default(), now);
-            datagram
-          }
+      - pattern-either:
+          - patterns:
+              - pattern: 'fn build_ack_packet(...) { ... }'
+              - pattern-not: |
+                  fn build_ack_packet(...) {
+                    let pn = self.allocate_packet_number(space);
+                    ...
+                    let header = self.make_header(space, pn, pn_len);
+                    let datagram = { ... };
+                    self.clear_ack_pending(space);
+                    self.record_sent(space, pn, datagram.len(), false, SentContent::default(), now);
+                    datagram
+                  }
+          - patterns:
+              - pattern: 'fn clear_ack_pending(...) { ... }'
+              - pattern-not: |
+                  fn clear_ack_pending(...) {
+                    self.spaces[space].ack_pending = false;
+                    self.spaces[space].ack_eliciting_count = 0;
+                    self.spaces[space].ack_deadline = None;
+                    if space == SPACE_DATA { self.key_phase.update_ack_pending = false; }
+                  }
+
+  - id: parallax-quic-ack-piggyback-connected
+    languages: [rust]
+    severity: ERROR
+    message: A due 1-RTT ACK skips its own packet only when the STREAM builder of the same poll carries it; both sides share one predicate and only a carried ACK clears the debt.
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern: 'fn poll_transmit_inner(...) { ... }'
+              - pattern-not: |
+                  fn poll_transmit_inner(...) {
+                    ...
+                    for space in [SPACE_INITIAL, SPACE_HANDSHAKE, SPACE_DATA] {
+                      if self.spaces[space].keys.is_some() && self.ack_ready_for_space(space, now) {
+                        if space == SPACE_INITIAL && self.side == Side::Client && self.spaces[SPACE_HANDSHAKE].keys.is_none() { continue; }
+                        if space == SPACE_DATA && self.can_piggyback_data_ack(now) { continue; }
+                        let ack = self.build_ack_packet(space, now);
+                        ...
+                        return Some(ack);
+                      }
+                    }
+                    ...
+                  }
+          - patterns:
+              - pattern: 'fn can_piggyback_data_ack(...) { ... }'
+              - pattern-not: |
+                  fn can_piggyback_data_ack(...) {
+                    if !self.handshake_confirmed || self.spaces[SPACE_DATA].keys.is_none() || self.handshake_done_pending || self.flow_update_pending() || self.next_stream_to_reset().is_some() { return false; }
+                    if self.spaces.iter().any(|sp| { sp.keys.is_some() && (!sp.retransmit_crypto.is_empty() || sp.crypto_send_off < sp.crypto_send.len()) }) { return false; }
+                    let probing = self.probe_pending > 0;
+                    let congestion_ok = probing || self.bytes_in_flight() + self.pmtud.current_mtu() as u64 <= self.cc.window();
+                    let pacing_ok = probing || self.pacer.can_send(now);
+                    if !(congestion_ok && pacing_ok) { return false; }
+                    let Some(id) = self.next_stream_to_send() else { return false; };
+                    let pn = self.spaces[SPACE_DATA].send.peek();
+                    self.piggyback_data_ack_for_stream(id, now, pn).is_some()
+                  }
+          - patterns:
+              - pattern: 'fn build_stream_packet(...) { ... }'
+              - pattern-not: |
+                  fn build_stream_packet(...) {
+                    let pn = self.allocate_packet_number(SPACE_DATA);
+                    ...
+                    let piggyback_ack = self.piggyback_data_ack_for_stream(id, now, pn);
+                    ...
+                    let carried_ack = piggyback_ack.is_some();
+                    let datagram = {
+                      ...
+                      if let Some((ack, _)) = piggyback_ack {
+                        seal_packet(&keys.local, header, &[frame, Frame::Ack(ack)])
+                      } else {
+                        seal_packet(&keys.local, header, &[frame])
+                      }
+                    };
+                    if carried_ack { self.clear_ack_pending(SPACE_DATA); }
+                    ...
+                  }
 
   - id: parallax-quic-ack-wire-delay
     languages: [rust]
@@ -199,7 +269,10 @@ rules:
               - pattern: 'fn encoded_ack_delay(...) { ... }'
               - pattern-not: 'fn encoded_ack_delay(...) { ((elapsed.as_micros() >> ACK_DELAY_EXPONENT).min((1u128 << 62) - 1)) as u64 }'
           - patterns:
-              - pattern-inside: 'fn build_ack_packet(...) { ... }'
+              - pattern-either:
+                  - pattern-inside: 'fn build_ack_packet(...) { ... }'
+                  - pattern-inside: 'fn build_ack_frame(...) { ... }'
+                  - pattern-inside: 'fn clear_ack_pending(...) { ... }'
               - pattern-either:
                   - pattern: '$DURATION.min(MAX_ACK_DELAY)'
                   - pattern: 'self.spaces[$SPACE].largest_recv_time = None'

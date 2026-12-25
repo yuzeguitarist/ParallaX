@@ -13,17 +13,24 @@ const SERVER_MUX_TAIL_HOLD: Duration = Duration::from_millis(5);
 // ruleid: parallax-mux-tail-window
 const SERVER_MUX_TAIL_HOLD: Duration = Duration::from_secs(5);
 
-// ruleid: parallax-mux-tail-ready-deadline, parallax-mux-tail-full-fast-path
+// ruleid: parallax-mux-tail-ready-deadline, parallax-mux-tail-full-fast-path, parallax-mux-tail-eof-source
 async fn server_mux_target_reader_loop() {
     // ruleid: parallax-mux-tail-oldest-deadline
     tail_deadline = Some(Instant::now() + SERVER_MUX_TAIL_HOLD);
     // ruleid: parallax-mux-tail-eof-order
     downlink.send(MuxFrameKind::Fin, Vec::new()).await?;
+    // ruleid: parallax-mux-tail-eof-order
+    downlink.send_data_and_fin(payload).await?;
     // ruleid: parallax-mux-tail-bounded-append
     tail.extend_from_slice(input);
+    // ruleid: parallax-mux-tail-ready-eof, parallax-mux-tail-eof-source
+    if eof_ready {
+        downlink.send(MuxFrameKind::Fin, Vec::new()).await?;
+        return Ok(());
+    }
 }
 
-// ok: parallax-mux-tail-ready-deadline, parallax-mux-tail-full-fast-path
+// ok: parallax-mux-tail-ready-deadline, parallax-mux-tail-full-fast-path, parallax-mux-tail-eof-source
 async fn server_mux_target_reader_loop() {
     loop {
         let read = if let Some(deadline) = tail_deadline {
@@ -42,9 +49,54 @@ async fn server_mux_target_reader_loop() {
             target_read.read(&mut target_buf).await
         };
         if n == 0 {
-            flush_server_mux_tail(&downlink, &payload_pool, &mut tail, &mut tail_deadline).await?;
-            // ok: parallax-mux-tail-eof-order
-            downlink.send(MuxFrameKind::Fin, Vec::new()).await?;
+            if !tail.is_empty() {
+                let payload = std::mem::replace(&mut tail, payload_pool.take());
+                // ok: parallax-mux-tail-eof-order
+                downlink.send_data_and_fin(payload).await?;
+            } else {
+                // ok: parallax-mux-tail-eof-order
+                downlink.send(MuxFrameKind::Fin, Vec::new()).await?;
+            }
+            payload_pool.put(tail);
+            return Ok(());
+        }
+        let (n, eof_ready) = match drain_ready_tcp_read_detecting_eof(&target_read, &mut target_buf, n) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = downlink.reset().await;
+                return Err(HandshakeServerError::Io(err));
+            }
+        };
+        let delay = timing.sample_delay(&mut rng);
+        if !delay.is_zero() {
+            sleep(delay).await;
+        }
+        // ok: parallax-mux-tail-ready-eof, parallax-mux-tail-eof-source
+        if eof_ready {
+            let mut input = &target_buf.as_slice()[..n];
+            if !tail.is_empty() {
+                let take = mux_tail_append_len(tail.len(), input.len(), max_payload_len);
+                // ok: parallax-mux-tail-bounded-append
+                tail.extend_from_slice(&input[..take]);
+                input = &input[take..];
+                if input.is_empty() {
+                    let payload = std::mem::replace(&mut tail, payload_pool.take());
+                    downlink.send_data_and_fin(payload).await?;
+                    payload_pool.put(tail);
+                    return Ok(());
+                }
+                flush_server_mux_tail(&downlink, &payload_pool, &mut tail, &mut tail_deadline).await?;
+            }
+            let mut chunks = input.chunks(max_payload_len).peekable();
+            while let Some(chunk) = chunks.next() {
+                if chunks.peek().is_none() {
+                    // ok: parallax-mux-tail-eof-order
+                    downlink.send_data_and_fin(payload_pool.take_filled(chunk)).await?;
+                } else {
+                    downlink.send(MuxFrameKind::Data, payload_pool.take_filled(chunk)).await?;
+                }
+            }
+            payload_pool.put(tail);
             return Ok(());
         }
         while !input.is_empty() {
@@ -81,6 +133,30 @@ async fn server_mux_target_reader_loop() {
                 tail.extend_from_slice(&input[..take]);
             }
         }
+    }
+}
+
+// ok: parallax-mux-tail-eof-detection
+fn drain_ready_tcp_read_detecting_eof() {
+    while filled < buf.len() {
+        match reader.try_read(&mut buf.as_mut_slice()[filled..]) {
+            Ok(0) => return Ok((filled, true)),
+            Ok(n) => {
+                filled += n;
+                buf.note_written(filled);
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((filled, false))
+}
+// ruleid: parallax-mux-tail-eof-detection
+fn drain_ready_tcp_read_detecting_eof() {
+    match reader.try_read(&mut buf.as_mut_slice()[filled..]) {
+        Ok(0) => Ok((filled, true)),
+        Ok(n) => Ok((filled + n, false)),
+        Err(_) => Ok((filled, true)),
     }
 }
 

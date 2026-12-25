@@ -83,7 +83,7 @@
         reason: &[u8],
     ) -> usize {
         let pn = self.spaces[space].send.peek();
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(space, pn);
         let header = self.make_header(space, pn, pn_len);
         let close = Self::close_frame(space, code, frame_type, reason);
         if close.reason.len() > self.pmtud.current_mtu() {
@@ -123,7 +123,7 @@
             return None;
         }
         let pn = self.allocate_packet_number(space);
-        let (_, pn_len) = packet::encode_packet_number(pn, None);
+        let pn_len = self.encoded_pn_len(space, pn);
         let header = self.make_header(space, pn, pn_len);
         let close = Self::close_frame(space, code, frame_type, &reason);
         let datagram = {
