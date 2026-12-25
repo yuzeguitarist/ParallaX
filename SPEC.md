@@ -1395,15 +1395,20 @@ They also end alike. Once a bridged connection can no longer produce a `PX1Q`, t
 server moves it to `ORIGIN_SPLICE` with every client byte the origin has not seen:
 
 - at the client's half-close, so that it still receives the origin's whole reply;
-- at a record header that no TLS 1.3 client sends after its hello (type outside
-  20–23, version other than `0x0303`, oversized length), without waiting for the
-  payload it announces;
-- at the origin's close. An RST from the origin reaches the client as an RST.
+- at a record header that a TLS 1.3 client which carries on does not send after its
+  hello, without waiting for the payload it announces: any type but application
+  data and the one-byte ChangeCipherSpec, any version but `0x0303`, or an oversized
+  length;
+- at the origin's close. An RST from the origin reaches the client as an RST, after
+  whatever the origin sent before it.
 
-The origin's close can cross the `PX1Q` of a real client on a slow link. If the
-client's first record came after the origin's flight, and more than an alert
-(48 bytes on the wire) followed the client's last record, the origin accepted the
-client: the server then waits for `PX1Q` until 2 s after that last record.
+The origin's close can cross the `PX1Q` of a real client. The server therefore
+waits for it if the origin has accepted the client: the client's first record came
+at least half a round trip after the origin's flight, as a Finished must, and the
+origin replied with more than an alert (48 bytes on the wire). The wait ends 2 s
+after the client's last record, for a slow link. If the origin has sent no more than
+an alert since that record, it ends 100 ms after it, because `PX1Q` directly follows
+the SETTINGS acknowledgement, which has no reply.
 
 **Fail-closed rule (I3).** In any state ≥ KEYS_DERIVED, an AEAD open failure,
 nonce exhaustion, transcript mismatch, malformed inner message, or policy
@@ -2228,7 +2233,8 @@ already holds and is relayed all the same. Such connections hold at most half of
 the global limit, so probes cannot take the other half from clients that
 authenticate; past that share the connection takes the slot of an idle relay too,
 and releases its admission. An admitted relay on the kernel splice (64 at most)
-has reserved its descriptors separately, so it goes on without its slot. TCP
+has reserved its descriptors separately, so it goes on without its slot and no
+longer counts against its source. TCP
 teardown on the splice path is
 FIN-only, with one exception: an RST the origin itself sent reaches the client as
 an RST, as on a direct connection. ParallaX never originates one. A splice

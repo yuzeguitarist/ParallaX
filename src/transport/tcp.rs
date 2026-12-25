@@ -457,6 +457,39 @@ pub(crate) fn set_read_threshold(_stream: &TcpStream, _bytes: usize) -> io::Resu
     Ok(())
 }
 
+/// The shortest round trip the kernel has seen on this connection, or zero where it
+/// does not tell.
+pub(crate) fn min_rtt(stream: &TcpStream) -> std::time::Duration {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // `struct tcp_info` up to `tcpi_min_rtt`, its 38th word, in microseconds. The
+        // definition in libc ends before that field except for musl.
+        let mut info = [0_u32; 38];
+        let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
+        // SAFETY: the descriptor is open, and the kernel writes at most `len` bytes to
+        // `info`, for which any bits are valid.
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        let complete = len as usize == std::mem::size_of_val(&info);
+        // All ones means that there is no sample yet.
+        if result == 0 && complete && info[37] != u32::MAX {
+            return Duration::from_micros(info[37].into());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
+    std::time::Duration::ZERO
+}
+
 pub fn drain_ready_tcp_read(
     reader: &OwnedReadHalf,
     buf: &mut [u8],
@@ -1723,6 +1756,35 @@ mod tests {
             server_relay_connection_limit_from_nofile(256, true, 1),
             Some(12)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn min_rtt_reads_the_field_the_kernel_calls_that() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        // SAFETY: all fields are integers, for which zero is valid.
+        let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
+        // SAFETY: `info` has room for `len` bytes, and the descriptor is open.
+        let result = unsafe {
+            libc::getsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&server),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&raw mut info).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(result, 0);
+        // One sample so far, from the handshake: the smoothed value equals the minimum.
+        assert_ne!(info.tcpi_rtt, 0);
+        assert_eq!(
+            min_rtt(&server),
+            Duration::from_micros(info.tcpi_rtt.into())
+        );
+        drop(client);
     }
 
     #[test]

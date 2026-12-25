@@ -121,8 +121,9 @@ impl<R> TlsRecordReader<R> {
         }
     }
 
-    /// Fails with [`std::io::ErrorKind::InvalidData`] on a header that no TLS 1.3
-    /// peer sends after its hello, instead of waiting for the payload it announces.
+    /// Accepts only what a TLS 1.3 client sends after its hello if it carries on:
+    /// application data and the one-byte ChangeCipherSpec. Any other header fails with
+    /// [`std::io::ErrorKind::InvalidData`], without a wait for the payload it announces.
     pub fn tls13_only(mut self) -> Self {
         self.tls13_only = true;
         self
@@ -207,7 +208,10 @@ where
             })?;
             if self.tls13_only
                 && (parsed.legacy_version != TLS_LEGACY_VERSION
-                    || !(0x14..=TLS_CONTENT_APPLICATION_DATA).contains(&parsed.content_type))
+                    || !matches!(
+                        (parsed.content_type, parsed.payload_len),
+                        (TLS_CONTENT_APPLICATION_DATA, _) | (0x14, 1)
+                    ))
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -314,6 +318,9 @@ mod tests {
         for (header, accepted) in [
             ([0x17, 3, 3, 0, 1], true),
             ([0x14, 3, 3, 0, 1], true),
+            ([0x14, 3, 3, 0, 2], false),
+            ([0x15, 3, 3, 0, 2], false),
+            ([0x16, 3, 3, 0, 1], false),
             ([0x17, 5, 5, 0, 1], false),
             ([0x17, 3, 1, 0, 1], false),
             ([0x99, 3, 3, 0, 1], false),
