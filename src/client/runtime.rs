@@ -168,8 +168,10 @@ const MUX_POOL_MAX_IDLE_SESSIONS: usize = 2;
 /// handshake and servers are often single-core; 8 captures nearly all the
 /// latency win of a larger fan-out at roughly half the peak handshake load.
 const MUX_MAX_CONCURRENT_SESSION_BUILDS: usize = 8;
-/// How many times `acquire` retries its OWN failed session build before giving
-/// up and failing the local connection. A single establishment can fail
+/// How many failed session builds `acquire` sits through before giving up and
+/// failing the local connection: its OWN, or successive waves of the pool's while it
+/// waits (see [`MuxPoolState::failed_waves_since`]), so that connections waiting
+/// together also fail together. A single establishment can fail
 /// transiently on a hostile link (packet loss/reorder during the handshake, or a
 /// handshake timing out while many builds contend for a slow/lossy uplink) — the
 /// exact conditions ParallaX targets. Retrying a couple of times turns such a
@@ -190,6 +192,14 @@ const MUX_WRITE_WAIT_PROVES_LIVENESS: Duration = Duration::from_millis(20);
 /// How soon the watchdog looks again at a dead verdict it held back because a
 /// client->server write was still draining (see [`MuxCarrierHealth`]).
 const MUX_CARRIER_DEFERRED_RECHECK: Duration = Duration::from_secs(1);
+/// How long slow local applications must have held up a session's reader before new
+/// substreams go to another session (see [`MuxCarrierHealth::app_wait`]): on this one
+/// they would wait behind those bytes and move at that pace. An application that keeps
+/// up with its link does not get near it.
+const MUX_APP_HOLD_AFTER: Duration = Duration::from_millis(250);
+/// Cap on that hold, and so on how long the session is passed over once it ends. Also
+/// how long an acquisition waits for a better session before it settles for this one.
+const MUX_APP_HOLD_MAX: Duration = Duration::from_secs(3);
 /// Backstop on one batched client->server mux write (at most
 /// `MUX_FRAME_BATCH_LIMIT` frames, ~1 MiB, so >=17 KiB/s never trips it): a write
 /// that cannot drain for this long means the carrier is dead, and the session is
@@ -760,7 +770,13 @@ struct MuxPoolState {
     unreserved_build_slots: usize,
     /// The subset of projected slots guaranteed usable by PX1A datagrams.
     unreserved_tcp_build_slots: usize,
+    /// Failed waves of builds since the last success. Builds under way together
+    /// fail as one wave: one incident lengthens the cooldown once, however many
+    /// builds it takes down.
     consecutive_failures: u32,
+    /// All failed waves so far. A build notes the count it started at, so a failure
+    /// that comes in late is known to belong to a wave already counted.
+    failed_waves: u64,
     retry_at: Option<Instant>,
     /// Network epoch whose build failures set `retry_at`; a cooldown earned on
     /// a network the host has since left does not delay the first build on the
@@ -788,24 +804,37 @@ impl MuxPoolState {
             self.retry_at = None;
         } else {
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.failed_waves += 1;
             let base_ms = 250u64 << self.consecutive_failures.saturating_sub(1).min(5);
             let wait_ms = rand::thread_rng().gen_range(base_ms * 3 / 4..=base_ms * 5 / 4);
             self.retry_at = Some(Instant::now() + Duration::from_millis(wait_ms));
         }
     }
 
-    fn start_build(&mut self, mode: MuxBuildMode, unreserved_slots: usize) {
+    /// Failed waves since `start` (the count when an acquisition began to wait), or
+    /// since the last success or change of network if that came later.
+    fn failed_waves_since(&self, start: u64, epoch: u64) -> u32 {
+        if self.retry_epoch != epoch {
+            return 0;
+        }
+        (self.failed_waves - start).min(u64::from(self.consecutive_failures)) as u32
+    }
+
+    /// Counts a build in and returns the wave it belongs to, for `finish_build`.
+    fn start_build(&mut self, mode: MuxBuildMode, unreserved_slots: usize) -> u64 {
         self.builds_in_flight += 1;
         self.unreserved_build_slots += unreserved_slots;
         if mode == MuxBuildMode::TcpOnly {
             self.unreserved_tcp_build_slots += unreserved_slots;
         }
+        self.failed_waves
     }
 
     fn finish_build(
         &mut self,
         mode: MuxBuildMode,
         unreserved_slots: usize,
+        wave: u64,
         birth: u64,
         epoch: u64,
         succeeded: bool,
@@ -822,7 +851,9 @@ impl MuxPoolState {
                 self.consecutive_failures = 0;
             }
             self.retry_epoch = birth;
-            self.record_build_result(succeeded);
+            if succeeded || wave == self.failed_waves {
+                self.record_build_result(succeeded);
+            }
         }
     }
 }
@@ -1028,6 +1059,12 @@ struct MuxCarrierHealth {
     /// wait then proves life — and a write that never drains is the writer's
     /// stall bound to catch.
     write_in_flight: AtomicBool,
+    /// A `relay_now_millis()` that runs ahead of the clock while the reader waits for
+    /// slow local applications (see [`Self::app_wait`]). Apart from `suspect`, which
+    /// every record clears: this carrier is alive.
+    app_hold_ms: AtomicU64,
+    /// Since when such a wait is under way; `u64::MAX` without one.
+    app_wait_since_ms: AtomicU64,
     /// Whether byte-triggered reverse empty-plaintext H2-like bulk feedback is
     /// active on this TCP mux carrier.
     bulk_feedback_enabled: bool,
@@ -1050,6 +1087,8 @@ impl MuxCarrierHealth {
             last_alive_ms: AtomicU64::new(relay_now_millis()),
             suspect: AtomicBool::new(false),
             write_in_flight: AtomicBool::new(false),
+            app_hold_ms: AtomicU64::new(0),
+            app_wait_since_ms: AtomicU64::new(u64::MAX),
             bulk_feedback_enabled,
             bulk_feedback_pending: AtomicBool::new(false),
             bulk_feedback_wake: Notify::new(),
@@ -1084,6 +1123,34 @@ impl MuxCarrierHealth {
 
     fn is_suspect(&self) -> bool {
         self.suspect.load(Ordering::Relaxed)
+    }
+
+    /// Runs `wait`, in which the reader waits for a local application to take its
+    /// bytes, and with it every other substream on this carrier.
+    ///
+    /// The hold grows by the time spent waiting and shrinks by the time spent
+    /// otherwise. An application slower than its link keeps the reader waiting nearly
+    /// all the time; one that takes a moment to drain a burst does not.
+    async fn app_wait<T>(&self, wait: impl std::future::Future<Output = T>) -> T {
+        self.app_wait_since_ms
+            .store(relay_now_millis(), Ordering::Relaxed);
+        let result = wait.await;
+        let now = relay_now_millis();
+        let hold = self.app_hold(now).min(MUX_APP_HOLD_MAX.as_millis() as u64);
+        self.app_wait_since_ms.store(u64::MAX, Ordering::Relaxed);
+        self.app_hold_ms.store(now + hold, Ordering::Relaxed);
+        result
+    }
+
+    /// How far the hold is ahead of `now`, with the wait under way counted in.
+    fn app_hold(&self, now: u64) -> u64 {
+        let since = self.app_wait_since_ms.load(Ordering::Relaxed).min(now);
+        let hold = self.app_hold_ms.load(Ordering::Relaxed);
+        hold.saturating_sub(since) + (now - since)
+    }
+
+    fn is_held_up(&self) -> bool {
+        self.app_hold(relay_now_millis()) >= MUX_APP_HOLD_AFTER.as_millis() as u64
     }
 }
 
@@ -1409,10 +1476,17 @@ impl StreamTerminal {
 /// Reserves one substream slot on the first pooled session that still has a free
 /// slot, returning that session's handle plus the owning permit. `None` when every
 /// session is saturated or suspect (the caller then opens a new session).
+///
+/// Sessions held up by a slow local application come last, and up to `pass_over`
+/// of them with a free slot count as saturated. More than that and one of them is
+/// used, so slow applications cannot give every new substream its own session.
 fn reserve_slot(
     sessions: &[ClientMuxHandle],
     reuse_quic: bool,
+    pass_over: usize,
 ) -> Option<(ClientMuxHandle, OwnedSemaphorePermit)> {
+    let mut held_up = None;
+    let mut passed = 0;
     for handle in sessions {
         // A carrier gone silent on an unanswered Open gets no new substreams until
         // it proves alive again: they would most likely never be answered either.
@@ -1422,10 +1496,15 @@ fn reserve_slot(
             continue;
         }
         if let Ok(permit) = Arc::clone(&handle.stream_slots).try_acquire_owned() {
-            return Some((handle.clone(), permit));
+            if !handle.health.is_held_up() {
+                return Some((handle.clone(), permit));
+            }
+            passed += 1;
+            held_up.get_or_insert((handle, permit));
         }
     }
-    None
+    let (handle, permit) = held_up.filter(|_| passed > pass_over)?;
+    Some((handle.clone(), permit))
 }
 
 fn retryable_mux_build_error(err: &ClientRuntimeError) -> bool {
@@ -1558,7 +1637,8 @@ impl ClientMuxPool {
     /// Records activity (so the warm-keeper keeps a tunnel ready during active
     /// use), then reserves a substream slot on a reusable session — reusing a
     /// session that still has a free slot, or opening a new one when every
-    /// existing session is saturated. The returned permit MUST be held for the
+    /// existing session is saturated or held up by a slow local application (see
+    /// [`reserve_slot`]). The returned permit MUST be held for the
     /// whole local connection: it is what bounds a session to
     /// `max_concurrent_streams` substreams. Because the pool grows on demand, the
     /// number of concurrent connections is NOT capped at `max_concurrent_streams`
@@ -1597,7 +1677,10 @@ impl ClientMuxPool {
             &self.signals.waiting_for_slot
         };
         let mut build_attempts = 0u32;
+        let mut build_error = None;
+        let mut first_wave = None;
         let mut waiting = None;
+        let settle_at = Instant::now() + MUX_APP_HOLD_MAX;
         loop {
             // `notify_waiters` also wakes futures created but not yet polled.
             // Create this before checking for room because permits may release
@@ -1611,22 +1694,45 @@ impl ClientMuxPool {
             if epoch == MUX_POOL_SHUT_DOWN {
                 return Err(shut_down_error());
             }
+            let cooldown = state
+                .retry_at
+                .filter(|until| *until > Instant::now() && state.retry_epoch == epoch);
+            // Pass over sessions that a slow application holds up while another one
+            // can be had: a build may start, and none has failed this acquisition or
+            // kept it waiting for long.
+            let waited_enough = Instant::now() >= settle_at;
+            let pass_over = if cooldown.is_none() && build_attempts == 0 && !waited_enough {
+                self.limits.max_idle_sessions
+            } else {
+                0
+            };
             // Reserve compatible work before trimming the idle budget. An idle
             // TCP carrier can be reused by a datagram even when QUIC sorts first.
             self.reap_retired_sessions(&mut state);
-            let reuse_quic = self.reachability.allows_quic_reuse();
-            let reserved = reserve_slot(&state.sessions, reuse_quic && !require_tcp);
+            let reuse_quic = self.reachability.allows_quic_reuse() && !require_tcp;
+            let reserved = reserve_slot(&state.sessions, reuse_quic, pass_over);
+            // Whether there is one to settle for if no better session turns up.
+            let can_settle = reserved.is_none()
+                && pass_over > 0
+                && reserve_slot(&state.sessions, reuse_quic, 0).is_some();
             self.prune_idle_sessions(&mut state);
             if let Some((handle, permit)) = reserved {
                 drop(waiting.take());
                 let slot = MuxStreamPermit::new(permit, &self.signals);
                 return Ok((handle, slot));
             }
+            if let Some(err) = build_error {
+                return Err(err);
+            }
+            let first_wave = *first_wave.get_or_insert(state.failed_waves);
+            if state.failed_waves_since(first_wave, epoch) >= MUX_ACQUIRE_MAX_BUILD_ATTEMPTS {
+                return Err(ClientRuntimeError::Io(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "client mux sessions repeatedly failed to establish",
+                )));
+            }
             waiting.get_or_insert_with(|| WaitingMuxAcquire::new(waiters));
-            if let Some(retry_at) = state
-                .retry_at
-                .filter(|until| *until > Instant::now() && state.retry_epoch == epoch)
-            {
+            if let Some(retry_at) = cooldown {
                 drop(state);
                 tokio::select! {
                     _ = sleep_until(retry_at) => {}
@@ -1661,13 +1767,20 @@ impl ClientMuxPool {
             {
                 // This acquisition owns the first slot of its new session.
                 let unreserved_slots = self.stream_limit() - 1;
-                state.start_build(mode, unreserved_slots);
+                let wave = state.start_build(mode, unreserved_slots);
                 drop(waiting.take());
                 drop(state);
                 // Establish OFF-LOCK, add the new session, take its first substream
                 // slot, and wake parked waiters (which re-check and grab the new
                 // session's remaining slots).
-                match self.build_and_reserve(epoch, mode, unreserved_slots).await {
+                let built = tokio::select! {
+                    // First, so that the build starts in any case. It also goes on
+                    // for others if this acquisition settles for less.
+                    biased;
+                    built = self.build_and_reserve(epoch, mode, unreserved_slots, wave) => built,
+                    _ = sleep_until(settle_at), if can_settle => continue,
+                };
+                match built {
                     Ok(reserved) => return Ok(reserved),
                     Err(err) => {
                         // A transient establishment failure (handshake loss/reorder
@@ -1682,7 +1795,9 @@ impl ClientMuxPool {
                         if build_attempts >= MUX_ACQUIRE_MAX_BUILD_ATTEMPTS
                             || !retryable_mux_build_error(&err)
                         {
-                            return Err(err);
+                            // Surfaces unless some session has a free slot by now.
+                            build_error = Some(err);
+                            continue;
                         }
                         tracing::debug!(
                             attempt = build_attempts,
@@ -1694,7 +1809,10 @@ impl ClientMuxPool {
                 }
             }
             drop(state);
-            changed.await;
+            tokio::select! {
+                _ = changed => {}
+                _ = sleep_until(settle_at), if can_settle => {}
+            }
         }
     }
 
@@ -1708,6 +1826,7 @@ impl ClientMuxPool {
         birth: u64,
         mode: MuxBuildMode,
         unreserved_slots: usize,
+        wave: u64,
     ) -> Result<(ClientMuxHandle, MuxStreamPermit), ClientRuntimeError> {
         // The build, its accounting, and the first-slot reservation run in ONE
         // detached task, spawned in the same poll as the caller's increment. A
@@ -1719,7 +1838,7 @@ impl ClientMuxPool {
             let result = pool.spawn_build(birth, mode, None).await;
             let mut state = pool.inner.lock().await;
             let epoch = pool.signals.current_epoch();
-            state.finish_build(mode, unreserved_slots, birth, epoch, result.is_ok());
+            state.finish_build(mode, unreserved_slots, wave, birth, epoch, result.is_ok());
             let outcome = match result {
                 Ok(handle) if handle.epoch != epoch => {
                     // Built on a network the host has since left (or after
@@ -1859,7 +1978,7 @@ impl ClientMuxPool {
                 } else {
                     MuxBuildMode::TcpOnly
                 };
-                state.start_build(mode, unreserved_slots);
+                let wave = state.start_build(mode, unreserved_slots);
                 drop(state);
                 let pool = self.clone();
                 let probing_quic = matches!(
@@ -1873,6 +1992,7 @@ impl ClientMuxPool {
                     state.finish_build(
                         mode,
                         unreserved_slots,
+                        wave,
                         epoch,
                         current_epoch,
                         result.is_ok(),
@@ -6236,6 +6356,7 @@ where
                         &mut half_closed_uploads,
                         frame,
                         cid,
+                        &health,
                     )
                     .await;
                     frames = &frames[used..];
@@ -6307,6 +6428,7 @@ async fn dispatch_client_mux_frame(
     half_closed_uploads: &mut HashMap<u32, oneshot::Sender<()>>,
     frame: MuxFrameRef<'_>,
     cid: u64,
+    health: &MuxCarrierHealth,
 ) {
     use tokio::sync::mpsc::error::TrySendError;
     match frame.kind {
@@ -6347,7 +6469,8 @@ async fn dispatch_client_mux_frame(
                             // it). A live app frees a slot in well under the grace;
                             // only a genuinely stalled one never drains.
                             let sender = stream.events.clone();
-                            match timeout(CLIENT_MUX_STALL_RESET_GRACE, sender.send(event)).await {
+                            let sent = timeout(CLIENT_MUX_STALL_RESET_GRACE, sender.send(event));
+                            match health.app_wait(sent).await {
                                 // Drained within the window: live-but-slow stream.
                                 Ok(Ok(())) => {}
                                 // Download task vanished while we waited.
@@ -9086,19 +9209,75 @@ mod tests {
         state.start_build(MuxBuildMode::TcpOnly, 3);
         state.start_build(MuxBuildMode::Auto, 3);
         assert_eq!(state.unreserved_tcp_build_slots, 3);
-        state.finish_build(MuxBuildMode::TcpOnly, 3, 0, 1, false);
+        state.finish_build(MuxBuildMode::TcpOnly, 3, 0, 0, 1, false);
         assert_eq!(state.builds_in_flight, 1);
         assert_eq!(state.unreserved_build_slots, 3);
         assert_eq!(state.unreserved_tcp_build_slots, 0);
         assert!(state.retry_at.is_none());
 
-        state.finish_build(MuxBuildMode::Auto, 3, 1, 1, false);
+        state.finish_build(MuxBuildMode::Auto, 3, 0, 1, 1, false);
         let retry_at = state.retry_at;
         assert_eq!(state.retry_epoch, 1);
         assert!(retry_at.is_some());
         assert_eq!(state.consecutive_failures, 1);
         assert_eq!(state.builds_in_flight, 0);
         assert_eq!(state.unreserved_build_slots, 0);
+    }
+
+    /// One incident that takes down many builds lengthens the cooldown once, also when
+    /// some of them fail long after the first.
+    #[tokio::test(start_paused = true)]
+    async fn mux_builds_under_way_together_fail_as_one_wave() {
+        let mut state = MuxPoolState::default();
+        let build = |state: &mut MuxPoolState, succeeded| {
+            let wave = state.start_build(MuxBuildMode::TcpOnly, 3);
+            state.finish_build(MuxBuildMode::TcpOnly, 3, wave, 0, 0, succeeded);
+        };
+        for _ in 0..8 {
+            assert_eq!(state.start_build(MuxBuildMode::TcpOnly, 3), 0);
+        }
+        for _ in 0..7 {
+            state.finish_build(MuxBuildMode::TcpOnly, 3, 0, 0, 0, false);
+        }
+        let retry_at = state.retry_at.unwrap();
+        assert!(retry_at - Instant::now() <= Duration::from_millis(312));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        state.finish_build(MuxBuildMode::TcpOnly, 3, 0, 0, 0, false);
+        assert_eq!(state.retry_at, Some(retry_at));
+        assert_eq!(state.consecutive_failures, 1);
+
+        // A build that starts after the failure is the next wave.
+        build(&mut state, false);
+        assert_eq!(state.consecutive_failures, 2);
+        assert_eq!(state.failed_waves_since(0, 0), 2, "waited all along");
+        assert_eq!(state.failed_waves_since(1, 0), 1, "joined after the first");
+        assert_eq!(state.failed_waves_since(0, 1), 0, "waits on a new network");
+        build(&mut state, true);
+        build(&mut state, false);
+        assert_eq!(state.failed_waves_since(0, 0), 1, "a success starts over");
+    }
+
+    /// Connections that wait together for a server that is down fail together, after
+    /// the attempts one of them alone would make.
+    #[tokio::test(start_paused = true)]
+    async fn mux_waiters_give_up_together_when_no_session_can_be_built() {
+        let mut pool = mux_admission_test_pool();
+        // Nothing listens here, so every build is refused at once.
+        pool.server_addr = ServerAddrResolver::deferred("127.0.0.1:1");
+        let connection = || {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire().await.is_err() })
+        };
+        let waiting: Vec<_> = (0..6).map(|_| connection()).collect();
+        for connection in waiting {
+            assert!(connection.await.unwrap());
+        }
+        let failures = || async { pool.inner.lock().await.consecutive_failures };
+        assert_eq!(failures().await, MUX_ACQUIRE_MAX_BUILD_ATTEMPTS);
+
+        // One that comes later does not answer for the attempts it has not seen.
+        assert!(connection().await.unwrap());
+        assert_eq!(failures().await, 2 * MUX_ACQUIRE_MAX_BUILD_ATTEMPTS);
     }
 
     #[tokio::test]
@@ -9138,16 +9317,172 @@ mod tests {
     fn reserve_slot_skips_a_suspect_carrier_until_it_proves_alive() {
         let (handle, _frame_rx, _register_rx) = dummy_mux_handle();
         let sessions = vec![handle.clone()];
-        assert!(reserve_slot(&sessions, true).is_some());
+        assert!(reserve_slot(&sessions, true, 0).is_some());
 
         handle.health.mark_suspect();
         assert!(
-            reserve_slot(&sessions, true).is_none(),
+            reserve_slot(&sessions, true, 0).is_none(),
             "a suspect carrier must not be given a new substream"
         );
 
         handle.health.mark_alive();
-        assert!(reserve_slot(&sessions, true).is_some());
+        assert!(reserve_slot(&sessions, true, 0).is_some());
+    }
+
+    /// As if a slow local application had long kept this session's reader waiting.
+    fn hold_up(handle: &ClientMuxHandle) {
+        let until = relay_now_millis() + MUX_APP_HOLD_MAX.as_millis() as u64;
+        handle.health.app_hold_ms.store(until, Ordering::Relaxed);
+    }
+
+    /// A session whose reader waits for a slow local application gets no new substreams
+    /// while another session can take them, and is back in use soon after.
+    #[tokio::test(start_paused = true)]
+    async fn reserve_slot_passes_over_sessions_a_slow_application_holds_up() {
+        let (held, _held_frames, _held_controls) = dummy_mux_handle();
+        let (free, _free_frames, _free_controls) = dummy_mux_handle();
+        let (one, both) = ([held.clone()], [held.clone(), free.clone()]);
+        let takes = |sessions: &[ClientMuxHandle], pass_over| {
+            let (handle, _permit) = reserve_slot(sessions, true, pass_over)?;
+            Some(Arc::ptr_eq(&handle.stream_slots, &free.stream_slots))
+        };
+
+        hold_up(&held);
+        assert_eq!(takes(&one, 1), None, "another session is worth opening");
+        assert_eq!(takes(&one, 0), Some(false), "no other session can be had");
+        assert_eq!(takes(&both, 0), Some(true), "the other session comes first");
+
+        // Slow applications on every session must not make the pool grow without end.
+        hold_up(&free);
+        assert_eq!(takes(&both, 2), None);
+        assert_eq!(takes(&both, 1), Some(false));
+
+        // Records from the server do not end the hold; time without a wait does.
+        held.health.mark_alive();
+        assert_eq!(takes(&one, 1), None);
+        tokio::time::advance(MUX_APP_HOLD_MAX).await;
+        assert_eq!(takes(&one, 1), Some(false));
+    }
+
+    /// Only an application that keeps the reader waiting holds its session up. One
+    /// that needs a moment to drain a burst longer than its queue does not.
+    #[tokio::test(start_paused = true)]
+    async fn slow_application_holds_up_its_session_and_a_drained_burst_does_not() {
+        for (millis_per_frame, held_up) in [(20, true), (1, false)] {
+            let (mut app, local) = duplex(1000);
+            tokio::spawn(async move {
+                while app.read_exact(&mut [0; 1000]).await.is_ok() {
+                    sleep(Duration::from_millis(millis_per_frame)).await;
+                }
+            });
+            let (outcome_tx, _outcome_rx) = oneshot::channel::<DownloadOutcome>();
+            let (mut streams, mut half_closed_uploads) = (HashMap::new(), HashMap::new());
+            apply_client_stream_control(
+                &mut streams,
+                &mut half_closed_uploads,
+                ClientStreamControl::Register(ClientStreamRegistration {
+                    stream_id: 1,
+                    local_write: MuxDownloadWriter::new(local),
+                    outcome_tx,
+                    epoch: None,
+                    cancel_rx: None,
+                    upload_abort_tx: None,
+                }),
+                Duration::from_secs(60),
+                4,
+            );
+            let health = MuxCarrierHealth::new();
+            for _burst in 0..10 {
+                for _ in 0..60 {
+                    let frame = MuxFrameRef {
+                        stream_id: 1,
+                        kind: MuxFrameKind::Data,
+                        payload: &[0; 1000],
+                    };
+                    let (streams, uploads) = (&mut streams, &mut half_closed_uploads);
+                    dispatch_client_mux_frame(streams, uploads, frame, 1, &health).await;
+                }
+                assert_eq!(health.is_held_up(), held_up);
+                sleep(Duration::from_millis(500)).await;
+            }
+            assert!(!streams.is_empty(), "neither application has stalled");
+        }
+    }
+
+    /// The hold counts while a wait is still under way: a single one can last seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_under_way_already_holds_up_the_session() {
+        let health = MuxCarrierHealth::new();
+        let wait = health.app_wait(sleep(Duration::from_secs(1)));
+        tokio::join!(wait, async {
+            sleep(MUX_APP_HOLD_AFTER / 2).await;
+            assert!(!health.is_held_up());
+            sleep(MUX_APP_HOLD_AFTER).await;
+            assert!(health.is_held_up());
+        });
+        assert!(health.is_held_up());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!health.is_held_up());
+    }
+
+    /// A held-up session is passed over for a better one, never for none at all.
+    #[tokio::test]
+    async fn mux_acquire_serves_on_a_held_up_session_when_no_other_opens() {
+        let pool = mux_admission_test_pool();
+        let (held, _frames, _controls) = dummy_mux_handle();
+        pool.inner.lock().await.sessions.push(held.clone());
+
+        hold_up(&held);
+        let (served, _slot) = pool.acquire().await.unwrap();
+        assert!(Arc::ptr_eq(&served.stream_slots, &held.stream_slots));
+        {
+            let mut state = pool.inner.lock().await;
+            assert_eq!(
+                state.consecutive_failures, 1,
+                "a new session was tried first"
+            );
+            state.retry_at = Some(Instant::now() + Duration::from_secs(3600));
+        }
+
+        // No session can be built during a cooldown, so nothing is worth waiting for.
+        hold_up(&held);
+        let (served, _slot) = pool.acquire().await.unwrap();
+        assert!(Arc::ptr_eq(&served.stream_slots, &held.stream_slots));
+        assert_eq!(pool.inner.lock().await.consecutive_failures, 1);
+    }
+
+    /// A build that makes no progress, its own or another's, keeps an acquisition from
+    /// a held-up session only for a while.
+    #[tokio::test(start_paused = true)]
+    async fn mux_acquire_settles_for_a_held_up_session_if_no_build_finishes() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for own_build in [true, false] {
+            let mut pool = mux_admission_test_pool();
+            let address = silent.local_addr().unwrap().to_string();
+            pool.server_addr = ServerAddrResolver::new(&address).await.unwrap();
+            pool.server_public = X25519KeyPair::generate().public;
+            let (held, _frames, _controls) = dummy_mux_handle();
+            let long = relay_now_millis() + 3_600_000;
+            held.health.app_hold_ms.store(long, Ordering::Relaxed);
+            {
+                let mut state = pool.inner.lock().await;
+                state.sessions.push(held.clone());
+                if !own_build {
+                    for _ in 0..MUX_MAX_CONCURRENT_SESSION_BUILDS {
+                        state.start_build(MuxBuildMode::TcpOnly, 3);
+                    }
+                }
+            }
+
+            let started = Instant::now();
+            let acquired = timeout(CLIENT_ESTABLISH_TIMEOUT / 2, pool.acquire()).await;
+            let (served, _slot) = acquired.expect("must not wait for the build").unwrap();
+            assert!(Arc::ptr_eq(&served.stream_slots, &held.stream_slots));
+            assert!(started.elapsed() >= MUX_APP_HOLD_MAX);
+            let builds = pool.inner.lock().await.builds_in_flight;
+            assert_eq!(builds > 1, !own_build, "its own build goes on");
+            assert!(builds > 0);
+        }
     }
 
     #[test]
@@ -9558,13 +9893,22 @@ mod tests {
             kind: MuxFrameKind::Data,
             payload,
         };
-        dispatch_client_mux_frame(&mut streams, &mut half_closed_uploads, data(b"lost"), 1).await;
+        let health = MuxCarrierHealth::new();
+        dispatch_client_mux_frame(
+            &mut streams,
+            &mut half_closed_uploads,
+            data(b"lost"),
+            1,
+            &health,
+        )
+        .await;
         assert!(matches!(outcome_rx.await, Ok(DownloadOutcome::Reset)));
         dispatch_client_mux_frame(
             &mut streams,
             &mut half_closed_uploads,
             data(b"after the hole"),
             1,
+            &health,
         )
         .await;
         let inbox = inbox.lock().unwrap();

@@ -139,9 +139,11 @@ async fn exercise_origin(
             .await
             .expect("client opening must not wait for post-Finished server data");
             if partial_ticket {
-                // Loss/delay exceeding the former 180/250ms limits must not
+                // Loss/delay exceeding the 1.5 s wait for SETTINGS must not
                 // abort or discard the already consumed TLS record prefix.
-                tokio::time::sleep(Duration::from_millis(350)).await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_millis(1600)).await;
+                tokio::time::resume();
                 stream.write_all(&withheld_wire[3..]).await.unwrap();
             }
         }

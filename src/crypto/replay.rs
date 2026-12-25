@@ -349,12 +349,10 @@ pub struct ReplayCache {
     /// this queue is non-empty: the immediate path's append would journal its own
     /// entry ahead of the still-queued ones.
     pending_persist: VecDeque<ReplayEntry>,
-    pending_transcripts: HashSet<[u8; 32]>,
-    /// Nonces currently reserved by in-flight pre-PQ handshakes. Mirrors
-    /// `pending_transcripts` so flipping unauthenticated ClientHello bytes
-    /// (padding/GREASE/extensions) cannot spawn multiple concurrent pre-PQ
-    /// sessions sharing the same authenticated nonce.
-    pending_nonces: HashSet<[u8; 8]>,
+    /// In-flight pre-PQ handshakes per authenticated nonce. A copy of a ClientHello
+    /// counts under the original's nonce, whatever unauthenticated bytes
+    /// (padding/GREASE/extensions) it changes.
+    pending_nonces: HashMap<[u8; 8], usize>,
     /// Nonces staged into `order`/`nonces`/`transcripts` by [`Self::commit_shared`]
     /// whose synchronous disk `fsync` is still in-flight. Excluded from any
     /// concurrent compaction snapshot of an earlier batch, and consulted during
@@ -430,8 +428,7 @@ impl ReplayCache {
             nonces: HashSet::with_capacity(capacity),
             transcripts: HashSet::with_capacity(capacity),
             pending_persist: VecDeque::new(),
-            pending_transcripts: HashSet::new(),
-            pending_nonces: HashSet::new(),
+            pending_nonces: HashMap::new(),
             uncommitted_nonces: HashSet::new(),
             source_commits: HashMap::new(),
             nonce_sources: HashMap::new(),
@@ -674,34 +671,41 @@ impl ReplayCache {
 
     /// Reserve a fresh, unseen hello only for the lifetime of its in-flight
     /// handshake. Probers cannot burn a journal entry without the data proof.
-    /// Tracks BOTH `pending_transcripts` AND `pending_nonces` so mutating
-    /// unauthenticated ClientHello bytes (padding/GREASE/extensions) cannot
-    /// spawn concurrent pre-PQ sessions sharing the same authenticated nonce.
-    pub(crate) fn reserve_pending(&mut self, entry: &ReplayEntry, now: u64) -> bool {
+    ///
+    /// Someone on the path can deliver a copy of a hello ahead of the original. Only
+    /// the data proof tells the two apart, and just one of them can commit, so both
+    /// may wait for it if `admit_copy` has room for one more.
+    pub(crate) fn reserve_pending(
+        &mut self,
+        entry: &ReplayEntry,
+        now: u64,
+        admit_copy: impl FnOnce() -> bool,
+    ) -> bool {
         self.prune_expired(now);
-        if self.pending_transcripts.len() >= self.capacity.max(1) {
+        let is_copy = self.pending_nonces.contains_key(&entry.nonce);
+        if !is_copy && self.pending_nonces.len() >= self.capacity.max(1) {
             return false;
         }
         if !(self.is_fresh(entry.timestamp, now)
             && !self.nonces.contains(&entry.nonce)
-            && !self.transcripts.contains(&entry.transcript_fingerprint)
-            && !self.pending_nonces.contains(&entry.nonce))
+            && !self.transcripts.contains(&entry.transcript_fingerprint))
         {
             return false;
         }
-        if !self
-            .pending_transcripts
-            .insert(entry.transcript_fingerprint)
-        {
+        if is_copy && !admit_copy() {
             return false;
         }
-        self.pending_nonces.insert(entry.nonce);
+        *self.pending_nonces.entry(entry.nonce).or_default() += 1;
         true
     }
 
-    pub(crate) fn release_pending(&mut self, nonce: &[u8; 8], transcript: &[u8; 32]) {
-        self.pending_transcripts.remove(transcript);
-        self.pending_nonces.remove(nonce);
+    pub(crate) fn release_pending(&mut self, entry: &ReplayEntry) {
+        if let Some(in_flight) = self.pending_nonces.get_mut(&entry.nonce) {
+            *in_flight -= 1;
+            if *in_flight == 0 {
+                self.pending_nonces.remove(&entry.nonce);
+            }
+        }
     }
 
     fn stage_insert_for_source(
@@ -1123,8 +1127,7 @@ impl ReplayCache {
             nonces: self.nonces.clone(),
             transcripts: self.transcripts.clone(),
             pending_persist: VecDeque::new(),
-            pending_transcripts: HashSet::new(),
-            pending_nonces: HashSet::new(),
+            pending_nonces: HashMap::new(),
             uncommitted_nonces: HashSet::new(),
             source_commits: HashMap::new(),
             nonce_sources: HashMap::new(),
@@ -2133,14 +2136,14 @@ mod tests {
             nonce: [1; 8],
             transcript_fingerprint: [2; 32],
         };
-        assert!(!cache.reserve_pending(&entry, 221));
-        assert!(cache.reserve_pending(&entry, 100));
-        assert!(!cache.reserve_pending(&entry, 100));
-        cache.release_pending(&entry.nonce, &entry.transcript_fingerprint);
-        assert!(cache.reserve_pending(&entry, 100));
+        assert!(!cache.reserve_pending(&entry, 221, || true));
+        assert!(cache.reserve_pending(&entry, 100, || unreachable!("not a copy")));
+        assert!(!cache.reserve_pending(&entry, 100, || false));
+        cache.release_pending(&entry);
+        assert!(cache.reserve_pending(&entry, 100, || unreachable!("not a copy")));
         assert!(cache.insert_new(entry.clone(), 100).unwrap());
-        cache.release_pending(&entry.nonce, &entry.transcript_fingerprint);
-        assert!(!cache.reserve_pending(&entry, 100));
+        cache.release_pending(&entry);
+        assert!(!cache.reserve_pending(&entry, 100, || true));
     }
     use super::*;
 
@@ -4222,8 +4225,9 @@ mod tests {
     }
 
     #[test]
-    fn reserve_pending_blocks_same_nonce_with_mutated_transcript_fingerprint() {
-        let mut cache = ReplayCache::new(16);
+    fn reserve_pending_counts_a_hello_with_mutated_bytes_as_a_copy() {
+        // Room for one hello: copies need none of it.
+        let mut cache = ReplayCache::new(1);
         let original = ReplayEntry {
             timestamp: 1_000,
             nonce: [0x55; 8],
@@ -4234,16 +4238,27 @@ mod tests {
             nonce: [0x55; 8],
             transcript_fingerprint: [0x22; 32],
         };
-        assert!(cache.reserve_pending(&original, 1_000));
+        let not_a_copy = || unreachable!("no other connection carries this nonce");
+        assert!(cache.reserve_pending(&original, 1_000, not_a_copy));
         assert!(
-            !cache.reserve_pending(&mutated_padding, 1_000),
-            "mutating unauthenticated ClientHello bytes must not allow concurrent nonce reuse"
+            !cache.reserve_pending(&mutated_padding, 1_000, || false),
+            "mutating unauthenticated ClientHello bytes must not allow uncounted nonce reuse"
         );
-        cache.release_pending(&original.nonce, &original.transcript_fingerprint);
+        // The original may arrive second. While either connection is in flight, any
+        // further one is a copy.
+        assert!(cache.reserve_pending(&mutated_padding, 1_000, || true));
+        cache.release_pending(&original);
+        assert!(!cache.reserve_pending(&original, 1_000, || false));
+        cache.release_pending(&mutated_padding);
         assert!(
-            cache.reserve_pending(&mutated_padding, 1_000),
-            "releasing the pending entry must clear pending_nonces cleanly"
+            cache.reserve_pending(&mutated_padding, 1_000, not_a_copy),
+            "releasing the last pending entry must clear pending_nonces cleanly"
         );
+        // Only one of them can commit.
+        assert!(cache.reserve_pending(&original, 1_000, || true));
+        assert!(cache.insert_new(original.clone(), 1_000).unwrap());
+        assert!(!cache.insert_new(mutated_padding.clone(), 1_000).unwrap());
+        assert!(!cache.reserve_pending(&mutated_padding, 1_000, || true));
     }
 
     #[test]
@@ -4285,8 +4300,8 @@ mod tests {
                 .try_lock()
                 .expect("try_lock must succeed with zero WouldBlock during active fsync");
             let probe = make(99);
-            assert!(guard.reserve_pending(&probe, now));
-            guard.release_pending(&probe.nonce, &probe.transcript_fingerprint);
+            assert!(guard.reserve_pending(&probe, now, || false));
+            guard.release_pending(&probe);
         }
 
         // Threads 2 & 3 stage concurrently and wait in Batch 2 for their own durable fsync.

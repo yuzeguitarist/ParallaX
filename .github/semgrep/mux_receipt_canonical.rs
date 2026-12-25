@@ -295,6 +295,7 @@ async fn client_mux_reader_loop() {
                     &mut half_closed_uploads,
                     frame,
                     cid,
+                    &health,
                 )
                 .await;
                 frames = &frames[used..];

@@ -51,10 +51,10 @@ selected group must be one the client advertised (not GREASE) and not one it alr
 sent a share for; the transcript is collapsed into a `message_hash` per RFC 8446
 §4.4.1; the compat ChangeCipherSpec is emitted at that point and not repeated before
 the Finished (exactly one per connection); and the second ClientHello is produced by
-rewriting the first one's bytes — only the `key_share` is replaced by a single entry
-and an optional `cookie` inserted after it — so it cannot drift from the validated
-fingerprint. A second HRR, a changed cipher suite, or a mismatched `key_share` group
-is a hard error. Because `ClientHello.random` and `session_id` are copied unchanged
+rewriting the first one's bytes — only the `key_share` is replaced by a single entry and
+an optional `cookie` inserted after `supported_versions` — so it cannot drift from the
+validated fingerprint. A second HRR, a changed cipher suite, or a mismatched `key_share`
+group is a hard error. Because `ClientHello.random` and `session_id` are copied unchanged
 into `ClientHello2`, the ParallaX server relays the single HRR exchange and binds
 all four handshake records (`ClientHello1`, `HRR`, `ClientHello2`, `ServerHello`)
 into the authenticated ParallaX session transcript.
