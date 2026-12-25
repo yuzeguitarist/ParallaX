@@ -1102,7 +1102,10 @@ mod kernel_splice {
         io,
         net::{Shutdown, TcpStream as StdTcpStream},
         os::fd::{AsFd, BorrowedFd, OwnedFd},
-        sync::mpsc,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -1111,6 +1114,23 @@ mod kernel_splice {
 
     const SPLICE_CHUNK: usize = 256 * 1024;
     type SpliceWorker = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
+    /// Which end of a one-way pump is the camouflage origin (`right`).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OriginEnd {
+        Source,
+        Sink,
+    }
+
+    /// Origin close state shared by the two directions. `reset` is set by
+    /// whichever direction consumed the socket error; `ended` once everything the
+    /// origin sent has been relayed. Each side stores its own flag before loading
+    /// the other (`SeqCst`), so at least one of them aborts the client.
+    #[derive(Default)]
+    struct OriginClose {
+        ended: AtomicBool,
+        reset: AtomicBool,
+    }
 
     pub(super) fn splice_bidirectional_with_idle_timeout(
         left: StdTcpStream,
@@ -1134,6 +1154,9 @@ mod kernel_splice {
         let left_to_right_write = right.try_clone()?;
         let right_to_left_read = right;
         let right_to_left_write = left;
+        let origin_close = Arc::new(OriginClose::default());
+        let left_origin_close = Arc::clone(&origin_close);
+        let right_origin_close = Arc::clone(&origin_close);
 
         // Do not enter a long poll until both workers exist. A failed second
         // spawn closes this rendezvous, waking the first worker for FIN teardown
@@ -1146,10 +1169,22 @@ mod kernel_splice {
                 fin_write_then_drain_read(&left_to_right_write, &left_to_right_read);
                 return Ok(());
             }
-            splice_one_direction(left_to_right_read, left_to_right_write, idle_timeout)
+            splice_one_direction(
+                left_to_right_read,
+                left_to_right_write,
+                idle_timeout,
+                OriginEnd::Sink,
+                &left_origin_close,
+            )
         }))?;
         let right_to_left = match spawn(Box::new(move || {
-            splice_one_direction(right_to_left_read, right_to_left_write, idle_timeout)
+            splice_one_direction(
+                right_to_left_read,
+                right_to_left_write,
+                idle_timeout,
+                OriginEnd::Source,
+                &right_origin_close,
+            )
         })) {
             Ok(worker) => worker,
             Err(err) => {
@@ -1168,7 +1203,29 @@ mod kernel_splice {
         // surface the first error via `and`.
         let left_result = join_splice_thread(left_to_right);
         let right_result = join_splice_thread(right_to_left);
+        if origin_close.reset.load(Ordering::SeqCst) {
+            // The origin aborted and the client saw the same abort: a complete
+            // relay outcome, exactly like the userspace path's `OriginReset`.
+            return Ok(());
+        }
         left_result.and(right_result)
+    }
+
+    /// Ends the client connection the way the origin ended its own: RST, no FIN.
+    /// `connect(AF_UNSPEC)` aborts the shared socket at once even though the
+    /// sibling direction still holds a clone of it, and wakes that sibling.
+    /// It also discards unsent data, so first let the kernel transmit what the
+    /// origin delivered before its RST (bounded; not waiting for ACKs, which would
+    /// put a round trip between the data and the RST).
+    fn abort_client(client: &StdTcpStream) {
+        let _ = socket2::SockRef::from(client).set_tcp_notsent_lowat(1);
+        let _ = poll_fd_until_progress(
+            client.as_fd(),
+            PollFlags::OUT,
+            FIN_DRAIN_TIME_BUDGET,
+            Instant::now(),
+        );
+        let _ = rustix::net::connect_unspec(client);
     }
 
     fn join_splice_thread(handle: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
@@ -1181,13 +1238,41 @@ mod kernel_splice {
         read_stream: StdTcpStream,
         write_stream: StdTcpStream,
         idle_timeout: Duration,
+        origin_end: OriginEnd,
+        origin_close: &OriginClose,
     ) -> io::Result<()> {
-        let result = splice_pump(&read_stream, &write_stream, idle_timeout);
-        // Strict-FIN teardown on BOTH exits -- the clean path (read-side idle
-        // timeout or EOF) AND the error/truncation path (e.g. a write-side idle
-        // timeout with pipe-buffered bytes, or a splice/poll IO error). A wire RST
-        // is a censor-observable confirmation signal that a real origin never emits
-        // on close, so it is forbidden even on the error path: the fallback splice
+        let result = splice_pump(
+            &read_stream,
+            &write_stream,
+            idle_timeout,
+            origin_end,
+            origin_close,
+        );
+        // The origin's own RST is the one abort that must reach the client: a
+        // direct connection would show it. The pipe is empty when the source side
+        // sees it (each chunk is written out before the next read), and the sink
+        // side leaves the abort to its sibling while that one still has origin
+        // bytes to relay.
+        let (client, abort) = match origin_end {
+            OriginEnd::Source => {
+                origin_close.ended.store(true, Ordering::SeqCst);
+                (&write_stream, origin_close.reset.load(Ordering::SeqCst))
+            }
+            OriginEnd::Sink => (
+                &read_stream,
+                origin_close.reset.load(Ordering::SeqCst)
+                    && origin_close.ended.load(Ordering::SeqCst),
+            ),
+        };
+        if abort {
+            abort_client(client);
+            return result;
+        }
+        // Strict-FIN teardown on every exit ParallaX itself causes -- the clean path
+        // (read-side idle timeout or EOF) AND the error/truncation path (e.g. a
+        // write-side idle timeout with pipe-buffered bytes, or a splice/poll IO
+        // error). A wire RST the origin did not send is a censor-observable
+        // confirmation signal, so it is forbidden there: the fallback splice
         // is the origin-facing, censor-observable plane. In every case we FIN the
         // downstream and drain this direction's read socket toward EOF (bounded), so
         // no socket drops with queued bytes and RSTs. The clean-vs-truncated
@@ -1203,7 +1288,18 @@ mod kernel_splice {
         read_stream: &StdTcpStream,
         write_stream: &StdTcpStream,
         idle_timeout: Duration,
+        origin_end: OriginEnd,
+        origin_close: &OriginClose,
     ) -> io::Result<()> {
+        // Reading the origin fails with ECONNRESET; writing to it fails with
+        // ECONNRESET, or EPIPE when the RST followed the origin's FIN.
+        let note_origin_reset = |end: OriginEnd, err: &io::Error| {
+            let reset = err.kind() == io::ErrorKind::ConnectionReset
+                || (end == OriginEnd::Sink && err.kind() == io::ErrorKind::BrokenPipe);
+            if end == origin_end && reset {
+                origin_close.reset.store(true, Ordering::SeqCst);
+            }
+        };
         let pipe = Pipe::new()?;
         // The idle clock is PER DIRECTION: it is bumped only by this direction's
         // own progress, so a busy sibling direction cannot keep a wedged direction
@@ -1218,7 +1314,8 @@ mod kernel_splice {
             )? {
                 return Ok(()); // read-side idle timeout
             }
-            let Some(moved) = splice_fd(read_stream.as_fd(), pipe.write_fd.as_fd(), SPLICE_CHUNK)?
+            let Some(moved) = splice_fd(read_stream.as_fd(), pipe.write_fd.as_fd(), SPLICE_CHUNK)
+                .inspect_err(|err| note_origin_reset(OriginEnd::Source, err))?
             else {
                 continue;
             };
@@ -1245,7 +1342,8 @@ mod kernel_splice {
                     ));
                 }
                 let Some(written) =
-                    splice_fd(pipe.read_fd.as_fd(), write_stream.as_fd(), remaining)?
+                    splice_fd(pipe.read_fd.as_fd(), write_stream.as_fd(), remaining)
+                        .inspect_err(|err| note_origin_reset(OriginEnd::Sink, err))?
                 else {
                     continue;
                 };

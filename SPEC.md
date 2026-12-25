@@ -283,7 +283,7 @@ Carried as the trailing byte of `SERVER_KEY_EXCHANGE` (§5.6).
 | `MAX_INITIAL_PAYLOAD_CAPTURE` | 4096 | max 0-RTT initial-payload bytes captured at the SOCKS front-end (§15.1) |
 | `INITIAL_PAYLOAD_CAPTURE_TIMEOUT` | 2 ms | fixed capture window for the 0-RTT payload (no jitter) |
 | `POST_HANDSHAKE_DRAIN_LIMIT` | 4 | max origin post-handshake records the client drains before Phase B (§7.3) |
-| `POST_HANDSHAKE_DRAIN_TIMEOUT` | 180 ms | per-record timeout while draining; tolerated only at a record boundary (§7.3) |
+| `H2_SETTINGS_TIMEOUT` | 250 ms | longest wait for the origin's HTTP/2 SETTINGS before Phase B (§7.3) |
 
 ### 3.7 Record-size shaping centers
 
@@ -1257,22 +1257,25 @@ or more TLS 1.3 `NewSessionTicket` messages — which the ParallaX server relays
 the client. The client MUST **drain these records to a clean TLS record boundary
 before** starting the ParallaX inner protocol; otherwise it would mistake the
 origin's TLS app-data (which it cannot decrypt under ParallaX keys) for ParallaX
-records and desync. The reference drains up to `POST_HANDSHAKE_DRAIN_LIMIT = 4`
-records with a `POST_HANDSHAKE_DRAIN_TIMEOUT = 180 ms` per-record timeout, and may
-stop early on a clean close; a timeout is tolerated only **at a record boundary**
-(a mid-record stall is a hard error, to avoid handing a desynced stream to the
-data phase). A reimplemented client needs equivalent draining; the ParallaX
+records and desync. The reference drains at most `POST_HANDSHAKE_DRAIN_LIMIT = 4`
+records, only as far as they are already readable: it never waits for a ticket
+that has not arrived. A record that has begun must complete (a mid-record stall is
+a hard error, to avoid handing a desynced stream to the data phase). With `h2`
+negotiated it then sends its HTTP/2 preface and waits up to
+`H2_SETTINGS_TIMEOUT = 250 ms` for the origin's SETTINGS, which it acknowledges as
+a browser would. A reimplemented client needs equivalent draining; the ParallaX
 server, having dropped the origin on `PX1Q`, never sends these.
 
 Once that drain reaches a record boundary, the client sends `PX1Q` (its ephemeral
 X25519 public key and profile-specific KEM offer). It chunks `PX1Q` into
 browser-shaped `PX1F` frames and seals them under the epoch-0 keys (§5.3)
 inside the TLS application-data stream. The
-**first ParallaX application-data record an authenticated client sends MUST be
-the first `PX1Q` chunk** — not an HTTP/2 preface or any other payload: an
-authenticated server feeds every post-handshake client record straight into the
-epoch-0 decryptor and PX1Q reassembler, so a non-`PX1Q` first record fails to
-decode and tears the session down. **`PX1Q` is the trigger that ends Phase A
+**first record an authenticated client seals under the epoch-0 keys MUST be the
+first `PX1Q` chunk**: the server feeds every record those keys open into the PX1Q
+reassembler, and anything else there tears the session down. Records sent before
+it (the HTTP/2 preface, opening request and SETTINGS acknowledgement) belong to
+the carrier: they do not open under those keys, and the server forwards them to
+the origin. **`PX1Q` is the trigger that ends Phase A
 relaying:** up to this point the ParallaX server has been transparently bridging
 the client to the fallback origin (§7.1); on decrypting a valid `PX1Q` it drops
 the origin connection and answers as the ParallaX server itself. (A client that
@@ -2200,9 +2203,13 @@ the 64 client/origin socket pairs plus that one waiting socket separately from i
 ordinary process headroom. Cap-shed relays always use the userspace splice,
 including on Linux, so this reservation covers their two sockets without
 kernel-splice descriptor clones, pipes or native per-relay threads. Once a slot
-opens, the waiting connection uses that splice and FIN/drain path. TCP teardown
-on the splice path is FIN-only (never a wire RST); a splice direction that cannot
-make progress while data is buffered reports a truncation rather than success.
+opens, the waiting connection uses that splice and FIN/drain path. An admitted
+connection that falls back while this budget is full keeps the admission it
+already holds and is relayed all the same. TCP teardown on the splice path is
+FIN-only, with one exception: an RST the origin itself sent reaches the client as
+an RST, as on a direct connection. ParallaX never originates one. A splice
+direction that cannot make progress while data is buffered reports a truncation
+rather than success.
 
 ---
 

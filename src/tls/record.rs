@@ -1,6 +1,7 @@
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use zeroize::Zeroizing;
+
+use crate::util::wipe::WipeOnDrop;
 
 pub const TLS_HEADER_LEN: usize = 5;
 pub const TLS_LEGACY_VERSION: [u8; 2] = [0x03, 0x03];
@@ -92,7 +93,7 @@ pub struct TlsRecordReader<R> {
     // caller-side `Zeroizing` only ever scrubs whichever of the two ping-ponged
     // buffers it currently holds, leaving the most recent plaintext resident in
     // the reader. This is the root-cause fix that covers every relay reader at once.
-    record: Zeroizing<Vec<u8>>,
+    record: WipeOnDrop,
     payload_len: Option<usize>,
     payload_pos: usize,
 }
@@ -112,7 +113,7 @@ impl<R> TlsRecordReader<R> {
             reader,
             header: [0_u8; TLS_HEADER_LEN],
             header_pos: 0,
-            record: Zeroizing::new(Vec::new()),
+            record: WipeOnDrop::default(),
             payload_len: None,
             payload_pos: 0,
         }
