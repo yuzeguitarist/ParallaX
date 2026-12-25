@@ -1321,7 +1321,8 @@ fn rewrite_client_hello_retry(
         extensions.extend_from_slice(&ty.to_be_bytes());
         extensions.extend_from_slice(&(data.len() as u16).to_be_bytes());
         extensions.extend_from_slice(data);
-        if ty == EXT_KEY_SHARE {
+        // Where BoringSSL's extension table has the cookie.
+        if ty == EXT_SUPPORTED_VERSIONS {
             if let Some(cookie) = cookie {
                 extensions.extend_from_slice(&EXT_COOKIE.to_be_bytes());
                 extensions.extend_from_slice(&((cookie.len() + 2) as u16).to_be_bytes());
@@ -2079,6 +2080,12 @@ mod tests {
                 .filter(|(kind, _)| !matches!(*kind, EXT_KEY_SHARE | EXT_COOKIE))
                 .collect();
             assert_eq!(original, rewritten);
+            let order: Vec<_> = hello_extensions(&second)
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .collect();
+            let cookie = [EXT_SUPPORTED_VERSIONS, EXT_COOKIE];
+            assert!(order.windows(2).any(|pair| pair == cookie), "{order:04x?}");
             let mut expected = vec![0xfe, 0, 0, 32];
             expected.extend_from_slice(&CipherSuite::Aes128GcmSha256.digest(&first));
             expected.extend_from_slice(&retry);

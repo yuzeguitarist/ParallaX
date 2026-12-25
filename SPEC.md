@@ -283,7 +283,7 @@ Carried as the trailing byte of `SERVER_KEY_EXCHANGE` (§5.6).
 | `MAX_INITIAL_PAYLOAD_CAPTURE` | 4096 | max 0-RTT initial-payload bytes captured at the SOCKS front-end (§15.1) |
 | `INITIAL_PAYLOAD_CAPTURE_TIMEOUT` | 2 ms | fixed capture window for the 0-RTT payload (no jitter) |
 | `POST_HANDSHAKE_DRAIN_LIMIT` | 4 | max origin post-handshake records the client drains before Phase B (§7.3) |
-| `H2_SETTINGS_TIMEOUT` | 250 ms | per-record wait for the origin's HTTP/2 SETTINGS before Phase B (§7.3) |
+| `H2_SETTINGS_TIMEOUT` | 1500 ms | per-record wait for the origin's HTTP/2 SETTINGS before Phase B (§7.3) |
 
 ### 3.7 Record-size shaping centers
 
@@ -1263,9 +1263,11 @@ that has not arrived. A record that has begun must complete (a mid-record stall 
 a hard error, to avoid handing a desynced stream to the data phase). With `h2`
 negotiated the opening flight (§12.4) is already on the wire before this drain
 starts; after it the client waits for the origin's SETTINGS, at most
-`H2_SETTINGS_TIMEOUT = 250 ms` per record and 8 records, and acknowledges them as
-a browser would. A reimplemented client needs equivalent draining; the ParallaX
-server, having dropped the origin on `PX1Q`, never sends these.
+`H2_SETTINGS_TIMEOUT = 1500 ms` per record and 8 records, and acknowledges them as
+a browser would. The wait covers an origin that sends its SETTINGS only after the
+client's Finished, and stays below the 2 s that the server allows once such an
+origin has closed (§8.2). A reimplemented client needs equivalent draining; the
+ParallaX server, having dropped the origin on `PX1Q`, never sends these.
 
 Once that drain reaches a record boundary, the client sends `PX1Q` (its ephemeral
 X25519 public key and profile-specific KEM offer). It chunks `PX1Q` into
@@ -1809,11 +1811,17 @@ Safari/BoringSSL does (RFC 8446 §4.1.2 / §4.4.1):
 4. ClientHello2 is produced by **rewriting ClientHello1's bytes**, not by
    rebuilding it: the `key_share` extension is replaced by a single entry for the
    selected group, a `cookie` extension (if the HRR carried one) is inserted
-   immediately after `key_share`, and every other byte (random, `session_id`,
-   cipher list, GREASE placement, all other extensions) is copied verbatim, so the
-   retry cannot drift from the validated Safari fingerprint.
+   immediately after `supported_versions`, and every other byte (random,
+   `session_id`, cipher list, GREASE placement, all other extensions) is copied
+   verbatim, so the retry cannot drift from the validated Safari fingerprint.
 5. The next ServerHello MUST NOT be another HRR, MUST keep the cipher suite the
    HRR selected, and its `key_share` group MUST equal the retried group.
+
+**Fatal alerts.** A client that rejects the origin's handshake sends one fatal
+alert, with BoringSSL's code for the failure. Until a ServerHello or HRR has
+selected TLS 1.3 it is a plaintext record with version `0x0301`. After that it
+has version `0x0303`, is encrypted as soon as the handshake keys exist, and
+follows the compat ChangeCipherSpec in the same write if that has not been sent.
 
 **Authenticated-proxy binding across HRR.** When the fallback origin answers
 `ClientHello1` with a single valid HRR, the ParallaX server (which already

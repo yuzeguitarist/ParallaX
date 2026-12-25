@@ -299,7 +299,7 @@ rules:
   - id: parallax-tls-record-completion-timeout
     languages: [rust]
     severity: ERROR
-    message: Partial TLS records must retain the reviewed twenty-second completion deadline rather than the optional sub-second boundary wait.
+    message: Partial TLS records must retain the reviewed twenty-second completion deadline rather than the short optional boundary wait.
     patterns:
       - pattern: 'const TLS_RECORD_COMPLETION_TIMEOUT: Duration = $VALUE;'
       - pattern-not: 'const TLS_RECORD_COMPLETION_TIMEOUT: Duration = Duration::from_secs(20);'

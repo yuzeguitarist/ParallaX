@@ -349,9 +349,9 @@ const CLIENT_RESIDUAL_CAMOUFLAGE_BYTE_BUDGET: usize = super::MAX_PRE_KEY_EXCHANG
 const PRE_PQ_FALLBACK_FORWARD_RECORD_LIMIT: usize = super::MAX_PRE_KEY_EXCHANGE_CAMOUFLAGE_RECORDS;
 /// How long after the client's last record its PX1Q may still arrive once the
 /// origin has closed. A client sends PX1Q about one round trip after its Finished,
-/// or 250 ms after its request if no SETTINGS arrive, so this covers a slow link. See
+/// or 1.5 s after its request if no SETTINGS arrive, so this covers a slow link. See
 /// [`PrePqExchange::px1q_deadline`].
-const PX1Q_AFTER_ORIGIN_CLOSE_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const PX1Q_AFTER_ORIGIN_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// An encrypted TLS 1.3 alert: header, two alert bytes, inner type and AEAD tag.
 const TLS13_ALERT_RECORD_LEN: usize = TLS_HEADER_LEN + 2 + 1 + 16;
 /// Byte ceiling on the origin->client camouflage forward in the authenticated
