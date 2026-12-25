@@ -1532,6 +1532,11 @@ existing session is at `max_concurrent_streams`; building them serially stacks
 full ParallaX handshakes back-to-back (a 60-connection browser burst measured
 p50 ≈ 4 s serial vs ≈ 0.75 s concurrent over a 68 ms RTT). Idle sessions are reaped
 (`MUX_POOL_MAX_IDLE_SESSIONS = 2` kept warm).
+A session also counts as full while a slow local application holds up its reader
+(§10), because a new substream would wait behind that application's bytes: once the
+reader's waits for applications outweigh the rest of its time by 250 ms, and until
+at most 3 s after the last of them. The pool passes over as many such sessions with a
+free slot as it keeps warm, and uses one of them when no other session can be opened.
 
 **Client dead-carrier detection.** A carrier blackholed by the path (firewall,
 NAT loss, sleep/roaming) leaves reader and writer tasks parked forever, so
