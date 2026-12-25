@@ -11367,6 +11367,43 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
+    async fn full_fallback_pool_still_relays_an_admitted_connection() {
+        let slots: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
+        assert!(!slots.is_empty());
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = origin_listener.local_addr().unwrap().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let admissions = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
+        let relay = tokio::spawn(async move {
+            relay_admitted_fallback(server, &fallback, Vec::new(), None, &mut Some(admission))
+                .await
+                .unwrap();
+        });
+        let (origin, _) = timeout(Duration::from_secs(5), origin_listener.accept())
+            .await
+            .expect("a full pool must not keep the origin from answering")
+            .unwrap();
+        assert_eq!(
+            admissions.available_permits(),
+            0,
+            "without a pool slot the connection keeps its own admission"
+        );
+        drop(peer);
+        drop(origin);
+        timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admissions.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
     async fn malformed_pre_pq_fallback_releases_replay_and_authenticated_admission() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut peer = TcpStream::connect(listener.local_addr().unwrap())
