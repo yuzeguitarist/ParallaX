@@ -284,7 +284,11 @@ mod tests {
     #[tokio::test]
     async fn loopback_origins_relay_in_both_address_families() {
         for bind in ["127.0.0.1:0", "[::1]:0"] {
-            let origin = UdpSocket::bind(bind).await.unwrap();
+            let Ok(origin) = UdpSocket::bind(bind).await else {
+                assert!(bind.starts_with('['), "IPv4 loopback must be available");
+                eprintln!("no IPv6 loopback on this host; skipping that family");
+                continue;
+            };
             let origin_addr = origin.local_addr().unwrap();
             let listen = Arc::new(UdpSocket::bind(bind).await.unwrap());
             let listen_addr = listen.local_addr().unwrap();
