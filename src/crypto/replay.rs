@@ -682,7 +682,8 @@ impl ReplayCache {
         admit_copy: impl FnOnce() -> bool,
     ) -> bool {
         self.prune_expired(now);
-        if self.pending_nonces.len() >= self.capacity.max(1) {
+        let is_copy = self.pending_nonces.contains_key(&entry.nonce);
+        if !is_copy && self.pending_nonces.len() >= self.capacity.max(1) {
             return false;
         }
         if !(self.is_fresh(entry.timestamp, now)
@@ -691,18 +692,18 @@ impl ReplayCache {
         {
             return false;
         }
-        if self.pending_nonces.contains_key(&entry.nonce) && !admit_copy() {
+        if is_copy && !admit_copy() {
             return false;
         }
         *self.pending_nonces.entry(entry.nonce).or_default() += 1;
         true
     }
 
-    pub(crate) fn release_pending(&mut self, nonce: &[u8; 8]) {
-        if let Some(in_flight) = self.pending_nonces.get_mut(nonce) {
+    pub(crate) fn release_pending(&mut self, entry: &ReplayEntry) {
+        if let Some(in_flight) = self.pending_nonces.get_mut(&entry.nonce) {
             *in_flight -= 1;
             if *in_flight == 0 {
-                self.pending_nonces.remove(nonce);
+                self.pending_nonces.remove(&entry.nonce);
             }
         }
     }
@@ -2138,10 +2139,10 @@ mod tests {
         assert!(!cache.reserve_pending(&entry, 221, || true));
         assert!(cache.reserve_pending(&entry, 100, || unreachable!("not a copy")));
         assert!(!cache.reserve_pending(&entry, 100, || false));
-        cache.release_pending(&entry.nonce);
+        cache.release_pending(&entry);
         assert!(cache.reserve_pending(&entry, 100, || unreachable!("not a copy")));
         assert!(cache.insert_new(entry.clone(), 100).unwrap());
-        cache.release_pending(&entry.nonce);
+        cache.release_pending(&entry);
         assert!(!cache.reserve_pending(&entry, 100, || true));
     }
     use super::*;
@@ -4225,7 +4226,8 @@ mod tests {
 
     #[test]
     fn reserve_pending_counts_a_hello_with_mutated_bytes_as_a_copy() {
-        let mut cache = ReplayCache::new(16);
+        // Room for one hello: copies need none of it.
+        let mut cache = ReplayCache::new(1);
         let original = ReplayEntry {
             timestamp: 1_000,
             nonce: [0x55; 8],
@@ -4245,9 +4247,9 @@ mod tests {
         // The original may arrive second. While either connection is in flight, any
         // further one is a copy.
         assert!(cache.reserve_pending(&mutated_padding, 1_000, || true));
-        cache.release_pending(&original.nonce);
+        cache.release_pending(&original);
         assert!(!cache.reserve_pending(&original, 1_000, || false));
-        cache.release_pending(&mutated_padding.nonce);
+        cache.release_pending(&mutated_padding);
         assert!(
             cache.reserve_pending(&mutated_padding, 1_000, not_a_copy),
             "releasing the last pending entry must clear pending_nonces cleanly"
@@ -4299,7 +4301,7 @@ mod tests {
                 .expect("try_lock must succeed with zero WouldBlock during active fsync");
             let probe = make(99);
             assert!(guard.reserve_pending(&probe, now, || false));
-            guard.release_pending(&probe.nonce);
+            guard.release_pending(&probe);
         }
 
         // Threads 2 & 3 stage concurrently and wait in Batch 2 for their own durable fsync.

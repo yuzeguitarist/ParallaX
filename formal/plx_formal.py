@@ -4685,10 +4685,11 @@ def correspond(root: Path = ROOT) -> None:
         problems.append("a busy replay-cache lock must refuse early pending admission")
     pending_gate = _extract_fn(replay, "reserve_pending")
     _order(pending_gate, ("self.prune_expired(now)",
-                          "self.pending_nonces.len() >= self.capacity.max(1)", "return false",
+                          "let is_copy = self.pending_nonces.contains_key(&entry.nonce)",
+                          "!is_copy && self.pending_nonces.len() >= self.capacity.max(1)", "return false",
                           "self.is_fresh(entry.timestamp, now)", "!self.nonces.contains(&entry.nonce)",
                           "!self.transcripts.contains(&entry.transcript_fingerprint)",
-                          "self.pending_nonces.contains_key(&entry.nonce) && !admit_copy()", "return false",
+                          "is_copy && !admit_copy()", "return false",
                           "self.pending_nonces.entry(entry.nonce)"),
            "pending gate checks capacity, freshness, committed replay, then the slot of a copy in flight", problems)
 

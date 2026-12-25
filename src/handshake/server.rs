@@ -714,13 +714,13 @@ impl Drop for PendingReplayEntry {
     fn drop(&mut self) {
         if self.reserved {
             match self.cache.try_lock() {
-                Ok(mut cache) => cache.release_pending(&self.entry.nonce),
+                Ok(mut cache) => cache.release_pending(&self.entry),
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    poisoned.into_inner().release_pending(&self.entry.nonce)
+                    poisoned.into_inner().release_pending(&self.entry)
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     let cache = Arc::clone(&self.cache);
-                    let nonce = self.entry.nonce;
+                    let entry = self.entry.clone();
                     let admission = self.admission.clone();
                     // A journal operation or concurrent staging may own the cache lock.
                     // Cleanup must not block the async executor behind it.
@@ -729,7 +729,7 @@ impl Drop for PendingReplayEntry {
                         cache
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .release_pending(&nonce)
+                            .release_pending(&entry)
                     });
                 }
             }
@@ -12033,7 +12033,7 @@ mod tests {
             cache.lock().unwrap().reserve_pending(&entry, now, || false),
             "the provisional replay reservation must also release"
         );
-        cache.lock().unwrap().release_pending(&entry.nonce);
+        cache.lock().unwrap().release_pending(&entry);
         let alert = [0x15, 3, 3, 0, 2, 2, 50];
         origin.write_all(&alert).await.unwrap();
         let mut reply = [0; 7];
@@ -12191,7 +12191,7 @@ mod tests {
                         let mut cache = cache.lock().unwrap();
                         let unseen = cache.reserve_pending(&entry, entry.timestamp, || false);
                         if unseen {
-                            cache.release_pending(&entry.nonce);
+                            cache.release_pending(&entry);
                         }
                         !unseen
                     };
@@ -21288,7 +21288,7 @@ mod tests {
             cache.lock().unwrap().reserve_pending(&entry, now, || false),
             "pending replay reservation must be released upon pre-PQ fallback handoff"
         );
-        cache.lock().unwrap().release_pending(&entry.nonce);
+        cache.lock().unwrap().release_pending(&entry);
         peer.shutdown().await.unwrap();
         origin_echo.await.unwrap();
         server_task.await.unwrap().unwrap();
