@@ -192,7 +192,8 @@ fn read_production_region(relative_path: &str) -> Vec<String> {
 /// non-blocking `try_read_record_into(` (it returns `None` on would-block and so
 /// cannot hang). Note `.read(` does not match `.read_record_into(` (the latter
 /// has `_` after `read`, not `(`), so there is no double counting between the two
-/// token families.
+/// token families. Also matches `= read_arrived(`, the userspace fallback relay's
+/// two reads, but not the definition of that helper.
 fn read_call_count(line: &str) -> usize {
     let mut count = 0;
 
@@ -209,6 +210,7 @@ fn read_call_count(line: &str) -> usize {
 
     count += line.matches("read_exact(").count();
     count += line.matches(".read(").count();
+    count += line.matches("= read_arrived(").count();
     count
 }
 

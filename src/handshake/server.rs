@@ -25,7 +25,7 @@ use tokio::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
         TcpListener, TcpStream,
     },
-    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError},
+    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError},
     task::JoinSet,
     time::{sleep, sleep_until, timeout, timeout_at, Instant},
 };
@@ -92,9 +92,10 @@ use crate::{
             LegWriter, TcpLegReader, TcpLegWriter,
         },
         tcp::{
-            connect_tuned_tcp_any, connect_tuned_tcp_host, drain_ready_tcp_read,
-            is_fd_exhaustion_error, is_transient_accept_error, resolve_tcp_host,
-            server_relay_connection_limit, tune_tcp_stream,
+            connect_tuned_tcp_any, connect_tuned_tcp_host, drain_ready_tcp_read, has_unsent_data,
+            is_fd_exhaustion_error, is_transient_accept_error, min_rtt, resolve_tcp_host,
+            server_relay_limits, try_enter_kernel_splice_relay, tune_tcp_stream, KernelSpliceSlot,
+            MIN_FALLBACK_POOL,
         },
         udp::{quic::endpoint::ZeroRttKeys, zero_rtt::ReplayCacheGuard},
     },
@@ -175,25 +176,37 @@ const FALLBACK_IDLE_TIMEOUT_JITTER: Duration = Duration::from_secs(60);
 /// Bounds concurrent cap-shed fallback relays (H-1). When the per-source or global
 /// connection cap rejects a connection we must still look like the origin (relay
 /// its ServerHello) rather than emit a bare ServerHello-less FIN, which a prober
-/// could use to count our cap. Cap-shed relays draw from this small SEPARATE budget
+/// could use to count our cap. Cap-shed relays draw from this SEPARATE budget
 /// (the main slots are already exhausted). This hard concurrency ceiling — NOT a
 /// tightened idle bound — is the real anti-amplification backstop: it bounds the
-/// number of concurrent cap-shed origin connections at 64 regardless of flood
-/// volume, so even though each relay now uses the SAME idle distribution as a
-/// healthy splice ([`fallback_idle_timeout`], [600s, 660s]) the worst case is 64
-/// idle origin connections — negligible for any real origin, bounded, no growth.
+/// number of concurrent cap-shed origin connections regardless of flood volume, so
+/// each relay can use the SAME idle distribution as a healthy splice
+/// ([`fallback_idle_timeout`], [600s, 660s]).
 /// Unifying the idle band (vs. the prior tight [10s, 90s] band, which was disjoint
 /// from the healthy [600s, 660s] band and thus a probe-separable "box at cap" state
 /// tell) is what keeps a cap-shed close's IDLE TIME indistinguishable from a healthy
 /// one (a pre-existing handshake-start dial-RTT difference is separate and unchanged).
-/// Cap-shed relays always use userspace, including on Linux: 64 relays ~= 128
-/// fds, reserved by the server's connection budget, without splice pipes/clones
-/// or native per-relay threads.
+/// Cap-shed relays always use userspace, including on Linux: two fds each, reserved
+/// by the server's connection budget, without splice pipes/clones or native
+/// per-relay threads.
 /// Admission happens before spawning, so the budget also bounds waiting readers
-/// and lingering closes. When full, the accept loop waits with just its current
-/// socket rather than spawning more tasks or closing unread sockets with a RST.
-const MAX_CONCURRENT_CAP_SHED_FALLBACKS: usize =
-    crate::transport::tcp::MAX_CONCURRENT_CAP_SHED_FALLBACKS;
+/// and lingering closes. When full, the relay idle for longest gives its slot to
+/// the new connection, as nginx closes idle connections when it runs out of them.
+/// [`run`] adds the slots that the host allows beyond [`MIN_FALLBACK_POOL`].
+static CAP_SHED_FALLBACK_SLOTS: Semaphore = Semaphore::const_new(MIN_FALLBACK_POOL);
+
+/// Holders of the slots above, for finding the one idle for longest.
+static FALLBACK_RELAYS: Mutex<Vec<Arc<FallbackRelay>>> = Mutex::new(Vec::new());
+
+/// Orders the activity of those relays.
+static FALLBACK_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+/// No relay is evicted before this age, so that the origin can answer it. Without it,
+/// a burst larger than the pool would have its connections evict each other unanswered.
+const FALLBACK_MIN_AGE: Duration = Duration::from_millis(250);
+
+/// How long a connection waits for the slot of a relay it has evicted.
+const FALLBACK_EVICTION_LIMIT: Duration = Duration::from_millis(100);
 
 /// Replayed-ClientHello close is detected only AFTER the full PQ exchange, so a
 /// replay's teardown lands at a near-fixed moment in the handshake (no server PQ
@@ -210,26 +223,115 @@ const MAX_CONCURRENT_CAP_SHED_FALLBACKS: usize =
 const REPLAY_CLOSE_DELAY_FLOOR: Duration = Duration::from_secs(0);
 const REPLAY_CLOSE_DELAY_JITTER: Duration = Duration::from_secs(60);
 
-static CAP_SHED_FALLBACK_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_CAP_SHED_FALLBACKS);
-
 /// Admitted connections that fall back while the pool above is full and therefore
 /// keep their connection slot. Holds half of the listener's connection limit, set
 /// at startup: probes from many sources may fill that half, never the other one,
 /// which stays with clients that authenticate.
 static ADMITTED_FALLBACK_SLOTS: OnceLock<Semaphore> = OnceLock::new();
 
+struct FallbackRelay {
+    since: Instant,
+    last_active: AtomicU64,
+    evicted: Notify,
+}
+
+impl FallbackRelay {
+    fn touch(&self) {
+        let now = FALLBACK_CLOCK.fetch_add(1, Ordering::Relaxed);
+        self.last_active.store(now, Ordering::Relaxed);
+    }
+}
+
 /// RAII slot for a cap-shed fallback relay; releases the budget on drop.
-type CapShedFallbackSlot = tokio::sync::SemaphorePermit<'static>;
+struct CapShedFallbackSlot {
+    relay: Arc<FallbackRelay>,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl CapShedFallbackSlot {
+    fn new(permit: SemaphorePermit<'static>) -> Self {
+        let relay = Arc::new(FallbackRelay {
+            since: Instant::now(),
+            last_active: AtomicU64::new(0),
+            evicted: Notify::new(),
+        });
+        relay.touch();
+        fallback_relays().push(Arc::clone(&relay));
+        Self {
+            relay,
+            _permit: permit,
+        }
+    }
+
+    /// Drives `relay` until it ends or a new connection needs its slot. Only its
+    /// sockets and timers wake it, so it is idle from one poll to the next.
+    async fn run<F: Future>(self, relay: F) -> Option<F::Output> {
+        tokio::pin!(relay);
+        tokio::select! {
+            biased;
+            () = self.relay.evicted.notified() => None,
+            output = std::future::poll_fn(|cx| {
+                self.relay.touch();
+                relay.as_mut().poll(cx)
+            }) => Some(output),
+        }
+    }
+}
+
+impl Drop for CapShedFallbackSlot {
+    fn drop(&mut self) {
+        fallback_relays().retain(|relay| !Arc::ptr_eq(relay, &self.relay));
+    }
+}
+
+fn fallback_relays() -> std::sync::MutexGuard<'static, Vec<Arc<FallbackRelay>>> {
+    FALLBACK_RELAYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Takes a cap-shed fallback slot if the budget allows, else `None`.
-#[cfg(test)]
 fn try_enter_cap_shed_fallback() -> Option<CapShedFallbackSlot> {
-    CAP_SHED_FALLBACK_SLOTS.try_acquire().ok()
+    CAP_SHED_FALLBACK_SLOTS
+        .try_acquire()
+        .ok()
+        .map(CapShedFallbackSlot::new)
+}
+
+/// Takes a cap-shed fallback slot, if need be from the relay idle for longest. `None`
+/// if the pool is full of connections that have only just arrived.
+async fn enter_cap_shed_fallback() -> Option<CapShedFallbackSlot> {
+    let permit = CAP_SHED_FALLBACK_SLOTS.acquire();
+    tokio::pin!(permit);
+    tokio::select! {
+        biased;
+        permit = &mut permit => return permit.ok().map(CapShedFallbackSlot::new),
+        // Only now, with this connection in the queue: else the slot this frees could
+        // go to another one, and the accept loop would wait for a relay that stays.
+        () = std::future::ready(()) => evict_longest_idle_fallback()?,
+    }
+    // An evicted relay leaves as soon as it is polled. The limit keeps the accept loop
+    // from ever depending on that.
+    let permit = timeout(FALLBACK_EVICTION_LIMIT, permit).await.ok()?;
+    permit.ok().map(CapShedFallbackSlot::new)
+}
+
+/// Ends the relay idle for longest. `None` if all have only just arrived.
+fn evict_longest_idle_fallback() -> Option<()> {
+    let now = Instant::now();
+    let mut relays = fallback_relays();
+    let longest_idle = (0..relays.len())
+        .filter(|&relay| now.duration_since(relays[relay].since) >= FALLBACK_MIN_AGE)
+        .min_by_key(|&relay| relays[relay].last_active.load(Ordering::Relaxed))?;
+    let relay = relays.swap_remove(longest_idle);
+    drop(relays);
+    relay.evicted.notify_one();
+    Some(())
 }
 
 #[cfg(test)]
 fn active_cap_shed_fallbacks() -> usize {
-    MAX_CONCURRENT_CAP_SHED_FALLBACKS - CAP_SHED_FALLBACK_SLOTS.available_permits()
+    MIN_FALLBACK_POOL - CAP_SHED_FALLBACK_SLOTS.available_permits()
 }
 const SERVER_IDENTITY_CHUNK_MIN_DELAY: Duration = Duration::from_millis(45);
 // The client's residual-skip byte budget, mirrored here only for the
@@ -246,6 +348,13 @@ const CLIENT_RESIDUAL_CAMOUFLAGE_BYTE_BUDGET: usize = super::MAX_PRE_KEY_EXCHANG
 /// client->fallback stream. Bound to the shared
 /// [`super::MAX_PRE_KEY_EXCHANGE_CAMOUFLAGE_RECORDS`].
 const PRE_PQ_FALLBACK_FORWARD_RECORD_LIMIT: usize = super::MAX_PRE_KEY_EXCHANGE_CAMOUFLAGE_RECORDS;
+/// How long after the client's last record its PX1Q may still arrive once the
+/// origin has closed. A client sends PX1Q about one round trip after its Finished,
+/// or 250 ms after its request if no SETTINGS arrive, so this covers a slow link. See
+/// [`PrePqExchange::px1q_deadline`].
+const PX1Q_AFTER_ORIGIN_CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// An encrypted TLS 1.3 alert: header, two alert bytes, inner type and AEAD tag.
+const TLS13_ALERT_RECORD_LEN: usize = TLS_HEADER_LEN + 2 + 1 + 16;
 /// Byte ceiling on the origin->client camouflage forward in the authenticated
 /// pre-PQ phase (D5). That direction now forwards the origin's bytes VERBATIM —
 /// preserving its native TCP segmentation — instead of re-framing each TLS record
@@ -1043,12 +1152,16 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         }
     }
     let listener = TcpListener::bind(server.listen).await?;
-    let connection_limit = server_relay_connection_limit(
+    let (connection_limit, fallback_pool) = server_relay_limits(
         udp.enabled,
         (traffic.max_concurrent_streams as usize).min(SERVER_MUX_MAX_STREAMS),
     )?;
     let connection_slots = Arc::new(Semaphore::new(connection_limit));
-    ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(connection_limit / 2));
+    // Both fallback budgets belong to the process, so only its first listener sets them.
+    ADMITTED_FALLBACK_SLOTS.get_or_init(|| {
+        CAP_SHED_FALLBACK_SLOTS.add_permits(fallback_pool - MIN_FALLBACK_POOL);
+        Semaphore::new(connection_limit / 2)
+    });
     let source_limiter = SourceLimiter::new(
         server.max_concurrent_per_source_v4,
         server.max_concurrent_per_source_v6,
@@ -1057,6 +1170,7 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
     );
     tracing::info!(
         connection_limit,
+        fallback_pool,
         "ParallaX server listening on {}",
         listener.local_addr()?
     );
@@ -1120,7 +1234,8 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
                 // Relay to the camouflage origin (H-1) so a prober still sees the
                 // origin ServerHello and cannot count our cap by the missing one.
                 // Release the unused source admission before attempting the
-                // reserved fallback pool; saturation never waits in accept.
+                // reserved fallback pool. Accept waits there for no network, only
+                // for an idle relay to hand over its slot.
                 drop(source_permit);
                 drop(spawn_cap_shed_fallback(client, &server.fallback_addr).await);
                 continue;
@@ -1960,7 +2075,15 @@ pub async fn relay_fallback(
     fallback_addr: &str,
     first_client_record: Vec<u8>,
 ) -> Result<(), HandshakeServerError> {
-    relay_fallback_reusing_origin(client, fallback_addr, first_client_record, None).await
+    let splice_slot = try_enter_kernel_splice_relay();
+    relay_fallback_reusing_origin(
+        client,
+        fallback_addr,
+        first_client_record,
+        None,
+        splice_slot,
+    )
+    .await
 }
 
 /// [`relay_fallback`], optionally adopting an origin connection that was already
@@ -1975,6 +2098,7 @@ async fn relay_fallback_reusing_origin(
     fallback_addr: &str,
     first_client_record: Vec<u8>,
     predialed_origin: Option<PredialedOrigin>,
+    splice_slot: Option<KernelSpliceSlot>,
 ) -> Result<(), HandshakeServerError> {
     // Acquire the camouflage origin and replay the bytes we already read. If any
     // of this fails we must not just drop `client`: a bare drop with bytes still
@@ -1990,7 +2114,7 @@ async fn relay_fallback_reusing_origin(
             return Err(err);
         }
     };
-    relay_fallback_with_idle_timeout(client, fallback, fallback_idle_timeout()).await
+    relay_fallback_with_idle_timeout(client, fallback, fallback_idle_timeout(), splice_slot).await
 }
 
 async fn relay_admitted_fallback(
@@ -2000,20 +2124,30 @@ async fn relay_admitted_fallback(
     origin: Option<PredialedOrigin>,
     admission: &mut Option<Arc<OwnedSemaphorePermit>>,
 ) -> Result<(), HandshakeServerError> {
+    // A kernel-splice slot covers all descriptors of its relay. Its workers could not be
+    // evicted anyway, so such a relay stays out of the pool below.
+    let splice_slot = try_enter_kernel_splice_relay();
+    if splice_slot.is_some() {
+        drop(admission.take());
+        return relay_fallback_reusing_origin(client, fallback_addr, prefix, origin, splice_slot)
+            .await;
+    }
     // Fallback relays consume their reserved client/origin FD pool, leaving the
     // authenticated session pool available even for indefinitely active probes.
     // With that pool full, this connection keeps the admission it already holds:
     // the origin must still answer it, since a bare FIN is no origin's reply.
-    // Such connections may hold only their share of the limit; the rest close.
-    let _slot = if let Ok(slot) = CAP_SHED_FALLBACK_SLOTS.try_acquire() {
-        drop(admission.take());
-        slot
-    } else if let Some(slot) = ADMITTED_FALLBACK_SLOTS
-        .get()
-        .and_then(|share| share.try_acquire().ok())
-    {
-        slot
-    } else {
+    // Such connections may hold only their share of the limit; the rest take the
+    // slot of an idle relay.
+    let mut slot = try_enter_cap_shed_fallback();
+    if slot.is_none() {
+        let share = ADMITTED_FALLBACK_SLOTS.get();
+        if let Some(_slot) = share.and_then(|share| share.try_acquire().ok()) {
+            return relay_fallback_reusing_origin(client, fallback_addr, prefix, origin, None)
+                .await;
+        }
+        slot = enter_cap_shed_fallback().await;
+    }
+    let Some(slot) = slot else {
         if let Some(origin) = origin {
             if let Some(origin) = origin.into_stream().await {
                 tokio::join!(
@@ -2026,7 +2160,9 @@ async fn relay_admitted_fallback(
         graceful_close_tcp_stream(client).await;
         return Ok(());
     };
-    relay_fallback_reusing_origin(client, fallback_addr, prefix, origin).await
+    drop(admission.take());
+    let relay = relay_fallback_reusing_origin(client, fallback_addr, prefix, origin, None);
+    slot.run(relay).await.unwrap_or(Ok(()))
 }
 
 async fn connect_and_forward_to_fallback(
@@ -2153,41 +2289,36 @@ async fn graceful_close_tcp_stream(mut stream: TcpStream) {
 async fn spawn_cap_shed_fallback(
     mut client: TcpStream,
     fallback_addr: &str,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let slot = match CAP_SHED_FALLBACK_SLOTS.try_acquire() {
-        Ok(slot) => slot,
-        Err(_) => {
-            // Never park the listener behind a full fallback pool. FIN first;
-            // drain only bytes already ready, with a fixed work bound and no task.
-            let _ = client.shutdown().await;
-            let mut scratch = [0u8; 4096];
-            for _ in 0..4 {
-                match client.try_read(&mut scratch) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
+) -> Option<tokio::task::JoinHandle<Option<()>>> {
+    let Some(slot) = enter_cap_shed_fallback().await else {
+        // Never park the listener behind a full fallback pool. FIN first;
+        // drain only bytes already ready, with a fixed work bound and no task.
+        let _ = client.shutdown().await;
+        let mut scratch = [0u8; 4096];
+        for _ in 0..4 {
+            match client.try_read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
-            drop(client);
-            return None;
         }
+        drop(client);
+        return None;
     };
-    Some(tokio::spawn(cap_shed_fallback(
-        client,
-        fallback_addr.to_owned(),
-        slot,
-    )))
+    // Boxed, because `run` would otherwise keep room for this large future twice.
+    let relay = Box::pin(cap_shed_fallback(client, fallback_addr.to_owned()));
+    Some(tokio::spawn(slot.run(relay)))
 }
 
-/// Cap-rejection relay that stays indistinguishable from the origin (H-1) while
-/// inside the 64-slot budget: relay the real ServerHello and use the healthy
-/// splice's idle band. The slot covers first-read, origin dial, relay and teardown.
+/// Cap-rejection relay that stays indistinguishable from the origin (H-1): relay the
+/// real ServerHello and use the healthy splice's idle band. Its slot covers
+/// first-read, origin dial, relay and teardown.
 ///
 /// L8: read the client's first record BEFORE dialing the origin, then forward it —
 /// mirroring the healthy splice's dial-AFTER-read ordering. Dialing upfront with an
 /// empty prefix (the old behavior) made a cap-shed connection's handshake-start
 /// timing observably different from a healthy splice to a keyless prober that could
 /// drive the box to its cap; reading first removes that establishment-ordering tell.
-/// The read is bounded by `first_record_wait_timeout` and the whole path by the 64
+/// The read is bounded by `first_record_wait_timeout` and the whole path by the
 /// cap-shed slots, so it cannot be amplified into a resource exhaustion.
 ///
 /// The read uses the SAME pre-dialing reader as the healthy path (#197), not a plain
@@ -2198,11 +2329,7 @@ async fn spawn_cap_shed_fallback(
 /// this path pre-auth simply by tripping the connection cap from its own address, so
 /// the difference is externally selectable; sharing the reader keeps both paths on
 /// one origin-dial schedule.
-async fn cap_shed_fallback(
-    mut client: TcpStream,
-    fallback_addr: String,
-    _slot: CapShedFallbackSlot,
-) {
+async fn cap_shed_fallback(mut client: TcpStream, fallback_addr: String) {
     // Tune the client socket exactly as the healthy path does (`run_server_connection`).
     // Without this a cap-shed splice ran with Nagle on, default buffers and no
     // quickack while every other connection did not, so its ACK cadence, advertised
@@ -2246,13 +2373,12 @@ async fn cap_shed_fallback(
             // reads the first record first (L8), so both paths dial-after-read.
             //
             // The cap-as-DoS-amplifier concern is still defused by construction: the
-            // hard [`MAX_CONCURRENT_CAP_SHED_FALLBACKS`] (64) ceiling bounds the
-            // CONCURRENCY of cap-shed relays regardless of flood volume (the idle
-            // resets on every byte, so a trickling prober can hold a slot past 660s —
-            // exactly as a healthy splice can — but never more than 64 at once). 64
-            // idle origin connections is negligible for any real origin: bounded, no
-            // growth. That fixed concurrency bound, not a tightened idle, is the
-            // actual resource backstop.
+            // hard [`CAP_SHED_FALLBACK_SLOTS`] ceiling bounds the CONCURRENCY of
+            // cap-shed relays regardless of flood volume (the idle resets on every
+            // byte, so a trickling prober can hold a slot past 660s — exactly as a
+            // healthy splice can — but never more than the pool at once). That fixed
+            // concurrency bound, not a tightened idle, is the actual resource
+            // backstop.
             // The cap-shed fd reservation covers exactly the client/origin pair.
             // Bypass the Linux kernel-splice selector: its cloned descriptors,
             // pipes and native threads would exceed that two-fd reservation.
@@ -2265,22 +2391,22 @@ async fn cap_shed_fallback(
         }
         Err(_) => graceful_close_tcp_stream(client).await,
     }
-    // `_slot` drops here, releasing the cap-shed budget.
 }
 
 async fn relay_fallback_with_idle_timeout(
     client: TcpStream,
     fallback: TcpStream,
     idle_timeout: Duration,
+    splice_slot: Option<KernelSpliceSlot>,
 ) -> Result<(), HandshakeServerError> {
     #[cfg(target_os = "linux")]
     {
         if crate::transport::tcp::kernel_splice_available() {
-            // Reserve all 8 splice fds from the shared optional pool as well as
-            // a native-thread slot. Blocking workers retain that reservation if
+            // The slot reserves all 8 splice fds from the shared optional pool as
+            // well as native threads. Blocking workers retain that reservation if
             // the async caller is cancelled and releases its base admission.
             // Without headroom, use the userspace socket pair instead.
-            if let Some(splice_slot) = crate::transport::tcp::try_enter_kernel_splice_relay() {
+            if let Some(splice_slot) = splice_slot {
                 tracing::debug!("using Linux splice(2) kernel relay for fallback TCP tunnel");
                 crate::transport::tcp::record_kernel_splice_relay();
                 return crate::transport::tcp::relay_kernel_splice_bidirectional_with_idle_timeout(
@@ -2300,7 +2426,10 @@ async fn relay_fallback_with_idle_timeout(
     }
 
     #[cfg(not(target_os = "linux"))]
-    crate::transport::tcp::record_userspace_non_linux_relay();
+    {
+        let _ = splice_slot;
+        crate::transport::tcp::record_userspace_non_linux_relay();
+    }
 
     relay_fallback_userspace_with_idle_timeout(client, fallback, idle_timeout).await
 }
@@ -2337,7 +2466,7 @@ async fn relay_fallback_userspace_with_idle_timeout(
         // Propagate the origin's explicit TCP RST to the client (matching bare
         // origin behavior on non-TLS garbage probes), while closing the origin
         // halves cleanly.
-        let _ = socket2::SockRef::from(client_write.as_ref()).set_linger(Some(Duration::ZERO));
+        close_with_rst_once_sent(client_write.as_ref()).await;
         // Dropping an `OwnedWriteHalf` shuts it down first, which would put a FIN
         // in front of the RST; the origin sent only the RST.
         client_write.forget();
@@ -2360,6 +2489,19 @@ async fn relay_fallback_userspace_with_idle_timeout(
     outcome.map(|_| ())
 }
 
+/// Reads what has arrived; empty at the end of the stream. Allocates only then, because
+/// a pool full of idle relays would otherwise hold hundreds of MiB of buffers.
+async fn read_arrived(reader: &OwnedReadHalf) -> io::Result<Vec<u8>> {
+    loop {
+        reader.readable().await?;
+        let mut arrived = Vec::with_capacity(relay_read_buffer_len(max_plaintext_len(0)));
+        match reader.try_read_buf(&mut arrived) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            read => return read.map(|_| arrived),
+        }
+    }
+}
+
 async fn relay_fallback_userspace_loop(
     client_read: &mut OwnedReadHalf,
     client_write: &mut OwnedWriteHalf,
@@ -2367,9 +2509,6 @@ async fn relay_fallback_userspace_loop(
     fallback_write: &mut OwnedWriteHalf,
     idle_timeout: Duration,
 ) -> Result<FallbackRelayEnd, HandshakeServerError> {
-    let fallback_buffer_len = relay_read_buffer_len(max_plaintext_len(0));
-    let mut client_buf = vec![0_u8; fallback_buffer_len];
-    let mut fallback_buf = vec![0_u8; fallback_buffer_len];
     let idle_sleep = sleep(idle_timeout);
     tokio::pin!(idle_sleep);
     let mut client_closed = false;
@@ -2384,9 +2523,9 @@ async fn relay_fallback_userspace_loop(
             _ = &mut idle_sleep => {
                 break;
             }
-            read = client_read.read(&mut client_buf), if !client_closed => {
-                let n = read?;
-                if n == 0 {
+            read = read_arrived(client_read), if !client_closed => {
+                let arrived = read?;
+                if arrived.is_empty() {
                     client_closed = true;
                     // Propagate the half-close promptly; best-effort so a
                     // shutdown error never skips the final graceful teardown.
@@ -2399,7 +2538,7 @@ async fn relay_fallback_userspace_loop(
                     // `write_all` forever and pin the connection permit. The
                     // kernel splice path already polls the write fd against this
                     // idle bound; on elapse, break so the relay tears down.
-                    match timeout(idle_timeout, fallback_write.write_all(&client_buf[..n])).await {
+                    match timeout(idle_timeout, fallback_write.write_all(&arrived)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset => {
                             return Ok(FallbackRelayEnd::OriginReset);
@@ -2410,20 +2549,20 @@ async fn relay_fallback_userspace_loop(
                     idle_sleep.as_mut().reset(Instant::now() + idle_timeout);
                 }
             }
-            read = fallback_read.read(&mut fallback_buf), if !fallback_closed => {
-                let n = match read {
-                    Ok(n) => n,
+            read = read_arrived(fallback_read), if !fallback_closed => {
+                let arrived = match read {
+                    Ok(arrived) => arrived,
                     Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {
                         return Ok(FallbackRelayEnd::OriginReset);
                     }
                     Err(err) => return Err(err.into()),
                 };
-                if n == 0 {
+                if arrived.is_empty() {
                     fallback_closed = true;
                     let _ = client_write.shutdown().await;
                 } else {
                     // Same write-side idle bound as the client->fallback arm.
-                    match timeout(idle_timeout, client_write.write_all(&fallback_buf[..n])).await {
+                    match timeout(idle_timeout, client_write.write_all(&arrived)).await {
                         Ok(result) => result?,
                         Err(_) => break,
                     }
@@ -2449,6 +2588,19 @@ async fn graceful_close_fallback_halves(
         graceful_fin_then_drain(client_read, client_write),
         graceful_fin_then_drain(fallback_read, fallback_write),
     );
+}
+
+/// Makes the coming close of `client` an RST, because its origin ended with one. That
+/// discards unsent data, so first let the kernel transmit what the origin delivered
+/// before its RST (bounded; not waiting for ACKs), as the kernel splice does.
+async fn close_with_rst_once_sent(client: &TcpStream) {
+    let _ = timeout(GRACEFUL_FIN_DRAIN_BUDGET, async {
+        while has_unsent_data(client) {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    let _ = socket2::SockRef::from(client).set_linger(Some(Duration::ZERO));
 }
 
 /// Pre-PQ teardown: consume the buffered readers to recover the raw read halves,
@@ -2695,7 +2847,7 @@ fn fallback_idle_timeout() -> Duration {
 /// Idle backstop for a cap-shed fallback relay. Deliberately the SAME distribution
 /// as a healthy splice ([`fallback_idle_timeout`]) so a cap-shed close time is not a
 /// probe-separable "box at cap" tell (the anti-amplification bound is carried by the
-/// [`MAX_CONCURRENT_CAP_SHED_FALLBACKS`] concurrency ceiling, not a tighter idle).
+/// [`CAP_SHED_FALLBACK_SLOTS`] concurrency ceiling, not a tighter idle).
 /// A named indirection so the test pins THIS — a future revert to a separate tight
 /// band fails the guard instead of silently re-opening the disjoint-band tell.
 fn cap_shed_fallback_idle() -> Duration {
@@ -2960,7 +3112,7 @@ async fn handle_predialed_origin_read_error(
 ) -> HandshakeServerError {
     if err.kind() == io::ErrorKind::ConnectionReset {
         // Propagate the origin's explicit TCP RST to the client.
-        let _ = socket2::SockRef::from(&*client).set_linger(Some(Duration::ZERO));
+        close_with_rst_once_sent(client).await;
         if let Some(stream) = origin {
             graceful_close_tcp_stream(stream).await;
         }
@@ -3033,6 +3185,54 @@ where
         .await
         .map_err(|_| HandshakeServerError::OutboundConnectTimeout)?
         .map_err(HandshakeServerError::Io)
+}
+
+/// Tells whether a PX1Q can still follow once the origin has closed. The server
+/// cannot read the TLS records it bridges, so their order, size and timing must do.
+#[derive(Default)]
+struct PrePqExchange {
+    last_origin_data: Option<Instant>,
+    last_client_record: Option<Instant>,
+    /// The client's first record can be a Finished, which answers the whole flight.
+    answered_flight: bool,
+    /// Bytes the origin sent after such a record.
+    reply_bytes: usize,
+}
+
+impl PrePqExchange {
+    fn origin_data(&mut self, now: Instant, len: usize) {
+        self.last_origin_data = Some(now);
+        if self.answered_flight {
+            self.reply_bytes += len;
+        }
+    }
+
+    fn client_record(&mut self, now: Instant, min_rtt: Duration) {
+        if self.last_client_record.is_none() {
+            // A Finished comes a round trip after the flight. A record that overlaps
+            // the flight does not, and the rest of that flight is no reply to it. Half
+            // a round trip allows for an origin that sends more right after its flight.
+            self.answered_flight = self
+                .last_origin_data
+                .is_some_and(|sent| now.duration_since(sent) >= min_rtt / 2);
+        }
+        self.last_client_record = Some(now);
+    }
+
+    /// Until when to wait for PX1Q once the origin has closed.
+    ///
+    /// An origin that rejects the client sends two alerts at most, and the client must
+    /// see that close when a direct connection would. More, say session tickets or
+    /// HTTP/2 SETTINGS, means that the origin accepted the client's Finished: this is a
+    /// real client, whose PX1Q may have crossed the close.
+    fn px1q_deadline(&self, now: Instant) -> Instant {
+        match self.last_client_record {
+            Some(record) if self.reply_bytes > 2 * TLS13_ALERT_RECORD_LEN => {
+                record + PX1Q_AFTER_ORIGIN_CLOSE_GRACE
+            }
+            _ => now,
+        }
+    }
 }
 
 /// Tracks framing without buffering or re-segmenting the origin byte pump.
@@ -3124,7 +3324,7 @@ async fn run_authenticated_data_mode(
 
     let (client_read, mut client_write) = handshake.client.into_split();
     let (fallback_read, mut fallback_write) = handshake.fallback.into_split();
-    let mut client_records = TlsRecordReader::buffered(client_read);
+    let mut client_records = TlsRecordReader::buffered(client_read).tls13_only();
     let mut fallback_records = TlsRecordReader::buffered(fallback_read);
     // #1 (shrink the residency window): client->target plaintext is decrypted in
     // place into this buffer, so wrap it in `Zeroizing` to scrub on drop at every
@@ -3154,7 +3354,15 @@ async fn run_authenticated_data_mode(
     // leaving the client to read a FIN where it expects PX1K. `false` disables the
     // fallback->client select arm (mirroring the byte-limit pause already there),
     // so the loop proceeds on the client and deadline arms with no busy-spin.
+    // The wait lasts only while a PX1Q can still be under way: anyone else must see
+    // the origin's close when the origin closes, see `PrePqExchange`.
     let mut fallback_open = true;
+    // A failed forward write ends only that direction: what the origin sent before
+    // it closed, and the close itself, still arrive on the fallback->client arm.
+    let mut fallback_writable = true;
+    let mut origin_reset = false;
+    let mut px1q_started = false;
+    let mut exchange = PrePqExchange::default();
     // Reassembles the client's PQ rekey (PX1Q), now split across several
     // variable-length FramedChunk records (PAR-21). On this direction no
     // camouflage interleaves after the handshake — the client writes all chunks
@@ -3179,59 +3387,27 @@ async fn run_authenticated_data_mode(
     // Anchored as an absolute Instant so it also bounds a BLOCKED forward write
     // (via timeout_at below), not only an idle wait inside the select.
     let pre_pq_deadline = Instant::now() + fallback_idle_timeout();
+    let mut px1q_deadline = pre_pq_deadline;
 
-    loop {
+    // Leaves with the client bytes the origin has not seen, once this connection can
+    // only be a plain one: it then goes back to the bare origin splice below.
+    let mut unforwarded = loop {
         tokio::select! {
-            _ = sleep_until(pre_pq_deadline) => {
-                tracing::debug!(
-                    cid,
-                    "pre-PQ deadline reached before client PQ rekey; tearing down"
-                );
-                // Close both halves with a graceful drain->FIN, not a bare drop.
-                // The pre-PQ phase is still forwarding camouflage records to the
-                // fallback origin, so a stalled-but-trickling client may have
-                // unread RX buffered; dropping the sockets would make close() emit
-                // a RST — exactly the FIN/RST tell the relay-teardown gate forbids.
-                graceful_close_pre_pq(
-                    client_records,
-                    client_write,
-                    fallback_records,
-                    fallback_write,
-                )
-                .await;
-                return Ok(());
-            }
+            // A PX1Q that has arrived counts, whatever the origin did meanwhile, and
+            // a record sent ahead of the origin's flight is seen ahead of it.
+            biased;
             read = client_records.read_record_into(&mut client_record) => {
                 match read {
                     Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                        let (client_buffer, mut pending) = client_records.into_pending_parts();
-                        pending.extend_from_slice(client_buffer.buffer());
-                        let mut client = client_buffer.into_inner().reunite(client_write)
-                            .expect("paired client halves");
-                        let (fallback_buffer, mut reply) = fallback_records.into_pending_parts();
-                        reply.extend_from_slice(fallback_buffer.buffer());
-                        let fallback = fallback_buffer.into_inner().reunite(fallback_write)
-                            .expect("paired origin halves");
-                        // Drop/zeroize epoch-0 session keys and codecs one-way before
-                        // splicing to the origin, and release provisional replay admission.
-                        drop(handshake.session_keys);
-                        drop(client_open);
-                        drop(server_seal);
-                        drop(pending_replay.take());
-                        if !reply.is_empty() {
-                            if let Err(err) =
-                                write_all_with_handshake_timeout(&mut client, &reply).await
-                            {
-                                tokio::join!(
-                                    graceful_close_tcp_stream(client),
-                                    graceful_close_tcp_stream(fallback),
-                                );
-                                return Err(err);
-                            }
-                        }
-                        return Box::pin(relay_admitted_fallback(client, "", pending,
-                            Some(PredialedOrigin::Ready(fallback)), &mut admission)).await;
+                    // Not TLS framing, or the client's half-close: a client that has
+                    // PX1Q left to send does neither, and the origin must react to it.
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        break Vec::new();
                     }
                     Err(err) if client_records.at_record_boundary() && is_clean_close(&err) => {
                         graceful_close_pre_pq(
@@ -3274,7 +3450,12 @@ async fn run_authenticated_data_mode(
                             .push(&chunk_payload, pq_mode.request_frame_limit())
                         {
                             Ok(Some(payload)) => payload,
-                            Ok(None) => continue,
+                            Ok(None) => {
+                                // Only a real client can seal a chunk; the rest follows.
+                                px1q_started = true;
+                                px1q_deadline = pre_pq_deadline;
+                                continue;
+                            }
                             Err(err) => {
                                 tracing::debug!(cid, error = %err, "malformed PX1Q chunk framing; graceful teardown");
                                 graceful_close_pre_pq(
@@ -4073,66 +4254,20 @@ async fn run_authenticated_data_mode(
                             // TLS records against the origin must NOT elicit an early
                             // close distinguishing ParallaX from bare origin. Drop and
                             // zeroize epoch-0 keys/codecs + release pending_replay, and
-                            // hand off one-way to the fallback splice if origin is open.
-                            if fallback_open {
-                                let (client_buffer, mut pending_tail) =
-                                    client_records.into_pending_parts();
-                                pending_tail.extend_from_slice(client_buffer.buffer());
-                                let mut pending = Vec::with_capacity(
-                                    client_record.len().saturating_add(pending_tail.len()),
-                                );
-                                pending.extend_from_slice(&client_record);
-                                pending.extend_from_slice(&pending_tail);
-                                let mut client = client_buffer
-                                    .into_inner()
-                                    .reunite(client_write)
-                                    .expect("paired client halves");
-                                let (fallback_buffer, mut reply) =
-                                    fallback_records.into_pending_parts();
-                                reply.extend_from_slice(fallback_buffer.buffer());
-                                let fallback = fallback_buffer
-                                    .into_inner()
-                                    .reunite(fallback_write)
-                                    .expect("paired origin halves");
-                                drop(handshake.session_keys);
-                                drop(client_open);
-                                drop(server_seal);
-                                drop(pending_replay.take());
-                                if !reply.is_empty() {
-                                    if let Err(err) =
-                                        write_all_with_handshake_timeout(&mut client, &reply).await
-                                    {
-                                        tokio::join!(
-                                            graceful_close_tcp_stream(client),
-                                            graceful_close_tcp_stream(fallback),
-                                        );
-                                        return Err(err);
-                                    }
-                                }
-                                return Box::pin(relay_admitted_fallback(
-                                    client,
-                                    "",
-                                    pending,
-                                    Some(PredialedOrigin::Ready(fallback)),
-                                    &mut admission,
-                                ))
-                                .await;
-                            }
+                            // hand off one-way to the fallback splice.
                             tracing::debug!(
                                 cid,
                                 client_camouflage_records_before_pq,
                                 client_camouflage_bytes_before_pq,
                                 pre_pq_forward_limit = PRE_PQ_FALLBACK_FORWARD_RECORD_LIMIT,
-                                "client camouflage record cap reached before PQ rekey; tearing down"
+                                "client camouflage record cap reached before PQ rekey; handing off"
                             );
-                            graceful_close_pre_pq(
-                                client_records,
-                                client_write,
-                                fallback_records,
-                                fallback_write,
-                            )
-                            .await;
-                            return Ok(());
+                            break client_record.to_vec();
+                        }
+                        exchange.client_record(Instant::now(), min_rtt(client_write.as_ref()));
+                        if !fallback_open && !px1q_started {
+                            px1q_deadline =
+                                exchange.px1q_deadline(Instant::now()).min(pre_pq_deadline);
                         }
                         if client_camouflage_records_before_pq == 1
                             || client_camouflage_records_before_pq == 8
@@ -4145,7 +4280,7 @@ async fn run_authenticated_data_mode(
                                 "forwarding client camouflage record before ParallaX PQ rekey"
                             );
                         }
-                        if !fallback_open {
+                        if !fallback_writable {
                             continue;
                         }
                         match timeout_at(
@@ -4156,13 +4291,13 @@ async fn run_authenticated_data_mode(
                         {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) if is_write_peer_close(&err) => {
-                                let _ = err;
                                 tracing::debug!(
                                     cid,
-                                    "fallback origin closed on forward write before client PQ rekey; \
-                                     pausing fallback, still awaiting PX1Q"
+                                    error = %err,
+                                    "fallback origin closed on forward write before client PQ rekey"
                                 );
-                                fallback_open = false;
+                                fallback_writable = false;
+                                origin_reset |= err.kind() == io::ErrorKind::ConnectionReset;
                                 continue;
                             }
                             Ok(Err(err)) => {
@@ -4193,6 +4328,29 @@ async fn run_authenticated_data_mode(
                     }
                 }
             }
+            _ = sleep_until(px1q_deadline) => {
+                if !fallback_open {
+                    // No PX1Q can follow any more: end like the origin did.
+                    break Vec::new();
+                }
+                tracing::debug!(
+                    cid,
+                    "pre-PQ deadline reached before client PQ rekey; tearing down"
+                );
+                // Close both halves with a graceful drain->FIN, not a bare drop.
+                // The pre-PQ phase is still forwarding camouflage records to the
+                // fallback origin, so a stalled-but-trickling client may have
+                // unread RX buffered; dropping the sockets would make close() emit
+                // a RST — exactly the FIN/RST tell the relay-teardown gate forbids.
+                graceful_close_pre_pq(
+                    client_records,
+                    client_write,
+                    fallback_records,
+                    fallback_write,
+                )
+                .await;
+                return Ok(());
+            }
             // D5: forward the origin's camouflage handshake to the client as a
             // VERBATIM byte stream, preserving its native TCP segmentation — the
             // same byte-pump shape `relay_fallback_userspace_loop` produces on the
@@ -4214,36 +4372,8 @@ async fn run_authenticated_data_mode(
             }),
                 if fallback_open && fallback_bytes_before_pq < PRE_PQ_FALLBACK_STREAM_BYTE_LIMIT => {
                 let n = match read {
-                    // Origin half-closed (FIN) or reset before PX1Q arrived. This is
-                    // expected camouflage debris, not a failure: a real origin closes
-                    // a finished session on its own schedule. Disable this arm and keep
-                    // waiting for the client's PX1Q on the client arm; the splice was
-                    // only ever covering the camouflage handshake, and the server drops
-                    // the origin on PX1Q regardless. Bounded by `pre_pq_deadline` if
-                    // PX1Q never comes (an authenticated client that never rekeys hits
-                    // the existing graceful teardown).
-                    Ok(0) => {
-                        tracing::debug!(
-                            cid,
-                            fallback_bytes_before_pq,
-                            "fallback origin closed before client PQ rekey; pausing fallback reads, \
-                             still awaiting PX1Q"
-                        );
-                        fallback_open = false;
-                        continue;
-                    }
-                    Ok(n) => n,
-                    Err(ref err) if is_clean_close(err) => {
-                        tracing::debug!(
-                            cid,
-                            fallback_bytes_before_pq,
-                            "fallback origin closed before client PQ rekey; pausing fallback reads, \
-                             still awaiting PX1Q"
-                        );
-                        fallback_open = false;
-                        continue;
-                    }
-                    Err(err) => {
+                    Ok(n) if n > 0 => n,
+                    Err(err) if !is_clean_close(&err) => {
                         graceful_close_pre_pq(
                             client_records,
                             client_write,
@@ -4253,7 +4383,34 @@ async fn run_authenticated_data_mode(
                         .await;
                         return Err(HandshakeServerError::Io(err));
                     }
+                    // Origin half-closed (FIN) or reset before PX1Q arrived. This is
+                    // expected camouflage debris, not a failure: a real origin closes
+                    // a finished session on its own schedule. Disable this arm and keep
+                    // waiting for the client's PX1Q on the client arm; the splice was
+                    // only ever covering the camouflage handshake, and the server drops
+                    // the origin on PX1Q regardless. Bounded by `px1q_deadline`, which
+                    // has already passed if no PX1Q can be under way.
+                    closed => {
+                        fallback_open = false;
+                        origin_reset |= matches!(
+                            closed,
+                            Err(err) if err.kind() == io::ErrorKind::ConnectionReset
+                        );
+                        if !px1q_started {
+                            px1q_deadline =
+                                exchange.px1q_deadline(Instant::now()).min(pre_pq_deadline);
+                        }
+                        tracing::debug!(
+                            cid,
+                            fallback_bytes_before_pq,
+                            origin_reset,
+                            px1q_wait = ?px1q_deadline.saturating_duration_since(Instant::now()),
+                            "fallback origin closed before client PQ rekey"
+                        );
+                        continue;
+                    }
                 };
+                exchange.origin_data(Instant::now(), n);
                 let before = fallback_bytes_before_pq;
                 fallback_bytes_before_pq += n;
                 if before == 0 {
@@ -4330,7 +4487,70 @@ async fn run_authenticated_data_mode(
                 }
             }
         }
+    };
+
+    // An ordinary visitor of the origin from here on. Drop/zeroize epoch-0 session
+    // keys and codecs one-way before splicing to the origin, and release provisional
+    // replay admission.
+    drop(handshake.session_keys);
+    drop(client_open);
+    drop(server_seal);
+    drop(pending_replay.take());
+    let (client_buffer, partial_record) = client_records.into_pending_parts();
+    unforwarded.extend_from_slice(&partial_record);
+    unforwarded.extend_from_slice(client_buffer.buffer());
+    let mut client = client_buffer
+        .into_inner()
+        .reunite(client_write)
+        .expect("paired client halves");
+    let (fallback_buffer, mut reply) = fallback_records.into_pending_parts();
+    reply.extend_from_slice(fallback_buffer.buffer());
+    let mut fallback = fallback_buffer
+        .into_inner()
+        .reunite(fallback_write)
+        .expect("paired origin halves");
+    if fallback_writable {
+        match timeout_at(pre_pq_deadline, fallback.write_all(&unforwarded)).await {
+            Ok(sent) => {
+                origin_reset |= sent.is_err_and(|err| err.kind() == io::ErrorKind::ConnectionReset);
+            }
+            // Nothing may follow a record that went out in part.
+            Err(_) => {
+                tokio::join!(
+                    graceful_close_tcp_stream(client),
+                    graceful_close_tcp_stream(fallback),
+                );
+                return Ok(());
+            }
+        }
     }
+    if origin_reset {
+        // The bridge consumed the origin's RST, so the splice could not see it. What
+        // the origin sent before that still belongs to the client.
+        let _ = timeout(HANDSHAKE_TIMEOUT, fallback.read_to_end(&mut reply)).await;
+        let _ = write_all_with_handshake_timeout(&mut client, &reply).await;
+        close_with_rst_once_sent(&client).await;
+        drop(client);
+        graceful_close_tcp_stream(fallback).await;
+        return Ok(());
+    }
+    if !reply.is_empty() {
+        if let Err(err) = write_all_with_handshake_timeout(&mut client, &reply).await {
+            tokio::join!(
+                graceful_close_tcp_stream(client),
+                graceful_close_tcp_stream(fallback),
+            );
+            return Err(err);
+        }
+    }
+    Box::pin(relay_admitted_fallback(
+        client,
+        "",
+        Vec::new(),
+        Some(PredialedOrigin::Ready(fallback)),
+        &mut admission,
+    ))
+    .await
 }
 
 /// Who chose the egress target, so the outbound path's private-address policy is
@@ -11393,9 +11613,45 @@ mod tests {
             .unwrap();
     }
 
+    /// Nothing could end such a relay early, so it must not count as one that can.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
+    async fn admitted_fallback_on_the_kernel_splice_takes_no_pool_slot() {
+        crate::transport::tcp::server_relay_limits(false, 1).unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = origin_listener.local_addr().unwrap().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let admissions = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
+        let relay = tokio::spawn(async move {
+            relay_admitted_fallback(server, &fallback, Vec::new(), None, &mut Some(admission))
+                .await
+                .unwrap();
+        });
+        let (origin, _) = timeout(Duration::from_secs(5), origin_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!relay.is_finished());
+        assert_eq!(active_cap_shed_fallbacks(), 0);
+        assert_eq!(admissions.available_permits(), 1);
+        drop(peer);
+        drop(origin);
+        timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
     async fn full_fallback_pool_still_relays_an_admitted_connection() {
+        let _splices: Vec<_> = std::iter::from_fn(try_enter_kernel_splice_relay).collect();
         let slots: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
         assert!(!slots.is_empty());
         let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -11437,6 +11693,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
     async fn admitted_fallbacks_beyond_their_share_release_the_admission() {
+        let _splices: Vec<_> = std::iter::from_fn(try_enter_kernel_splice_relay).collect();
         let pool: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
         let share = ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(1));
         let held: Vec<_> = std::iter::from_fn(|| share.try_acquire().ok()).collect();
@@ -11472,6 +11729,45 @@ mod tests {
                 .is_err(),
             "the origin must not be dialed"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
+    async fn admitted_fallback_beyond_the_share_takes_the_slot_of_an_idle_relay() {
+        let _splices: Vec<_> = std::iter::from_fn(try_enter_kernel_splice_relay).collect();
+        let idle = try_enter_cap_shed_fallback().unwrap();
+        let idle = tokio::spawn(idle.run(std::future::pending::<()>()));
+        sleep(FALLBACK_MIN_AGE).await;
+        let pool: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
+        let share = ADMITTED_FALLBACK_SLOTS.get_or_init(|| Semaphore::new(1));
+        let held: Vec<_> = std::iter::from_fn(|| share.try_acquire().ok()).collect();
+        assert!(!pool.is_empty() && !held.is_empty());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = origin_listener.local_addr().unwrap().to_string();
+        let admissions = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
+        let relay = tokio::spawn(async move {
+            relay_admitted_fallback(server, &fallback, Vec::new(), None, &mut Some(admission))
+                .await
+                .unwrap();
+        });
+        let (origin, _) = timeout(Duration::from_secs(5), origin_listener.accept())
+            .await
+            .expect("the origin must answer every connection")
+            .unwrap();
+        assert_eq!(idle.await.unwrap(), None, "its slot must change hands");
+        assert_eq!(admissions.available_permits(), 1);
+        drop(peer);
+        drop(origin);
+        timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -16796,7 +17092,7 @@ mod tests {
     async fn cap_shed_fallback_relays_serverhello_not_bare_fin() {
         #[cfg(target_os = "linux")]
         let kernel_paths_before = {
-            crate::transport::tcp::server_relay_connection_limit(false, 1).unwrap();
+            crate::transport::tcp::server_relay_limits(false, 1).unwrap();
             // Prove the kernel selector could admit us: staying in userspace
             // must not pass merely because the kernel-splice budget is full.
             let slot = crate::transport::tcp::try_enter_kernel_splice_relay()
@@ -16852,12 +17148,106 @@ mod tests {
         relay_task.await.unwrap();
     }
 
+    /// An older relay must give way before a connection goes without the origin's reply.
+    #[tokio::test]
+    #[ignore = "requires loopback TCP sockets + mutates the process-global cap-shed budget"]
+    async fn full_cap_shed_pool_replaces_the_relay_idle_for_longest() {
+        async fn echo(peer: &mut TcpStream, bytes: &[u8]) {
+            let mut echoed = vec![0; bytes.len()];
+            timeout(Duration::from_secs(1), async {
+                peer.write_all(bytes).await.unwrap();
+                peer.read_exact(&mut echoed).await.unwrap();
+            })
+            .await
+            .expect("the origin must answer");
+            assert_eq!(echoed, bytes);
+        }
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (mut origin, _) = origin_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut read, mut write) = origin.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hello = client_hello_fixture_with_key_share("example.com", &[0x22; 32]);
+        let connect = || async {
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server_side, _) = listener.accept().await.unwrap();
+            let relay = timeout(
+                Duration::from_secs(1),
+                spawn_cap_shed_fallback(server_side, &origin_addr),
+            )
+            .await
+            .expect("a full fallback pool must not park accept");
+            echo(&mut peer, &hello).await;
+            (peer, relay)
+        };
+
+        let (mut active, _active_relay) = connect().await;
+        let (mut idle, idle_relay) = connect().await;
+        echo(&mut active, b"request").await;
+        let _newer: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
+        sleep(FALLBACK_MIN_AGE).await;
+
+        let (mut newcomer, _newcomer_relay) = connect().await;
+        let evicted = timeout(Duration::from_secs(1), idle_relay.unwrap());
+        assert_eq!(evicted.await.expect("not the longest idle").unwrap(), None);
+        assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
+        echo(&mut active, b"request").await;
+        echo(&mut newcomer, b"request").await;
+        assert_eq!(active_cap_shed_fallbacks(), MIN_FALLBACK_POOL);
+    }
+
+    /// Another connection may ask for the slot that an eviction frees before the one
+    /// that evicted runs on. Without that slot, the accept loop would stand still.
+    #[tokio::test]
+    #[ignore = "mutates the process-global cap-shed budget"]
+    async fn evicted_cap_shed_slot_goes_to_the_connection_that_evicted() {
+        /// A relay that leaves within its eviction, with another connection waiting.
+        struct Leaving {
+            slot: Mutex<Option<CapShedFallbackSlot>>,
+            other: Mutex<Option<CapShedFallbackSlot>>,
+        }
+        impl std::task::Wake for Leaving {
+            fn wake(self: Arc<Self>) {
+                drop(self.slot.lock().unwrap().take());
+                *self.other.lock().unwrap() = try_enter_cap_shed_fallback();
+            }
+        }
+
+        let slot = try_enter_cap_shed_fallback().unwrap();
+        let relay = Arc::clone(&slot.relay);
+        let leaving = Arc::new(Leaving {
+            slot: Mutex::new(Some(slot)),
+            other: Mutex::new(None),
+        });
+        let waker = Arc::clone(&leaving).into();
+        let evicted = relay.evicted.notified();
+        tokio::pin!(evicted);
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(evicted.as_mut().poll(&mut cx).is_pending());
+        sleep(FALLBACK_MIN_AGE).await;
+        let _newer: Vec<_> = std::iter::from_fn(try_enter_cap_shed_fallback).collect();
+
+        assert!(enter_cap_shed_fallback().await.is_some());
+        assert!(leaving.slot.lock().unwrap().is_none());
+        assert!(leaving.other.lock().unwrap().is_none());
+    }
+
     /// Saturation must neither spawn an over-budget relay nor park accept.
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires loopback TCP sockets + mutates the process-global cap-shed budget"]
     async fn cap_shed_saturation_does_not_block_the_listener() {
-        let slots: Vec<_> = (0..MAX_CONCURRENT_CAP_SHED_FALLBACKS)
+        let slots: Vec<_> = (0..MIN_FALLBACK_POOL)
             .map(|_| try_enter_cap_shed_fallback().expect("free fallback slot"))
             .collect();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -16999,7 +17389,8 @@ mod tests {
         }
         // The anti-DoS-amplification backstop is the hard concurrency ceiling, not a
         // tightened idle; pin it so a future edit cannot quietly remove it.
-        assert_eq!(MAX_CONCURRENT_CAP_SHED_FALLBACKS, 64);
+        assert_eq!(MIN_FALLBACK_POOL, 64);
+        assert_eq!(crate::transport::tcp::MAX_FALLBACK_POOL, 512);
     }
 
     #[tokio::test]
@@ -17017,9 +17408,14 @@ mod tests {
         let relay_task = tokio::spawn(async move {
             let (server_side, _) = parallax_listener.accept().await.unwrap();
             let fallback = TcpStream::connect(origin_addr).await.unwrap();
-            relay_fallback_with_idle_timeout(server_side, fallback, Duration::from_millis(30))
-                .await
-                .unwrap();
+            relay_fallback_with_idle_timeout(
+                server_side,
+                fallback,
+                Duration::from_millis(30),
+                try_enter_kernel_splice_relay(),
+            )
+            .await
+            .unwrap();
         });
 
         let mut client = TcpStream::connect(parallax_addr).await.unwrap();
@@ -18268,8 +18664,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "mutates the process-global cap-shed budget"]
     fn cap_shed_fallback_admission_enforces_budget_and_releases_on_drop() {
-        // The only non-ignored test that reserves the process-global semaphore.
         let baseline = active_cap_shed_fallbacks();
         assert_eq!(baseline, 0, "test fixture expects a quiescent counter");
 
@@ -18286,25 +18682,19 @@ mod tests {
             "dropping a slot must release the budget"
         );
 
-        // Saturate the budget: MAX_CONCURRENT_CAP_SHED_FALLBACKS slots are grantable,
-        // the next is refused (None), and the counter never exceeds the cap.
+        // Saturate the budget: MIN_FALLBACK_POOL slots are grantable, the next is
+        // refused (None), and the counter never exceeds the cap.
         let mut slots = Vec::new();
-        for _ in 0..MAX_CONCURRENT_CAP_SHED_FALLBACKS {
+        for _ in 0..MIN_FALLBACK_POOL {
             slots.push(try_enter_cap_shed_fallback().expect("within budget -> Some"));
         }
-        assert_eq!(
-            active_cap_shed_fallbacks(),
-            MAX_CONCURRENT_CAP_SHED_FALLBACKS
-        );
+        assert_eq!(active_cap_shed_fallbacks(), MIN_FALLBACK_POOL);
         assert!(
             try_enter_cap_shed_fallback().is_none(),
             "at the cap a further entry must be refused"
         );
         // A refused attempt must not consume a permit.
-        assert_eq!(
-            active_cap_shed_fallbacks(),
-            MAX_CONCURRENT_CAP_SHED_FALLBACKS
-        );
+        assert_eq!(active_cap_shed_fallbacks(), MIN_FALLBACK_POOL);
 
         // Release everything; the counter returns to baseline.
         drop(slots);
@@ -19968,6 +20358,42 @@ mod tests {
         }
     }
 
+    /// Closing with an RST discards unsent data, and the client would miss what its
+    /// origin had delivered before the RST.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rst_waits_until_the_kernel_has_sent_what_came_before_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // A small window at the client keeps most of the data in the server's kernel.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(16 * 1024).unwrap();
+        let mut peer = socket
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut client, _) = listener.accept().await.unwrap();
+        let data = vec![7; 256 * 1024];
+        client.write_all(&data).await.unwrap();
+
+        {
+            let closing = close_with_rst_once_sent(&client);
+            tokio::pin!(closing);
+            assert!(
+                timeout(Duration::from_millis(50), &mut closing)
+                    .await
+                    .is_err(),
+                "the client has not taken the data yet"
+            );
+            let mut received = vec![0; data.len()];
+            let ((), read) = tokio::join!(closing, peer.read_exact(&mut received));
+            read.unwrap();
+            assert_eq!(received, data);
+        }
+        drop(client);
+        let end = peer.read(&mut [0]).await.unwrap_err();
+        assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
+    }
+
     #[tokio::test]
     async fn fallback_relay_propagates_origin_tcp_rst_on_non_tls_probe() {
         let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -20051,6 +20477,353 @@ mod tests {
         drop(client);
         origin_task.await.unwrap();
         server_task.await.unwrap();
+    }
+
+    /// An authenticated connection waiting for PX1Q: the client's end, the origin's
+    /// end and the server task between them. The ServerHello is already forwarded.
+    async fn pre_pq_bridge() -> (
+        TcpStream,
+        TcpStream,
+        tokio::task::JoinHandle<Result<(), HandshakeServerError>>,
+    ) {
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (near, far) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            (near.unwrap(), far.unwrap().0)
+        }
+        let (peer, client) = pair().await;
+        let (fallback, origin) = pair().await;
+        let handshake = AuthenticatedHandshake {
+            client,
+            fallback,
+            client_hello: AuthenticatedHello {
+                sni: "example.com".into(),
+                x25519_key_share: [2; 32],
+                timestamp: current_unix_timestamp().unwrap(),
+                nonce: [0x93; 8],
+                transcript_fingerprint: [0x94; 32],
+            },
+            server_hello: ServerHello {
+                record_len: 0,
+                random: [0; 32],
+                session_id_range: 0..0,
+                tls13_selected: true,
+            },
+            session_keys: expand_epoch_keys([9; 32], 0, [10; 32], [11; 32]).unwrap(),
+            server_public_key: [6; 32],
+        };
+        let server = tokio::spawn(async move {
+            run_authenticated_data_mode(
+                handshake,
+                None,
+                &[],
+                Arc::new(crate::process_hardening::MaskedSecret::new(&[1; 32])),
+                PqMode::Legacy,
+                DataAeadPolicy::Auto,
+                PSK,
+                TrafficConfig::default(),
+                &UdpConfig::default(),
+                None,
+                78,
+                None,
+                None,
+            )
+            .await
+        });
+        (peer, origin, server)
+    }
+
+    /// `len` bytes of application-data records, as the origin's encrypted flight.
+    fn opaque_records(len: usize) -> Vec<u8> {
+        let mut record = vec![0x17, 3, 3];
+        record.extend_from_slice(&u16::try_from(len - TLS_HEADER_LEN).unwrap().to_be_bytes());
+        record.resize(len, 0xA5);
+        record
+    }
+
+    /// Everything `peer` receives until the connection ends, and how it ends.
+    async fn read_until_closed(peer: &mut TcpStream) -> (Vec<u8>, Result<(), io::ErrorKind>) {
+        let mut received = Vec::new();
+        let end = peer.read_to_end(&mut received).await;
+        (received, end.map(drop).map_err(|err| err.kind()))
+    }
+
+    #[tokio::test]
+    async fn pre_pq_origin_that_rejects_the_client_closes_it_at_once() {
+        let flight = opaque_records(3000);
+        let alert = opaque_records(24);
+        // What the client sends, what the origin still answers, whether it resets.
+        for (sent, answer, reset) in [
+            (opaque_records(58), alert.as_slice(), false),
+            (vec![0x15, 3, 3, 0, 2, 2, 40], &[], false),
+            (opaque_records(58), alert.as_slice(), true),
+            (Vec::new(), &[], false),
+        ] {
+            let (mut peer, mut origin, server) = pre_pq_bridge().await;
+            origin.write_all(&flight).await.unwrap();
+            let mut received = vec![0; flight.len()];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, flight);
+            if !sent.is_empty() {
+                peer.write_all(&sent).await.unwrap();
+                let mut forwarded = vec![0; sent.len()];
+                origin.read_exact(&mut forwarded).await.unwrap();
+                assert_eq!(forwarded, sent);
+            }
+            origin.write_all(answer).await.unwrap();
+            if reset {
+                // Let the answer leave before the abort discards the send queue.
+                sleep(Duration::from_millis(50)).await;
+                socket2::SockRef::from(&origin)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+            }
+            drop(origin);
+
+            let (rest, end) = timeout(Duration::from_secs(1), read_until_closed(&mut peer))
+                .await
+                .expect("the client must see the origin's close when the origin does");
+            assert_eq!(rest, answer);
+            let expected = if reset {
+                Err(io::ErrorKind::ConnectionReset)
+            } else {
+                Ok(())
+            };
+            assert_eq!(end, expected);
+            drop(peer);
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_pq_record_sent_before_the_origin_flight_earns_no_wait() {
+        // A client cannot answer a flight it has not received. The flight that
+        // follows such a record is no sign that the origin accepted it.
+        let (mut peer, mut origin, server) = pre_pq_bridge().await;
+        let early = opaque_records(58);
+        peer.write_all(&early).await.unwrap();
+        let mut forwarded = vec![0; early.len()];
+        origin.read_exact(&mut forwarded).await.unwrap();
+        let answer = [opaque_records(3000), opaque_records(24)].concat();
+        origin.write_all(&answer).await.unwrap();
+        drop(origin);
+
+        let (received, end) = timeout(Duration::from_secs(1), read_until_closed(&mut peer))
+            .await
+            .expect("the origin's close must reach the client at once");
+        assert_eq!((received, end), (answer, Ok(())));
+        drop(peer);
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_pq_origin_close_after_accepting_the_client_waits_briefly_for_px1q() {
+        // The client may acknowledge the origin's SETTINGS before or after the close.
+        // PX1Q follows its last record, so the wait starts there.
+        async fn case(before_close: bool, after_close: bool) {
+            let grace = PX1Q_AFTER_ORIGIN_CLOSE_GRACE;
+            let acknowledgement = opaque_records(31);
+            let (mut peer, mut origin, server) = pre_pq_bridge().await;
+            let flight = opaque_records(3000);
+            origin.write_all(&flight).await.unwrap();
+            let mut received = vec![0; flight.len()];
+            peer.read_exact(&mut received).await.unwrap();
+            let finished = opaque_records(58);
+            peer.write_all(&finished).await.unwrap();
+            let mut forwarded = vec![0; finished.len()];
+            origin.read_exact(&mut forwarded).await.unwrap();
+            // Session tickets, then a close: PX1Q may be on its way already.
+            let tickets = opaque_records(400);
+            origin.write_all(&tickets).await.unwrap();
+            peer.read_exact(&mut received[..tickets.len()])
+                .await
+                .unwrap();
+            if before_close {
+                peer.write_all(&acknowledgement).await.unwrap();
+                origin.read_exact(&mut forwarded[..31]).await.unwrap();
+            }
+            drop(origin);
+            if after_close {
+                sleep(grace / 2).await;
+                peer.write_all(&acknowledgement).await.unwrap();
+            }
+
+            let started = Instant::now();
+            let end = timeout(grace * 2, read_until_closed(&mut peer))
+                .await
+                .expect("without a PX1Q the origin's close must reach the client");
+            assert_eq!(end, (Vec::new(), Ok(())));
+            assert!(started.elapsed() >= grace * 3 / 4);
+            drop(peer);
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        tokio::join!(case(false, false), case(true, false), case(false, true));
+    }
+
+    #[test]
+    fn px1q_is_awaited_only_from_a_client_that_the_origin_accepted() {
+        const CLIENT: usize = 0;
+        let rtt = Duration::from_millis(80);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Client records and origin bytes with their times in ms, the last of them at
+        // the origin's close, and until when PX1Q may still come.
+        for (what, events, until) in [
+            (
+                "no reply to the Finished",
+                &[(0, 3000), (80, CLIENT)][..],
+                80,
+            ),
+            ("two alerts", &[(0, 3000), (80, CLIENT), (90, 48)], 90),
+            ("tickets", &[(0, 3000), (80, CLIENT), (90, 400)], 80 + 2000),
+            (
+                "a reply on both sides of a client record",
+                &[(0, 3000), (80, CLIENT), (81, 33), (82, CLIENT), (83, 34)],
+                82 + 2000,
+            ),
+            ("a record before the flight", &[(0, CLIENT), (5, 3000)], 5),
+            (
+                "a record within the flight",
+                &[(0, 1500), (5, CLIENT), (6, 1500), (7, 24)],
+                7,
+            ),
+            (
+                "SETTINGS right after the flight",
+                &[(0, 3000), (30, 60), (80, CLIENT), (90, 400)],
+                80 + 2000,
+            ),
+            (
+                "a client record without a reply",
+                &[(0, 3000), (80, CLIENT), (90, 400), (170, CLIENT), (171, 24)],
+                170 + 2000,
+            ),
+        ] {
+            let mut exchange = PrePqExchange::default();
+            for &(ms, bytes) in events {
+                match bytes {
+                    CLIENT => exchange.client_record(at(ms), rtt),
+                    bytes => exchange.origin_data(at(ms), bytes),
+                }
+            }
+            let close = at(events.last().unwrap().0);
+            assert_eq!(exchange.px1q_deadline(close), at(until), "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_pq_client_receives_what_the_origin_sent_before_its_reset() {
+        let alert = opaque_records(24);
+        // Either ends the bridge while the alert is still unread.
+        for (next, half_close) in [(opaque_records(58), true), (vec![0x16, 3, 3, 0, 32], false)] {
+            let (mut peer, mut origin, server) = pre_pq_bridge().await;
+            origin.write_all(&opaque_records(3000)).await.unwrap();
+            peer.read_exact(&mut [0; 3000]).await.unwrap();
+            peer.write_all(&opaque_records(58)).await.unwrap();
+            origin.read_exact(&mut [0; 58]).await.unwrap();
+            // None of this waits, so the server finds all of it at once.
+            origin.write_all(&alert).await.unwrap();
+            socket2::SockRef::from(&origin)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(origin);
+            peer.write_all(&next).await.unwrap();
+            if half_close {
+                peer.shutdown().await.unwrap();
+            }
+
+            let end = timeout(Duration::from_secs(1), read_until_closed(&mut peer))
+                .await
+                .expect("the origin's reset must reach the client at once");
+            assert_eq!(end, (alert.clone(), Err(io::ErrorKind::ConnectionReset)));
+            drop(peer);
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_pq_foreign_record_header_reaches_the_origin_without_its_payload() {
+        // An origin rejects a wrong version or type from the header alone.
+        for header in [
+            [0x17, 5, 5, 0, 32],
+            [0x99, 3, 3, 0, 32],
+            [0x16, 3, 3, 0, 32],
+        ] {
+            let (mut peer, mut origin, server) = pre_pq_bridge().await;
+            for byte in header {
+                peer.write_all(&[byte]).await.unwrap();
+            }
+            let mut forwarded = [0; 5];
+            timeout(Duration::from_secs(1), origin.read_exact(&mut forwarded))
+                .await
+                .expect("the origin must see the header it would reject")
+                .unwrap();
+            assert_eq!(forwarded, header);
+            let alert = opaque_records(24);
+            origin.write_all(&alert).await.unwrap();
+            drop(origin);
+            let (received, end) = timeout(Duration::from_secs(1), read_until_closed(&mut peer))
+                .await
+                .expect("the origin's close must reach the client at once");
+            assert_eq!((received, end), (alert, Ok(())));
+            drop(peer);
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_pq_client_half_close_still_receives_the_whole_origin_reply() {
+        // At a record boundary, and in the middle of a record.
+        for sent in [opaque_records(58), opaque_records(58)[..20].to_vec()] {
+            let (mut peer, mut origin, server) = pre_pq_bridge().await;
+            peer.write_all(&sent).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut forwarded = Vec::new();
+            timeout(Duration::from_secs(1), origin.read_to_end(&mut forwarded))
+                .await
+                .expect("the origin must see the client's half-close")
+                .unwrap();
+            assert_eq!(forwarded, sent);
+            // The origin answers after the half-close, in two parts.
+            let reply = opaque_records(822);
+            origin.write_all(&reply[..127]).await.unwrap();
+            sleep(Duration::from_millis(50)).await;
+            origin.write_all(&reply[127..]).await.unwrap();
+            drop(origin);
+
+            let (received, end) = timeout(Duration::from_secs(1), read_until_closed(&mut peer))
+                .await
+                .expect("the reply must end when the origin closes");
+            assert_eq!((received, end), (reply, Ok(())));
+            drop(peer);
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
     }
 
     #[tokio::test]

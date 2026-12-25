@@ -96,6 +96,7 @@ pub struct TlsRecordReader<R> {
     record: WipeOnDrop,
     payload_len: Option<usize>,
     payload_pos: usize,
+    tls13_only: bool,
 }
 
 /// Read-side buffer capacity for long-lived data-phase record readers.
@@ -116,7 +117,16 @@ impl<R> TlsRecordReader<R> {
             record: WipeOnDrop::default(),
             payload_len: None,
             payload_pos: 0,
+            tls13_only: false,
         }
+    }
+
+    /// Accepts only what a TLS 1.3 client sends after its hello if it carries on:
+    /// application data and the one-byte ChangeCipherSpec. Any other header fails with
+    /// [`std::io::ErrorKind::InvalidData`], without a wait for the payload it announces.
+    pub fn tls13_only(mut self) -> Self {
+        self.tls13_only = true;
+        self
     }
 
     pub fn into_inner(self) -> R {
@@ -196,6 +206,18 @@ where
                     format!("invalid TLS record header: {err}"),
                 )
             })?;
+            if self.tls13_only
+                && (parsed.legacy_version != TLS_LEGACY_VERSION
+                    || !matches!(
+                        (parsed.content_type, parsed.payload_len),
+                        (TLS_CONTENT_APPLICATION_DATA, _) | (0x14, 1)
+                    ))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "not a TLS 1.3 record header",
+                ));
+            }
             self.record.clear();
             if self.record.capacity() < parsed.total_len {
                 self.record.reserve(parsed.total_len);
@@ -289,6 +311,38 @@ mod tests {
         buffered.read_exact(&mut tail).await.unwrap();
         prefix.extend_from_slice(&tail);
         assert_eq!(prefix, wire);
+    }
+
+    #[tokio::test]
+    async fn tls13_only_reader_rejects_a_foreign_header_before_its_payload() {
+        for (header, accepted) in [
+            ([0x17, 3, 3, 0, 1], true),
+            ([0x14, 3, 3, 0, 1], true),
+            ([0x14, 3, 3, 0, 2], false),
+            ([0x15, 3, 3, 0, 2], false),
+            ([0x16, 3, 3, 0, 1], false),
+            ([0x17, 5, 5, 0, 1], false),
+            ([0x17, 3, 1, 0, 1], false),
+            ([0x99, 3, 3, 0, 1], false),
+        ] {
+            let (mut writer, reader) = tokio::io::duplex(64);
+            writer.write_all(&header).await.unwrap();
+            let mut records = TlsRecordReader::buffered(reader).tls13_only();
+            let mut record = Vec::new();
+            let outcome = records
+                .try_read_record_into(&mut record)
+                .await
+                .map(|read| read.unwrap_err().kind());
+            if accepted {
+                assert_eq!(outcome, None, "the payload is still to come");
+                writer.write_all(&[7]).await.unwrap();
+                records.read_record_into(&mut record).await.unwrap();
+                assert_eq!(record, [&header[..], &[7]].concat());
+            } else {
+                assert_eq!(outcome, Some(std::io::ErrorKind::InvalidData));
+                assert_eq!(records.into_pending_parts().1, header);
+            }
+        }
     }
     use tokio::io::AsyncWriteExt;
 
