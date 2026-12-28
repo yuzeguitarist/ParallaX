@@ -162,7 +162,7 @@ enum Command {
         #[arg(long, conflicts_with = "allow_targets")]
         data_target: Option<String>,
         /// Authorized forwarding target rule (<host-pattern>:<port-spec>, repeatable).
-        /// Defaults to ["*:80", "*:443"] when neither --data-target nor --allow-target is set.
+        /// Without it, clients may reach every public address and port.
         #[arg(
             long = "allow-target",
             value_name = "RULE",
@@ -397,21 +397,16 @@ fn check_config(
         if let Some(server) = cfg.server.as_ref() {
             if server.data_target.is_some() {
                 println!("forwarding policy: fixed server.data_target");
+            } else if cfg.has_unrestricted_forwarding_target() {
+                println!(
+                    "forwarding policy: every public address and port \
+                     (server.allowed_targets can narrow it)"
+                );
             } else {
                 println!(
                     "forwarding policy: allowlist ({} rule(s))",
                     server.allowed_targets.len()
                 );
-                if cfg.has_unrestricted_forwarding_target() {
-                    println!(
-                        "warning: server.allowed_targets allows every public address on every port \
-                         (private/internal IPs stay blocked)."
-                    );
-                    println!(
-                        "         Prefer explicit host/port rules (e.g. [\"*:80\", \"*:443\"]) \
-                         or a fixed server.data_target unless arbitrary ports are required."
-                    );
-                }
             }
         }
     }
@@ -528,6 +523,7 @@ struct InitOptions {
 }
 
 enum InitForwardingPolicy {
+    Unrestricted,
     Fixed(String),
     Allowlist(Vec<AllowedTarget>),
 }
@@ -546,7 +542,7 @@ impl InitForwardingPolicy {
             return Ok(Self::Fixed(target));
         }
         if allow_targets.is_empty() {
-            return Ok(Self::Allowlist(AllowedTarget::default_web_targets()));
+            return Ok(Self::Unrestricted);
         }
         let parsed = allow_targets
             .into_iter()
@@ -560,6 +556,7 @@ impl InitForwardingPolicy {
 
     fn render_server_toml_line(&self) -> String {
         match self {
+            Self::Unrestricted => String::new(),
             Self::Fixed(target) => format!("data_target = {}\n", toml_basic_string(target)),
             Self::Allowlist(rules) => {
                 let items: Vec<String> = rules
@@ -1230,7 +1227,7 @@ fn generate_config_template(
     fallback_addr: &str,
     sni: &str,
 ) -> anyhow::Result<GeneratedConfig> {
-    let forwarding = InitForwardingPolicy::Allowlist(AllowedTarget::default_web_targets());
+    let forwarding = InitForwardingPolicy::Unrestricted;
     Ok(render_inline_config(
         server_listen,
         client_listen,
@@ -2973,8 +2970,8 @@ mod tests {
     }
 
     #[test]
-    fn write_init_config_emits_default_web_allowlist_and_supports_overrides() {
-        // Default: allowed_targets = ["*:80", "*:443"], no data_target.
+    fn write_init_config_restricts_targets_only_on_request() {
+        // Default: clients choose any public target.
         let dir_default = tempfile::tempdir().unwrap();
         write_init_config(
             "example.com",
@@ -2991,13 +2988,9 @@ mod tests {
         let default_cfg = Config::load(dir_default.path().join("parallax.server.toml")).unwrap();
         let default_server = default_cfg.server.as_ref().unwrap();
         assert!(default_server.data_target.is_none());
-        assert_eq!(
-            default_server.allowed_targets,
-            AllowedTarget::default_web_targets()
-        );
-        assert!(!default_cfg.has_unrestricted_forwarding_target());
+        assert!(default_cfg.has_unrestricted_forwarding_target());
 
-        // Fixed --data-target emits data_target and empty allowed_targets.
+        // --data-target fixes the target.
         let dir_fixed = tempfile::tempdir().unwrap();
         write_init_config(
             "example.com",
@@ -3015,7 +3008,7 @@ mod tests {
         let fixed_cfg = Config::load(dir_fixed.path().join("parallax.server.toml")).unwrap();
         let fixed_server = fixed_cfg.server.as_ref().unwrap();
         assert_eq!(fixed_server.data_target.as_deref(), Some("127.0.0.1:9000"));
-        assert!(fixed_server.allowed_targets.is_empty());
+        assert!(!fixed_cfg.has_unrestricted_forwarding_target());
 
         // Repeatable --allow-target emits exact custom rules.
         let dir_custom = tempfile::tempdir().unwrap();

@@ -2677,7 +2677,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    #[ignore = "requires loopback TCP sockets"]
     async fn tune_tcp_stream_applies_retransmit_timeout() {
         use socket2::SockRef;
 

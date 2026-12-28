@@ -870,12 +870,12 @@ performs name resolution. The `CONNECT` record is size-shaped to one of
 `port` admits the target whatever public address the name resolves to. A target that
 only address rules can admit needs one for every address it resolves to. The
 private/NAT64 SSRF denylist (§13) applies to every resolved address in both cases.
-The policy has no built-in default: `plx init` writes `["*:80", "*:443"]`, and a
-configuration without `data_target` and rules is refused. Any unauthorized or denied
+The policy is optional: without it, every public target is allowed. An empty list is
+refused at startup. Any unauthorized or denied
 destination fails closed (`OutboundTargetDenied` on single-stream relays, or a
 stream `RESET` on multiplexed relays) with zero external tell (I2) and without
 logging the target. If the server is configured with a fixed `data_target`
-(§22.1, mutually exclusive with `allowed_targets`, reverse-proxy mode), it
+(§22.1, reverse-proxy mode, in which `allowed_targets` has no effect), it
 **ignores** the client's `host:port` and dials `data_target` instead — the
 message is still parsed and validated identically, only the dialed destination
 differs. The `initial_payload` (if any) is forwarded to whichever target is
@@ -2481,10 +2481,8 @@ export failed), `Derive`.
 `MissingConnectTarget`, `OutboundTargetDenied`, `BlockingTask`. Every one of
 these terminates or splices indistinguishably. `OutboundTargetDenied` covers
 both private/NAT64 SSRF denylist blocks and `server.allowed_targets` policy
-rejections post-auth with zero external tell (I2); at startup, server
-configuration fails closed with `ConfigError::EmptyForwardingPolicy` (neither
-`data_target` nor non-empty `allowed_targets` set) or
-`ConfigError::ConflictingForwardingPolicy` (both set).
+rejections post-auth with zero external tell (I2). An empty `allowed_targets` list
+fails at startup with `ConfigError::EmptyAllowedTargets`.
 
 ---
 
@@ -2589,11 +2587,10 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
   cannot pre-create the predictable parent.
 - **Constant time.** Auth-tag and marker comparisons, and the X25519 zero-check,
   MUST be constant-time.
-- **Fail-closed egress target authorization.** Because a listener shares its
-  static authentication credentials across clients (§18.1), server configs fail
-  closed at startup unless either fixed `data_target` or a non-empty
-  `allowed_targets` policy is configured. The
-  server enforces `allowed_targets` uniformly across single-stream TCP
+- **Egress target authorization.** Because a listener shares its static
+  authentication credentials across clients (§18.1), an operator can limit the
+  targets that they are good for with `allowed_targets`. The
+  server enforces it uniformly across single-stream TCP
   `CONNECT`, TCP mux `OPEN`, QUIC mux substreams, and UDP `PX1A` associations
   (§6.1, canonicalizing IPv4-mapped IPv6 so IPv6-only CIDRs never match
   `::ffff:<ipv4>`), limiting shared-PSK forward-proxy
@@ -2862,10 +2859,10 @@ accept_language = "en-US,en;q=0.9"   # optional; overrides the H2/H3 camouflage 
 listen = "0.0.0.0:443"
 fallback_addr = "cloudflare.com:443"  # origin-splice target; MUST be reachable & serve a cert valid for `sni`
 pq_mode = "standard"                 # standard (default), fortress, or absolute. Must match client
-data_target = "host:port"             # OPTIONAL (mutually exclusive with `allowed_targets`). If set, every
+data_target = "host:port"             # OPTIONAL. If set, every
                                       #   authenticated TCP tunnel is relayed to THIS fixed target and client
                                       #   CONNECT targets are ignored (reverse-proxy mode; UDP PX1A is refused).
-allowed_targets = ["*:80", "*:443"]   # REQUIRED (non-empty) when `data_target` is unset (fail-closed). Rules
+allowed_targets = ["*:80", "*:443"]   # OPTIONAL. Default: every public target (`["*:*"]`). Rules
                                       #   use `<host-pattern>:<port-spec>` (`example.com:443`, `*.example.com:8000-8443`,
                                       #   `203.0.113.0/24:443`, `[2001:db8::/32]:*`, `*:443`, `*:*`). Enforced on
                                       #   TCP CONNECT, TCP/QUIC mux, and UDP PX1A; never weakens the SSRF denylist.
@@ -2907,9 +2904,8 @@ recv_buffer_bytes = <bytes>           # OPTIONAL. SO_RCVBUF for the UDP carrier 
 ### 22.2 CLI (reference)
 
 `plx init <domain>` generates a paired client+server config with matching keys
-(0600) and defaults `server.allowed_targets` to `["*:80", "*:443"]` unless
-customized via mutually exclusive `--data-target <HOST:PORT>` or repeatable
-`--allow-target <RULE>` flags. `--pq-mode fortress` or `--pq-mode absolute` selects the same upgraded
+(0600). `--data-target <HOST:PORT>` or the repeatable `--allow-target <RULE>` sets the
+server's targets (§22.1). `--pq-mode fortress` or `--pq-mode absolute` selects the same upgraded
 profile on both sides. The `absolute` public and secret identity fields
 respectively encode 2592 + 64 and 4896 + 128 concatenated raw key bytes in base64.
 The reference CLI and TOML parser accept `legacy`, `frodo`, and `high` as
@@ -2933,10 +2929,8 @@ enforces 0600. A referenced secret sidecar (file/env/sealed) that exists but has
 insecure permissions or a foreign owner makes `plx check` **fail** (it is never
 downgraded to "secret unavailable on this host", which would print `ok` while
 saying nothing about the exposed file), and the check prints the low-entropy-PSK
-verdict (§18), validates the server forwarding policy (`data_target` vs
-non-empty `allowed_targets`), reports the active policy, and warns when an
-unrestricted wildcard rule (`"*:*"` or an equivalent all-hosts/all-ports CIDR
-rule) is configured. Other subcommands: `serve`, `client`, `keygen`, `crypto-self-test`, `speed`,
+verdict (§18) and reports the
+active forwarding policy. Other subcommands: `serve`, `client`, `keygen`, `crypto-self-test`, `speed`,
 `netmatrix`, `bench`, `config-template`, `probe`, `seal`.
 
 ---
@@ -3018,7 +3012,7 @@ Role-specific obligations:
   `fallback_addr`, relay the origin's real TLS handshake to the client, and take
   the connection over only on a valid `PX1Q`, and MUST enforce fail-closed
   outbound target authorization (a fixed `data_target`, which the operator may
-  point at a private address, or else `allowed_targets` plus mandatory
+  point at a private address, or else any configured `allowed_targets` plus mandatory
   private/NAT64 SSRF screening of the client's target, §6.1/§6.7/§22.1) with no
   external rejection tell (I2). It needs **no** TLS certificate of
   its own, but DOES hold the ParallaX X25519 static key and ML-DSA-87 identity

@@ -144,7 +144,7 @@ By default, `plx init` keeps secret bytes out of the main configs and writes fou
 - `parallax.server.toml` and `parallax.client.toml` (public parameters plus secret references)
 - `parallax.server.secrets.toml` and `parallax.client.secrets.toml` (git-ignored sidecars holding the 32-byte PSK, X25519 key pair, and ML-DSA-87 identity keys)
 
-Pass `--inline-secrets` to embed secrets directly, `--pq-mode fortress` or `--pq-mode absolute` to select a stronger post-quantum profile, or `--enable-quic` to opt into the experimental QUIC plane. Generated server configs write a fail-closed default `allowed_targets = ["*:80", "*:443"]` (HTTP/HTTPS forwarding only); customize with repeatable `--allow-target <RULE>` flags or switch to fixed reverse-proxy mode with `--data-target <HOST:PORT>`.
+Pass `--inline-secrets` to embed secrets directly, `--pq-mode fortress` or `--pq-mode absolute` to select a stronger post-quantum profile, or `--enable-quic` to opt into the experimental QUIC plane. Clients may reach every public target through a new server; `--allow-target <RULE>` (repeatable) limits them to the targets you name, and `--data-target <HOST:PORT>` sends every tunnel to one fixed target.
 
 To bind server secrets to the VPS hardware at rest, seal the config under a host-local key (see [Secret handling and config threat model](./SECURITY.md#secret-handling--config-threat-model)):
 
@@ -183,11 +183,9 @@ Every command supports `--help`.
 ```text
 plx check [-c parallax.toml] [--require-secrets] [--server-listener]
     Validate config syntax, required sections, key lengths, traffic bounds,
-    loopback-only client listen addresses, server SNI allowlist, server
-    forwarding policy (data_target or non-empty allowed_targets), and Unix
+    loopback-only client listen addresses, server SNI allowlist, and Unix
     secret-file permissions. Reports the configured crypto profile, data AEAD
-    policy, active forwarding policy (warning if an unrestricted "*:*" wildcard
-    is present), and QUIC setting. With --require-secrets, unresolved references
+    policy, forwarding policy, and QUIC setting. With --require-secrets, unresolved references
     exit nonzero. With --server-listener, prints only bind address and UDP flag.
 
 plx keygen
@@ -231,8 +229,8 @@ plx init <DEST> [--server-addr ...] [--server-listen ...]
                 [--data-target HOST:PORT | --allow-target RULE ...]
                 [-o DIR] [--inline-secrets] [--enable-quic]
     Generate paired configs with fresh key material. Writes 0600 sidecar
-    secret files by default and defaults server.allowed_targets to
-    ["*:80", "*:443"] unless --data-target or --allow-target is specified.
+    secret files by default. --allow-target limits the targets that clients may
+    choose; without it, every public target is allowed.
 
 plx seal [-c parallax.toml] [--output BUNDLE] [--host-key PATH]
          [--remove-generated-sidecar]
@@ -269,7 +267,7 @@ max_concurrent_streams = 16
 [server]
 listen = "0.0.0.0:443"
 fallback_addr = "cloudflare.com:443"
-allowed_targets = ["*:80", "*:443"]
+# allowed_targets = ["*:80", "*:443"]  # optional; without it, every public target
 private_key = { file = "parallax.server.secrets.toml#private_key" }
 identity_secret_key = { file = "parallax.server.secrets.toml#identity_secret_key" }
 replay_cache_path = "/var/lib/parallax/parallax-replay.cache"
@@ -315,7 +313,8 @@ psk = { sealed = "parallax.toml.secrets.enc#config-<hash>.psk" }  # written by `
 
 #### Operational notes
 
-- **Fail-closed forwarding policy (upgrade note):** Server configs must configure either `server.data_target` (fixed reverse-proxy) or a non-empty `server.allowed_targets` allowlist (default `["*:80", "*:443"]`), never both. Pre-existing server configs that omit both now fail `plx check` and `plx serve` (`EmptyForwardingPolicy`) until updated; `allowed_targets` never weakens the built-in private/NAT64 SSRF denylist.
+- **Limiting targets (optional):** Without `server.allowed_targets`, clients may reach every public address and port. A list such as `["*:80", "*:443"]` limits what somebody who got hold of the client credentials can use the server for. Private and internal addresses stay blocked either way.
+- **Upgrade the server first:** `traffic.max_concurrent_streams` now defaults to 16 instead of 4. A client that opens more streams per session than its server accepts has the surplus reset.
 - **Durable replay journal:** On Unix, `replay_cache_path` must live on a writable local filesystem that supports syncing both the journal file and its parent directory. Any sync failure rejects the authenticated handshake.
 - **Custom NAT64 prefixes:** If your network uses an operator-specific NAT64 prefix (including a more-specific prefix inside `64:ff9b:1::/48`), set `nat64_prefixes = ["2606:4700:1234::/96"]` in `[server]` so embedded IPv4 private/metadata checks apply. Supported prefix lengths are 32, 40, 48, 56, 64, and 96.
 - See the complete schema in [`ParallaX-DeepWiki/Configuration-Reference.md`](./ParallaX-DeepWiki/Configuration-Reference.md).

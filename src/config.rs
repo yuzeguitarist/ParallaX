@@ -167,15 +167,10 @@ pub enum ConfigError {
     #[error("server.authorized_sni must not be empty")]
     EmptyAuthorizedSni,
     #[error(
-        "server must declare a forwarding policy: set either server.data_target (fixed target) \
-         or non-empty server.allowed_targets (e.g. [\"*:80\", \"*:443\"])"
+        "server.allowed_targets must not be empty: leave it out to allow every public target, \
+         or list rules (e.g. [\"*:80\", \"*:443\"])"
     )]
-    EmptyForwardingPolicy,
-    #[error(
-        "server.data_target and server.allowed_targets cannot both be set \
-         (data_target overrides every client-requested target)"
-    )]
-    ConflictingForwardingPolicy,
+    EmptyAllowedTargets,
     #[error("server.replay_cache_capacity must be at least 1")]
     InvalidReplayCacheCapacity,
     #[error("server.max_concurrent_per_source_v4/v6 must be at least 1")]
@@ -973,27 +968,13 @@ impl<'de> Deserialize<'de> for AllowedTarget {
 }
 
 impl AllowedTarget {
-    /// Explicit wildcard rule (`"*:*"`), authorizing any public destination/port
-    /// subject to the server's runtime SSRF denylist.
+    /// The rule `"*:*"`: any public destination and port, subject to the server's
+    /// runtime SSRF denylist.
     pub fn any() -> Self {
         Self {
             host: AllowedHost::Any,
             port: AllowedPort::Any,
         }
-    }
-
-    /// Safe default web-proxy allowlist emitted by `plx init` (`["*:80", "*:443"]`).
-    pub fn default_web_targets() -> Vec<Self> {
-        vec![
-            Self {
-                host: AllowedHost::Any,
-                port: AllowedPort::Range(80, 80),
-            },
-            Self {
-                host: AllowedHost::Any,
-                port: AllowedPort::Range(443, 443),
-            },
-        ]
     }
 
     /// True when this rule authorizes all ports (`*` or `1-65535`) across all
@@ -1131,10 +1112,9 @@ pub struct ServerConfig {
     pub fallback_addr: String,
     #[serde(default)]
     pub data_target: Option<String>,
-    /// Explicit forwarding-target allowlist used when `data_target` is unset.
-    /// A server config MUST declare either `data_target` or a non-empty
-    /// `allowed_targets` list (fail-closed against accidental open proxying).
-    #[serde(default)]
+    /// Targets that clients may choose when `data_target` is unset. Without it, any
+    /// public target.
+    #[serde(default = "default_allowed_targets")]
     pub allowed_targets: Vec<AllowedTarget>,
     /// Every routed translator prefix, including more-specific prefixes inside
     /// 64:ff9b:1::/48. Explicit matches supersede the built-in layout defaults.
@@ -1835,17 +1815,15 @@ impl Config {
         out
     }
 
-    /// True when a server config explicitly allows unrestricted wildcard
-    /// forwarding (`"*:*"`). `plx check` surfaces an advisory warning so operators
-    /// do not accidentally run an all-ports forward proxy when a narrower
-    /// allowlist or fixed `data_target` was intended.
+    /// Whether clients of this server may reach every public address on every port.
     pub fn has_unrestricted_forwarding_target(&self) -> bool {
         self.mode == Mode::Server
             && self.server.as_ref().is_some_and(|server| {
-                server
-                    .allowed_targets
-                    .iter()
-                    .any(AllowedTarget::is_unrestricted_wildcard)
+                server.data_target.is_none()
+                    && server
+                        .allowed_targets
+                        .iter()
+                        .any(AllowedTarget::is_unrestricted_wildcard)
             })
     }
 
@@ -1956,11 +1934,8 @@ impl Config {
                 if let Some(data_target) = &server.data_target {
                     require_host_port("server.data_target", data_target)?;
                     warn_if_outbound_literal_is_internal("server.data_target", data_target);
-                    if !server.allowed_targets.is_empty() {
-                        return Err(ConfigError::ConflictingForwardingPolicy);
-                    }
                 } else if server.allowed_targets.is_empty() {
-                    return Err(ConfigError::EmptyForwardingPolicy);
+                    return Err(ConfigError::EmptyAllowedTargets);
                 }
                 if server.authorized_sni.is_empty() {
                     return Err(ConfigError::EmptyAuthorizedSni);
@@ -2776,6 +2751,10 @@ const fn default_cover_max_interval_ms() -> u16 {
     0
 }
 
+fn default_allowed_targets() -> Vec<AllowedTarget> {
+    vec![AllowedTarget::any()]
+}
+
 const fn default_max_concurrent_streams() -> u8 {
     16
 }
@@ -2911,7 +2890,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 pq_mode = "absolute"
 data_aead = "aes-256-gcm"
 "#,
@@ -2956,7 +2934,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 "#
         );
         for (section, raw) in [("client", client_raw), ("server", server_raw)] {
@@ -3005,7 +2982,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 "#
         );
         let mut cfg = toml::from_str::<Config>(&server_raw).unwrap();
@@ -3110,7 +3086,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 "#
         );
         let mut config: Config = toml::from_str(&raw).unwrap();
@@ -3453,7 +3428,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 
 [udp]
 enabled = true
@@ -3627,7 +3601,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 "#
         );
         let cfg = toml::from_str::<Config>(&raw).unwrap();
@@ -3797,7 +3770,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 "#
         );
         fs::write(&path, raw).unwrap();
@@ -3865,7 +3837,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 "#
         );
         fs::write(&path, raw).unwrap();
@@ -4083,7 +4054,7 @@ allowed_targets = ["*:443"]
         let identity_secret_key = STANDARD.encode(vec![0_u8; mldsa::secret_key_bytes()]);
         let data_target_line = data_target
             .map(|t| format!("data_target = \"{t}\"\n"))
-            .unwrap_or_else(|| "allowed_targets = [\"*:443\"]\n".to_owned());
+            .unwrap_or_default();
         let raw = format!(
             r#"
 mode = "server"
@@ -4182,7 +4153,6 @@ private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 replay_cache_path = "state/replay.cache"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 "#
         );
         fs::write(&path, raw).unwrap();
@@ -4423,7 +4393,6 @@ private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 replay_cache_path = "replay.cache"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 "#
         );
         fs::write(&path, raw).unwrap();
@@ -4456,7 +4425,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["  "]
-allowed_targets = ["*:443"]
 "#
         );
         let cfg = toml::from_str::<Config>(&raw).unwrap();
@@ -4482,7 +4450,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 "#
         );
         let cfg = toml::from_str::<Config>(&raw).unwrap();
@@ -4509,7 +4476,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 "#
         );
         let cfg = toml::from_str::<Config>(&raw).unwrap();
@@ -4538,7 +4504,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 first_record_wait_floor_ms = 100
 "#
         );
@@ -4566,7 +4531,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 first_record_wait_floor_ms = {floor}
 "#
             )
@@ -4600,7 +4564,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 max_pading = 1500
 "#
         );
@@ -4726,7 +4689,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 fallback_idle_floor_ms = 1000
 "#
         );
@@ -4753,7 +4715,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 fallback_idle_jitter_ms = 999999999
 "#
         );
@@ -4781,7 +4742,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 tcp_congestion = {bogus}
 "#
             );
@@ -4812,7 +4772,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 tcp_congestion = "cubic"
 "#
         );
@@ -4837,7 +4796,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 replay_cache_capacity = 65536
 "#
         );
@@ -4862,7 +4820,6 @@ fallback_addr = "example.com:443"
 private_key = "{KEY}"
 identity_secret_key = "{identity_secret_key}"
 authorized_sni = ["example.com"]
-allowed_targets = ["*:443"]
 replay_cache_capacity = 0
 "#
         );
@@ -5643,7 +5600,7 @@ server_identity_public_key = "{identity}"
     }
 
     #[test]
-    fn server_validate_requires_explicit_forwarding_policy_and_rejects_conflict() {
+    fn server_forwarding_policy_is_optional_and_never_empty() {
         let identity_secret_key = STANDARD.encode(vec![0_u8; mldsa::secret_key_bytes()]);
         let make = |extra: &str| {
             format!(
@@ -5664,22 +5621,23 @@ authorized_sni = ["example.com"]
             )
         };
 
-        // Neither data_target nor allowed_targets -> fail-closed.
-        let empty_cfg = toml::from_str::<Config>(&make("")).unwrap();
+        // A configuration that names no targets keeps allowing every public one.
+        let open_cfg = toml::from_str::<Config>(&make("")).unwrap();
+        open_cfg.validate().unwrap();
+        assert!(open_cfg.has_unrestricted_forwarding_target());
+
+        // An empty list would refuse every client, which nobody means to ask for.
+        let empty_cfg = toml::from_str::<Config>(&make("allowed_targets = []")).unwrap();
         assert!(matches!(
             empty_cfg.validate().unwrap_err(),
-            ConfigError::EmptyForwardingPolicy
+            ConfigError::EmptyAllowedTargets
         ));
 
-        // Both data_target and allowed_targets -> ambiguous conflict rejected.
-        let conflict_cfg = toml::from_str::<Config>(&make(
-            "data_target = \"127.0.0.1:9000\"\nallowed_targets = [\"*:443\"]",
-        ))
-        .unwrap();
-        assert!(matches!(
-            conflict_cfg.validate().unwrap_err(),
-            ConfigError::ConflictingForwardingPolicy
-        ));
+        // A fixed target leaves clients no choice to restrict.
+        let fixed_cfg =
+            toml::from_str::<Config>(&make("data_target = \"127.0.0.1:9000\"")).unwrap();
+        fixed_cfg.validate().unwrap();
+        assert!(!fixed_cfg.has_unrestricted_forwarding_target());
 
         // Explicit allowlist passes; wildcard detection reports accurately.
         let web_cfg =
