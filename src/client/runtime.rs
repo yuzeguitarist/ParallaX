@@ -954,25 +954,36 @@ impl Drop for WaitingMuxAcquire<'_> {
     }
 }
 
+/// One stream's slot on its session. It is free once the stream's last frame is sure to
+/// leave ahead of any later Open: when the upload queue has handed that frame out (see
+/// [`ClientMuxStreamRx`]), or when a Reset that overtakes the queue is ordered.
 struct MuxStreamPermit {
-    slot: Option<OwnedSemaphorePermit>,
+    slot: std::sync::Mutex<Option<OwnedSemaphorePermit>>,
     signals: Arc<MuxPoolSignals>,
 }
 
 impl MuxStreamPermit {
     fn new(slot: OwnedSemaphorePermit, signals: &Arc<MuxPoolSignals>) -> Self {
         Self {
-            slot: Some(slot),
+            slot: std::sync::Mutex::new(Some(slot)),
             signals: Arc::clone(signals),
+        }
+    }
+
+    /// Frees the slot now, whoever else still shares it.
+    fn release(&self) {
+        let slot = self.slot.lock().expect("slot lock").take();
+        if slot.is_some() {
+            drop(slot);
+            self.signals.pool_changed.notify_waiters();
+            self.signals.keeper_wake.notify_one();
         }
     }
 }
 
 impl Drop for MuxStreamPermit {
     fn drop(&mut self) {
-        drop(self.slot.take());
-        self.signals.pool_changed.notify_waiters();
-        self.signals.keeper_wake.notify_one();
+        self.release();
     }
 }
 
@@ -3367,10 +3378,24 @@ impl Drop for MuxStreamTeardown {
             return;
         };
         drop(cancel_tx);
-        let mut pending_reset = send_reset.then_some(ClientUplinkControl::PurgeAndReset(stream_id));
-        if let Some(reset) = pending_reset.take() {
-            if let Err(mpsc::error::TrySendError::Full(reset)) = uplink.control.try_send(reset) {
-                pending_reset = Some(reset);
+        // Once PurgeAndReset is queued, no later Open can overtake it, so the slot is
+        // free although the scheduler still holds the stream's queue. Without it, the
+        // stream's last frame is in that queue, which then frees the slot.
+        let release = move || {
+            if let Some(permit) = stream_permit {
+                permit.release();
+            }
+        };
+        let mut pending_reset = None;
+        if send_reset {
+            match uplink
+                .control
+                .try_send(ClientUplinkControl::PurgeAndReset(stream_id))
+            {
+                Err(mpsc::error::TrySendError::Full(reset)) => {
+                    pending_reset = Some((reset, release));
+                }
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => release(),
             }
         }
         let pending_deregister =
@@ -3379,23 +3404,15 @@ impl Drop for MuxStreamTeardown {
                 Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => false,
             };
         if pending_reset.is_none() && !pending_deregister {
-            // PurgeAndReset (if needed) and Deregister are already enqueued
-            // ahead of any future Open that acquires `stream_permit`.
-            drop(stream_permit);
             return;
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            // Bounded: both sends end when the session's channels close. Keep
-            // `stream_permit` held only until `PurgeAndReset` is queued in
-            // `uplink.control` so a new `Open` cannot reorder ahead of `Reset`
-            // and trip the server's stream cap, while releasing the slot
-            // immediately once queued (even if local `register_tx` is still full).
-            let reset_permit = pending_reset.is_some().then_some(stream_permit).flatten();
+            // Bounded: both sends end when the session's channels close.
             runtime.spawn(async move {
-                if let Some(reset) = pending_reset {
+                if let Some((reset, release)) = pending_reset {
                     let _ = uplink.control.send(reset).await;
+                    release();
                 }
-                drop(reset_permit);
                 if pending_deregister {
                     let _ = register_tx
                         .send(ClientStreamControl::Deregister(stream_id))
@@ -16631,6 +16648,61 @@ mod tests {
                 assert_eq!(scheduler.try_recv_next().unwrap().kind, kind);
             }
             assert_eq!(slots.available_permits(), 1);
+        }
+    }
+
+    /// A cancelled stream's Reset is ordered ahead of any later Open as soon as it is
+    /// queued, so the next stream can have the slot before the writer has run.
+    #[tokio::test]
+    async fn client_mux_uplink_frees_the_slot_of_a_cancelled_stream_at_once() {
+        // The control queue has room for the Reset, or gets it only later.
+        for room in [true, false] {
+            let slots = Arc::new(Semaphore::new(1));
+            let slot = Arc::new(MuxStreamPermit::new(
+                Arc::clone(&slots).try_acquire_owned().unwrap(),
+                &Arc::new(MuxPoolSignals::new()),
+            ));
+            let (uplink, mut scheduler) = client_mux_uplink(2, 4);
+            let (register_tx, _register_rx) = mpsc::channel(4);
+            let (stream, data_rx) = uplink.new_byte_stream_channel(Some(Arc::clone(&slot)));
+            let open = |stream_id, data_rx| ClientUplinkControl::Open {
+                frame: MuxFrame {
+                    stream_id,
+                    kind: MuxFrameKind::Open,
+                    payload: Vec::new(),
+                },
+                data_rx,
+            };
+            let queue = |control| assert!(uplink.control.try_send(control).is_ok());
+            queue(open(1, data_rx));
+            assert_eq!(scheduler.try_recv_next().unwrap().kind, MuxFrameKind::Open);
+            stream.try_reserve().unwrap().send(MuxFrame {
+                stream_id: 1,
+                kind: MuxFrameKind::Data,
+                payload: Vec::new(),
+            });
+            if !room {
+                for other in [3, 5] {
+                    queue(open(other, uplink.new_byte_stream_channel(None).1));
+                }
+            }
+
+            drop(MuxStreamTeardown::armed(
+                uplink.clone(),
+                register_tx,
+                1,
+                None,
+                Some(slot),
+            ));
+            assert_eq!(slots.available_permits(), usize::from(room));
+            let mut reset_seen = false;
+            while !reset_seen {
+                let frame = scheduler.recv_next().await.unwrap();
+                reset_seen = (frame.stream_id, frame.kind) == (1, MuxFrameKind::Reset);
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(slots.available_permits(), 1);
+            drop(stream);
         }
     }
 
