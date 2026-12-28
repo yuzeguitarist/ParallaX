@@ -236,8 +236,10 @@ jobs:
             --test gfw_live_replay \
             --test gfw_sim_provenance \
             --test ja4_census_oracle \
+            --test mid_download_recovery \
             --test mldsa_acvp \
             --test mldsa_differential \
+            --test mux_concurrency_eval \
             --test no_timeout_ratchet \
             --test prober_loop \
             --test privacy_validation \

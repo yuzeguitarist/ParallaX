@@ -488,3 +488,7 @@ Run `bash scripts/uninstall-vps.sh --help` for the full list.
 - Server config files are installed with mode `0600` and are validated by
   `plx serve` on every start — incorrect ownership or permissions cause
   the service to refuse to start.
+- Carrier stall protections — post-connect Linux `TCP_USER_TIMEOUT = 30 s` and the
+  60 s server mux write-stall cap — are applied automatically by `plx serve` with no
+  additional `sysctl` or `systemd`
+  unit-file changes required.

@@ -865,12 +865,21 @@ on `Open` payloads) keep the untagged `PX1C` wire format.
 performs name resolution. The `CONNECT` record is size-shaped to one of
 `CONNECT_RECORD_SIZE_BANDS` (§11).
 
-**Server target selection.** By default the server dials the `host:port` from the
-`CONNECT`. If the server is configured with a fixed `data_target` (§22.1,
-reverse-proxy mode), it **ignores** the client's `host:port` and dials
-`data_target` instead — the message is still parsed and validated identically,
-only the dialed destination differs. The `initial_payload` (if any) is forwarded
-to whichever target is dialed, before the target's first response.
+**Server target selection.** When `data_target` is unset, the server enforces the
+`server.allowed_targets` policy (§22.1). A rule for the requested host name and
+`port` admits the target whatever public address the name resolves to. A target that
+only address rules can admit needs one for every address it resolves to. The
+private/NAT64 SSRF denylist (§13) applies to every resolved address in both cases.
+The policy is optional: without it, every public target is allowed. An empty list is
+refused at startup. Any unauthorized or denied
+destination fails closed (`OutboundTargetDenied` on single-stream relays, or a
+stream `RESET` on multiplexed relays) with zero external tell (I2) and without
+logging the target. If the server is configured with a fixed `data_target`
+(§22.1, reverse-proxy mode, in which `allowed_targets` has no effect), it
+**ignores** the client's `host:port` and dials `data_target` instead — the
+message is still parsed and validated identically, only the dialed destination
+differs. The `initial_payload` (if any) is forwarded to whichever target is
+dialed, before the target's first response.
 
 ### 6.2 PQ_REKEY (`PX1Q`) — client → server
 
@@ -1026,7 +1035,10 @@ back-pressures the shared session. `FIN` from the client ends the association;
 the server answers with `FIN`. `RESET` aborts it.
 
 **Server behavior.** Target resolution and the egress policy are exactly those
-of `CONNECT` (§13, private/NAT64 screening of every resolved address); the
+of `CONNECT` (§6.1, §13): the server enforces `server.allowed_targets` in addition
+to the mandatory private/NAT64 SSRF
+screening before binding or connecting a UDP socket, answering a denied target
+with `refused` followed by `RESET` and zero target logging. Otherwise, the
 server relays through one connected UDP socket per stream toward the first
 permitted address and counts the stream against `max_concurrent_streams`. An
 OPEN over that limit receives `refused` followed by `RESET`. An association
@@ -1515,6 +1527,21 @@ otherwise full 64-frame batches are kept so the parallel-seal pool can fan out
 (§10.1). A single shared FIFO instead lets one bulk stream delay every other
 stream's response (an HTML page, a TLS ServerHello) by `backlog / link_rate`.
 
+**Client upload fairness (TCP-plane mux).** Client uploads mirror server
+download fairness via `ClientMuxUplink` / `ClientMuxScheduler`: each byte
+substream writes into its **own** bounded channel (`8` frames in `Standard`,
+`2` frames in `Constrained`, enforcing `MemoryProfile::budget()`; UDP
+associations receive at least `8` frames), while the writer scheduler alternates
+between `OPEN`/`RESET` control frames and the per-stream queues, which it drains
+**round-robin, one frame per substream per turn**. A substream keeps its slot until
+its terminal frame has left the queue, so that the `OPEN` of the next one cannot
+overtake it and meet a server that is still at its cap. Cancelling a substream
+immediately purges its queued `DATA` frames back to the payload pool (eliding any
+un-emitted `OPEN`); after a read error of the local application its `RESET` follows
+what was read before. When socket writes wait ≥ 10 ms (`CLIENT_MUX_LINK_BOUND_WAIT`),
+`Standard` mode caps batches to 64 KiB for 1 s (`CLIENT_MUX_LINK_BOUND_HOLD`) so
+a bulk upload cannot head-of-line block interactive requests.
+
 **Server per-stream tasks.** `CONNECT`/dial and target writes run on a per-substream
 task, never inline on the shared reader, so one slow target cannot head-of-line
 block the carrier. Each substream's client→target upload channel is bounded (32
@@ -1522,7 +1549,9 @@ frames); a full channel gets a short grace (2 s) before that one substream is
 reset rather than parking the whole reader. A substream occupies a
 `max_concurrent_streams` slot until **both** directions finish (so a FIN-then-OPEN
 loop cannot exceed the cap); an `OPEN` beyond the cap is answered with `RESET` and
-no outbound dial. The server clamps the configured cap to at most 256.
+no outbound dial. An `OPEN` at the cap first waits up to 100 ms for a substream that
+the client has already ended to release its slot. The server clamps the configured
+cap to at most 256.
 
 **Client session pool.** The client keeps a pool of mux sessions rather than one.
 A cold-start burst is single-flighted onto the **first** session (so many
@@ -1539,9 +1568,9 @@ at most 3 s after the last of them. The pool passes over as many such sessions w
 free slot as it keeps warm, and uses one of them when no other session can be opened
 or none is ready after 3 s.
 
-**Client dead-carrier detection.** A carrier blackholed by the path (firewall,
+**Client dead-carrier detection and stall bounds.** A carrier blackholed by the path (firewall,
 NAT loss, sleep/roaming) leaves reader and writer tasks parked forever, so
-"tasks alive" is not "session usable". Without periodic probes: when an
+"tasks alive" is not "session usable". Without periodic probes: when a
 queued `OPEN` (including an empty initial payload) is unanswered and the carrier
 shows no proof of life (no record read, and no write that waited for socket space
 and then drained) for `MUX_CARRIER_SUSPECT_AFTER = 5 s`, the session is
@@ -1556,13 +1585,32 @@ the updated server before this client behavior: against an older server that
 sends no receipt acknowledgement, an otherwise healthy server-first stream or
 delayed target can be reset after 25 s. Frame-format compatibility does not remove
 this server-update requirement.
-While a client→server write is in flight the watchdog only
+Mid-record stalls (`!at_record_boundary()`, covering both partial headers and
+partial payloads on `Standard` buffered readers and `Constrained` `RecordWindow`
+readers) are tracked independently of in-flight writes and C2S liveness under the
+same wire-invisible `MUX_CARRIER_SUSPECT_AFTER = 5 s` / `MUX_CARRIER_DEAD_AFTER = 25 s`
+bounds, without extra wire probes, and never while the reader is parked at a record
+boundary. As for an unanswered `OPEN`, only a complete record is proof of life: the
+bound runs from the first byte of the record, so a carrier that needs longer than
+that for one record (below about 660 B/s for a full one) counts as dead.
+While a client→server write is in flight the `OPEN`-receipt watchdog only
 marks suspect and rechecks every 1 s (a slow uplink must not condemn a healthy
-carrier). A batched mux write that cannot drain for
-`CLIENT_MUX_WRITE_STALL_TIMEOUT = 60 s` ends the session. Either the reader or the
-writer ending aborts the other. The idle backstop is a deadline pushed out only by
-business-frame activity in either direction; COVER frames and local stream
-registration do not extend it.
+carrier). Once a stream is stamped `DownloadOutcome::Reset`, a backpressured
+local sink shares a single aggregate `CLIENT_MUX_STALL_RESET_GRACE = 2 s` drain
+deadline (clamped by the idle timeout) before aborting (`LocalWriter::abort` /
+TCP RST) without duplicating already-written bytes, rather than hanging for the
+600–660 s idle backstop; post-error `RESET`/deregister teardown is non-blocking
+(`try_send` with a bounded detached fallback holding the stream permit only when
+the control channel is full). Both ends apply a wire-invisible post-connect OS
+TCP retransmit bound (`TCP_USER_TIMEOUT = 30 s` on Linux; `TCP_RXT_CONNDROPTIME
+= 30 s` on Apple, leaving the camouflage SYN unaffected). A batched client mux
+write that cannot drain for `CLIENT_MUX_WRITE_STALL_TIMEOUT = 60 s` ends the
+client session, and a stalled server mux writer sheds at
+`SERVER_MUX_WRITE_STALL_TIMEOUT = 60 s` (clamped by `idle`) across data,
+bulk-feedback, and cover writes. Either the reader or the writer ending aborts
+the other. The idle backstop is a deadline pushed out only by business-frame
+activity in either direction; COVER frames and local stream registration do not
+extend it.
 
 ---
 
@@ -1577,7 +1625,9 @@ TCP plane. Flow control is delegated:
   the destination's or client's pace end-to-end. There are no `WINDOW_UPDATE`
   frames in the ParallaX inner protocol (the only `WINDOW_UPDATE` on the wire is
   the **camouflage** HTTP/2 one, §12, which is a fixed cosmetic value, not real
-  flow control).
+  flow control). In v1, TCP `PX1M` defines neither per-stream credit grants nor
+  cross-carrier byte-offset replay; applications recover from interrupted
+  streams over a fresh carrier (for example via reconnect or HTTP `Range`).
 - **QUIC plane.** Native QUIC connection- and stream-level flow control governs
   pacing, using the Safari transport-parameter values (§12.5): connection
   `initial_max_data` 16 MiB, per-stream `initial_max_stream_data_*` 2 MiB,
@@ -2184,7 +2234,7 @@ defaults:
 | `fallback_idle_floor_ms` | 600000 (10 min) | Idle backstop for a **spliced** (origin) relay. **Resets on every byte**, so it only fires on a genuinely silent connection. Must be ≥ 5000. |
 | `fallback_idle_jitter_ms` | 60000 (60 s) | The all-silent close time is spread uniformly into `[floor, floor+jitter]` per connection. This is REQUIRED: a fixed ~600 s close is a synthetic signature no real origin produces — do not emit a round, fixed idle close. |
 | `FIRST_RECORD_PREDIAL_DELAY` | 150 ms (constant, not configurable) | How long a fresh connection may stay silent before the server speculatively dials the fallback origin so the origin's idle clock does not start 8–15 s late (§13). Deliberately a fixed constant: a per-deployment value would itself fingerprint the deployment. |
-| `max_concurrent_streams` | 4 | Max concurrent logical (mux) streams per authenticated session. |
+| `max_concurrent_streams` | 16 | Max concurrent logical (mux) streams per authenticated session. |
 | `replay_cache_capacity` | 49152 | Replay-cache entry capacity. Entries are retained for the freshness window (≈ fallback idle floor + base replay window + skew). When full the server **fail-CLOSES new handshakes** (`CacheFull`) rather than admitting a possible replay — it never opens a replay hole. Capacity scales with the window; a busy bridge raises it proportionally. |
 | `strict_tls13` | true | Require TLS 1.3 on the carrier. |
 | handshake timeout | 8 s | Whole authenticated handshake (Phases A–C) backstop; exceeding it closes like an idle origin. |
@@ -2210,7 +2260,7 @@ SHOULD apply an equivalent policy:
 - A global connection limit as the real backstop. The effective per-source cap
   is also bounded by a quarter of the global limit, but never below
   `min(16, ¾ × global limit)`, so the only user of a small server (a 1 GiB VPS
-  has a global limit near 13) can still build the several mux sessions a phone
+  has a global limit near 10) can still build the several mux sessions a phone
   needs at once, while one source never holds more than three quarters of the
   pool.
 - A connection counts against its source only until its first data-mode record
@@ -2429,7 +2479,10 @@ export failed), `Derive`.
 `SpeedTestRequest`, `MuxFrame`, `PqRekey`, `FramedChunk`, `ServerKeyExchange`,
 `Pq`, `ServerIdentityProof`, `ServerIdentityChunk`, `Identity`, `ReplayCache`,
 `MissingConnectTarget`, `OutboundTargetDenied`, `BlockingTask`. Every one of
-these terminates or splices indistinguishably.
+these terminates or splices indistinguishably. `OutboundTargetDenied` covers
+both private/NAT64 SSRF denylist blocks and `server.allowed_targets` policy
+rejections post-auth with zero external tell (I2). An empty `allowed_targets` list
+fails at startup with `ConfigError::EmptyAllowedTargets`.
 
 ---
 
@@ -2534,6 +2587,16 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
   cannot pre-create the predictable parent.
 - **Constant time.** Auth-tag and marker comparisons, and the X25519 zero-check,
   MUST be constant-time.
+- **Egress target authorization.** Because a listener shares its static
+  authentication credentials across clients (§18.1), an operator can limit the
+  targets that they are good for with `allowed_targets`. The
+  server enforces it uniformly across single-stream TCP
+  `CONNECT`, TCP mux `OPEN`, QUIC mux substreams, and UDP `PX1A` associations
+  (§6.1, canonicalizing IPv4-mapped IPv6 so IPv6-only CIDRs never match
+  `::ffff:<ipv4>`), limiting shared-PSK forward-proxy
+  blast radius without weakening mandatory private/NAT64 SSRF screening (even
+  when `"*:*"` is configured) and without producing external tells (I2) or target
+  logs.
 
 ### 18.1 Cryptographic agility and recovery
 
@@ -2650,10 +2713,14 @@ cryptanalytic failures. [NIST IR 8545 on HQC](https://csrc.nist.gov/pubs/ir/8545
   Both use the same application-level handshake flights. TCP flow control,
   congestion windows, bandwidth, and additional cryptography can still
   increase time to the first application byte.
-- **Concurrent session growth and fair scheduling.** A browser opens dozens of
-  connections at once; the client grows its mux-session pool by building several
-  sessions in parallel, and the server drains substreams round-robin so a bulk
-  download cannot starve small requests (§9.3).
+- **Concurrent session growth and bidirectional fair scheduling.** A browser
+  opens dozens of connections at once; with a default `max_concurrent_streams`
+  of 16 (cutting cold-start handshake waves and per-session overhead), the
+  client grows its mux-session pool by building several sessions in parallel,
+  and both client uploads (`ClientMuxUplink`/`ClientMuxScheduler`) and server
+  downloads drain substreams round-robin with immediate cancel purge and
+  link-bound 64 KiB fair batching so bulk transfers in either direction cannot
+  starve small interactive requests (§9.3).
 
 ---
 
@@ -2792,9 +2859,13 @@ accept_language = "en-US,en;q=0.9"   # optional; overrides the H2/H3 camouflage 
 listen = "0.0.0.0:443"
 fallback_addr = "cloudflare.com:443"  # origin-splice target; MUST be reachable & serve a cert valid for `sni`
 pq_mode = "standard"                 # standard (default), fortress, or absolute. Must match client
-data_target = "host:port"             # OPTIONAL. If set, every authenticated tunnel is relayed to THIS
-                                      #   fixed target and the client's CONNECT target is ignored (reverse-
-                                      #   proxy mode). If unset, the server dials the client's CONNECT target.
+data_target = "host:port"             # OPTIONAL. If set, every
+                                      #   authenticated TCP tunnel is relayed to THIS fixed target and client
+                                      #   CONNECT targets are ignored (reverse-proxy mode; UDP PX1A is refused).
+allowed_targets = ["*:80", "*:443"]   # OPTIONAL. Default: every public target (`["*:*"]`). Rules
+                                      #   use `<host-pattern>:<port-spec>` (`example.com:443`, `*.example.com:8000-8443`,
+                                      #   `203.0.113.0/24:443`, `[2001:db8::/32]:*`, `*:443`, `*:*`). Enforced on
+                                      #   TCP CONNECT, TCP/QUIC mux, and UDP PX1A; never weakens the SSRF denylist.
 private_key = "<base64>"              # ParallaX server static X25519 secret — used for auth unmask + ParallaX KEX,
                                       #   NOT a TLS key (pairs with client.server_public_key)
 identity_secret_key = "<base64>"      # ML-DSA-87 secret, followed by SLH-DSA secret in absolute
@@ -2813,7 +2884,7 @@ tcp_congestion = "bbr"                # optional
 
 [traffic]   # all default toward speed (0 / off)
 min_padding / max_padding / min_delay_ms / max_delay_ms / cover_min_interval_ms / cover_max_interval_ms
-max_concurrent_streams = 4            # default; mux streams per session
+max_concurrent_streams = 16           # default; mux streams per session
 
 [transport]
 tcp_send_buffer_bytes = <bytes>       # OPTIONAL. SO_SNDBUF for relay sockets; unset = kernel autotuning. Wire-invisible.
@@ -2833,7 +2904,8 @@ recv_buffer_bytes = <bytes>           # OPTIONAL. SO_RCVBUF for the UDP carrier 
 ### 22.2 CLI (reference)
 
 `plx init <domain>` generates a paired client+server config with matching keys
-(0600). `--pq-mode fortress` or `--pq-mode absolute` selects the same upgraded
+(0600). `--data-target <HOST:PORT>` or the repeatable `--allow-target <RULE>` sets the
+server's targets (§22.1). `--pq-mode fortress` or `--pq-mode absolute` selects the same upgraded
 profile on both sides. The `absolute` public and secret identity fields
 respectively encode 2592 + 64 and 4896 + 128 concatenated raw key bytes in base64.
 The reference CLI and TOML parser accept `legacy`, `frodo`, and `high` as
@@ -2857,7 +2929,8 @@ enforces 0600. A referenced secret sidecar (file/env/sealed) that exists but has
 insecure permissions or a foreign owner makes `plx check` **fail** (it is never
 downgraded to "secret unavailable on this host", which would print `ok` while
 saying nothing about the exposed file), and the check prints the low-entropy-PSK
-verdict (§18). Other subcommands: `serve`, `client`, `keygen`, `crypto-self-test`, `speed`,
+verdict (§18) and reports the
+active forwarding policy. Other subcommands: `serve`, `client`, `keygen`, `crypto-self-test`, `speed`,
 `netmatrix`, `bench`, `config-template`, `probe`, `seal`.
 
 ---
@@ -2937,6 +3010,10 @@ Role-specific obligations:
   sends `PX1Q` promptly after the handshake to claim the session.
 - A conforming **server** MUST implement origin-splice (§13): connect to
   `fallback_addr`, relay the origin's real TLS handshake to the client, and take
-  the connection over only on a valid `PX1Q`. It needs **no** TLS certificate of
+  the connection over only on a valid `PX1Q`, and MUST enforce fail-closed
+  outbound target authorization (a fixed `data_target`, which the operator may
+  point at a private address, or else any configured `allowed_targets` plus mandatory
+  private/NAT64 SSRF screening of the client's target, §6.1/§6.7/§22.1) with no
+  external rejection tell (I2). It needs **no** TLS certificate of
   its own, but DOES hold the ParallaX X25519 static key and ML-DSA-87 identity
   key (§22.1). `fallback_addr` MUST be reachable and serve a valid cert for `sni`.

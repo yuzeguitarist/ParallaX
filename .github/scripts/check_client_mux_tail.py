@@ -153,9 +153,9 @@ def mutations(semgrep):
     # same statements, so scope each anchor to its own block.
     for site, anchor in (
         ("quic_carrier", "if conn.is_closed()"),
-        ("tcp_writer", "let open_slot = match frame_tx.reserve().await {"),
+        ("tcp_writer", "let open_slot = match uplink.control.reserve().await {"),
         ("tcp_reader", "let register_slot = match register_tx.reserve().await {"),
-        ("tcp_carrier", "if frame_tx.is_closed()"),
+        ("tcp_carrier", "if uplink.is_closed()"),
     ):
         scope = fragment(owner, anchor)
         for fault, old, new in (
@@ -174,15 +174,16 @@ def mutations(semgrep):
     add("retry_bound_reset_per_attempt", replace_once(owner, "    let mut retried = false;\n", ""),
         "= loop {\n", "= loop {\n        let mut retried = false;\n", "tcp-boundary")
     add("retry_reads_local_bytes_again", owner, "match connect_request.take() {", "match None::<ConnectRequest> {", "tcp-boundary")
-    open_sent = "        open_slot.send(open_frame);\n"
+    open_sent = "        " + fragment(owner, "open_slot.send(ClientUplinkControl::Open {") + ");\n"
     add("retry_after_open_sent", replace_once(owner, "        drop(req);\n", ""), open_sent, open_sent
-        + "        if frame_tx.is_closed() && !retried {\n            connect_request = Some(req);\n"
+        + "        if uplink.is_closed() && !retried {\n            connect_request = Some(req);\n"
         "            retried = true;\n            continue;\n        }\n", "tcp-boundary")
     add("upload_started_before_open_sent", replace_once(owner, call, ""), open_sent, call + open_sent, "tcp-boundary")
     register_start = owner.index("        register_slot.send(")
     register = owner[register_start:owner.index(open_sent, register_start)]
     add("open_sent_before_registration", owner, register + open_sent, open_sent + register, "tcp-boundary")
     add("stream_permit_not_held_by_teardown", owner, "Some(stream_permit),", "None,", "tcp-boundary")
+    add("stream_slot_not_held_by_queued_frames", owner, "Some(Arc::clone(&stream_permit))", "None", "tcp-boundary")
 
     reserve_start = flush.index("        let slot =")
     reserve_end = flush.index("        let payload", reserve_start)
@@ -225,7 +226,11 @@ def mutations(semgrep):
     mutate_producer("nested_complete_bounded_append", bounded, bounded + "\nif !input.is_empty() {\n" + bounded + "\n}")
     read_error = fragment(producer, "Err(err) => {")
     mutate_producer("read_error_discards_successful_tail", read_error, "Err(err) => { return Err(err.into()); }")
-    mutate_producer("read_error_sends_its_own_reset", read_error, "Err(err) => { send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Reset, Vec::new()).await?;\n" + read_error.removeprefix("Err(err) => {"))
+    reset = "send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Reset, Vec::new()).await?;"
+    mutate_producer("read_error_reset_before_data", read_error, "Err(err) => { " + reset + "\n" + replace_once(read_error, reset, "").removeprefix("Err(err) => {"))
+    mutate_producer("read_error_without_reset", read_error, replace_once(read_error, reset, ""))
+    mutate_producer("read_error_reset_not_reported", read_error, replace_once(read_error, "reset_queued.store(true, Ordering::Release);", ""))
+    mutate_producer("read_error_reset_skipped_when_queue_is_full", read_error, replace_once(read_error, reset, "let _ = frame_tx.try_reserve().map(|slot| slot.send(MuxFrame { stream_id, kind: MuxFrameKind::Reset, payload: Vec::new() }));"))
     eof = fragment(producer, "if n == 0 {")
     mutate_producer("eof_fin_before_data", eof, "if n == 0 { send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Fin, Vec::new()).await?;\n" + eof.removeprefix("if n == 0 {"))
     mutate_producer("eof_fin_without_data", eof, "if n == 0 { send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Fin, Vec::new()).await?;\nreturn Ok(()); }")

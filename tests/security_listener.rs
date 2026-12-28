@@ -16,6 +16,8 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{self, Cursor, Write};
+#[cfg(target_os = "linux")]
+use std::net::Ipv4Addr;
 use std::net::{SocketAddr, TcpListener as StdListener};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -41,6 +43,8 @@ use rcgen::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tempfile::{NamedTempFile, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(target_os = "linux")]
+use tokio::net::TcpSocket;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
@@ -110,8 +114,9 @@ impl TrustRoot {
         file.write_all(pem.as_bytes()).unwrap();
         file.flush().unwrap();
         let previous = std::env::var_os("SSL_CERT_FILE");
-        // This integration target has exactly one test. Install before creating
-        // its runtime; native_roots memoizes the first trust-store load.
+        // Only `real_listener_enforces_replay_integrity_capacity_and_source_admission`
+        // mutates SSL_CERT_FILE (and all ignored tests run under `--test-threads=1`).
+        // Install before creating its runtime; native_roots memoizes the first load.
         std::env::set_var("SSL_CERT_FILE", file.path());
         Self {
             _file: file,
@@ -943,5 +948,91 @@ fn real_listener_enforces_replay_integrity_capacity_and_source_admission() {
         })
         .await
         .expect("listener security battery exceeded its overall deadline");
+    });
+}
+
+#[cfg(target_os = "linux")]
+async fn connect_from_loopback(local_ip: Ipv4Addr, server: SocketAddr) -> io::Result<TcpStream> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from((local_ip, 0)))?;
+    socket.connect(server).await
+}
+
+#[cfg(target_os = "linux")]
+async fn fallback_probe_from(local_ip: Ipv4Addr, server: SocketAddr) -> io::Result<TcpStream> {
+    let mut peer = connect_from_loopback(local_ip, server).await?;
+    let bytes = b"\x16\x03\x01\x00\x05probe";
+    peer.write_all(bytes).await?;
+    let mut echoed = vec![0; bytes.len()];
+    peer.read_exact(&mut echoed).await?;
+    if echoed != bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "origin echo mismatch",
+        ));
+    }
+    Ok(peer)
+}
+
+/// Fallback connections held open by one source take the origin's answer neither from
+/// that source's own next connection nor from another source, and closing them frees
+/// every slot.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux 127.0.0.0/8 loopback sockets and the production server child process"]
+fn single_source_cap_shed_flood_must_not_starve_other_sources_fallback() {
+    let pki = Pki::new();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let keys = Secrets::new();
+        let mut tasks = Tasks::default();
+        let (origin, _) = tls_service(&pki, &mut tasks, true, None).await;
+        let (target, target_accepts) = echo_service(&mut tasks).await;
+        let mut files = ServerFiles::new(&keys, origin, target, 8, 4);
+        let mut child = ChildServer::spawn(&mut files);
+        child.ready().await;
+
+        let source_a = Ipv4Addr::new(127, 0, 0, 1);
+        let source_b = Ipv4Addr::new(127, 0, 0, 2);
+
+        // More than the smallest pool, 4 of them admitted, all kept open.
+        const FLOOD: usize = 64 + 16;
+        let mut held_a = Vec::new();
+        for probe in 0..FLOOD {
+            let stream = timeout(STEP, fallback_probe_from(source_a, files.address))
+                .await
+                .expect("source A probe timed out")
+                .unwrap_or_else(|err| panic!("probe {probe} got no answer: {err}"));
+            held_a.push(stream);
+        }
+        assert_eq!(
+            target_accepts.load(Ordering::SeqCst),
+            0,
+            "unauthenticated fallback probes must never reach data_target"
+        );
+
+        let other = timeout(STEP, fallback_probe_from(source_b, files.address))
+            .await
+            .expect("source B probe timed out")
+            .expect("one source must not cost another the origin's answer");
+        drop(other);
+
+        for mut s in held_a {
+            let _ = s.shutdown().await;
+        }
+        for probe in 0..FLOOD {
+            timeout(STEP, fallback_probe_from(source_a, files.address))
+                .await
+                .expect("source A probe timed out")
+                .unwrap_or_else(|err| panic!("probe {probe} after the flood: {err}"));
+        }
+        assert_eq!(target_accepts.load(Ordering::SeqCst), 0);
+
+        child.stop();
+        tasks.stop().await;
     });
 }

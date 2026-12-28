@@ -283,10 +283,14 @@ async fn write_server_mux_frames_planned() {
 }
 
 async fn server_mux_writer_loop() {
+    // ok: parallax-mux-record-write-stall-binding
+    let write_stall = idle.min(SERVER_MUX_WRITE_STALL_TIMEOUT);
+    // ruleid: parallax-mux-record-write-stall-binding
+    let write_stall = idle;
     // ok: parallax-mux-record-writer-loop-timeout-boundary
-    timeout(idle, write_server_mux_bulk_feedback(client_write, &mut server_seal, &mut rng, &mut seal_scratch, cid)).await;
+    timeout(write_stall, write_server_mux_bulk_feedback(client_write, &mut server_seal, &mut rng, &mut seal_scratch, cid)).await;
     // ok: parallax-mux-record-no-whole-batch-timeout
-    let waited = write_server_mux_frames_planned(client_write, &mut server_seal, &mut batch, &mut rng, &mut seal_scratch, RelayWriteLog::new(cid, "server->client", "server-mux-writer"), &payload_pool, &mut record_budget, (idle, Some(&activity))).await?;
+    let waited = write_server_mux_frames_planned(client_write, &mut server_seal, &mut batch, &mut rng, &mut seal_scratch, RelayWriteLog::new(cid, "server->client", "server-mux-writer"), &payload_pool, &mut record_budget, (write_stall, Some(&activity))).await?;
     // ruleid: parallax-mux-record-no-whole-batch-timeout, parallax-mux-record-writer-loop-timeout-boundary
     let waited = timeout(idle, write_server_mux_frames_planned(&mut client_write, &mut server_seal, &mut batch, &mut rng, &mut seal_scratch, RelayWriteLog::new(cid, "server->client", "server-mux-writer"), &payload_pool, &mut record_budget, (idle, Some(&activity)))).await??;
 }

@@ -14,7 +14,7 @@ This file is the contract between this crate and its embedders. The Apple client
 builds against it; `scripts/check-apple.sh` and `tests/embed_contract.rs` keep
 it true.
 
-## 1. API (version 12)
+## 1. API (version 13)
 
 ```rust
 use parallax::embed::{Client, ClientOptions, ClientProfile, MemoryProfile, Target};
@@ -45,13 +45,13 @@ let profile = ClientProfile::from_toml_str_with_absolute_key(&client_toml, &key_
 
 | Item | Contract |
 | --- | --- |
-| `API_VERSION: u32` | `12`. See §9. |
+| `API_VERSION: u32` | `13`. See §9. |
 | `ClientProfile::from_toml_str(&str)` | Parses a Standard or Fortress client profile. The regular PSK must be inline and decode to 32–4096 bytes. `file`/`env`/`sealed` references for it are rejected (`ConfigError::EmbeddedSecretReference`). `client.listen` may be omitted. `client.pq_mode` defaults to `standard` and accepts `fortress`. The aliases `legacy` and `frodo` map to those tiers. The server must use the same tier. Accessors are `server_addr()`, `sni()`, `max_concurrent_streams()`, `pq_mode()` (the tier, as `PqMode`), and `data_aead()` (the cipher pin, as `DataAeadPolicy`). `Debug` never renders secrets. |
 | `ClientProfile::from_toml_str_with_absolute_key(toml: &str, key_toml: &str)` | Parses an Absolute client profile (`absolute` or `high`) and the separately provisioned in-memory package produced by `plx import-absolute-key`. `toml` contains the inline 32-byte regular PSK and may omit `crypto.absolute_key` or keep the file-reference placeholder from `plx init`. `key_toml` contains the `entropy_source = "physical-trng"` declaration and the base64 `absolute_key` entry. The parser reads only the two supplied strings and performs no filesystem I/O. It rejects a package supplied for another tier, an unmarked package, and weak or identical inputs. The declaration records the operator's assertion about the source. |
 | `ClientOptions` | `memory: MemoryProfile` (§4) and `cert_verifier: Option<Arc<dyn ServerCertVerifier>>` (§5). Builders: `with_memory`, `with_cert_verifier`. `#[non_exhaustive]`. |
 | `warm_up()` | Optional. Does the cryptography library's one-time setup, about 20 ms of CPU time that the first session build would otherwise spend. Blocks; call it once per process on a thread that may block. |
 | `Client::start(profile, options)` | Synchronous, no I/O. Must run inside a Tokio runtime (`EmbedError::NoRuntime` otherwise); any flavor. Spawns one parked warm-keeper task. |
-| `Client::relay_tcp(target, read, write)` | Relays one stream until both directions end. Returns `RelayReport { bytes_up, bytes_down }`. On a TCP mux, losing the carrier before the stream's authenticated FIN or failing to shut down the local writer within the idle timeout returns a relay error. Cancel-safe (§6). |
+| `Client::relay_tcp(target, read, write)` | Relays one stream until both directions end. Returns `RelayReport { bytes_up, bytes_down }`. On a TCP mux, losing the carrier before the stream's authenticated FIN, stalling mid-record for 25 s, or failing to shut down the local writer within the idle timeout returns a relay error. On stream reset with queued download bytes, a backpressured `LocalWriter` gets at most 2 s total drain grace before `LocalWriter::abort` (continuing the in-flight write without duplicating bytes); `network_changed()` still aborts immediately. Cancel-safe (§6). |
 | `Client::open_udp(target)` | Opens a datagram stream over an authenticated TCP mux, including with QUIC enabled (§7). |
 | `Client::network_changed()` | Retires every session built on the previous network (§6). Any thread. |
 | `Client::shutdown()` / `is_shut_down()` | Ends every task the client started; later calls fail with `EmbedError::Shutdown`. Any thread, idempotent. Dropping the last `Client` clone does the same. |
@@ -133,20 +133,26 @@ buffers in the OS, and the host's own halves are accounted for separately.
 
 `Constrained` shrinks the local read buffer to 4 KiB (16 KiB with
 `traffic.max_delay_ms` set, which turns off the hold that joins short reads into
-full frames), the per-stream download queue to 4 frames, the upload queue to 2
-frames per stream, writer batches to 4 frames, and the recycled-buffer pool to 8.
+full frames), the per-stream download queue to 4 frames, each byte stream's
+upload queue to 2 frames (round-robin scheduled; UDP associations keep at least
+8 slots), writer batches to 4 frames, and the recycled-buffer pool to 8.
 A stream with nothing to send allocates no upload frame; it can only keep one
 recycled from a stream that was busy, whose peak already counted it. Record
-sizes and padding are the same for both profiles. A session still carries
-`max_concurrent_streams` streams; the pool opens more sessions under load and
-keeps at most one idle.
+sizes and padding are the same for both profiles. A session carries
+`max_concurrent_streams` streams (default `16`); because upload queues are
+bounded per stream, the `4 KiB` / `132 KiB` / `257 KiB` bounds stay unchanged at
+16 streams while the pool opens fewer sessions under load and keeps at most one
+idle.
 
 Because no record leaves the relay's own task, `Constrained` also works in place.
 A session receives up to four full records into one window and opens each where
 the socket put it, and the writer encodes and seals frames in the outgoing
 buffer. On Apple platforms a session that holds part of a long record asks the
 kernel to wake it only when the rest has arrived (`SO_RCVLOWAT`), since a mobile
-link delivers one record in several bursts.
+link delivers one record in several bursts, and TCP carriers set
+`TCP_RXT_CONNDROPTIME` to 30 s post-connect (best-effort, zero SYN or idle-link
+impact) alongside the 25 s mid-record stall watchdog so silent carrier blackholes
+fail promptly instead of waiting for the idle timeout.
 
 With opt-in QUIC, both profiles start with a 2 MiB receive window per stream.
 `Constrained` keeps the 2 MiB receive window and send backlog limit. After
@@ -266,6 +272,7 @@ mismatch. The Apple client does this at compile time.
 | 10 | `LocalWriter::direct` and `DirectWriter` let the relay hand download bytes to the host without its queue. `warm_up` moves the cryptography library's setup off the first session build. `ClientProfile::pq_mode` and `data_aead` report the profile's tier and cipher pin. `Constrained` opens and seals records in place, and its memory bounds fall to 4 KiB per idle stream, 132 KiB per busy stream, and 257 KiB per session. An Absolute profile that keeps a secret outside the file reports `EmbeddedSecretReference` before asking for its key. Session bounds count sealed records whole, and `Standard`'s also the crypto pool's copies (~6.2 MiB). |
 | 11 | Standard and Fortress profiles reject PSKs over 4096 decoded bytes. A TCP mux resets unfinished downloads on carrier EOF or idle timeout. A failed or stalled local shutdown on that path calls `LocalWriter::abort` and fails the relay. The mux wire format is unchanged. |
 | 12 | Migrated the Safari camouflage module and `ClientRuntimeError` variant to Safari 27 (`src/tls/safari27.rs`, `ClientRuntimeError::Safari27Tls(Safari27TlsError)`, `Version/27.3` HTTP/2 UA). Added pre-`OPEN` dead-session single retry on TCP/QUIC/`open_udp`, lossless post-AEAD TCP-mux reverse feedback under `tls_in_tls_shaping`, and bounded `CryptoPool` worker fan-out (`up to 4`). |
+| 13 | Raised default `traffic.max_concurrent_streams` from `4` to `16` with per-stream round-robin upload scheduling (keeping `Constrained` bounds unchanged at 4 KiB / 132 KiB / 257 KiB, and preserving an 8-slot upload burst queue for `PX1A` UDP associations). On TCP mux carriers, added 25 s mid-record stall detection, an aggregate 2 s `Reset` drain grace before calling `LocalWriter::abort` on backpressured writers without duplicating bytes (while `network_changed()` still aborts immediately), non-blocking post-error stream teardown, and post-connect 30 s TCP retransmit bounds (`TCP_RXT_CONNDROPTIME` on Apple, `TCP_USER_TIMEOUT` on Linux). |
 
 ## 10. Known limits
 

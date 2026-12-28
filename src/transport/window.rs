@@ -68,7 +68,7 @@ impl RecordWindow {
             })
     }
 
-    fn holds_record(&self) -> io::Result<bool> {
+    pub(crate) fn holds_record(&self) -> io::Result<bool> {
         Ok(self
             .front_len()?
             .is_some_and(|len| self.end - self.start >= len))
@@ -87,7 +87,7 @@ impl RecordWindow {
     }
 
     /// Whether no byte of an unfinished record is held.
-    fn at_record_boundary(&self) -> bool {
+    pub(crate) fn at_record_boundary(&self) -> bool {
         self.start == self.end
     }
 
@@ -194,6 +194,33 @@ where
                 err.kind(),
                 io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
             )
+    }
+
+    fn at_record_boundary(&self) -> bool {
+        self.window.at_record_boundary() || self.window.holds_record().unwrap_or(false)
+    }
+
+    fn has_buffered_bytes(&self) -> bool {
+        !self.window.at_record_boundary()
+    }
+
+    async fn wait_record_start(&mut self) -> io::Result<()> {
+        if self.has_buffered_bytes() {
+            return Ok(());
+        }
+        if self.waiting_for != 1 {
+            self.reader.wait_for(1)?;
+            self.waiting_for = 1;
+        }
+        let n = self.reader.read(self.window.spare()?).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "TLS record stream ended",
+            ));
+        }
+        self.window.end += n;
+        Ok(())
     }
 
     fn window(&mut self) -> Option<&mut RecordWindow> {
@@ -332,6 +359,76 @@ mod tests {
         let mut leg = WindowLegReader::new(rx, 2);
         leg.fill_window().await.unwrap();
         assert_eq!(leg.window.end, wire.len());
+    }
+
+    #[tokio::test]
+    async fn window_leg_tracks_record_boundary_across_partial_reads() {
+        let wire = record(300, 17);
+        let (mut tx, rx) = tokio::io::duplex(2048);
+        let mut leg = WindowLegReader::new(rx, 2);
+        assert!(leg.at_record_boundary());
+        assert!(!leg.has_buffered_bytes());
+
+        // Cancelling wait_record_start before any byte arrives keeps clean boundary.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(5), leg.wait_record_start())
+                .await
+                .is_err()
+        );
+        assert!(leg.at_record_boundary());
+        assert!(!leg.has_buffered_bytes());
+
+        // Partial TLS header (1..4 bytes): off boundary right after wait_record_start.
+        tx.write_all(&wire[..3]).await.unwrap();
+        leg.wait_record_start().await.unwrap();
+        assert!(leg.has_buffered_bytes());
+        assert!(!leg.at_record_boundary());
+
+        // Partial payload: still off boundary.
+        tx.write_all(&wire[3..32]).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(5), leg.fill_window())
+                .await
+                .is_err()
+        );
+        assert!(leg.has_buffered_bytes());
+        assert!(!leg.at_record_boundary());
+        assert!(!leg.window().unwrap().holds_record().unwrap());
+
+        tx.write_all(&wire[32..]).await.unwrap();
+        leg.fill_window().await.unwrap();
+        assert!(leg.at_record_boundary());
+        assert_eq!(leg.window().unwrap().next_record().unwrap().unwrap(), wire);
+        assert!(leg.at_record_boundary());
+        assert!(!leg.has_buffered_bytes());
+
+        // Complete record arriving inside wait_record_start reports at_record_boundary() == true
+        // and a repeated wait_record_start() must return Ok(()) without panicking or blocking.
+        tx.write_all(&wire).await.unwrap();
+        leg.wait_record_start().await.unwrap();
+        assert!(leg.has_buffered_bytes());
+        assert!(leg.at_record_boundary());
+        leg.wait_record_start().await.unwrap();
+        assert_eq!(leg.window().unwrap().next_record().unwrap().unwrap(), wire);
+        assert!(leg.at_record_boundary());
+
+        // Complete record + partial next record in one fill: after consuming the
+        // first record, at_record_boundary() must flip false for the trailing tail.
+        let mut one_and_half = wire.clone();
+        one_and_half.extend_from_slice(&wire[..40]);
+        tx.write_all(&one_and_half).await.unwrap();
+        leg.fill_window().await.unwrap();
+        assert_eq!(leg.window().unwrap().next_record().unwrap().unwrap(), wire);
+        assert!(leg.has_buffered_bytes());
+        assert!(!leg.at_record_boundary());
+        tx.write_all(&wire[40..]).await.unwrap();
+        leg.fill_window().await.unwrap();
+        assert_eq!(leg.window().unwrap().next_record().unwrap().unwrap(), wire);
+        assert!(leg.at_record_boundary());
+
+        drop(tx);
+        let err = leg.wait_record_start().await.unwrap_err();
+        assert!(leg.is_clean_close(&err));
     }
 
     /// A record that arrives in many bursts wakes the reader about once, and a

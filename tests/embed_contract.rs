@@ -199,7 +199,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) {
 #[test]
 fn api_version_is_pinned() {
     assert_eq!(
-        API_VERSION, 12,
+        API_VERSION, 13,
         "bump EMBEDDING.md's changelog with this value"
     );
 }
@@ -219,6 +219,12 @@ fn profiles_accept_inline_secrets_without_a_listener() {
         !debug.contains(&STANDARD.encode(PSK)),
         "profile debug output must redact the PSK"
     );
+
+    let default_streams_toml = profile_toml("198.51.100.7:443", &keys, 4)
+        .replace("[traffic]\nmax_concurrent_streams = 4\n", "");
+    let default_profile = ClientProfile::from_toml_str(&default_streams_toml)
+        .expect("a profile omitting traffic.max_concurrent_streams parses");
+    assert_eq!(default_profile.max_concurrent_streams(), 16);
 
     let with_listen = profile_toml("198.51.100.7:443", &keys, 4)
         .replace("[client]\n", "[client]\nlisten = \"127.0.0.1:1080\"\n");
@@ -698,6 +704,11 @@ impl Fixture {
             calls: AtomicUsize::new(0),
         })
     }
+
+    fn spawn_cuttable_proxy(&self, cut: Arc<Notify>) -> SocketAddr {
+        self._runtime
+            .block_on(spawn_cuttable_proxy(self.server_addr, cut))
+    }
 }
 
 fn rustls_config(pki: &Pki) -> Arc<rustls::ServerConfig> {
@@ -778,6 +789,7 @@ fn server_config(
         fallback_addr: origin.to_string(),
         // Every stream reaches the loopback echo whatever target it names.
         data_target: Some(echo.to_string()),
+        allowed_targets: vec![],
         nat64_prefixes: vec![],
         private_key: STANDARD.encode(keys.x25519.private).into(),
         identity_secret_key: STANDARD.encode(keys.identity_secret.as_slice()).into(),
@@ -836,6 +848,34 @@ async fn spawn_gate(target: SocketAddr, seen: Arc<Notify>, release: Arc<Notify>)
             tokio::spawn(async move {
                 if let Ok(mut outbound) = TcpStream::connect(target).await {
                     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A TCP forwarder whose active carrier connections can be aborted with TCP RST
+/// on demand without killing the server.
+async fn spawn_cuttable_proxy(target: SocketAddr, cut: Arc<Notify>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let cut = Arc::clone(&cut);
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = TcpStream::connect(target).await {
+                    let _ = inbound.set_nodelay(true);
+                    let _ = outbound.set_nodelay(true);
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        () = cut.notified() => {
+                            let _ = socket2::SockRef::from(&inbound)
+                                .set_linger(Some(Duration::ZERO));
+                            let _ = socket2::SockRef::from(&outbound)
+                                .set_linger(Some(Duration::ZERO));
+                        }
+                    }
                 }
             });
         }
@@ -1701,5 +1741,272 @@ fn cancelling_a_relay_mid_build_does_not_wedge_the_pool() {
         assert_eq!(echoed, sent);
         release_more.abort();
         client.shutdown();
+    });
+}
+
+struct PartialBackpressuredState {
+    expected: Vec<u8>,
+    received: Vec<u8>,
+    direct_remaining: usize,
+    direct_taken: usize,
+    async_remaining: usize,
+    blocked: Arc<Notify>,
+    repolled_after_block: usize,
+    duplicate_detected: bool,
+}
+
+struct PartialDirect(Arc<Mutex<PartialBackpressuredState>>);
+
+impl DirectWriter for PartialDirect {
+    fn write_now(&mut self, bytes: &[u8]) -> usize {
+        let mut state = self.0.lock().unwrap();
+        let take = bytes.len().min(state.direct_remaining);
+        if take == 0 {
+            return 0;
+        }
+        let offset = state.received.len();
+        if !state.expected[offset..].starts_with(&bytes[..take]) {
+            state.duplicate_detected = true;
+        }
+        state.received.extend_from_slice(&bytes[..take]);
+        state.direct_remaining -= take;
+        state.direct_taken += take;
+        take
+    }
+}
+
+struct PartialBackpressuredWriter {
+    enable_direct: bool,
+    state: Arc<Mutex<PartialBackpressuredState>>,
+    aborted: Option<oneshot::Sender<()>>,
+}
+
+impl AsyncWrite for PartialBackpressuredWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let mut state = self.state.lock().unwrap();
+        let offset = state.received.len();
+        if !state.expected[offset..].starts_with(buf) {
+            state.duplicate_detected = true;
+        }
+        let take = buf.len().min(state.async_remaining);
+        if take > 0 {
+            state.received.extend_from_slice(&buf[..take]);
+            state.async_remaining -= take;
+            return Poll::Ready(Ok(take));
+        }
+        state.repolled_after_block += 1;
+        state.blocked.notify_one();
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl LocalWriter for PartialBackpressuredWriter {
+    fn direct(&self) -> Option<Box<dyn DirectWriter>> {
+        self.enable_direct
+            .then(|| Box::new(PartialDirect(Arc::clone(&self.state))) as Box<dyn DirectWriter>)
+    }
+
+    fn abort(mut self: Box<Self>) {
+        if let Some(aborted) = self.aborted.take() {
+            let _ = aborted.send(());
+        }
+    }
+}
+
+struct PartialBackpressuredRelay {
+    _app: DuplexStream,
+    relay: JoinHandle<Result<RelayReport, EmbedError>>,
+    writer_aborted: oneshot::Receiver<()>,
+    state: Arc<Mutex<PartialBackpressuredState>>,
+}
+
+async fn start_partial_backpressured_relay(
+    client: &Client,
+    sent: Vec<u8>,
+    direct_limit: usize,
+    async_limit: usize,
+) -> PartialBackpressuredRelay {
+    let (mut app, relay_read) = tokio::io::duplex(sent.len().max(1024));
+    let (aborted, writer_aborted) = oneshot::channel();
+    let blocked = Arc::new(Notify::new());
+    let state = Arc::new(Mutex::new(PartialBackpressuredState {
+        expected: sent.clone(),
+        received: Vec::new(),
+        direct_remaining: direct_limit,
+        direct_taken: 0,
+        async_remaining: async_limit,
+        blocked: Arc::clone(&blocked),
+        repolled_after_block: 0,
+        duplicate_detected: false,
+    }));
+    let writer = PartialBackpressuredWriter {
+        enable_direct: direct_limit > 0,
+        state: Arc::clone(&state),
+        aborted: Some(aborted),
+    };
+    let relay = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .relay_tcp(
+                    Target::Domain("echo.invalid".to_owned(), 7),
+                    relay_read,
+                    writer,
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), async {
+        app.write_all(&sent).await.unwrap();
+        blocked.notified().await;
+    })
+    .await
+    .expect("live relay must reach partial-write backpressure");
+    PartialBackpressuredRelay {
+        _app: app,
+        relay,
+        writer_aborted,
+        state,
+    }
+}
+
+#[test]
+#[ignore = "requires loopback TCP sockets"]
+fn constrained_default_sixteen_streams_and_backpressured_carrier_drop_abort_cleanly() {
+    let fixture = Fixture::start();
+    let cut = Arc::new(Notify::new());
+    let proxy_addr = fixture.spawn_cuttable_proxy(Arc::clone(&cut));
+    let default_toml = profile_toml(&proxy_addr.to_string(), &fixture.keys, 4)
+        .replace("[traffic]\nmax_concurrent_streams = 4\n", "");
+    let profile = ClientProfile::from_toml_str(&default_toml).unwrap();
+    assert_eq!(profile.max_concurrent_streams(), 16);
+
+    client_runtime().block_on(async {
+        let client = Client::start(
+            profile,
+            ClientOptions::default()
+                .with_memory(MemoryProfile::Constrained)
+                .with_cert_verifier(fixture.verifier()),
+        )
+        .unwrap();
+
+        // (a) Default 16 concurrent streams relay cleanly on current_thread + Constrained.
+        let mut streams = tokio::task::JoinSet::new();
+        for seed in 0..16_u8 {
+            let client = client.clone();
+            streams.spawn(async move {
+                let sent = payload(16 * 1024 + seed as usize * 67, seed);
+                let (echoed, report) = echo_through(&client, sent.clone()).await;
+                assert_eq!(echoed, sent, "stream {seed} mismatch");
+                assert_eq!(report.bytes_up, sent.len() as u64);
+                assert_eq!(report.bytes_down, sent.len() as u64);
+            });
+        }
+        while let Some(joined) = streams.join_next().await {
+            joined.unwrap();
+        }
+
+        // (b) Carrier drop aborts both a plain backpressured LocalWriter and a
+        // DirectWriter + partial queued tail within the 2 s Reset drain grace
+        // with zero duplicate bytes.
+        let sent_plain = payload(2048, 0xA1);
+        let sent_direct = payload(2048, 0xB2);
+        let plain = start_partial_backpressured_relay(&client, sent_plain.clone(), 0, 32).await;
+        let direct = start_partial_backpressured_relay(&client, sent_direct.clone(), 64, 32).await;
+
+        cut.notify_waiters();
+
+        for (label, stream, sent, expected_direct, expected_total) in [
+            ("plain LocalWriter", plain, &sent_plain, 0_usize, 32_usize),
+            (
+                "DirectWriter + queued tail",
+                direct,
+                &sent_direct,
+                64_usize,
+                96_usize,
+            ),
+        ] {
+            let PartialBackpressuredRelay {
+                _app,
+                relay,
+                writer_aborted,
+                state,
+            } = stream;
+            let ended = timeout(Duration::from_secs(5), relay)
+                .await
+                .unwrap_or_else(|_| panic!("{label} must abort promptly after carrier drop"))
+                .unwrap();
+            assert!(
+                matches!(ended, Err(EmbedError::Relay(_))),
+                "{label}: {ended:?}"
+            );
+            assert_writer_aborted(writer_aborted).await;
+            let snapshot = state.lock().unwrap();
+            assert_eq!(snapshot.direct_taken, expected_direct, "{label}");
+            assert_eq!(
+                snapshot.received.as_slice(),
+                &sent[..expected_total],
+                "{label}"
+            );
+            assert!(
+                !snapshot.duplicate_detected,
+                "{label}: pinned write_all must not duplicate already-written bytes"
+            );
+            assert!(
+                snapshot.repolled_after_block >= 2,
+                "{label}: expected Reset grace to repoll pinned write_all without restarting"
+            );
+            drop(snapshot);
+            drop(_app);
+        }
+
+        // Recovery onto a fresh carrier succeeds, and network_changed() still
+        // aborts a backpressured DirectWriter immediately (< 2 s Reset grace).
+        let sent_net = payload(2048, 0xC3);
+        let net = start_partial_backpressured_relay(&client, sent_net.clone(), 64, 32).await;
+        client.network_changed();
+        let PartialBackpressuredRelay {
+            _app,
+            relay,
+            writer_aborted,
+            state,
+        } = net;
+        let ended = timeout(Duration::from_millis(1500), relay)
+            .await
+            .expect("network_changed must abort backpressured DirectWriter immediately")
+            .unwrap();
+        assert!(matches!(ended, Err(EmbedError::Relay(_))), "{ended:?}");
+        assert_writer_aborted(writer_aborted).await;
+        {
+            let snapshot = state.lock().unwrap();
+            assert_eq!(snapshot.direct_taken, 64);
+            assert_eq!(snapshot.received.as_slice(), &sent_net[..96]);
+            assert!(!snapshot.duplicate_detected);
+        }
+        drop(_app);
+
+        // (c) Error-path teardown + shutdown leaves zero alive tasks on the host runtime.
+        client.shutdown();
+        assert!(client.is_shut_down());
+        assert_eq!(
+            wait_for_no_alive_tasks().await,
+            0,
+            "error-path teardown + shutdown must leave zero alive tasks"
+        );
     });
 }

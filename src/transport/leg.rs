@@ -2,12 +2,19 @@
 //! records; the relay/mux loops read and write records through these traits and
 //! never see whether the underlying transport is TCP or (later) a UDP/QUIC leg.
 
-use std::{future::Future, io};
+use std::{
+    future::Future,
+    io,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
-use tokio::{io::AsyncWriteExt, net::tcp::OwnedWriteHalf};
+use tokio::{io::AsyncWriteExt, net::tcp::OwnedWriteHalf, sync::Notify};
 
 use super::window::{RecordWindow, WindowLegReader, WindowSource};
-use crate::tls::record::{BufferedTlsRecordReader, TlsRecordReader};
+use crate::tls::record::{parse_header, BufferedTlsRecordReader, TlsRecordReader};
 
 /// A source of in-order AEAD records. Each read yields exactly one record.
 pub(crate) trait LegReader: Send {
@@ -41,6 +48,24 @@ pub(crate) trait LegReader: Send {
     /// Whether a read error marks a clean end-of-leg. A stream finish is clean
     /// only at a record boundary. A TCP RST or QUIC RESET_STREAM is an error.
     fn is_clean_close(&self, err: &io::Error) -> bool;
+
+    /// Returns `true` when zero unfinished front-record bytes are buffered
+    /// (either no unread bytes are held or a complete front record is ready).
+    fn at_record_boundary(&self) -> bool {
+        true
+    }
+
+    /// Returns `true` when any unread byte (partial or complete record) is
+    /// already buffered in the leg.
+    fn has_buffered_bytes(&self) -> bool {
+        false
+    }
+
+    /// Waits until [`Self::has_buffered_bytes`] is true, without timing out idle
+    /// waits at a record boundary. Cancel-safe.
+    fn wait_record_start(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
 
     /// Whether single-stream relays over this leg require an AEAD-authenticated
     /// EOF record before treating stream close as a clean application EOF.
@@ -154,10 +179,37 @@ where
 
     fn is_clean_close(&self, err: &io::Error) -> bool {
         self.0.at_record_boundary()
+            && self.0.get_ref().buffer().is_empty()
             && matches!(
                 err.kind(),
                 io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
             )
+    }
+
+    fn at_record_boundary(&self) -> bool {
+        if !self.0.at_record_boundary() {
+            return false;
+        }
+        let buf = self.0.get_ref().buffer();
+        buf.is_empty() || parse_header(buf).is_ok_and(|header| buf.len() >= header.total_len)
+    }
+
+    fn has_buffered_bytes(&self) -> bool {
+        !self.0.at_record_boundary() || !self.0.get_ref().buffer().is_empty()
+    }
+
+    async fn wait_record_start(&mut self) -> io::Result<()> {
+        use tokio::io::AsyncBufReadExt;
+        if self.has_buffered_bytes() {
+            return Ok(());
+        }
+        if self.0.get_mut().fill_buf().await?.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "TLS record header ended early",
+            ));
+        }
+        Ok(())
     }
 
     fn requires_authenticated_eof(&self) -> bool {
@@ -173,6 +225,147 @@ where
     /// `TlsRecordReader::buffered` wrap the loops used to perform internally.
     pub(crate) fn buffered(reader: R) -> Self {
         Self(TlsRecordReader::buffered(reader))
+    }
+}
+
+/// Tracks when an unfinished incoming TLS record began arriving on a carrier
+/// leg so the client mux watchdog can bound mid-record stalls without probing
+/// idle connections or firing false positives at clean record boundaries.
+pub(crate) struct PartialRecordWatch {
+    now_ms: fn() -> u64,
+    /// `0` when at a record boundary / complete record ready; otherwise
+    /// `started_ms.saturating_add(1)` so `t = 0` is representable.
+    since_ms: AtomicU64,
+    wake: Notify,
+}
+
+impl PartialRecordWatch {
+    pub(crate) fn new(now_ms: fn() -> u64) -> Self {
+        Self {
+            now_ms,
+            since_ms: AtomicU64::new(0),
+            wake: Notify::new(),
+        }
+    }
+
+    fn encode_now(&self) -> u64 {
+        (self.now_ms)().saturating_add(1).max(1)
+    }
+
+    /// Marks the start of a partial record and wakes any parked watchdog check
+    /// on the `0 -> armed` transition. Never resets an already-armed timestamp.
+    pub(crate) fn arm(&self) {
+        if self
+            .since_ms
+            .compare_exchange(0, self.encode_now(), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Arms without notifying (used before computing the next `select!` timer).
+    pub(crate) fn arm_if_unset(&self) {
+        let _ = self.since_ms.compare_exchange(
+            0,
+            self.encode_now(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    pub(crate) fn clear(&self) {
+        self.since_ms.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn since(&self) -> Option<u64> {
+        self.since_ms.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    /// Waits until a partial record is armed. Uses check-after-register so an
+    /// `arm()` issued earlier in the same poll or concurrently cannot be lost.
+    pub(crate) async fn wait_armed(&self) {
+        loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.since_ms.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Wraps any [`LegReader`] to arm [`PartialRecordWatch`] whenever incoming
+/// bytes start an incomplete TLS record, and clear it once a complete record
+/// finishes. Preserves cancel-safety and zero-copy `RecordWindow` access.
+pub(crate) struct TrackedLegReader<R> {
+    inner: R,
+    partial: Arc<PartialRecordWatch>,
+}
+
+impl<R> TrackedLegReader<R> {
+    pub(crate) fn new(inner: R, partial: Arc<PartialRecordWatch>) -> Self {
+        Self { inner, partial }
+    }
+}
+
+impl<R: LegReader> LegReader for TrackedLegReader<R> {
+    async fn read_record_into(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
+        if !self.inner.has_buffered_bytes() {
+            self.inner.wait_record_start().await?;
+        }
+        if !self.inner.at_record_boundary() {
+            self.partial.arm();
+        }
+        let res = self.inner.read_record_into(buf).await;
+        if res.is_ok() {
+            self.partial.clear();
+        }
+        res
+    }
+
+    async fn try_read_record_into(&mut self, buf: &mut Vec<u8>) -> Option<io::Result<()>> {
+        self.inner.try_read_record_into(buf).await
+    }
+
+    fn is_clean_close(&self, err: &io::Error) -> bool {
+        self.inner.is_clean_close(err)
+    }
+
+    fn at_record_boundary(&self) -> bool {
+        self.inner.at_record_boundary()
+    }
+
+    fn has_buffered_bytes(&self) -> bool {
+        self.inner.has_buffered_bytes()
+    }
+
+    async fn wait_record_start(&mut self) -> io::Result<()> {
+        self.inner.wait_record_start().await
+    }
+
+    fn requires_authenticated_eof(&self) -> bool {
+        self.inner.requires_authenticated_eof()
+    }
+
+    fn window(&mut self) -> Option<&mut RecordWindow> {
+        self.inner.window()
+    }
+
+    async fn fill_window(&mut self) -> io::Result<()> {
+        if !self.inner.has_buffered_bytes() {
+            self.inner.wait_record_start().await?;
+        }
+        if !self.inner.at_record_boundary() {
+            self.partial.arm();
+        }
+        let res = self.inner.fill_window().await;
+        if res.is_ok() {
+            self.partial.clear();
+        }
+        res
     }
 }
 
@@ -220,6 +413,27 @@ where
         match self {
             Self::Buffered(leg) => leg.is_clean_close(err),
             Self::Window(leg) => leg.is_clean_close(err),
+        }
+    }
+
+    fn at_record_boundary(&self) -> bool {
+        match self {
+            Self::Buffered(leg) => leg.at_record_boundary(),
+            Self::Window(leg) => leg.at_record_boundary(),
+        }
+    }
+
+    fn has_buffered_bytes(&self) -> bool {
+        match self {
+            Self::Buffered(leg) => leg.has_buffered_bytes(),
+            Self::Window(leg) => leg.has_buffered_bytes(),
+        }
+    }
+
+    async fn wait_record_start(&mut self) -> io::Result<()> {
+        match self {
+            Self::Buffered(leg) => leg.wait_record_start().await,
+            Self::Window(leg) => leg.wait_record_start().await,
         }
     }
 
@@ -518,6 +732,18 @@ impl LegReader for H3DataFrameLegReader {
         self.0.is_clean_close(err)
     }
 
+    fn at_record_boundary(&self) -> bool {
+        self.0.at_record_boundary()
+    }
+
+    fn has_buffered_bytes(&self) -> bool {
+        self.0.has_buffered_bytes()
+    }
+
+    async fn wait_record_start(&mut self) -> io::Result<()> {
+        self.0.wait_record_start().await
+    }
+
     fn requires_authenticated_eof(&self) -> bool {
         false
     }
@@ -614,6 +840,75 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
             assert_eq!(reader.is_clean_close(&err), tail_len == 0);
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_leg_wait_record_start_distinguishes_boundary_partial_and_eof() {
+        let record = b"\x17\x03\x03\0\x06abcdef";
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut reader = TcpLegReader::buffered(rx);
+        let mut received = Vec::new();
+        assert!(reader.at_record_boundary());
+        assert!(!reader.has_buffered_bytes());
+
+        // Cancelling wait_record_start when nothing has arrived keeps clean boundary.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), reader.wait_record_start())
+                .await
+                .is_err()
+        );
+        assert!(reader.at_record_boundary());
+        assert!(!reader.has_buffered_bytes());
+
+        // Partial header (1..4 bytes): right after wait_record_start — WITHOUT
+        // calling try_read_record_into — at_record_boundary() MUST be false.
+        tx.write_all(&record[..3]).await.unwrap();
+        reader.wait_record_start().await.unwrap();
+        assert!(reader.has_buffered_bytes());
+        assert!(!reader.at_record_boundary());
+
+        // Partial payload: still off boundary without needing try_read_record_into.
+        tx.write_all(&record[3..7]).await.unwrap();
+        assert!(reader.try_read_record_into(&mut received).await.is_none());
+        assert!(reader.has_buffered_bytes());
+        assert!(!reader.at_record_boundary());
+
+        // Completing the record returns cleanly to the record boundary.
+        tx.write_all(&record[7..]).await.unwrap();
+        reader.read_record_into(&mut received).await.unwrap();
+        assert_eq!(received, record);
+        assert!(reader.at_record_boundary());
+        assert!(!reader.has_buffered_bytes());
+
+        // Complete record buffered via wait_record_start reports at_record_boundary() == true
+        // and calling wait_record_start() again returns immediately without blocking.
+        tx.write_all(record).await.unwrap();
+        reader.wait_record_start().await.unwrap();
+        assert!(reader.has_buffered_bytes());
+        assert!(reader.at_record_boundary());
+        reader.wait_record_start().await.unwrap();
+        reader.read_record_into(&mut received).await.unwrap();
+        assert_eq!(received, record);
+        assert!(reader.at_record_boundary());
+
+        // Complete record followed by a partial next record: boundary flips false
+        // as soon as the complete front record is read out.
+        let mut one_and_half = record.to_vec();
+        one_and_half.extend_from_slice(&record[..4]);
+        tx.write_all(&one_and_half).await.unwrap();
+        reader.read_record_into(&mut received).await.unwrap();
+        assert_eq!(received, record);
+        assert!(reader.has_buffered_bytes());
+        assert!(!reader.at_record_boundary());
+        tx.write_all(&record[4..]).await.unwrap();
+        reader.read_record_into(&mut received).await.unwrap();
+        assert_eq!(received, record);
+        assert!(reader.at_record_boundary());
+
+        // Clean EOF at record boundary.
+        drop(tx);
+        let err = reader.wait_record_start().await.unwrap_err();
+        assert!(reader.is_clean_close(&err));
     }
 
     #[tokio::test]

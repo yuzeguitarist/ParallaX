@@ -57,7 +57,7 @@ rules:
       - pattern: 'client_mux_upload_loop(...)'
       - pattern-not-inside: 'mod tests { ... }'
       - pattern-not: |
-          client_mux_upload_loop(local_read, frame_tx.clone(), stream_id, mux.chunk_size, cid, payload_pool.clone(), if mux_pool.traffic.max_delay_ms == 0 { CLIENT_TCP_MUX_TAIL_HOLD } else { Duration::ZERO }, mux_pool.limits.read_buffer_len(MuxFrame::max_payload_len(mux.chunk_size)))
+          client_mux_upload_loop(local_read, frame_tx, stream_id, mux.chunk_size, cid, payload_pool.clone(), if mux_pool.traffic.max_delay_ms == 0 { CLIENT_TCP_MUX_TAIL_HOLD } else { Duration::ZERO }, mux_pool.limits.read_buffer_len(MuxFrame::max_payload_len(mux.chunk_size)), &upload_reset_queued)
   - id: parallax-client-mux-tail-gate-immutable
     languages: [rust]
     severity: ERROR
@@ -110,7 +110,7 @@ rules:
             let mut local_write = Some(local_write);
             let mut connect_request: Option<ConnectRequest> = None;
             let mut retried = false;
-            let (mux, stream_permit, stream_id, outcome_rx, cancel_tx, upload_abort_rx) = loop {
+            let (mux, stream_permit, stream_id, frame_tx, outcome_rx, cancel_tx, upload_abort_rx) = loop {
               let (mux, stream_permit) = mux_pool.acquire().await?;
               let req = match connect_request.take() {
                 Some(existing) => existing,
@@ -137,9 +137,9 @@ rules:
                 let _stream_permit = stream_permit;
                 return client_mux_quic_substream(local_read, local_write.take().expect("local_write present"), conn.clone(), session_keys, *traffic, req, authority, accept_language.as_deref(), cid, mux_pool, mux.epoch).await;
               }
-              let MuxCarrier::Tcp { frame_tx, register_tx, .. } = &mux.carrier else { unreachable!("QUIC carrier handled above"); };
+              let MuxCarrier::Tcp { uplink, register_tx, .. } = &mux.carrier else { unreachable!("QUIC carrier handled above"); };
               let connect_payload = req.encode()?;
-              let open_slot = match frame_tx.reserve().await {
+              let open_slot = match uplink.control.reserve().await {
                 Ok(slot) => slot,
                 Err(err) => {
                   if !retried && !mux_pool.is_shut_down() {
@@ -166,7 +166,7 @@ rules:
                   return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client mux reader is gone").into());
                 }
               };
-              if frame_tx.is_closed() || register_tx.is_closed() || mux_pool.signals.current_epoch() != mux.epoch {
+              if uplink.is_closed() || register_tx.is_closed() || mux_pool.signals.current_epoch() != mux.epoch {
                 drop(register_slot);
                 drop(open_slot);
                 if !retried && !mux_pool.is_shut_down() {
@@ -181,6 +181,8 @@ rules:
               drop(req);
               let stream_id = next_mux_stream_id(&mux.next_stream_id);
               let open_frame = MuxFrame { stream_id, kind: MuxFrameKind::Open, payload: connect_payload };
+              let stream_permit = Arc::new(stream_permit);
+              let (frame_tx, data_rx) = uplink.new_byte_stream_channel(Some(Arc::clone(&stream_permit)));
               let (outcome_tx, outcome_rx) = oneshot::channel();
               let (cancel_tx, cancel_rx) = oneshot::channel();
               let (upload_abort_tx, upload_abort_rx) = oneshot::channel();
@@ -192,11 +194,12 @@ rules:
                 cancel_rx: Some(cancel_rx),
                 upload_abort_tx: Some(upload_abort_tx),
               }));
-              open_slot.send(open_frame);
-              break (mux, stream_permit, stream_id, outcome_rx, cancel_tx, upload_abort_rx);
+              open_slot.send(ClientUplinkControl::Open { frame: open_frame, data_rx });
+              break (mux, stream_permit, stream_id, frame_tx, outcome_rx, cancel_tx, upload_abort_rx);
             };
-            let MuxCarrier::Tcp { frame_tx, register_tx, payload_pool } = &mux.carrier else { unreachable!("QUIC carrier returned above"); };
-            let mut teardown = MuxStreamTeardown::armed(frame_tx.clone(), register_tx.clone(), stream_id, Some(cancel_tx), Some(stream_permit));
+            let MuxCarrier::Tcp { uplink, register_tx, payload_pool } = &mux.carrier else { unreachable!("QUIC carrier returned above"); };
+            let mut teardown = MuxStreamTeardown::armed(uplink.clone(), register_tx.clone(), stream_id, Some(cancel_tx), Some(stream_permit));
+            let upload_reset_queued = AtomicBool::new(false);
             let upload = client_mux_upload_loop(...);
             let download = client_mux_await_download(outcome_rx, cid);
             ...
@@ -255,6 +258,8 @@ rules:
                 Ok(n) => n,
                 Err(err) => {
                   flush_client_mux_upload_tail(&frame_tx, stream_id, &mut tail, &mut tail_deadline).await?;
+                  send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Reset, Vec::new()).await?;
+                  reset_queued.store(true, Ordering::Release);
                   return Err(err.into());
                 }
               };
