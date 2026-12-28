@@ -49,15 +49,13 @@ use super::{
     },
 };
 #[cfg(test)]
-use crate::crypto::auth::recover_stateful_auth_material;
+use crate::crypto::auth::{current_unix_timestamp, recover_stateful_auth_material};
 use crate::crypto::{
     auth::{
-        build_masked_stateful_auth_session_id_with_mask_key,
-        build_masked_stateful_client_random_with_mask_key, current_unix_timestamp,
-        derive_client_auth_key_from_shared, derive_mask_key,
-        recover_stateful_auth_material_from_parsed_with_mask_key,
+        build_auth_tail, build_masked_stateful_auth_session_id_with_mask_key,
+        build_masked_stateful_client_random_with_mask_key, derive_client_auth_key_from_shared,
+        derive_mask_key, recover_stateful_auth_material_from_parsed_with_mask_key,
         verify_masked_stateful_client_hello_auth_with_parsed_material, AuthError,
-        AUTH_TIMESTAMP_LEN, STATEFUL_AUTH_TAIL_LEN,
     },
     session::{
         x25519_public_and_shared, x25519_public_from_private, x25519_shared_secret, X25519KeyPair,
@@ -304,16 +302,8 @@ impl Safari27TlsCamouflage {
         ServerName::try_from(sni.as_str())
             .map_err(|_| Safari27TlsError::InvalidServerName(sni.clone()))?;
 
-        // Batch all per-ClientHello randomness (parallax X25519 private [32],
-        // standalone TLS X25519 private [32], hybrid X25519MLKEM768 X25519
-        // private [32], auth tail nonce [8], GREASE seed [6]) into a single OS
-        // CSPRNG syscall and scrub the buffer on drop.
-        let mut entropy = Zeroizing::new(
-            [0_u8; 32 + 32 + 32 + (STATEFUL_AUTH_TAIL_LEN - AUTH_TIMESTAMP_LEN) + 6],
-        );
-        OsRng.fill_bytes(&mut *entropy);
         let mut parallax_priv = Zeroizing::new([0_u8; 32]);
-        parallax_priv.copy_from_slice(&entropy[..32]);
+        OsRng.fill_bytes(&mut *parallax_priv);
         let (parallax_pub, parallax_shared) =
             x25519_public_and_shared(&parallax_priv, server_public_key);
         let parallax_x25519 = X25519KeyPair {
@@ -330,7 +320,7 @@ impl Safari27TlsCamouflage {
         // recompute the masks and therefore cannot run the v3 offline PSK-guessing
         // oracle. This MUST precede the mask builds below.
         let mut tls_priv = Zeroizing::new([0_u8; 32]);
-        tls_priv.copy_from_slice(&entropy[32..64]);
+        OsRng.fill_bytes(&mut *tls_priv);
         let (tls_pub, mask_ecdh_raw) = x25519_public_and_shared(&tls_priv, server_public_key);
         let tls_x25519 = X25519KeyPair {
             private: *tls_priv,
@@ -345,17 +335,13 @@ impl Safari27TlsCamouflage {
         // `tls_x25519.public` in both shares would be a 100%-TPR / ~0%-FPR
         // single-packet DPI signature.
         let mut tls_hybrid_priv = Zeroizing::new([0_u8; 32]);
-        tls_hybrid_priv.copy_from_slice(&entropy[64..96]);
+        OsRng.fill_bytes(&mut *tls_hybrid_priv);
         let tls_hybrid_x25519 = X25519KeyPair {
             private: *tls_hybrid_priv,
             public: x25519_public_from_private(&tls_hybrid_priv),
         };
 
-        let timestamp = current_unix_timestamp()?;
-        let mut tail = [0_u8; STATEFUL_AUTH_TAIL_LEN];
-        tail[..AUTH_TIMESTAMP_LEN].copy_from_slice(&timestamp.to_be_bytes());
-        tail[AUTH_TIMESTAMP_LEN..]
-            .copy_from_slice(&entropy[96..96 + (STATEFUL_AUTH_TAIL_LEN - AUTH_TIMESTAMP_LEN)]);
+        let tail = build_auth_tail(&mut OsRng)?;
 
         let encoded_client_random = build_masked_stateful_client_random_with_mask_key(
             &mask_key,
@@ -377,7 +363,7 @@ impl Safari27TlsCamouflage {
             .and_then(|ek| ek.key_bytes())
             .map_err(|_| Safari27TlsError::MlKem)?;
         let mut grease_seed = [0_u8; 6];
-        grease_seed.copy_from_slice(&entropy[104..110]);
+        OsRng.fill_bytes(&mut grease_seed);
         let grease = GreaseSet::from_seed(grease_seed);
         let client_hello = build_safari_client_hello(
             &sni,
@@ -7427,6 +7413,79 @@ mod tests {
                 Err(Safari27TlsError::Certificate(_))
             ));
         }
+    }
+
+    /// Leaf, intermediates, server name and time, as one `verify` call got them.
+    type VerifierCall = (Vec<u8>, Vec<Vec<u8>>, String, u64);
+
+    /// Records what it was asked to verify and answers with `verdict`.
+    #[derive(Debug)]
+    struct RecordingVerifier {
+        verdict: Result<(), String>,
+        calls: std::sync::Mutex<Vec<VerifierCall>>,
+    }
+
+    impl ServerCertVerifier for RecordingVerifier {
+        fn verify(
+            &self,
+            end_entity: &[u8],
+            intermediates: &[&[u8]],
+            server_name: &str,
+            now_unix_secs: u64,
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push((
+                end_entity.to_vec(),
+                intermediates.iter().map(|der| der.to_vec()).collect(),
+                server_name.to_owned(),
+                now_unix_secs,
+            ));
+            self.verdict.clone()
+        }
+    }
+
+    #[test]
+    fn injected_verifier_decides_on_the_presented_chain() {
+        let flight = ServerFlight {
+            certificates: vec![b"leaf".to_vec(), b"issuer".to_vec(), b"cross".to_vec()],
+            ..ServerFlight::default()
+        };
+        for verdict in [Ok(()), Err("rejected by the host trust policy".to_owned())] {
+            let verifier = RecordingVerifier {
+                verdict: verdict.clone(),
+                calls: std::sync::Mutex::default(),
+            };
+            let before = current_unix_timestamp().unwrap();
+            let outcome = verify_server_certificate_with(&verifier, "cover.example", &flight);
+            let after = current_unix_timestamp().unwrap();
+
+            match verdict {
+                Ok(()) => outcome.unwrap(),
+                Err(reason) => assert!(
+                    matches!(outcome, Err(Safari27TlsError::Certificate(got)) if got == reason)
+                ),
+            }
+            let calls = verifier.calls.into_inner().unwrap();
+            let [(leaf, intermediates, name, now)] = calls.as_slice() else {
+                panic!("the verifier must be asked exactly once, got {calls:?}");
+            };
+            assert_eq!(leaf, b"leaf");
+            assert_eq!(intermediates, &[b"issuer".to_vec(), b"cross".to_vec()]);
+            assert_eq!(name, "cover.example");
+            assert!((before..=after).contains(now));
+        }
+    }
+
+    #[test]
+    fn injected_verifier_is_not_asked_without_a_leaf() {
+        let verifier = RecordingVerifier {
+            verdict: Ok(()),
+            calls: std::sync::Mutex::default(),
+        };
+        assert!(matches!(
+            verify_server_certificate_with(&verifier, "cover.example", &ServerFlight::default()),
+            Err(Safari27TlsError::Certificate(_))
+        ));
+        assert!(verifier.calls.into_inner().unwrap().is_empty());
     }
 
     #[test]

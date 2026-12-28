@@ -21010,10 +21010,12 @@ mod tests {
                 peer.write_all(&acknowledgement).await.unwrap();
                 origin.read_exact(&mut forwarded[..31]).await.unwrap();
             }
-            drop(origin);
+            // The origin still reads, so what follows its FIN draws no RST from it.
+            origin.shutdown().await.unwrap();
             if after_close {
                 sleep(grace / 2).await;
                 peer.write_all(&acknowledgement).await.unwrap();
+                origin.read_exact(&mut forwarded[..31]).await.unwrap();
             }
 
             let started = Instant::now();
@@ -21022,7 +21024,7 @@ mod tests {
                 .expect("without a PX1Q the origin's close must reach the client");
             assert_eq!(end, (Vec::new(), Ok(())));
             assert!(started.elapsed() >= grace * 3 / 4);
-            drop(peer);
+            drop((peer, origin));
             timeout(Duration::from_secs(5), server)
                 .await
                 .unwrap()
