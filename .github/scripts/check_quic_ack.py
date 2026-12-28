@@ -167,12 +167,26 @@ def mutations(semgrep):
     add("missing_timer_connection", timeout, timer, "", "parallax-quic-ack-timeout-connected")
     add("immediate_every_packet", poll, "self.ack_ready_for_space(space, now)", "self.spaces[space].ack_pending",
         "parallax-quic-ack-poll-before-congestion")
-    add("discard_largest_stamp", builder, "        self.spaces[space].ack_pending = false;",
+    debt = method(source, "clear_ack_pending")
+    add("discard_largest_stamp", debt, "        self.spaces[space].ack_pending = false;",
         "        self.spaces[space].largest_recv_time = None;\n        self.spaces[space].ack_pending = false;",
         "parallax-quic-ack-retain-largest-stamp")
+    add("debt_survives_standalone_ack", builder, "        self.clear_ack_pending(space);\n", "",
+        "parallax-quic-ack-builder-fresh-current-key")
+    add("clipped_frame_delay", method(source, "build_ack_frame"), "now.saturating_duration_since(recv)",
+        "now.saturating_duration_since(recv).min(MAX_ACK_DELAY)", "parallax-quic-ack-wire-delay")
+    add("skip_due_ack_without_carrier", poll, "space == SPACE_DATA && self.can_piggyback_data_ack(now)",
+        "space == SPACE_DATA", "parallax-quic-ack-piggyback-connected")
+    carrier = method(source, "can_piggyback_data_ack")
+    add("carrier_ignores_exact_predicate", carrier, "self.piggyback_data_ack_for_stream(id, now, pn).is_some()",
+        "true", "parallax-quic-ack-piggyback-connected")
+    add("carrier_ignores_flow_update", carrier, "            || self.flow_update_pending()\n", "",
+        "parallax-quic-ack-piggyback-connected")
+    add("uncarried_ack_clears_debt", method(source, "build_stream_packet"), "if carried_ack {", "if true {",
+        "parallax-quic-ack-piggyback-connected")
     add("eliciting_ack", builder, "            false,\n            SentContent::default(),", "            true,\n            SentContent::default(),",
         "parallax-quic-ack-builder-fresh-current-key")
-    add("stale_debt", builder, "        self.spaces[space].ack_deadline = None;\n", "",
+    add("stale_debt", debt, "        self.spaces[space].ack_deadline = None;\n", "",
         "parallax-quic-ack-builder-fresh-current-key")
     add("clipped_wire_delay", delay, "elapsed.as_micros()", "elapsed.min(MAX_ACK_DELAY).as_micros()",
         "parallax-quic-ack-wire-delay", False)

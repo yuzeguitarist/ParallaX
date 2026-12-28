@@ -346,7 +346,7 @@ rules:
                       return None;
                   }
                   let pn = self.allocate_packet_number(space);
-                  let (_, pn_len) = packet::encode_packet_number(pn, None);
+                  let pn_len = self.encoded_pn_len(space, pn);
                   let header = self.make_header(space, pn, pn_len);
                   let close = Self::close_frame(space, code, frame_type, &reason);
                   let datagram = {
@@ -368,6 +368,17 @@ rules:
                   );
                   Some(datagram)
               }
+
+  - id: parallax-quic-phase-packet-number-length
+    languages: [rust]
+    severity: ERROR
+    message: Close preflight and every sealer share one RFC 9000 §17.1 packet-number length, bound to the same space's largest acknowledged packet.
+    patterns:
+      - pattern: 'fn encoded_pn_len(...) { ... }'
+      - pattern-not: |
+          fn encoded_pn_len(...) {
+            packet::encode_packet_number(pn, self.spaces[space].sent.largest_acked()).1
+          }
 
   - id: parallax-quic-phase-expected-response-gate
     languages: [rust]

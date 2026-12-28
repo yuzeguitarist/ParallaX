@@ -2756,25 +2756,40 @@ mod tests {
 
         // One dual-stack receiving socket makes both an IP change (::1 versus
         // IPv4-mapped loopback) and a port-only change real kernel UDP inputs.
-        let socket = socket2::Socket::new(
-            socket2::Domain::IPV6,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )
-        .unwrap();
-        socket.set_only_v6(false).unwrap();
+        // A host without IPv6 changes the IPv4 loopback address instead.
+        let ipv6 = std::net::UdpSocket::bind("[::1]:0").is_ok();
+        let (domain, listen, loopback, other_ip) = if ipv6 {
+            (socket2::Domain::IPV6, "[::]:0", "[::1]:0", "127.0.0.1:0")
+        } else {
+            (
+                socket2::Domain::IPV4,
+                "0.0.0.0:0",
+                "127.0.0.1:0",
+                "127.0.0.2:0",
+            )
+        };
+        let socket =
+            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+                .unwrap();
+        if ipv6 {
+            socket.set_only_v6(false).unwrap();
+        }
         socket.set_nonblocking(true).unwrap();
         socket
-            .bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
+            .bind(&listen.parse::<SocketAddr>().unwrap().into())
             .unwrap();
         let mut driver = test_driver(None).await;
         driver.socket = Arc::new(UdpSocket::from_std(socket.into()).unwrap());
         let port = driver.socket.local_addr().unwrap().port();
-        let destination_v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
         let destination_v4 = SocketAddr::from(([127, 0, 0, 1], port));
-        let original = UdpSocket::bind("[::1]:0").await.unwrap();
-        let changed_port = UdpSocket::bind("[::1]:0").await.unwrap();
-        let changed_ip = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination_v6 = if ipv6 {
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))
+        } else {
+            destination_v4
+        };
+        let original = UdpSocket::bind(loopback).await.unwrap();
+        let changed_port = UdpSocket::bind(loopback).await.unwrap();
+        let changed_ip = UdpSocket::bind(other_ip).await.unwrap();
         let peer = original.local_addr().unwrap();
         let (reply, receive) = tokio::sync::oneshot::channel();
         driver.on_connect(ConnectRequest {

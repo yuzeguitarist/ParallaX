@@ -40,6 +40,29 @@ rules:
             }
             Ok(())
           }
+  - id: parallax-mux-receipt-paired-publication
+    languages: [rust]
+    severity: ERROR
+    message: The last Data and its Fin reserve both slots before one claim, then publish in that order without awaiting; a one-slot queue uses two ordinary sends.
+    patterns:
+      - pattern: 'async fn send_data_and_fin(...) { ... }'
+      - pattern-not: |
+          async fn send_data_and_fin(...) {
+            if self.frames.max_capacity() >= 2 {
+              let mut permits = self.frames.reserve_many(2).await.map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
+              claim_mux_publication(&self.first_publication);
+              if let Some(data_permit) = permits.next() {
+                data_permit.send(MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Data, payload });
+              }
+              if let Some(fin_permit) = permits.next() {
+                fin_permit.send(MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Fin, payload: Vec::new() });
+              }
+              self.wake.notify_one();
+              return Ok(());
+            }
+            self.send(MuxFrameKind::Data, payload).await?;
+            self.send(MuxFrameKind::Fin, Vec::new()).await
+          }
   - id: parallax-mux-receipt-no-state-bypass
     languages: [rust]
     severity: ERROR

@@ -125,6 +125,7 @@ fn reviewed_frame_iteration() {
                             CloseReason::PeerTransport(c.error_code, c.frame_type, reason)
                         });
                         self.close_time = Some(now);
+                        self.note_closed();
                     }
                 }
                 // PING and every other relay-relevant frame are ack-eliciting but

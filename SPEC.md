@@ -283,7 +283,7 @@ Carried as the trailing byte of `SERVER_KEY_EXCHANGE` (§5.6).
 | `MAX_INITIAL_PAYLOAD_CAPTURE` | 4096 | max 0-RTT initial-payload bytes captured at the SOCKS front-end (§15.1) |
 | `INITIAL_PAYLOAD_CAPTURE_TIMEOUT` | 2 ms | fixed capture window for the 0-RTT payload (no jitter) |
 | `POST_HANDSHAKE_DRAIN_LIMIT` | 4 | max origin post-handshake records the client drains before Phase B (§7.3) |
-| `POST_HANDSHAKE_DRAIN_TIMEOUT` | 180 ms | per-record timeout while draining; tolerated only at a record boundary (§7.3) |
+| `H2_SETTINGS_TIMEOUT` | 1500 ms | per-record wait for the origin's HTTP/2 SETTINGS before Phase B (§7.3) |
 
 ### 3.7 Record-size shaping centers
 
@@ -1257,22 +1257,28 @@ or more TLS 1.3 `NewSessionTicket` messages — which the ParallaX server relays
 the client. The client MUST **drain these records to a clean TLS record boundary
 before** starting the ParallaX inner protocol; otherwise it would mistake the
 origin's TLS app-data (which it cannot decrypt under ParallaX keys) for ParallaX
-records and desync. The reference drains up to `POST_HANDSHAKE_DRAIN_LIMIT = 4`
-records with a `POST_HANDSHAKE_DRAIN_TIMEOUT = 180 ms` per-record timeout, and may
-stop early on a clean close; a timeout is tolerated only **at a record boundary**
-(a mid-record stall is a hard error, to avoid handing a desynced stream to the
-data phase). A reimplemented client needs equivalent draining; the ParallaX
-server, having dropped the origin on `PX1Q`, never sends these.
+records and desync. The reference drains at most `POST_HANDSHAKE_DRAIN_LIMIT = 4`
+records, only as far as they are already readable: it never waits for a ticket
+that has not arrived. A record that has begun must complete (a mid-record stall is
+a hard error, to avoid handing a desynced stream to the data phase). With `h2`
+negotiated the opening flight (§12.4) is already on the wire before this drain
+starts; after it the client waits for the origin's SETTINGS, at most
+`H2_SETTINGS_TIMEOUT = 1500 ms` per record and 8 records, and acknowledges them as
+a browser would. The wait covers an origin that sends its SETTINGS only after the
+client's Finished, and stays below the 2 s that the server allows once such an
+origin has closed (§8.2). A reimplemented client needs equivalent draining; the
+ParallaX server, having dropped the origin on `PX1Q`, never sends these.
 
 Once that drain reaches a record boundary, the client sends `PX1Q` (its ephemeral
 X25519 public key and profile-specific KEM offer). It chunks `PX1Q` into
 browser-shaped `PX1F` frames and seals them under the epoch-0 keys (§5.3)
 inside the TLS application-data stream. The
-**first ParallaX application-data record an authenticated client sends MUST be
-the first `PX1Q` chunk** — not an HTTP/2 preface or any other payload: an
-authenticated server feeds every post-handshake client record straight into the
-epoch-0 decryptor and PX1Q reassembler, so a non-`PX1Q` first record fails to
-decode and tears the session down. **`PX1Q` is the trigger that ends Phase A
+**first record an authenticated client seals under the epoch-0 keys MUST be the
+first `PX1Q` chunk**: the server feeds every record those keys open into the PX1Q
+reassembler, and anything else there tears the session down. Records sent before
+it (the HTTP/2 preface, opening request and SETTINGS acknowledgement) belong to
+the carrier: they do not open under those keys, and the server forwards them to
+the origin. **`PX1Q` is the trigger that ends Phase A
 relaying:** up to this point the ParallaX server has been transparently bridging
 the client to the fallback origin (§7.1); on decrypting a valid `PX1Q` it drops
 the origin connection and answers as the ParallaX server itself. (A client that
@@ -1288,10 +1294,10 @@ command. Verification failure aborts the session.
 
 The replay gate has two stages. Once the carrier auth tag verifies (§7.2), the
 server first tries a **pending admission reservation**: freshness, an already
-committed nonce or transcript, a duplicate pending transcript, pending capacity,
-or a busy cache lock can refuse admission. Refused connections immediately use
-the ordinary origin splice and do not install epoch-0 keys or enter the
-authenticated pre-PQ bridge. The server extracts
+committed nonce or transcript, pending capacity, a busy cache lock, or a copy of a
+hello in flight without a free slot can refuse admission. Refused connections
+immediately use the ordinary origin splice and do not install epoch-0 keys or enter
+the authenticated pre-PQ bridge. The server extracts
 `(timestamp, nonce)` from the recovered `tail` plus a transcript fingerprint of
 the ClientHello, and consults the replay cache (capacity/semantics §13.1,
 on-disk journal §18):
@@ -1303,8 +1309,12 @@ on-disk journal §18):
   that becomes stale before commit instead closes after data proof.
 - The `(nonce, transcript_fingerprint)` MUST be unseen within the window.
   A previously committed nonce **or** transcript fingerprint refuses admission
-  through the origin splice. Pending transcripts also prevent duplicate
-  simultaneous reservations.
+  through the origin splice.
+- Several connections in flight may carry the same nonce, for a copy of a hello can
+  arrive ahead of the original. Which one is the client shows only in its `PX1Q`, and
+  only one of them can commit. Every connection but the first to arrive holds a slot
+  until then, from the half of the global limit that connections without a session may
+  occupy (§13.2). Without a free slot it is refused admission.
 - A pending reservation is not a durable journal insertion. Only an admitted
   connection that decrypts and reassembles a valid first `PX1Q` reaches
   **persistent commit**, before the PQ ratchet. Commit rechecks freshness and
@@ -1385,7 +1395,26 @@ connection over.
 ```
 
 Note `BRIDGE_UNTIL_PX1Q` and `ORIGIN_SPLICE` are byte-identical to an observer
-until a valid `PX1Q` arrives — only an authenticated client can produce one.
+until a valid `PX1Q` arrives — only an authenticated client can produce one. In both,
+what one read from the origin returns goes to the client in one write, from the first
+byte on; the server takes the ServerHello from a copy.
+
+They also end alike. Once a bridged connection can no longer produce a `PX1Q`, the
+server moves it to `ORIGIN_SPLICE` with every client byte the origin has not seen:
+
+- at the client's half-close, so that it still receives the origin's whole reply;
+- at a record header that a TLS 1.3 client which carries on does not send after its
+  hello, without waiting for the payload it announces: any type but application
+  data and the one-byte ChangeCipherSpec, any version but `0x0303`, or an oversized
+  length;
+- at the origin's close. An RST from the origin reaches the client as an RST, after
+  whatever the origin sent before it.
+
+The origin's close can cross the `PX1Q` of a real client. The server therefore
+waits for it if the origin has accepted the client: the client's first record came
+at least half a round trip after the origin's flight, as a Finished must, and the
+origin has sent more than 48 bytes since, the size of two alerts. The wait ends 2 s
+after the client's last record, which covers a slow link.
 
 **Fail-closed rule (I3).** In any state ≥ KEYS_DERIVED, an AEAD open failure,
 nonce exhaustion, transcript mismatch, malformed inner message, or policy
@@ -1503,6 +1532,12 @@ existing session is at `max_concurrent_streams`; building them serially stacks
 full ParallaX handshakes back-to-back (a 60-connection browser burst measured
 p50 ≈ 4 s serial vs ≈ 0.75 s concurrent over a 68 ms RTT). Idle sessions are reaped
 (`MUX_POOL_MAX_IDLE_SESSIONS = 2` kept warm).
+A session also counts as full while a slow local application holds up its reader
+(§10), because a new substream would wait behind that application's bytes: once the
+reader's waits for applications outweigh the rest of its time by 250 ms, and until
+at most 3 s after the last of them. The pool passes over as many such sessions with a
+free slot as it keeps warm, and uses one of them when no other session can be opened
+or none is ready after 3 s.
 
 **Client dead-carrier detection.** A carrier blackholed by the path (firewall,
 NAT loss, sleep/roaming) leaves reader and writer tasks parked forever, so
@@ -1782,11 +1817,17 @@ Safari/BoringSSL does (RFC 8446 §4.1.2 / §4.4.1):
 4. ClientHello2 is produced by **rewriting ClientHello1's bytes**, not by
    rebuilding it: the `key_share` extension is replaced by a single entry for the
    selected group, a `cookie` extension (if the HRR carried one) is inserted
-   immediately after `key_share`, and every other byte (random, `session_id`,
-   cipher list, GREASE placement, all other extensions) is copied verbatim, so the
-   retry cannot drift from the validated Safari fingerprint.
+   immediately after `supported_versions`, and every other byte (random,
+   `session_id`, cipher list, GREASE placement, all other extensions) is copied
+   verbatim, so the retry cannot drift from the validated Safari fingerprint.
 5. The next ServerHello MUST NOT be another HRR, MUST keep the cipher suite the
    HRR selected, and its `key_share` group MUST equal the retried group.
+
+**Fatal alerts.** A client that rejects the origin's handshake sends one fatal
+alert, with BoringSSL's code for the failure. Until a ServerHello or HRR has
+selected TLS 1.3 it is a plaintext record with version `0x0301`. After that it
+has version `0x0303`, is encrypted as soon as the handshake keys exist, and
+follows the compat ChangeCipherSpec in the same write if that has not been sent.
 
 **Authenticated-proxy binding across HRR.** When the fallback origin answers
 `ClientHello1` with a single valid HRR, the ParallaX server (which already
@@ -2192,17 +2233,29 @@ splice: it reads its first record with the same pre-dialing reader (§13, so the
 origin's idle clock starts on the same schedule), applies the same client-socket
 tuning, uses the same idle distribution (`fallback_idle_*`, §13.1), and — when the
 read fails — awaits cleanup of its speculative origin dial before releasing its
-admission slot. Cap-shed relays draw from a small separate budget (64 concurrent),
-reserved before spawning. When full, the accept loop waits for a slot with only
-its current accepted socket, applying listener backpressure without spawning a
-close task or dropping unread input. The server's main connection budget reserves
-the 64 client/origin socket pairs plus that one waiting socket separately from its
-ordinary process headroom. Cap-shed relays always use the userspace splice,
-including on Linux, so this reservation covers their two sockets without
-kernel-splice descriptor clones, pipes or native per-relay threads. Once a slot
-opens, the waiting connection uses that splice and FIN/drain path. TCP teardown
-on the splice path is FIN-only (never a wire RST); a splice direction that cannot
-make progress while data is buffered reports a truncation rather than success.
+admission slot. Cap-shed relays draw from a separate pool, reserved before
+spawning. It has 64 to 512 slots, as many as fit into a quarter of the host's
+memory (256 KiB a relay) without taking descriptors from sessions. When it is full,
+the relay idle for longest closes at once, without a drain, and its slot goes to the
+new connection, as nginx closes idle connections when it runs out of them. The
+accept loop waits for this local hand-over only, never for the network. No relay has
+to give way in its first 250 ms, in which the origin answers it: a connection that
+finds only such new relays is closed without that answer, as by an origin out of
+connections. The server's main connection budget reserves the pool's client/origin
+socket pairs plus the one socket being turned away separately from its ordinary
+process headroom. Cap-shed relays always use the userspace splice, including on
+Linux, so this reservation covers their two sockets without kernel-splice descriptor
+clones, pipes or native per-relay threads. An admitted connection that falls back
+releases its admission. It is relayed on the kernel splice, which reserves its
+descriptors separately (64 relays at most), or else in a pool slot. With neither
+free, it keeps the admission it already holds and is relayed all the same. Such
+connections and copies of a ClientHello in flight (§7.4) hold at most half of the
+global limit, so probes cannot take the other half from clients that authenticate;
+past that share the connection takes the slot of an idle relay too, and releases its
+admission. TCP teardown on the splice path is FIN-only, with one exception: an RST
+the origin itself sent reaches the client as an RST, as on a direct connection.
+ParallaX never originates one. A splice direction that cannot make progress while
+data is buffered reports a truncation rather than success.
 
 ---
 

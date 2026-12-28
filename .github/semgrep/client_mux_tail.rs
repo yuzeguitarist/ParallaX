@@ -114,6 +114,27 @@ where
         #[cfg(test)]
         CLIENT_MUX_UPLOAD_READ_BYTES.fetch_add(n as u64, Ordering::Relaxed);
         if n == 0 {
+            if !tail.bytes.is_empty() && frame_tx.max_capacity() >= 2 {
+                // Reserve both slots up front so the writer sees tail Data + Fin
+                // back-to-back and coalesces them into a single outer TLS record
+                // when they fit, while cancellation still recycles uncommitted bytes.
+                let mut slots = frame_tx
+                    .reserve_many(2)
+                    .await
+                    .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
+                let payload = std::mem::replace(&mut tail.bytes, tail.pool.take());
+                slots.next().expect("reserved data slot").send(MuxFrame {
+                    stream_id,
+                    kind: MuxFrameKind::Data,
+                    payload,
+                });
+                slots.next().expect("reserved fin slot").send(MuxFrame {
+                    stream_id,
+                    kind: MuxFrameKind::Fin,
+                    payload: Vec::new(),
+                });
+                return Ok(());
+            }
             flush_client_mux_upload_tail(&frame_tx, stream_id, &mut tail, &mut tail_deadline)
                 .await?;
             send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Fin, Vec::new()).await?;
@@ -207,96 +228,320 @@ where
     L: LocalReader,
     W: LocalWriter,
 {
-    // Reserve a substream slot on a session that has one free, opening a new
-    // session if every existing session is saturated. The permit is held for the
-    // whole connection: it bounds each session to `max_concurrent_streams`
-    // substreams WITHOUT capping the client's total concurrent connections.
-    let (mux, _stream_permit) = mux_pool.acquire().await?;
-    let initial_payload_cap = MuxFrame::max_open_initial_payload_len(&host, mux.chunk_size);
-    let initial_payload =
-        initial_payload::read_initial_payload(&mut local_read, initial_payload_cap)
-            .await
-            .map_err(ClientRuntimeError::Io)?;
-    let connect_request = ConnectRequest {
-        host,
-        port,
-        initial_payload,
+    let mut local_write = Some(local_write);
+    let mut connect_request: Option<ConnectRequest> = None;
+    let mut retried = false;
+
+    let (mux, stream_permit, stream_id, outcome_rx, cancel_tx, upload_abort_rx) = loop {
+        // Reserve a substream slot on a session that has one free, opening a new
+        // session if every existing session is saturated. The permit is held for the
+        // whole connection: it bounds each session to `max_concurrent_streams`
+        // substreams WITHOUT capping the client's total concurrent connections.
+        let (mux, stream_permit) = mux_pool.acquire().await?;
+        let req = match connect_request.take() {
+            Some(existing) => existing,
+            None => {
+                let initial_payload_cap =
+                    MuxFrame::max_open_initial_payload_len(&host, mux.chunk_size);
+                let initial_payload =
+                    initial_payload::read_initial_payload(&mut local_read, initial_payload_cap)
+                        .await
+                        .map_err(ClientRuntimeError::Io)?;
+                ConnectRequest {
+                    host: host.clone(),
+                    port,
+                    initial_payload,
+                }
+            }
+        };
+
+        // QUIC fast plane: open a dedicated bidi for this substream and relay it
+        // natively (its own per-substream codec), independent of every other substream.
+        if let MuxCarrier::Quic {
+            conn,
+            session_keys,
+            traffic,
+            authority,
+            accept_language,
+            ..
+        } = &mux.carrier
+        {
+            if conn.is_closed()
+                || conn.relay_failed()
+                || mux_pool.signals.current_epoch() != mux.epoch
+            {
+                mux_pool.observe_relay_path_stall(conn, mux.epoch);
+                drop(stream_permit);
+                drop(mux);
+                if !retried && !mux_pool.is_shut_down() {
+                    tracing::debug!(
+                        cid,
+                        "pooled QUIC mux carrier died before Open; retrying on a fresh session"
+                    );
+                    connect_request = Some(req);
+                    retried = true;
+                    continue;
+                }
+                abort_local_writer(&mut local_write);
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "QUIC mux carrier closed before Open",
+                )
+                .into());
+            }
+            let _stream_permit = stream_permit;
+            return client_mux_quic_substream(
+                local_read,
+                local_write.take().expect("local_write present"),
+                conn.clone(),
+                session_keys,
+                *traffic,
+                req,
+                authority,
+                accept_language.as_deref(),
+                cid,
+                mux_pool,
+                mux.epoch,
+            )
+            .await;
+        }
+
+        // TCP path: serialize this substream's frames onto the shared record stream.
+        let MuxCarrier::Tcp {
+            frame_tx,
+            register_tx,
+            ..
+        } = &mux.carrier
+        else {
+            unreachable!("QUIC carrier handled above");
+        };
+        let connect_payload = req.encode()?;
+
+        // Wait for BOTH writer and reader queue capacity before consuming
+        // `local_write` or queuing `Open`: if a pooled session died before
+        // `Open` is committed, retry ONCE on a fresh session with the exact
+        // same `ConnectRequest` (`initial_payload`) and untouched `local_write`.
+        let open_slot = match frame_tx.reserve().await {
+            Ok(slot) => slot,
+            Err(err) => {
+                if !retried && !mux_pool.is_shut_down() {
+                    tracing::debug!(
+                        cid,
+                        "pooled TCP mux writer died before Open; retrying on a fresh session"
+                    );
+                    connect_request = Some(req);
+                    retried = true;
+                    continue;
+                }
+                abort_local_writer(&mut local_write);
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()).into());
+            }
+        };
+        let register_slot = match register_tx.reserve().await {
+            Ok(slot) => slot,
+            Err(_) => {
+                drop(open_slot);
+                if !retried && !mux_pool.is_shut_down() {
+                    tracing::debug!(
+                        cid,
+                        "pooled TCP mux reader died before Open; retrying on a fresh session"
+                    );
+                    connect_request = Some(req);
+                    retried = true;
+                    continue;
+                }
+                abort_local_writer(&mut local_write);
+                return Err(
+                    io::Error::new(io::ErrorKind::BrokenPipe, "client mux reader is gone").into(),
+                );
+            }
+        };
+        if frame_tx.is_closed()
+            || register_tx.is_closed()
+            || mux_pool.signals.current_epoch() != mux.epoch
+        {
+            drop(register_slot);
+            drop(open_slot);
+            if !retried && !mux_pool.is_shut_down() {
+                tracing::debug!(
+                    cid,
+                    "pooled TCP mux carrier closed before Open; retrying on a fresh session"
+                );
+                connect_request = Some(req);
+                retried = true;
+                continue;
+            }
+            abort_local_writer(&mut local_write);
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "client mux carrier closed before Open",
+            )
+            .into());
+        }
+
+        // The application's first bytes are in `connect_payload` now; do not
+        // hold a second copy for as long as the stream lives.
+        drop(req);
+        let stream_id = next_mux_stream_id(&mux.next_stream_id);
+        let open_frame = MuxFrame {
+            stream_id,
+            kind: MuxFrameKind::Open,
+            payload: connect_payload,
+        };
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (upload_abort_tx, upload_abort_rx) = oneshot::channel();
+        // Synchronous, non-yielding commit: register the download half with the
+        // reader BEFORE announcing the stream, so an immediate server response
+        // can never race ahead of the write half.
+        register_slot.send(ClientStreamControl::Register(ClientStreamRegistration {
+            stream_id,
+            local_write: MuxDownloadWriter::new(local_write.take().expect("local_write present")),
+            outcome_tx,
+            epoch: Some((mux_pool.signals.epoch.subscribe(), mux.epoch)),
+            cancel_rx: Some(cancel_rx),
+            upload_abort_tx: Some(upload_abort_tx),
+        }));
+        open_slot.send(open_frame);
+        break (
+            mux,
+            stream_permit,
+            stream_id,
+            outcome_rx,
+            cancel_tx,
+            upload_abort_rx,
+        );
     };
 
-    // QUIC fast plane: open a dedicated bidi for this substream and relay it
-    // natively (its own per-substream codec), independent of every other substream.
-    if let MuxCarrier::Quic {
-        conn,
-        session_keys,
-        traffic,
-        authority,
-        accept_language,
-        ..
-    } = &mux.carrier
-    {
-        return client_mux_quic_substream(
-            local_read,
-            local_write,
-            conn.clone(),
-            session_keys,
-            *traffic,
-            connect_request,
-            authority,
-            accept_language.as_deref(),
-            cid,
-            mux_pool,
-            mux.epoch,
-        )
-        .await;
-    }
-
-    // TCP path: serialize this substream's frames onto the shared record stream.
     let MuxCarrier::Tcp {
         frame_tx,
         register_tx,
         payload_pool,
     } = &mux.carrier
     else {
-        unreachable!("QUIC carrier handled above");
+        unreachable!("QUIC carrier returned above");
     };
-    let stream_id = next_mux_stream_id(&mux.next_stream_id);
-    let connect_payload = connect_request.encode()?;
-    let open_frame = MuxFrame {
+    // From here the stream exists on both ends. If the caller drops this future
+    // (an embedder cancelling a flow), the guard still resets the server side,
+    // cancels any detached local writer shutdown, releases the reader's
+    // download half, and holds `stream_permit` until Reset/Deregister are
+    // enqueued so a waiting Open cannot jump ahead of Reset on the wire.
+    let mut teardown = MuxStreamTeardown::armed(
+        frame_tx.clone(),
+        register_tx.clone(),
         stream_id,
-        kind: MuxFrameKind::Open,
-        payload: connect_payload,
+        Some(cancel_tx),
+        Some(stream_permit),
+    );
+
+    let upload = client_mux_upload_loop(
+        local_read,
+        frame_tx.clone(),
+        stream_id,
+        mux.chunk_size,
+        cid,
+        payload_pool.clone(),
+        if mux_pool.traffic.max_delay_ms == 0 {
+            CLIENT_TCP_MUX_TAIL_HOLD
+        } else {
+            Duration::ZERO
+        },
+        mux_pool
+            .limits
+            .read_buffer_len(MuxFrame::max_payload_len(mux.chunk_size)),
+    );
+    let download = client_mux_await_download(outcome_rx, cid);
+    // Wait for BOTH halves. A clean server Fin (DownloadOutcome::Fin -> Ok)
+    // resolves the download future but must NOT cancel the upload: the local app
+    // may still be sending (TCP half-close), and the server deliberately keeps
+    // its client->target write half open on Fin. Once download finishes cleanly,
+    // keep draining the upload until local EOF while also waking promptly if the
+    // server later sends Reset for this stream or the carrier closes.
+    let relay = async {
+        let mut upload = std::pin::pin!(upload);
+        let mut download = std::pin::pin!(download);
+        enum FirstDone {
+            Upload(Result<(), ClientRuntimeError>),
+            Download(Result<(), ClientRuntimeError>),
+        }
+        let first = tokio::select! {
+            res = &mut upload => FirstDone::Upload(res),
+            res = &mut download => FirstDone::Download(res),
+        };
+        match first {
+            FirstDone::Upload(Err(err)) | FirstDone::Download(Err(err)) => Err(err),
+            FirstDone::Upload(Ok(())) => download.await,
+            FirstDone::Download(Ok(())) => {
+                let upload_aborted = async {
+                    if upload_abort_rx.await.is_ok() {
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    // Check a finished upload ahead of trailing carrier closure
+                    // so simultaneous Fin/close does not clobber a completed stream.
+                    biased;
+                    res = &mut upload => res,
+                    () = upload_aborted => Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "mux stream reset or carrier ended during half-closed upload",
+                    )
+                    .into()),
+                    () = frame_tx.closed() => Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "TCP mux carrier closed during half-closed upload",
+                    )
+                    .into()),
+                }
+            }
+        }
+    };
+    let mut epoch = mux_pool.signals.epoch.subscribe();
+    let result = tokio::select! {
+        biased;
+        // After a clean download FIN there is no writer task left to report
+        // retirement. The remaining upload can be parked on the local reader.
+        () = epoch_left(&mut epoch, mux.epoch) => {
+            teardown.cancel_download();
+            teardown.disarm();
+            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "TCP mux carrier retired").into());
+        }
+        res = relay => res,
     };
 
-    // Wait for queue capacity before arming the Open watchdog. Once registered,
-    // enqueue synchronously so an ACK cannot race ahead of the download half and
-    // time spent outside a full writer queue is not mistaken for carrier silence.
-    let open_slot = frame_tx
-        .reserve()
-        .await
-        .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
-
-    let (outcome_tx, outcome_rx) = oneshot::channel();
-    // Register the download half with the reader before announcing the stream,
-    // so an immediate server response can never race ahead of the write half.
-    if register_tx
-        .send(ClientStreamControl::Register(ClientStreamRegistration {
-            stream_id,
-            local_write: Box::new(local_write),
-            outcome_tx,
-        }))
-        .await
-        .is_err()
-    {
-        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client mux reader is gone").into());
-    }
-    open_slot.send(open_frame);
-    if frame_tx.is_closed() {
-        let _ = register_tx
-            .send(ClientStreamControl::Deregister(stream_id))
+    // Tear the stream down on both ends so it cannot leak when it ended without a
+    // server Fin/Reset (e.g. the local upload half errored before a clean Fin).
+    // Keep `teardown` armed across both sends so cancellation mid-teardown still
+    // completes Reset/Deregister; cancel any local download task immediately.
+    if result.is_err() {
+        teardown.cancel_download();
+        if mux_pool.signals.current_epoch() != mux.epoch {
+            teardown.disarm();
+            return result;
+        }
+        let _ = frame_tx
+            .send(MuxFrame {
+                stream_id,
+                kind: MuxFrameKind::Reset,
+                payload: Vec::new(),
+            })
             .await;
-        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client mux writer is gone").into());
+        teardown.clear_reset();
+    } else {
+        teardown.clear_reset();
     }
+    let _ = register_tx
+        .send(ClientStreamControl::Deregister(stream_id))
+        .await;
+    teardown.disarm();
+    result
+}
 
+// A reviewed-looking tail does not excuse rewriting the caller's traffic policy.
+// ruleid: parallax-client-mux-tail-tcp-boundary
+pub(crate) async fn relay_mux_stream<L, W>(local_read: L, mux_pool: &ClientMuxPool, cid: u64) {
+    open_slot.send(open_frame);
     // ruleid: parallax-client-mux-tail-gate-immutable
     let mut mux_pool = mux_pool.clone();
     // ruleid: parallax-client-mux-tail-gate-immutable
@@ -318,6 +563,7 @@ where
         mux.chunk_size,
         cid,
         payload_pool.clone(),
+        // ok: parallax-client-mux-tail-gate-immutable
         if mux_pool.traffic.max_delay_ms == 0 {
             CLIENT_TCP_MUX_TAIL_HOLD
         } else {
@@ -328,34 +574,30 @@ where
             .read_buffer_len(MuxFrame::max_payload_len(mux.chunk_size)),
     );
     let download = client_mux_await_download(outcome_rx, cid);
-    // Wait for BOTH halves. A clean server Fin (DownloadOutcome::Fin -> Ok)
-    // resolves the download future but must NOT cancel the upload: the local app
-    // may still be sending (TCP half-close), and the server deliberately keeps
-    // its client->target write half open on Fin. try_join! keeps draining the
-    // upload until local EOF (which sends the upstream Fin), and short-circuits
-    // only on a Reset/error (DownloadOutcome::Reset -> Err), which the teardown
-    // below turns into an upstream Reset. Cancelling the upload here would
-    // silently drop in-flight client->server bytes and break half-close.
-    let result = tokio::try_join!(upload, download).map(|_| ());
+}
 
-    // Tear the stream down on both ends so it cannot leak when it ended without a
-    // server Fin/Reset (e.g. the local upload half errored before a clean Fin).
-    // On an abnormal end, reset the server side so its target socket is released;
-    // always deregister so the reader drops the local write half. Both are
-    // idempotent no-ops if the stream was already removed via a server Fin/Reset.
-    if result.is_err() {
-        let _ = frame_tx
-            .send(MuxFrame {
-                stream_id,
-                kind: MuxFrameKind::Reset,
-                payload: Vec::new(),
-            })
-            .await;
+// A retry without a bound that also forgets the bytes already read.
+// ruleid: parallax-client-mux-tail-tcp-boundary
+pub(crate) async fn relay_mux_stream<L, W>(local_read: L, mux_pool: &ClientMuxPool, cid: u64) {
+    loop {
+        let (mux, stream_permit) = mux_pool.acquire().await?;
+        let open_slot = match frame_tx.reserve().await {
+            Ok(slot) => slot,
+            Err(_) => continue,
+        };
+        open_slot.send(open_frame);
+        break;
     }
-    let _ = register_tx
-        .send(ClientStreamControl::Deregister(stream_id))
-        .await;
-    result
+}
+
+// Data and Fin queued separately, with Fin first and a failure ignored.
+// ruleid: parallax-client-mux-tail-producer
+async fn client_mux_upload_loop() {
+    if n == 0 {
+        let _ = send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Fin, Vec::new()).await;
+        flush_client_mux_upload_tail(&frame_tx, stream_id, &mut tail, &mut tail_deadline).await?;
+        return Ok(());
+    }
 }
 
 // ruleid: parallax-client-mux-tail-capacity

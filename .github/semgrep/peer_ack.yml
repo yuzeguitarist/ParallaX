@@ -208,6 +208,7 @@ rules:
             self.pump_write();
             self.apply_authenticated_peer_ack_params()?;
             self.maybe_queue_handshake_done();
+            if was_handshaking && !self.tls.is_handshaking() { self.wake_events.conn_event = true; }
             Ok(())
           }
 

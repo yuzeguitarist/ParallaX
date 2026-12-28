@@ -98,20 +98,105 @@ rules:
   - id: parallax-client-mux-tail-tcp-boundary
     languages: [rust]
     severity: ERROR
-    message: The returning QUIC branch precedes the sole TCP mux producer call; Open registration remains ahead of upload.
+    message: The returning QUIC branch precedes the sole TCP mux producer call; Open registration remains ahead of upload, and a carrier found dead before Open is replaced at most once, with the bytes already read.
+    # No ellipses up to the producer call: a retained canonical sequence must
+    # not excuse another retry site, local read, send or early upload beside it.
+    # The callsite rule pins the producer's arguments; the final ellipsis is
+    # the teardown after both halves exist, which this rule never covered.
     patterns:
       - pattern: 'async fn relay_mux_stream(...) { ... }'
       - pattern-not: |
           async fn relay_mux_stream(...) {
-            let (mux, _stream_permit) = mux_pool.acquire().await?;
-            ...
-            if let MuxCarrier::Quic { conn, session_keys, traffic, authority, accept_language, .. } = &mux.carrier {
-              return client_mux_quic_substream(local_read, local_write, conn.clone(), session_keys, *traffic, connect_request, authority, accept_language.as_deref(), cid, mux_pool, mux.epoch).await;
-            }
-            let MuxCarrier::Tcp { frame_tx, register_tx, payload_pool } = &mux.carrier else { unreachable!("QUIC carrier handled above"); };
-            ...
-            open_slot.send(open_frame);
-            ...
+            let mut local_write = Some(local_write);
+            let mut connect_request: Option<ConnectRequest> = None;
+            let mut retried = false;
+            let (mux, stream_permit, stream_id, outcome_rx, cancel_tx, upload_abort_rx) = loop {
+              let (mux, stream_permit) = mux_pool.acquire().await?;
+              let req = match connect_request.take() {
+                Some(existing) => existing,
+                None => {
+                  let initial_payload_cap = MuxFrame::max_open_initial_payload_len(&host, mux.chunk_size);
+                  let initial_payload = initial_payload::read_initial_payload(&mut local_read, initial_payload_cap).await.map_err(ClientRuntimeError::Io)?;
+                  ConnectRequest { host: host.clone(), port, initial_payload }
+                }
+              };
+              if let MuxCarrier::Quic { conn, session_keys, traffic, authority, accept_language, .. } = &mux.carrier {
+                if conn.is_closed() || conn.relay_failed() || mux_pool.signals.current_epoch() != mux.epoch {
+                  mux_pool.observe_relay_path_stall(conn, mux.epoch);
+                  drop(stream_permit);
+                  drop(mux);
+                  if !retried && !mux_pool.is_shut_down() {
+                    tracing::debug!(cid, "pooled QUIC mux carrier died before Open; retrying on a fresh session");
+                    connect_request = Some(req);
+                    retried = true;
+                    continue;
+                  }
+                  abort_local_writer(&mut local_write);
+                  return Err(io::Error::new(io::ErrorKind::BrokenPipe, "QUIC mux carrier closed before Open").into());
+                }
+                let _stream_permit = stream_permit;
+                return client_mux_quic_substream(local_read, local_write.take().expect("local_write present"), conn.clone(), session_keys, *traffic, req, authority, accept_language.as_deref(), cid, mux_pool, mux.epoch).await;
+              }
+              let MuxCarrier::Tcp { frame_tx, register_tx, .. } = &mux.carrier else { unreachable!("QUIC carrier handled above"); };
+              let connect_payload = req.encode()?;
+              let open_slot = match frame_tx.reserve().await {
+                Ok(slot) => slot,
+                Err(err) => {
+                  if !retried && !mux_pool.is_shut_down() {
+                    tracing::debug!(cid, "pooled TCP mux writer died before Open; retrying on a fresh session");
+                    connect_request = Some(req);
+                    retried = true;
+                    continue;
+                  }
+                  abort_local_writer(&mut local_write);
+                  return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()).into());
+                }
+              };
+              let register_slot = match register_tx.reserve().await {
+                Ok(slot) => slot,
+                Err(_) => {
+                  drop(open_slot);
+                  if !retried && !mux_pool.is_shut_down() {
+                    tracing::debug!(cid, "pooled TCP mux reader died before Open; retrying on a fresh session");
+                    connect_request = Some(req);
+                    retried = true;
+                    continue;
+                  }
+                  abort_local_writer(&mut local_write);
+                  return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client mux reader is gone").into());
+                }
+              };
+              if frame_tx.is_closed() || register_tx.is_closed() || mux_pool.signals.current_epoch() != mux.epoch {
+                drop(register_slot);
+                drop(open_slot);
+                if !retried && !mux_pool.is_shut_down() {
+                  tracing::debug!(cid, "pooled TCP mux carrier closed before Open; retrying on a fresh session");
+                  connect_request = Some(req);
+                  retried = true;
+                  continue;
+                }
+                abort_local_writer(&mut local_write);
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client mux carrier closed before Open").into());
+              }
+              drop(req);
+              let stream_id = next_mux_stream_id(&mux.next_stream_id);
+              let open_frame = MuxFrame { stream_id, kind: MuxFrameKind::Open, payload: connect_payload };
+              let (outcome_tx, outcome_rx) = oneshot::channel();
+              let (cancel_tx, cancel_rx) = oneshot::channel();
+              let (upload_abort_tx, upload_abort_rx) = oneshot::channel();
+              register_slot.send(ClientStreamControl::Register(ClientStreamRegistration {
+                stream_id,
+                local_write: MuxDownloadWriter::new(local_write.take().expect("local_write present")),
+                outcome_tx,
+                epoch: Some((mux_pool.signals.epoch.subscribe(), mux.epoch)),
+                cancel_rx: Some(cancel_rx),
+                upload_abort_tx: Some(upload_abort_tx),
+              }));
+              open_slot.send(open_frame);
+              break (mux, stream_permit, stream_id, outcome_rx, cancel_tx, upload_abort_rx);
+            };
+            let MuxCarrier::Tcp { frame_tx, register_tx, payload_pool } = &mux.carrier else { unreachable!("QUIC carrier returned above"); };
+            let mut teardown = MuxStreamTeardown::armed(frame_tx.clone(), register_tx.clone(), stream_id, Some(cancel_tx), Some(stream_permit));
             let upload = client_mux_upload_loop(...);
             let download = client_mux_await_download(outcome_rx, cid);
             ...
@@ -176,6 +261,13 @@ rules:
               #[cfg(test)]
               CLIENT_MUX_UPLOAD_READ_BYTES.fetch_add(n as u64, Ordering::Relaxed);
               if n == 0 {
+                if !tail.bytes.is_empty() && frame_tx.max_capacity() >= 2 {
+                  let mut slots = frame_tx.reserve_many(2).await.map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
+                  let payload = std::mem::replace(&mut tail.bytes, tail.pool.take());
+                  slots.next().expect("reserved data slot").send(MuxFrame { stream_id, kind: MuxFrameKind::Data, payload });
+                  slots.next().expect("reserved fin slot").send(MuxFrame { stream_id, kind: MuxFrameKind::Fin, payload: Vec::new() });
+                  return Ok(());
+                }
                 flush_client_mux_upload_tail(&frame_tx, stream_id, &mut tail, &mut tail_deadline).await?;
                 send_mux_frame(&frame_tx, stream_id, MuxFrameKind::Fin, Vec::new()).await?;
                 return Ok(());

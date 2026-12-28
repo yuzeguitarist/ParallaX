@@ -4,6 +4,11 @@ rules:
     languages: [rust]
     severity: INFO
     message: Complete authenticated compaction.
+    pattern: 'fn compact_authenticated_entries(...) { ... }'
+  - id: observe-replay-wrapper
+    languages: [rust]
+    severity: INFO
+    message: Complete cache-level delegation to the authenticated compaction.
     pattern: 'fn compact_authenticated_journal(...) { ... }'
   - id: observe-replay-sync
     languages: [rust]

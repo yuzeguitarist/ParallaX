@@ -21,12 +21,14 @@ use super::fd_budget::{ExtraFdBudget, ExtraFdReservation};
 
 const RESERVED_PROCESS_FDS: usize = 64;
 const FDS_PER_RELAY_CONNECTION: usize = 2;
-pub(crate) const MAX_CONCURRENT_CAP_SHED_FALLBACKS: usize = 64;
-// The server may hold the 64 cap-shed client/origin pairs plus one accepted
-// socket waiting for a slot. Cap-shed always uses userspace (no splice clones or
-// pipes). Keep this separate from the client's fd budget.
-const RESERVED_CAP_SHED_FDS: usize =
-    MAX_CONCURRENT_CAP_SHED_FALLBACKS * FDS_PER_RELAY_CONNECTION + 1;
+/// Fallback relays the server can always hold. [`fallback_pool_size`] adds more.
+pub(crate) const MIN_FALLBACK_POOL: usize = 64;
+/// A probe can count this limit, so it must exceed what one opens without standing
+/// out. It stays below the 768 connections per worker that a small origin allows
+/// (nginx on Debian), so that a flood cannot use up the origin through this server.
+pub(crate) const MAX_FALLBACK_POOL: usize = 512;
+/// A userspace fallback relay moves data in one direction at a time, in one buffer.
+const FALLBACK_RELAY_HEAP: usize = crate::protocol::data::RELAY_READ_BUFFER_TARGET;
 const MAX_RELAY_CONNECTION_LIMIT: usize = 16_384;
 const MAX_PARALLEL_CONNECT_ATTEMPTS: usize = 4;
 /// Aggregate cap on the *extra* (beyond the first) parallel connect sockets held
@@ -83,8 +85,9 @@ impl Drop for ExtraConnectGuard {
 /// the shared budget too: cancelling the async caller releases admission while
 /// its blocking splice workers can still hold both original sockets.
 /// Beyond either cap, callers use the userspace async relay (2 fds, no native
-/// threads).
-const MAX_CONCURRENT_KERNEL_SPLICE_RELAYS: usize = 256;
+/// threads). With the blocking caller, 64 relays are 192 threads, while systemd
+/// allows a service about 570 tasks on a 512 MiB host.
+const MAX_CONCURRENT_KERNEL_SPLICE_RELAYS: usize = 64;
 #[cfg(target_os = "linux")]
 static ACTIVE_KERNEL_SPLICE_RELAYS: AtomicUsize = AtomicUsize::new(0);
 const RESERVED_FDS_PER_KERNEL_SPLICE: usize = 8;
@@ -137,11 +140,17 @@ impl Drop for KernelSpliceSlot {
     }
 }
 
+/// No other platform has a kernel splice.
+#[cfg(not(target_os = "linux"))]
+pub enum KernelSpliceSlot {}
+
 /// Reserves a kernel-splice relay slot and all its fds, or returns `None` when
 /// either budget is full (signalling the caller to use the userspace relay).
-#[cfg(target_os = "linux")]
 pub fn try_enter_kernel_splice_relay() -> Option<KernelSpliceSlot> {
-    try_enter_kernel_splice_relay_with_budget(EXTRA_FD_BUDGET.get()?)
+    #[cfg(target_os = "linux")]
+    return try_enter_kernel_splice_relay_with_budget(EXTRA_FD_BUDGET.get()?);
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -454,6 +463,51 @@ pub(crate) fn set_read_threshold(_stream: &TcpStream, _bytes: usize) -> io::Resu
     Ok(())
 }
 
+/// The shortest round trip the kernel has seen on this connection, or zero where it
+/// does not tell.
+pub(crate) fn min_rtt(stream: &TcpStream) -> std::time::Duration {
+    // `tcpi_min_rtt`. All ones means that there is no sample yet.
+    let micros = tcp_info(stream).map_or(0, |info| info[37]);
+    std::time::Duration::from_micros(if micros == u32::MAX { 0 } else { micros.into() })
+}
+
+/// Whether the kernel holds data of this connection that it has yet to send, as far as
+/// it tells.
+pub(crate) fn has_unsent_data(stream: &TcpStream) -> bool {
+    // `tcpi_notsent_bytes`.
+    tcp_info(stream).is_some_and(|info| info[36] > 0)
+}
+
+/// The kernel's `struct tcp_info` up to `tcpi_min_rtt`, as 32-bit words. The one in libc
+/// ends before the last fields except for musl.
+fn tcp_info(stream: &TcpStream) -> Option<[u32; 38]> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        let mut info = [0_u32; 38];
+        let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
+        // SAFETY: the descriptor is open, and the kernel writes at most `len` bytes to
+        // `info`, for which any bits are valid.
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        let complete = len as usize == std::mem::size_of_val(&info);
+        (result == 0 && complete).then_some(info)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
 pub fn drain_ready_tcp_read(
     reader: &OwnedReadHalf,
     buf: &mut [u8],
@@ -592,29 +646,57 @@ pub fn relay_connection_limit(udp_enabled: bool) -> io::Result<usize> {
     })
 }
 
-pub(crate) fn server_relay_connection_limit(
+/// The server's session limit and the size of its fallback pool.
+pub(crate) fn server_relay_limits(
     udp_enabled: bool,
     max_streams: usize,
-) -> io::Result<usize> {
-    let fd_limit = configure_relay_fd_budget(
-        nofile_soft_limit()?,
-        server_fds_per_relay(udp_enabled, max_streams),
-        RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
-    )
-    .ok_or_else(|| {
-        io::Error::other(format!(
-            "RLIMIT_NOFILE soft limit is too low; need more than {} file descriptors",
-            RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
-        ))
-    })?;
-    let heap_limit = server_relay_heap_limit(udp_enabled, max_streams, relay_heap_budget())
-        .ok_or_else(|| {
+) -> io::Result<(usize, usize)> {
+    let nofile = nofile_soft_limit()?;
+    let heap_budget = relay_heap_budget();
+    let heap_limit =
+        server_relay_heap_limit(udp_enabled, max_streams, heap_budget).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "server stream limit exceeds the relay heap budget; lower max_concurrent_streams",
             )
         })?;
-    Ok(fd_limit.min(heap_limit))
+    let session_fds = server_fds_per_relay(udp_enabled, max_streams);
+    let pool = fallback_pool_size(nofile, heap_budget, session_fds, heap_limit);
+    let reserved = reserved_server_fds(pool);
+    let fd_limit = configure_relay_fd_budget(nofile, session_fds, reserved).ok_or_else(|| {
+        io::Error::other(format!(
+            "RLIMIT_NOFILE soft limit is too low; need more than {reserved} file descriptors"
+        ))
+    })?;
+    Ok((fd_limit.min(heap_limit), pool))
+}
+
+/// Sizes the fallback pool to half of the sessions' heap budget, a quarter of the
+/// host's memory, or to as much of that as costs no session its descriptors.
+fn fallback_pool_size(
+    nofile: usize,
+    heap_budget: usize,
+    session_fds: usize,
+    heap_limit: usize,
+) -> usize {
+    let sessions = |pool| {
+        relay_fd_budget_from_nofile(nofile, session_fds, reserved_server_fds(pool))
+            .map(|budget| budget.relay_limit.min(heap_limit))
+    };
+    let largest =
+        (heap_budget / 2 / FALLBACK_RELAY_HEAP).clamp(MIN_FALLBACK_POOL, MAX_FALLBACK_POOL);
+    let most_sessions = sessions(MIN_FALLBACK_POOL);
+    (MIN_FALLBACK_POOL + 1..=largest)
+        .rev()
+        .find(|&pool| most_sessions.is_some() && sessions(pool) == most_sessions)
+        .unwrap_or(MIN_FALLBACK_POOL)
+}
+
+/// What no session may use: the process's own descriptors, the client/origin pairs
+/// of the fallback pool and one accepted socket that is being turned away. Pool
+/// relays run in userspace, and relays on the kernel splice take no pool slot.
+fn reserved_server_fds(fallback_pool: usize) -> usize {
+    RESERVED_PROCESS_FDS + fallback_pool * FDS_PER_RELAY_CONNECTION + 1
 }
 
 /// Bound the aggregate worst-case relay queues as well as socket descriptors.
@@ -735,7 +817,7 @@ fn server_relay_connection_limit_from_nofile(
     relay_fd_budget_from_nofile(
         nofile_soft_limit,
         server_fds_per_relay(udp_enabled, max_streams),
-        RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
+        reserved_server_fds(MIN_FALLBACK_POOL),
     )
     .map(|budget| budget.relay_limit)
 }
@@ -1102,7 +1184,10 @@ mod kernel_splice {
         io,
         net::{Shutdown, TcpStream as StdTcpStream},
         os::fd::{AsFd, BorrowedFd, OwnedFd},
-        sync::mpsc,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -1111,6 +1196,38 @@ mod kernel_splice {
 
     const SPLICE_CHUNK: usize = 256 * 1024;
     type SpliceWorker = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
+    /// Which end of a one-way pump is the camouflage origin (`right`).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OriginEnd {
+        Source,
+        Sink,
+    }
+
+    /// Origin close state shared by the two directions. Each side stores its own
+    /// flags before loading the other's (`SeqCst`), so at least one of them aborts
+    /// the client.
+    #[derive(Default)]
+    struct OriginClose {
+        /// Everything the origin sent has been relayed.
+        ended: AtomicBool,
+        /// The origin's FIN was read.
+        fin: AtomicBool,
+        /// Either direction got ECONNRESET from the origin.
+        reset: AtomicBool,
+        /// A write to the origin failed with EPIPE.
+        broken: AtomicBool,
+    }
+
+    impl OriginClose {
+        /// Whether the origin sent an RST. The kernel reports one that follows the
+        /// origin's FIN as EPIPE, but also returns EPIPE after any other failure,
+        /// such as a timeout, whose error the sibling direction consumed first.
+        fn origin_reset(&self) -> bool {
+            self.reset.load(Ordering::SeqCst)
+                || (self.broken.load(Ordering::SeqCst) && self.fin.load(Ordering::SeqCst))
+        }
+    }
 
     pub(super) fn splice_bidirectional_with_idle_timeout(
         left: StdTcpStream,
@@ -1134,6 +1251,9 @@ mod kernel_splice {
         let left_to_right_write = right.try_clone()?;
         let right_to_left_read = right;
         let right_to_left_write = left;
+        let origin_close = Arc::new(OriginClose::default());
+        let left_origin_close = Arc::clone(&origin_close);
+        let right_origin_close = Arc::clone(&origin_close);
 
         // Do not enter a long poll until both workers exist. A failed second
         // spawn closes this rendezvous, waking the first worker for FIN teardown
@@ -1146,10 +1266,22 @@ mod kernel_splice {
                 fin_write_then_drain_read(&left_to_right_write, &left_to_right_read);
                 return Ok(());
             }
-            splice_one_direction(left_to_right_read, left_to_right_write, idle_timeout)
+            splice_one_direction(
+                left_to_right_read,
+                left_to_right_write,
+                idle_timeout,
+                OriginEnd::Sink,
+                &left_origin_close,
+            )
         }))?;
         let right_to_left = match spawn(Box::new(move || {
-            splice_one_direction(right_to_left_read, right_to_left_write, idle_timeout)
+            splice_one_direction(
+                right_to_left_read,
+                right_to_left_write,
+                idle_timeout,
+                OriginEnd::Source,
+                &right_origin_close,
+            )
         })) {
             Ok(worker) => worker,
             Err(err) => {
@@ -1168,7 +1300,29 @@ mod kernel_splice {
         // surface the first error via `and`.
         let left_result = join_splice_thread(left_to_right);
         let right_result = join_splice_thread(right_to_left);
+        if origin_close.origin_reset() {
+            // The origin aborted and the client saw the same abort: a complete
+            // relay outcome, exactly like the userspace path's `OriginReset`.
+            return Ok(());
+        }
         left_result.and(right_result)
+    }
+
+    /// Ends the client connection the way the origin ended its own: RST, no FIN.
+    /// `connect(AF_UNSPEC)` aborts the shared socket at once even though the
+    /// sibling direction still holds a clone of it, and wakes that sibling.
+    /// It also discards unsent data, so first let the kernel transmit what the
+    /// origin delivered before its RST (bounded; not waiting for ACKs, which would
+    /// put a round trip between the data and the RST).
+    fn abort_client(client: &StdTcpStream) {
+        let _ = socket2::SockRef::from(client).set_tcp_notsent_lowat(1);
+        let _ = poll_fd_until_progress(
+            client.as_fd(),
+            PollFlags::OUT,
+            FIN_DRAIN_TIME_BUDGET,
+            Instant::now(),
+        );
+        let _ = rustix::net::connect_unspec(client);
     }
 
     fn join_splice_thread(handle: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
@@ -1181,13 +1335,40 @@ mod kernel_splice {
         read_stream: StdTcpStream,
         write_stream: StdTcpStream,
         idle_timeout: Duration,
+        origin_end: OriginEnd,
+        origin_close: &OriginClose,
     ) -> io::Result<()> {
-        let result = splice_pump(&read_stream, &write_stream, idle_timeout);
-        // Strict-FIN teardown on BOTH exits -- the clean path (read-side idle
-        // timeout or EOF) AND the error/truncation path (e.g. a write-side idle
-        // timeout with pipe-buffered bytes, or a splice/poll IO error). A wire RST
-        // is a censor-observable confirmation signal that a real origin never emits
-        // on close, so it is forbidden even on the error path: the fallback splice
+        let result = splice_pump(
+            &read_stream,
+            &write_stream,
+            idle_timeout,
+            origin_end,
+            origin_close,
+        );
+        // The origin's own RST is the one abort that must reach the client: a
+        // direct connection would show it. The pipe is empty when the source side
+        // sees it (each chunk is written out before the next read), and the sink
+        // side leaves the abort to its sibling while that one still has origin
+        // bytes to relay.
+        let (client, abort) = match origin_end {
+            OriginEnd::Source => {
+                origin_close.ended.store(true, Ordering::SeqCst);
+                (&write_stream, origin_close.origin_reset())
+            }
+            OriginEnd::Sink => (
+                &read_stream,
+                origin_close.origin_reset() && origin_close.ended.load(Ordering::SeqCst),
+            ),
+        };
+        if abort {
+            abort_client(client);
+            return result;
+        }
+        // Strict-FIN teardown on every exit ParallaX itself causes -- the clean path
+        // (read-side idle timeout or EOF) AND the error/truncation path (e.g. a
+        // write-side idle timeout with pipe-buffered bytes, or a splice/poll IO
+        // error). A wire RST the origin did not send is a censor-observable
+        // confirmation signal, so it is forbidden there: the fallback splice
         // is the origin-facing, censor-observable plane. In every case we FIN the
         // downstream and drain this direction's read socket toward EOF (bounded), so
         // no socket drops with queued bytes and RSTs. The clean-vs-truncated
@@ -1203,7 +1384,19 @@ mod kernel_splice {
         read_stream: &StdTcpStream,
         write_stream: &StdTcpStream,
         idle_timeout: Duration,
+        origin_end: OriginEnd,
+        origin_close: &OriginClose,
     ) -> io::Result<()> {
+        let note_origin_error = |end: OriginEnd, err: &io::Error| {
+            if end != origin_end {
+                return;
+            }
+            match err.kind() {
+                io::ErrorKind::ConnectionReset => origin_close.reset.store(true, Ordering::SeqCst),
+                io::ErrorKind::BrokenPipe => origin_close.broken.store(true, Ordering::SeqCst),
+                _ => {}
+            }
+        };
         let pipe = Pipe::new()?;
         // The idle clock is PER DIRECTION: it is bumped only by this direction's
         // own progress, so a busy sibling direction cannot keep a wedged direction
@@ -1218,11 +1411,15 @@ mod kernel_splice {
             )? {
                 return Ok(()); // read-side idle timeout
             }
-            let Some(moved) = splice_fd(read_stream.as_fd(), pipe.write_fd.as_fd(), SPLICE_CHUNK)?
+            let Some(moved) = splice_fd(read_stream.as_fd(), pipe.write_fd.as_fd(), SPLICE_CHUNK)
+                .inspect_err(|err| note_origin_error(OriginEnd::Source, err))?
             else {
                 continue;
             };
             if moved == 0 {
+                if origin_end == OriginEnd::Source {
+                    origin_close.fin.store(true, Ordering::SeqCst);
+                }
                 return Ok(()); // read EOF (peer half-closed)
             }
             last_progress = Instant::now();
@@ -1245,7 +1442,8 @@ mod kernel_splice {
                     ));
                 }
                 let Some(written) =
-                    splice_fd(pipe.read_fd.as_fd(), write_stream.as_fd(), remaining)?
+                    splice_fd(pipe.read_fd.as_fd(), write_stream.as_fd(), remaining)
+                        .inspect_err(|err| note_origin_error(OriginEnd::Sink, err))?
                 else {
                     continue;
                 };
@@ -1413,6 +1611,65 @@ mod kernel_splice {
             Ok(Self { read_fd, write_fd })
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        fn pair() -> (StdTcpStream, StdTcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (listener.accept().unwrap().0, peer)
+        }
+
+        // Once the sibling direction has consumed the error of a dead origin
+        // connection, writes to it fail with EPIPE whatever killed it. Only after
+        // the origin's FIN does that mean an RST, and only then may the client see one.
+        #[test]
+        fn broken_origin_pipe_aborts_the_client_only_after_the_origins_fin() {
+            for fin in [false, true] {
+                let (origin_side, origin) = pair();
+                (&origin_side).write_all(b"unread").unwrap();
+                origin.peek(&mut [0]).unwrap();
+                drop(origin);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while origin_side.take_error().unwrap().is_none() {
+                    assert!(Instant::now() < deadline, "origin connection still alive");
+                    thread::yield_now();
+                }
+                let (client_side, mut client) = pair();
+                client.write_all(b"more").unwrap();
+                client.shutdown(Shutdown::Write).unwrap();
+                client_side.set_nonblocking(true).unwrap();
+                origin_side.set_nonblocking(true).unwrap();
+                let origin_close = OriginClose::default();
+                origin_close.fin.store(fin, Ordering::SeqCst);
+                origin_close.ended.store(true, Ordering::SeqCst);
+
+                let result = splice_one_direction(
+                    client_side,
+                    origin_side,
+                    Duration::from_secs(5),
+                    OriginEnd::Sink,
+                    &origin_close,
+                );
+
+                let seen = client.read(&mut [0]).map_err(|err| err.kind());
+                let expected = if fin {
+                    Err(io::ErrorKind::ConnectionReset)
+                } else {
+                    Ok(0)
+                };
+                assert_eq!(seen, expected, "origin FIN seen: {fin}");
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!(origin_close.origin_reset(), fin);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1512,7 +1769,7 @@ mod tests {
 
     #[test]
     fn server_connection_limit_reserves_cap_shed_pairs_and_waiting_socket() {
-        let reserved = RESERVED_PROCESS_FDS + MAX_CONCURRENT_CAP_SHED_FALLBACKS * 2 + 1;
+        let reserved = RESERVED_PROCESS_FDS + MIN_FALLBACK_POOL * 2 + 1;
         assert_eq!(
             server_relay_connection_limit_from_nofile(reserved, false, 1),
             None
@@ -1531,9 +1788,72 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn min_rtt_reads_the_field_the_kernel_calls_that() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        // SAFETY: all fields are integers, for which zero is valid.
+        let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
+        // SAFETY: `info` has room for `len` bytes, and the descriptor is open.
+        let result = unsafe {
+            libc::getsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&server),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&raw mut info).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(result, 0);
+        // One sample so far, from the handshake: the smoothed value equals the minimum.
+        assert_ne!(info.tcpi_rtt, 0);
+        assert_eq!(
+            min_rtt(&server),
+            Duration::from_micros(info.tcpi_rtt.into())
+        );
+        drop(client);
+    }
+
+    #[test]
+    fn fallback_pool_grows_with_the_host_and_never_costs_a_session() {
+        const MIB: usize = 1024 * 1024;
+        // The pool, and the sessions with the smallest pool and with this one.
+        let limits = |nofile, heap_budget, streams| {
+            let session_fds = server_fds_per_relay(false, streams);
+            let heap_limit = server_relay_heap_limit(false, streams, heap_budget).unwrap();
+            let pool = fallback_pool_size(nofile, heap_budget, session_fds, heap_limit);
+            let [least, own] = [MIN_FALLBACK_POOL, pool].map(|pool| {
+                relay_fd_budget_from_nofile(nofile, session_fds, reserved_server_fds(pool))
+                    .map(|budget| budget.relay_limit.min(heap_limit))
+            });
+            (pool, least, own)
+        };
+        for (nofile, heap_budget, streams, pool, sessions) in [
+            (1_048_576, 1024 * MIB, 4, 512, 28), // 2 GiB host or larger
+            (1_048_576, 256 * MIB, 4, 512, 7),   // 512 MiB host
+            (1_048_576, 128 * MIB, 4, 256, 3),   // 256 MiB host
+            (1024, 1024 * MIB, 4, 368, 28),
+            (1250, 1024 * MIB, 255, 79, 3),
+            (300, 1024 * MIB, 4, 66, 13), // the descriptors already limit the sessions
+        ] {
+            let expected = (pool, Some(sessions), Some(sessions));
+            assert_eq!(limits(nofile, heap_budget, streams), expected);
+        }
+        for nofile in (190..5000).step_by(7).chain([65_536, usize::MAX]) {
+            for streams in [1, 4, 32, 255] {
+                let (pool, least, own) = limits(nofile, 1024 * MIB, streams);
+                assert!((MIN_FALLBACK_POOL..=MAX_FALLBACK_POOL).contains(&pool));
+                assert_eq!(own, least, "nofile {nofile}, {streams} streams");
+            }
+        }
+    }
+
     #[test]
     fn server_fd_budget_reserves_all_mux_targets_at_saturation() {
-        let reserved = RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS;
+        let reserved = reserved_server_fds(MIN_FALLBACK_POOL);
         for max_streams in [1, 4, 255, 256] {
             for udp_enabled in [false, true] {
                 let fds_per_relay = server_fds_per_relay(udp_enabled, max_streams);
@@ -1564,10 +1884,7 @@ mod tests {
 
     #[test]
     fn relay_fd_budget_covers_relays_cap_shed_racers_and_splice() {
-        for reserved in [
-            RESERVED_PROCESS_FDS,
-            RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
-        ] {
+        for reserved in [RESERVED_PROCESS_FDS, reserved_server_fds(MIN_FALLBACK_POOL)] {
             for udp_enabled in [false, true] {
                 let fds_per_relay = if udp_enabled { 3 } else { 2 };
                 for nofile in [66, 67, 195, 196, 256, 1024, 4096, 65_536, usize::MAX] {
@@ -1641,17 +1958,11 @@ mod tests {
     #[test]
     fn reused_process_reserves_the_already_configured_optional_pool() {
         let nofile = 1024;
-        for first_reserved in [
-            RESERVED_PROCESS_FDS,
-            RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
-        ] {
+        for first_reserved in [RESERVED_PROCESS_FDS, reserved_server_fds(MIN_FALLBACK_POOL)] {
             let shared = relay_fd_budget_from_nofile(nofile, 2, first_reserved)
                 .unwrap()
                 .extra_fds;
-            for reserved in [
-                RESERVED_PROCESS_FDS,
-                RESERVED_PROCESS_FDS + RESERVED_CAP_SHED_FDS,
-            ] {
+            for reserved in [RESERVED_PROCESS_FDS, reserved_server_fds(MIN_FALLBACK_POOL)] {
                 for udp_enabled in [false, true] {
                     let fds_per_relay = client_fds_per_relay(udp_enabled);
                     let limit = relay_limit_with_extra_fds(nofile, fds_per_relay, reserved, shared)
@@ -2039,7 +2350,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn test_kernel_splice_slot() -> KernelSpliceSlot {
-        server_relay_connection_limit(false, 1).unwrap();
+        server_relay_limits(false, 1).unwrap();
         try_enter_kernel_splice_relay().expect("test fd budget has splice headroom")
     }
 

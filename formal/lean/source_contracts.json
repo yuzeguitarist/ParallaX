@@ -43,7 +43,7 @@
       {"id": "aes_record_limits", "path": "src/protocol/data.rs", "start": "const AES_GCM_RECORD_LIMIT:", "end": "#[derive(Debug, Error)]", "sha256": "928ad1a124b82986a935d11ec750d6014d65064a273636f15ac2a3cd519634b8"},
       {"id": "aes_record_preflight", "path": "src/protocol/data.rs", "function": "checked_seal_end", "sha256": "7d5e1740ec0e4a1a1ab04bae1a8ec439d548a0ee0549a7eb88b107cb8e0895c6"},
       {"id": "aes_record_send_size", "path": "src/protocol/data.rs", "function": "check_padded_len", "sha256": "75d6f20fab5a6e661c6333969ed590e871d962f7328a5af3a095bd5334abe472"},
-      {"id": "aes_record_receive_size", "path": "src/protocol/data.rs", "function": "validate_record_header", "sha256": "3f9097eca7221f6e4ed6cf29868145863ef68c989a68356b3aee42113ade8148"},
+      {"id": "aes_record_receive_size", "path": "src/protocol/data.rs", "function": "validate_record_header", "sha256": "0d6e9fcf95ac8ab9ca46c64b0d6ca3274a7584b89491580777dbd3084e8f144d"},
       {"id": "aes_record_send_guard", "path": "src/protocol/data.rs", "function": "ensure_seal_budget", "sha256": "1f582e629f330063ecee8937e433b3baae7e966ae1459a8d2b2d328a1fa2644e"},
       {"id": "aes_record_send_application", "path": "src/protocol/data.rs", "function": "seal_padded_payload", "sha256": "c373eac09e81188fc49c5567c5a4ff049561344b0a4be717c98c4584c4a3db94"},
       {"id": "aes_record_receive_guard", "path": "src/protocol/data.rs", "function": "ensure_open_budget", "sha256": "bd41744dadd8f935da01c7ca9a0ba3a23a1480a4e53cbb7599d33b2bc4a6c00b"},

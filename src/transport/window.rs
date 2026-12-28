@@ -13,11 +13,11 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt},
     net::tcp::OwnedReadHalf,
 };
-use zeroize::Zeroizing;
 
 use super::leg::LegReader;
 use crate::protocol::data::OUTER_TLS_RECORD_LIMIT;
 use crate::tls::record::{parse_header, MAX_TLS_RECORD_PAYLOAD, TLS_HEADER_LEN};
+use crate::util::wipe::WipeOnDrop;
 
 /// Largest record [`parse_header`] accepts; a window always has room for one.
 const MAX_RECORD_LEN: usize = TLS_HEADER_LEN + MAX_TLS_RECORD_PAYLOAD + 256;
@@ -32,7 +32,7 @@ const SEGMENT_LEN: usize = 1400;
 /// front when the next read starts, which is also when the space of the records
 /// already lent out is reused.
 pub(crate) struct RecordWindow {
-    buf: Zeroizing<Vec<u8>>,
+    buf: WipeOnDrop,
     start: usize,
     end: usize,
 }
@@ -41,7 +41,7 @@ impl RecordWindow {
     /// A window that receives up to `bulk_records` full records in one read.
     pub(crate) fn new(bulk_records: usize) -> Self {
         Self {
-            buf: Zeroizing::new(vec![0; Self::byte_len(bulk_records)]),
+            buf: WipeOnDrop::new(vec![0; Self::byte_len(bulk_records)]),
             start: 0,
             end: 0,
         }
