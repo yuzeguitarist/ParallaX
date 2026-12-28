@@ -479,12 +479,21 @@ impl CarrierBreaker {
 
 /// How much a paced link forwards at a time.
 const LINK_CHUNK: usize = 16 * 1024;
+/// The segment size of a network path with an MTU of 1500 bytes. A segment of Linux's
+/// loopback interface (64 KiB) would not fit into the window of a paced link, and the
+/// sender would wait for its probe timer. On macOS it fits.
+#[cfg(target_os = "linux")]
+const LINK_MSS: u32 = 1460;
 
 /// The socket that receives one direction of the link; see [`CarrierBreaker`].
 fn link_socket(bytes_per_sec: Option<usize>) -> TcpSocket {
     let socket = TcpSocket::new_v4().unwrap();
     if bytes_per_sec.is_some() {
         socket.set_recv_buffer_size(LINK_CHUNK as u32).unwrap();
+        #[cfg(target_os = "linux")]
+        socket2::SockRef::from(&socket)
+            .set_tcp_mss(LINK_MSS)
+            .unwrap();
     }
     socket
 }
