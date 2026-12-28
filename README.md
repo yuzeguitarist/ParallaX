@@ -1,33 +1,28 @@
 <div align="center">
 
-<br />
-
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./assets/logo/svg/parallax-wordmark-prism-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="./assets/logo/svg/parallax-wordmark-prism-light.svg" />
-  <img alt="ParallaX" src="./assets/logo/svg/parallax-wordmark-prism-light.svg" width="560" />
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/logo/svg/parallax-motion-on-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/logo/svg/parallax-motion-on-light.svg" />
+  <img alt="ParallaX" src="./assets/logo/svg/parallax-motion-on-light.svg" width="760" />
 </picture>
-
-<br />
-<br />
 
 **Look like the web. Move like the web.**
 
 Single-binary Rust censorship-resistance proxy with Safari 27 TLS 1.3 camouflage, ClientHello authentication, transparent origin splicing, and post-quantum rekeying.
 
 <p>
-  <a href="https://github.com/yuzeguitarist/ParallaX/actions/workflows/ci-pr.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/yuzeguitarist/ParallaX/ci-pr.yml?branch=main&style=flat-square&label=CI&labelColor=1e293b" /></a>
-  <a href="https://github.com/yuzeguitarist/ParallaX/actions/workflows/formal.yml"><img alt="TLA+ and Lean 4" src="https://img.shields.io/github/actions/workflow/status/yuzeguitarist/ParallaX/formal.yml?branch=main&style=flat-square&label=TLA%2B%20%2F%20Lean%204&labelColor=1e293b" /></a>
-  <a href="https://github.com/yuzeguitarist/ParallaX/actions/workflows/kani.yml"><img alt="Kani" src="https://img.shields.io/github/actions/workflow/status/yuzeguitarist/ParallaX/kani.yml?branch=main&style=flat-square&label=Kani&labelColor=1e293b" /></a>
-  <a href="https://github.com/yuzeguitarist/ParallaX/actions/workflows/proverif.yml"><img alt="ProVerif" src="https://img.shields.io/github/actions/workflow/status/yuzeguitarist/ParallaX/proverif.yml?branch=main&style=flat-square&label=ProVerif&labelColor=1e293b" /></a>
+  <a href="https://github.com/yuzeguitarist/ParallaX/actions/workflows/ci-pr.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/yuzeguitarist/ParallaX/ci-pr.yml?branch=main&style=flat-square&label=CI&labelColor=0f1413" /></a>
+  <a href="https://github.com/yuzeguitarist/ParallaX/actions/workflows/formal.yml"><img alt="TLA+ and Lean 4" src="https://img.shields.io/github/actions/workflow/status/yuzeguitarist/ParallaX/formal.yml?branch=main&style=flat-square&label=TLA%2B%20%2F%20Lean%204&labelColor=0f1413" /></a>
+  <a href="https://github.com/yuzeguitarist/ParallaX/actions/workflows/kani.yml"><img alt="Kani" src="https://img.shields.io/github/actions/workflow/status/yuzeguitarist/ParallaX/kani.yml?branch=main&style=flat-square&label=Kani&labelColor=0f1413" /></a>
+  <a href="https://github.com/yuzeguitarist/ParallaX/actions/workflows/proverif.yml"><img alt="ProVerif" src="https://img.shields.io/github/actions/workflow/status/yuzeguitarist/ParallaX/proverif.yml?branch=main&style=flat-square&label=ProVerif&labelColor=0f1413" /></a>
 </p>
 
 <p>
-  <a href="#build"><img alt="Rust 1.89+" src="https://img.shields.io/badge/Rust-1.89%2B-0f4c81?style=flat-square&labelColor=1e293b" /></a>
-  <a href="#post-quantum-modes"><img alt="Post-Quantum" src="https://img.shields.io/badge/PQ-ML--KEM--1024%20%7C%20ML--DSA--87-0f4c81?style=flat-square&labelColor=1e293b" /></a>
-  <a href="./EMBEDDING.md"><img alt="Apple Embed API v13" src="https://img.shields.io/badge/Embed-iOS%20%2F%20macOS%20API%20v13-334155?style=flat-square&labelColor=1e293b" /></a>
-  <a href="./LICENSE"><img alt="PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-475569?style=flat-square&labelColor=1e293b" /></a>
-  <a href="./AI_USAGE.md"><img alt="No AI or ML training" src="https://img.shields.io/badge/AI%20%2F%20ML%20Training-Prohibited-7f1d1d?style=flat-square&labelColor=1e293b" /></a>
+  <a href="#build"><img alt="Rust 1.89+" src="https://img.shields.io/badge/Rust-1.89%2B-1f4a39?style=flat-square&labelColor=0f1413" /></a>
+  <a href="#post-quantum-modes"><img alt="Post-Quantum" src="https://img.shields.io/badge/PQ-ML--KEM--1024%20%7C%20ML--DSA--87-1f4a39?style=flat-square&labelColor=0f1413" /></a>
+  <a href="./EMBEDDING.md"><img alt="Apple Embed API v13" src="https://img.shields.io/badge/Embed-iOS%20%2F%20macOS%20API%20v13-477a64?style=flat-square&labelColor=0f1413" /></a>
+  <a href="./LICENSE"><img alt="PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-5f6b65?style=flat-square&labelColor=0f1413" /></a>
+  <a href="./AI_USAGE.md"><img alt="No AI or ML training" src="https://img.shields.io/badge/AI%20%2F%20ML%20Training-Prohibited-7f1d1d?style=flat-square&labelColor=0f1413" /></a>
 </p>
 
 <p>
@@ -48,7 +43,18 @@ Single-binary Rust censorship-resistance proxy with Safari 27 TLS 1.3 camouflage
 
 ParallaX does not try to hide TLS. It hides the difference between a proxy connection and an ordinary browser session.
 
-Its production path is deliberately narrow: local SOCKS5 ingress or in-process [`parallax::embed`](./EMBEDDING.md), a clean-room Safari 27 TLS 1.3 transport, PSK and X25519 authentication embedded in `ClientHello`, transparent fallback splicing for unauthenticated probes, and an inner AEAD data plane rekeyed with hybrid post-quantum cryptography.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/logo/svg/parallax-routes-on-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/logo/svg/parallax-routes-on-light.svg" />
+  <img alt="One address, two views. Your client's line runs straight through plx serve on port 443 to where you were going. Anyone else's line is bent away to the real website." src="./assets/logo/svg/parallax-routes-on-light.svg" width="100%" />
+</picture>
+
+Everyone who calls reaches the same address and the same port. A client that proves itself inside its `ClientHello` goes straight through to its destination. A probe, a scanner or a replay is spliced to the real website and meets that site's own certificate and page.
+
+The production path is deliberately narrow: local SOCKS5 ingress or in-process [`parallax::embed`](./EMBEDDING.md), a clean-room Safari 27 TLS 1.3 transport, PSK and X25519 authentication embedded in `ClientHello`, transparent fallback splicing for unauthenticated probes, and an inner AEAD data plane rekeyed with hybrid post-quantum cryptography.
+
+<details>
+<summary><strong>Component diagram</strong></summary>
 
 ```mermaid
 flowchart LR
@@ -69,14 +75,16 @@ flowchart LR
     SRV -- "Valid PSK + SNI" --> TGT
     SRV -. "Probe / Replay · TLS splice" .-> ORG
 
-    classDef primary fill:#0f4c81,stroke:#38bdf8,color:#f8fafc,stroke-width:1.5px;
-    classDef neutral fill:#1e293b,stroke:#64748b,color:#f8fafc,stroke-width:1.2px;
-    classDef fallback fill:#334155,stroke:#94a3b8,color:#e2e8f0,stroke-width:1.2px,stroke-dasharray:4 3;
+    classDef primary fill:#1f4a39,stroke:#1fd98a,color:#f3f1e9,stroke-width:1.5px;
+    classDef neutral fill:#0f1413,stroke:#6a9c84,color:#f3f1e9,stroke-width:1.2px;
+    classDef fallback fill:#5f6b65,stroke:#b9b6a8,color:#f3f1e9,stroke-width:1.2px,stroke-dasharray:4 3;
 
     class CLI,SRV primary;
     class APP,EMB,TGT neutral;
     class ORG fallback;
 ```
+
+</details>
 
 > [!NOTE]
 > **Experimental UDP/QUIC fast plane (off by default).**
@@ -505,7 +513,8 @@ verification/             45-contract ledger, ProVerif models, Loom/Shuttle conc
 fuzz/                     28 libFuzzer targets covering parsers, codecs, crypto, and admission
 tests/                    Integration tests, GFW simulator, JA4 oracle, ACVP & differential tests
 ci/gfw-lab/               End-to-end GFW lab harness
-scripts/                  deploy-vps.sh, uninstall-vps.sh, check-apple.sh, traffic_lab, wiki_sync
+scripts/                  deploy-vps.sh, uninstall-vps.sh, check-apple.sh, traffic_lab, wiki_sync, brand
+assets/logo/              Logo, its motion and the README figures, all written by scripts/brand/build.py
 docs/security/            Threat model, assurance design, crypto readiness
 ParallaX-DeepWiki/        Interlinked English technical knowledge base
 ```
