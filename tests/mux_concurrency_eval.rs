@@ -838,7 +838,9 @@ fn mux_eval_matrix_4_vs_16_vs_32() {
                 failures.len(),
                 &failures[..failures.len().min(3)]
             );
-            if let Some((w1, w2)) = wave2_rss_peak {
+            if current_rss_kib().is_none() {
+                println!("  [plateau] not checked: RSS cannot be read on this platform");
+            } else if let Some((w1, w2)) = wave2_rss_peak {
                 println!(
                     "  [plateau] {} cap=16 wave1_peak={} KiB -> wave2_peak={} KiB (delta=+{} KiB)",
                     profile_name(memory),

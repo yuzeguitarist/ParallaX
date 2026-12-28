@@ -404,8 +404,8 @@ fn check_config(
                 );
                 if cfg.has_unrestricted_forwarding_target() {
                     println!(
-                        "warning: server.allowed_targets includes wildcard \"*:*\" (unrestricted \
-                         public forwarding on all ports; private/internal IPs stay blocked)."
+                        "warning: server.allowed_targets allows every public address on every port \
+                         (private/internal IPs stay blocked)."
                     );
                     println!(
                         "         Prefer explicit host/port rules (e.g. [\"*:80\", \"*:443\"]) \

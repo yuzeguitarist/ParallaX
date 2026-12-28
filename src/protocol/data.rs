@@ -126,6 +126,8 @@ pub struct RecordBuilder {
 /// `buf[offset..]`: it must parse as a TLS record header, be application-data,
 /// have its full body present within `buf`, and carry at least an AEAD tag.
 /// AES-GCM also requires the inner record size limit used in its key budget.
+/// TLS authenticates the header (RFC 8446 5.2). This AEAD does not cover it, so a
+/// changed version must fail here, as a changed type and length do.
 fn validate_record_header(
     buf: &[u8],
     offset: usize,
@@ -141,7 +143,7 @@ fn validate_record_header(
     if buf.len() < offset + header.total_len {
         return Err(record::TlsRecordError::IncompletePayload.into());
     }
-    if header.payload_len < AEAD_TAG_LEN {
+    if header.payload_len < AEAD_TAG_LEN || header.legacy_version != TLS_LEGACY_VERSION {
         return Err(SessionError::Aead.into());
     }
     Ok(header)
@@ -2122,6 +2124,36 @@ mod tests {
                 .payload_len,
             over_limit
         );
+    }
+
+    #[test]
+    fn a_changed_record_version_does_not_open() {
+        let codec = || {
+            DataRecordCodec::new(
+                AeadCodec::new([0x31; KEY_LEN], [0x42; NONCE_LEN]),
+                PaddingProfile::new(0, 0).unwrap(),
+                b"version",
+            )
+        };
+        let mut rng = StdRng::seed_from_u64(7);
+        let record = codec().seal(b"payload", &mut rng).unwrap();
+        assert_eq!(codec().open(&record).unwrap(), b"payload");
+        for changed in [1, 2] {
+            let mut record = record.clone();
+            record[changed] ^= 1;
+            let aead = |err| matches!(err, DataRecordError::Aead(_));
+            assert!(aead(codec().open(&record).unwrap_err()));
+            assert!(aead(
+                codec()
+                    .open_in_place_payload_range_or_eof(&mut record.clone())
+                    .unwrap_err()
+            ));
+            assert!(aead(
+                codec()
+                    .open_concat_records(&mut record, &mut Vec::new())
+                    .unwrap_err()
+            ));
+        }
     }
 
     #[test]

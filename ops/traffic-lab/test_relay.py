@@ -7,6 +7,7 @@ import http.client
 import io
 import ipaddress
 import json
+import os
 import pathlib
 import re
 import select
@@ -52,6 +53,14 @@ def arguments(**overrides):
                                    "upstream_socks_port": None, "http_connect_port": 1082,
                                    "normal_next_hop_port": None, "pac_port": 18777,
                                    "output": pathlib.Path("unused"), **overrides})
+
+
+def launch_environment():
+    # relay.py refuses a root launch without an unprivileged sudo caller, so a
+    # root test run (containers) names one and exercises the real privilege drop.
+    if os.geteuid() != 0:
+        return None
+    return {**os.environ, "SUDO_UID": "65534", "SUDO_GID": "65534"}
 
 
 class GateTests(unittest.IsolatedAsyncioTestCase):
@@ -498,7 +507,7 @@ class ShutdownTests(unittest.TestCase):
                                      "--http-connect-port"), ports):
                 command.extend((option, str(port)))
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       text=True)
+                                       text=True, env=launch_environment())
             clients = []
             try:
                 self.assertTrue(select.select([process.stdout], [], [], 5)[0], "relay did not start")
@@ -732,7 +741,8 @@ class CompletionAndLoggingSecurityTests(unittest.TestCase):
                 "--pac-port", str(pac_port), "--observe-port", str(observe_port),
                 "--normal-socks-port", str(socks_port), "--http-connect-port", str(connect_port),
             ]
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env=launch_environment())
             try:
                 self.assertTrue(select.select([process.stdout], [], [], 5)[0], "relay did not start")
                 self.assertTrue(json.loads(process.stdout.readline().decode())["ready"])

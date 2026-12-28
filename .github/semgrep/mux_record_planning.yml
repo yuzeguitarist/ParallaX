@@ -265,7 +265,7 @@ rules:
       - pattern-not-inside: |
           if planned_budget.profile == TcpMuxRecordProfile::CloudflareDynamic {
             codec.seal_records_into_exact_padded(&scratch.plaintext_buf, &scratch.record_lens, &scratch.exact_pad_lens, rng, &mut scratch.records_buf)?;
-          } else if should_parallelize_aead(scratch.record_lens.len(), scratch.plaintext_buf.len()) {
+          } else if codec.should_parallelize_seal(scratch.record_lens.len(), scratch.plaintext_buf.len()) {
             codec.seal_records_into_parallel(parallel::global(), &scratch.plaintext_buf, &scratch.record_lens, rng, &mut scratch.records_buf)?;
           } else {
             codec.seal_records_into(&scratch.plaintext_buf, &scratch.record_lens, rng, &mut scratch.records_buf)?;
@@ -345,12 +345,12 @@ rules:
   - id: parallax-mux-record-no-whole-batch-timeout
     languages: [rust]
     severity: ERROR
-    message: Do not impose one fixed deadline across all progressing mux windows; pass the real idle/activity policy into the per-write helper.
+    message: Do not impose one fixed deadline across all progressing mux windows; pass the per-write stall bound and activity into the per-write helper.
     patterns:
       - pattern-inside: 'async fn server_mux_writer_loop(...) { ... }'
       - pattern: 'write_server_mux_frames_planned(...)'
       - pattern-not-inside: |
-          let waited = write_server_mux_frames_planned(&mut client_write, &mut server_seal, &mut batch, &mut rng, &mut seal_scratch, RelayWriteLog::new(cid, "server->client", "server-mux-writer"), &payload_pool, &mut record_budget, (idle, Some(&activity))).await?;
+          let waited = write_server_mux_frames_planned(client_write, &mut server_seal, &mut batch, &mut rng, &mut seal_scratch, RelayWriteLog::new(cid, "server->client", "server-mux-writer"), &payload_pool, &mut record_budget, (write_stall, Some(&activity))).await?;
   - id: parallax-mux-record-writer-loop-timeout-boundary
     languages: [rust]
     severity: ERROR
@@ -360,7 +360,20 @@ rules:
       - pattern-either:
           - pattern: 'timeout(...)'
           - pattern: 'timeout_at(...)'
-      - pattern-not: 'timeout(idle, write_server_mux_frame(...))'
+      - pattern-not: 'timeout(write_stall, write_server_mux_frame(...))'
+      # One empty-plaintext record per call; it never carries queued frames.
+      - pattern-not: 'timeout(write_stall, write_server_mux_bulk_feedback(client_write, &mut server_seal, &mut rng, &mut seal_scratch, cid))'
+  - id: parallax-mux-record-write-stall-binding
+    languages: [rust]
+    severity: ERROR
+    message: One write may stall for SERVER_MUX_WRITE_STALL_TIMEOUT at most, and never longer than the idle backstop.
+    patterns:
+      - pattern-inside: 'async fn server_mux_writer_loop(...) { ... }'
+      - pattern-either:
+          - pattern: 'let write_stall = ...;'
+          - pattern: 'let mut write_stall = ...;'
+          - pattern: 'write_stall = ...'
+      - pattern-not: 'let write_stall = idle.min(SERVER_MUX_WRITE_STALL_TIMEOUT);'
   - id: parallax-mux-record-write-policy-binding
     languages: [rust]
     severity: ERROR

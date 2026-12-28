@@ -207,7 +207,7 @@ class FormalModelTests(unittest.TestCase):
 
     def test_pending_admission_correspondence_detects_removed_reservation_and_refusal(self):
         cases = (
-            ("cache.reserve_pending(&entry, now)", "unchecked_pending_admission()", "early pending admission refuses"),
+            ("cache.reserve_pending(&entry, now, admit_copy)", "unchecked_pending_admission()", "early pending admission refuses"),
             ("if !fresh {", "if false {", "missing if !fresh"),
         )
         for before, after, message in cases:

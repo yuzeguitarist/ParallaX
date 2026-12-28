@@ -7,3 +7,4 @@
 
 pub(crate) mod fs;
 pub mod hex;
+pub(crate) mod wipe;

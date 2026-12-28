@@ -85,9 +85,10 @@ origin and install no keys. After auth/SNI pass, replay handling has two gates:
 1. **Early pending admission:** `handle_connection_inner` calls
    `reserve_pending` before `accept_authenticated_with_origin`. The cache first
    prunes expired entries and checks pending capacity, then checks timestamp
-   freshness, committed nonce/transcript, and duplicate pending transcript.
+   freshness and committed nonce/transcript. A copy of a hello in flight also
+   needs a free slot, or it is refused (`duplicate_pending` in the model).
    Refusal, including a busy cache lock, returns `relay_admitted_fallback` and
-   installs no epoch-0 keys. Success reserves an in-flight transcript only; it
+   installs no epoch-0 keys. Success reserves an in-flight nonce only; it
    does not commit a durable journal entry. An absent optional cache skips this
    reservation and proceeds to the later fail-closed gate.
 2. **Late data-proof commit:** only a valid PX1Q reaches
@@ -352,7 +353,7 @@ parallel TLC run about 10.8s. These are cost measurements, not proof claims.
 
 - client establish: session keys, then PQ rekey, then key exchange, then identity; `CONNECT` only after that returns
 - server: early `reserve_pending` refusal returns the origin splice before authenticated establishment; a busy replay-cache lock refuses admission
-- pending reservation checks capacity, freshness, committed replay, then unique pending transcript; valid PX1Q precedes the late commit, whose refusal returns before `apply_server_pq_rekey`
+- pending reservation checks capacity, freshness, committed replay, then the slot of a copy in flight; valid PX1Q precedes the late commit, whose refusal returns before `apply_server_pq_rekey`
 - the identity flight is written before the server data-mode read
 - both directions of a rekey update together, and the epoch steps by one
 - identity verification refuses a missing PQ binding

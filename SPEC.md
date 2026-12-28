@@ -283,7 +283,7 @@ Carried as the trailing byte of `SERVER_KEY_EXCHANGE` (§5.6).
 | `MAX_INITIAL_PAYLOAD_CAPTURE` | 4096 | max 0-RTT initial-payload bytes captured at the SOCKS front-end (§15.1) |
 | `INITIAL_PAYLOAD_CAPTURE_TIMEOUT` | 2 ms | fixed capture window for the 0-RTT payload (no jitter) |
 | `POST_HANDSHAKE_DRAIN_LIMIT` | 4 | max origin post-handshake records the client drains before Phase B (§7.3) |
-| `POST_HANDSHAKE_DRAIN_TIMEOUT` | 180 ms | per-record timeout while draining; tolerated only at a record boundary (§7.3) |
+| `H2_SETTINGS_TIMEOUT` | 1500 ms | per-record wait for the origin's HTTP/2 SETTINGS before Phase B (§7.3) |
 
 ### 3.7 Record-size shaping centers
 
@@ -865,10 +865,13 @@ on `Open` payloads) keep the untagged `PX1C` wire format.
 performs name resolution. The `CONNECT` record is size-shaped to one of
 `CONNECT_RECORD_SIZE_BANDS` (§11).
 
-**Server target selection.** When `data_target` is unset, the server enforces a
-fail-closed `server.allowed_targets` policy (§22.1, default `["*:80", "*:443"]`)
-against the requested `host`, `port`, and every resolved IP address, in addition
-to the mandatory private/NAT64 SSRF denylist (§13); any unauthorized or denied
+**Server target selection.** When `data_target` is unset, the server enforces the
+`server.allowed_targets` policy (§22.1). A rule for the requested host name and
+`port` admits the target whatever public address the name resolves to. A target that
+only address rules can admit needs one for every address it resolves to. The
+private/NAT64 SSRF denylist (§13) applies to every resolved address in both cases.
+The policy has no built-in default: `plx init` writes `["*:80", "*:443"]`, and a
+configuration without `data_target` and rules is refused. Any unauthorized or denied
 destination fails closed (`OutboundTargetDenied` on single-stream relays, or a
 stream `RESET` on multiplexed relays) with zero external tell (I2) and without
 logging the target. If the server is configured with a fixed `data_target`
@@ -1032,8 +1035,8 @@ back-pressures the shared session. `FIN` from the client ends the association;
 the server answers with `FIN`. `RESET` aborts it.
 
 **Server behavior.** Target resolution and the egress policy are exactly those
-of `CONNECT` (§6.1, §13): the server enforces `server.allowed_targets` (host,
-port, and every resolved address) in addition to mandatory private/NAT64 SSRF
+of `CONNECT` (§6.1, §13): the server enforces `server.allowed_targets` in addition
+to the mandatory private/NAT64 SSRF
 screening before binding or connecting a UDP socket, answering a denied target
 with `refused` followed by `RESET` and zero target logging. Otherwise, the
 server relays through one connected UDP socket per stream toward the first
@@ -1266,22 +1269,28 @@ or more TLS 1.3 `NewSessionTicket` messages — which the ParallaX server relays
 the client. The client MUST **drain these records to a clean TLS record boundary
 before** starting the ParallaX inner protocol; otherwise it would mistake the
 origin's TLS app-data (which it cannot decrypt under ParallaX keys) for ParallaX
-records and desync. The reference drains up to `POST_HANDSHAKE_DRAIN_LIMIT = 4`
-records with a `POST_HANDSHAKE_DRAIN_TIMEOUT = 180 ms` per-record timeout, and may
-stop early on a clean close; a timeout is tolerated only **at a record boundary**
-(a mid-record stall is a hard error, to avoid handing a desynced stream to the
-data phase). A reimplemented client needs equivalent draining; the ParallaX
-server, having dropped the origin on `PX1Q`, never sends these.
+records and desync. The reference drains at most `POST_HANDSHAKE_DRAIN_LIMIT = 4`
+records, only as far as they are already readable: it never waits for a ticket
+that has not arrived. A record that has begun must complete (a mid-record stall is
+a hard error, to avoid handing a desynced stream to the data phase). With `h2`
+negotiated the opening flight (§12.4) is already on the wire before this drain
+starts; after it the client waits for the origin's SETTINGS, at most
+`H2_SETTINGS_TIMEOUT = 1500 ms` per record and 8 records, and acknowledges them as
+a browser would. The wait covers an origin that sends its SETTINGS only after the
+client's Finished, and stays below the 2 s that the server allows once such an
+origin has closed (§8.2). A reimplemented client needs equivalent draining; the
+ParallaX server, having dropped the origin on `PX1Q`, never sends these.
 
 Once that drain reaches a record boundary, the client sends `PX1Q` (its ephemeral
 X25519 public key and profile-specific KEM offer). It chunks `PX1Q` into
 browser-shaped `PX1F` frames and seals them under the epoch-0 keys (§5.3)
 inside the TLS application-data stream. The
-**first ParallaX application-data record an authenticated client sends MUST be
-the first `PX1Q` chunk** — not an HTTP/2 preface or any other payload: an
-authenticated server feeds every post-handshake client record straight into the
-epoch-0 decryptor and PX1Q reassembler, so a non-`PX1Q` first record fails to
-decode and tears the session down. **`PX1Q` is the trigger that ends Phase A
+**first record an authenticated client seals under the epoch-0 keys MUST be the
+first `PX1Q` chunk**: the server feeds every record those keys open into the PX1Q
+reassembler, and anything else there tears the session down. Records sent before
+it (the HTTP/2 preface, opening request and SETTINGS acknowledgement) belong to
+the carrier: they do not open under those keys, and the server forwards them to
+the origin. **`PX1Q` is the trigger that ends Phase A
 relaying:** up to this point the ParallaX server has been transparently bridging
 the client to the fallback origin (§7.1); on decrypting a valid `PX1Q` it drops
 the origin connection and answers as the ParallaX server itself. (A client that
@@ -1297,10 +1306,10 @@ command. Verification failure aborts the session.
 
 The replay gate has two stages. Once the carrier auth tag verifies (§7.2), the
 server first tries a **pending admission reservation**: freshness, an already
-committed nonce or transcript, a duplicate pending transcript, pending capacity,
-or a busy cache lock can refuse admission. Refused connections immediately use
-the ordinary origin splice and do not install epoch-0 keys or enter the
-authenticated pre-PQ bridge. The server extracts
+committed nonce or transcript, pending capacity, a busy cache lock, or a copy of a
+hello in flight without a free slot can refuse admission. Refused connections
+immediately use the ordinary origin splice and do not install epoch-0 keys or enter
+the authenticated pre-PQ bridge. The server extracts
 `(timestamp, nonce)` from the recovered `tail` plus a transcript fingerprint of
 the ClientHello, and consults the replay cache (capacity/semantics §13.1,
 on-disk journal §18):
@@ -1312,8 +1321,12 @@ on-disk journal §18):
   that becomes stale before commit instead closes after data proof.
 - The `(nonce, transcript_fingerprint)` MUST be unseen within the window.
   A previously committed nonce **or** transcript fingerprint refuses admission
-  through the origin splice. Pending transcripts also prevent duplicate
-  simultaneous reservations.
+  through the origin splice.
+- Several connections in flight may carry the same nonce, for a copy of a hello can
+  arrive ahead of the original. Which one is the client shows only in its `PX1Q`, and
+  only one of them can commit. Every connection but the first to arrive holds a slot
+  until then, from the half of the global limit that connections without a session may
+  occupy (§13.2). Without a free slot it is refused admission.
 - A pending reservation is not a durable journal insertion. Only an admitted
   connection that decrypts and reassembles a valid first `PX1Q` reaches
   **persistent commit**, before the PQ ratchet. Commit rechecks freshness and
@@ -1394,7 +1407,26 @@ connection over.
 ```
 
 Note `BRIDGE_UNTIL_PX1Q` and `ORIGIN_SPLICE` are byte-identical to an observer
-until a valid `PX1Q` arrives — only an authenticated client can produce one.
+until a valid `PX1Q` arrives — only an authenticated client can produce one. In both,
+what one read from the origin returns goes to the client in one write, from the first
+byte on; the server takes the ServerHello from a copy.
+
+They also end alike. Once a bridged connection can no longer produce a `PX1Q`, the
+server moves it to `ORIGIN_SPLICE` with every client byte the origin has not seen:
+
+- at the client's half-close, so that it still receives the origin's whole reply;
+- at a record header that a TLS 1.3 client which carries on does not send after its
+  hello, without waiting for the payload it announces: any type but application
+  data and the one-byte ChangeCipherSpec, any version but `0x0303`, or an oversized
+  length;
+- at the origin's close. An RST from the origin reaches the client as an RST, after
+  whatever the origin sent before it.
+
+The origin's close can cross the `PX1Q` of a real client. The server therefore
+waits for it if the origin has accepted the client: the client's first record came
+at least half a round trip after the origin's flight, as a Finished must, and the
+origin has sent more than 48 bytes since, the size of two alerts. The wait ends 2 s
+after the client's last record, which covers a slow link.
 
 **Fail-closed rule (I3).** In any state ≥ KEYS_DERIVED, an AEAD open failure,
 nonce exhaustion, transcript mismatch, malformed inner message, or policy
@@ -1499,11 +1531,14 @@ stream's response (an HTML page, a TLS ServerHello) by `backlog / link_rate`.
 download fairness via `ClientMuxUplink` / `ClientMuxScheduler`: each byte
 substream writes into its **own** bounded channel (`8` frames in `Standard`,
 `2` frames in `Constrained`, enforcing `MemoryProfile::budget()`; UDP
-associations receive at least `8` frames), while the writer scheduler prioritizes
-`OPEN`/`RESET` control frames and drains per-stream queues **round-robin, one
-frame per substream per turn**. Cancelling or resetting a substream immediately
-purges its queued `DATA` frames back to the payload pool (eliding any un-emitted
-`OPEN`). When socket writes wait ≥ 10 ms (`CLIENT_MUX_LINK_BOUND_WAIT`),
+associations receive at least `8` frames), while the writer scheduler alternates
+between `OPEN`/`RESET` control frames and the per-stream queues, which it drains
+**round-robin, one frame per substream per turn**. A substream keeps its slot until
+its terminal frame has left the queue, so that the `OPEN` of the next one cannot
+overtake it and meet a server that is still at its cap. Cancelling a substream
+immediately purges its queued `DATA` frames back to the payload pool (eliding any
+un-emitted `OPEN`); after a read error of the local application its `RESET` follows
+what was read before. When socket writes wait ≥ 10 ms (`CLIENT_MUX_LINK_BOUND_WAIT`),
 `Standard` mode caps batches to 64 KiB for 1 s (`CLIENT_MUX_LINK_BOUND_HOLD`) so
 a bulk upload cannot head-of-line block interactive requests.
 
@@ -1514,14 +1549,9 @@ frames); a full channel gets a short grace (2 s) before that one substream is
 reset rather than parking the whole reader. A substream occupies a
 `max_concurrent_streams` slot until **both** directions finish (so a FIN-then-OPEN
 loop cannot exceed the cap); an `OPEN` beyond the cap is answered with `RESET` and
-no outbound dial. When an `OPEN` arrives while `live_count >= max_streams` (or
-retained download queues are at capacity) and closing/reclaimable streams exist,
-the reader performs a bounded closing-slot reclamation (micro-yield / short wait)
-before enforcing the cap, avoiding spurious `RESET`s on immediate `RESET`/`FIN`
-→ `OPEN` slot reuse under matching `client == server` caps while strictly
-preserving `MuxResetKeepsSlotUntilExit` (admission still requires both live task
-count and retained queues strictly below `max_streams`). The server clamps the
-configured cap to at most 256.
+no outbound dial. An `OPEN` at the cap first waits up to 100 ms for a substream that
+the client has already ended to release its slot. The server clamps the configured
+cap to at most 256.
 
 **Client session pool.** The client keeps a pool of mux sessions rather than one.
 A cold-start burst is single-flighted onto the **first** session (so many
@@ -1531,6 +1561,12 @@ existing session is at `max_concurrent_streams`; building them serially stacks
 full ParallaX handshakes back-to-back (a 60-connection browser burst measured
 p50 ≈ 4 s serial vs ≈ 0.75 s concurrent over a 68 ms RTT). Idle sessions are reaped
 (`MUX_POOL_MAX_IDLE_SESSIONS = 2` kept warm).
+A session also counts as full while a slow local application holds up its reader
+(§10), because a new substream would wait behind that application's bytes: once the
+reader's waits for applications outweigh the rest of its time by 250 ms, and until
+at most 3 s after the last of them. The pool passes over as many such sessions with a
+free slot as it keeps warm, and uses one of them when no other session can be opened
+or none is ready after 3 s.
 
 **Client dead-carrier detection and stall bounds.** A carrier blackholed by the path (firewall,
 NAT loss, sleep/roaming) leaves reader and writer tasks parked forever, so
@@ -1553,8 +1589,10 @@ Mid-record stalls (`!at_record_boundary()`, covering both partial headers and
 partial payloads on `Standard` buffered readers and `Constrained` `RecordWindow`
 readers) are tracked independently of in-flight writes and C2S liveness under the
 same wire-invisible `MUX_CARRIER_SUSPECT_AFTER = 5 s` / `MUX_CARRIER_DEAD_AFTER = 25 s`
-bounds, with zero extra wire probes and zero false positives while parked cleanly
-at record boundaries.
+bounds, without extra wire probes, and never while the reader is parked at a record
+boundary. As for an unanswered `OPEN`, only a complete record is proof of life: the
+bound runs from the first byte of the record, so a carrier that needs longer than
+that for one record (below about 660 B/s for a full one) counts as dead.
 While a client→server write is in flight the `OPEN`-receipt watchdog only
 marks suspect and rechecks every 1 s (a slow uplink must not condemn a healthy
 carrier). Once a stream is stamped `DownloadOutcome::Reset`, a backpressured
@@ -1829,11 +1867,17 @@ Safari/BoringSSL does (RFC 8446 §4.1.2 / §4.4.1):
 4. ClientHello2 is produced by **rewriting ClientHello1's bytes**, not by
    rebuilding it: the `key_share` extension is replaced by a single entry for the
    selected group, a `cookie` extension (if the HRR carried one) is inserted
-   immediately after `key_share`, and every other byte (random, `session_id`,
-   cipher list, GREASE placement, all other extensions) is copied verbatim, so the
-   retry cannot drift from the validated Safari fingerprint.
+   immediately after `supported_versions`, and every other byte (random,
+   `session_id`, cipher list, GREASE placement, all other extensions) is copied
+   verbatim, so the retry cannot drift from the validated Safari fingerprint.
 5. The next ServerHello MUST NOT be another HRR, MUST keep the cipher suite the
    HRR selected, and its `key_share` group MUST equal the retried group.
+
+**Fatal alerts.** A client that rejects the origin's handshake sends one fatal
+alert, with BoringSSL's code for the failure. Until a ServerHello or HRR has
+selected TLS 1.3 it is a plaintext record with version `0x0301`. After that it
+has version `0x0303`, is encrypted as soon as the handshake keys exist, and
+follows the compat ChangeCipherSpec in the same write if that has not been sent.
 
 **Authenticated-proxy binding across HRR.** When the fallback origin answers
 `ClientHello1` with a single valid HRR, the ParallaX server (which already
@@ -2239,20 +2283,28 @@ splice: it reads its first record with the same pre-dialing reader (§13, so the
 origin's idle clock starts on the same schedule), applies the same client-socket
 tuning, uses the same idle distribution (`fallback_idle_*`, §13.1), and — when the
 read fails — awaits cleanup of its speculative origin dial before releasing its
-admission slot. Fallback and cap-shed relays draw from a shared 64-slot pool
-reserved before spawning, with a per-source ceiling of 16 slots (IPv4 `/32`,
-IPv6 `source_ipv6_prefix_len`, and `/48` rollup) so no single source can
-monopolize the pool and starve unrelated peers of origin-spliced responses.
-When either the per-source ceiling or the 64-slot pool is saturated, the accept
-loop fast-closes only the rejected socket (FIN + bounded non-blocking drain, no
-spawned task) without parking unrelated accepts, and an admitted connection
-falling back onto a full pool drops any in-flight speculative origin dial
-immediately. The server's main connection budget reserves the 64 client/origin
-socket pairs plus one accept socket separately from its ordinary process
-headroom. Cap-shed relays always use the userspace splice, including on Linux,
-so this reservation covers their two sockets without kernel-splice descriptor
-clones, pipes or native per-relay threads. TCP teardown on the splice path is
-FIN-only (never a wire RST); a splice direction that cannot make progress while
+admission slot. Cap-shed relays draw from a separate pool, reserved before
+spawning. It has 64 to 512 slots, as many as fit into a quarter of the host's
+memory (256 KiB a relay) without taking descriptors from sessions. When it is full,
+the relay idle for longest closes at once, without a drain, and its slot goes to the
+new connection, as nginx closes idle connections when it runs out of them. The
+accept loop waits for this local hand-over only, never for the network. No relay has
+to give way in its first 250 ms, in which the origin answers it: a connection that
+finds only such new relays is closed without that answer, as by an origin out of
+connections. The server's main connection budget reserves the pool's client/origin
+socket pairs plus the one socket being turned away separately from its ordinary
+process headroom. Cap-shed relays always use the userspace splice, including on
+Linux, so this reservation covers their two sockets without kernel-splice descriptor
+clones, pipes or native per-relay threads. An admitted connection that falls back
+releases its admission. It is relayed on the kernel splice, which reserves its
+descriptors separately (64 relays at most), or else in a pool slot. With neither
+free, it keeps the admission it already holds and is relayed all the same. Such
+connections and copies of a ClientHello in flight (§7.4) hold at most half of the
+global limit, so probes cannot take the other half from clients that authenticate;
+past that share the connection takes the slot of an idle relay too, and releases its
+admission. TCP teardown on the splice path is FIN-only, with one exception: an RST
+the origin itself sent reaches the client as an RST, as on a direct connection.
+ParallaX never originates one. A splice direction that cannot make progress while
 data is buffered reports a truncation rather than success.
 
 ---
@@ -2540,11 +2592,11 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
 - **Fail-closed egress target authorization.** Because a listener shares its
   static authentication credentials across clients (§18.1), server configs fail
   closed at startup unless either fixed `data_target` or a non-empty
-  `allowed_targets` policy (default `["*:80", "*:443"]`) is configured. The
+  `allowed_targets` policy is configured. The
   server enforces `allowed_targets` uniformly across single-stream TCP
   `CONNECT`, TCP mux `OPEN`, QUIC mux substreams, and UDP `PX1A` associations
-  (host, port, and every resolved IP address, canonicalizing IPv4-mapped IPv6 so
-  IPv6-only CIDRs never match `::ffff:<ipv4>`), limiting shared-PSK forward-proxy
+  (§6.1, canonicalizing IPv4-mapped IPv6 so IPv6-only CIDRs never match
+  `::ffff:<ipv4>`), limiting shared-PSK forward-proxy
   blast radius without weakening mandatory private/NAT64 SSRF screening (even
   when `"*:*"` is configured) and without producing external tells (I2) or target
   logs.
@@ -2965,8 +3017,9 @@ Role-specific obligations:
 - A conforming **server** MUST implement origin-splice (§13): connect to
   `fallback_addr`, relay the origin's real TLS handshake to the client, and take
   the connection over only on a valid `PX1Q`, and MUST enforce fail-closed
-  outbound target authorization (mandatory private/NAT64 SSRF screening plus
-  either `allowed_targets` or fixed `data_target`, §6.1/§6.7/§22.1) with no
+  outbound target authorization (a fixed `data_target`, which the operator may
+  point at a private address, or else `allowed_targets` plus mandatory
+  private/NAT64 SSRF screening of the client's target, §6.1/§6.7/§22.1) with no
   external rejection tell (I2). It needs **no** TLS certificate of
   its own, but DOES hold the ParallaX X25519 static key and ML-DSA-87 identity
   key (§22.1). `fallback_addr` MUST be reachable and serve a valid cert for `sni`.

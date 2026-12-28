@@ -214,6 +214,7 @@ mod wiring_good {
         self.pump_write();
         self.apply_authenticated_peer_ack_params()?;
         self.maybe_queue_handshake_done();
+        if was_handshaking && !self.tls.is_handshaking() { self.wake_events.conn_event = true; }
         Ok(())
     }
 }
@@ -225,6 +226,7 @@ mod wiring_bad {
         self.pump_write();
         let _ = self.apply_authenticated_peer_ack_params();
         self.maybe_queue_handshake_done();
+        if was_handshaking && !self.tls.is_handshaking() { self.wake_events.conn_event = true; }
         Ok(())
     }
 }

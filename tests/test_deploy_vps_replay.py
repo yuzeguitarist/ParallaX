@@ -26,10 +26,10 @@ PAYLOAD_SHA256 = {
     ("0", "0", "polar-cloud"): "8951eda4aa8f4f8c2b1cdf6624eeb0947e6d1e77b56b1626a68dbc561db6d262",
     ("0", "1", "none"): "636d30c1393f202f42643e55b7bc6d0d24a121b22283f7d6ca9cd1f380f8610a",
     ("0", "1", "polar-cloud"): "aeb2e545a346e2c703bae6ea2f70a72c918693a2431f9c8deb899810f2311d1e",
-    ("1", "0", "none"): "2e5146936e7a7beafd78a57fe04db227f23cf7b86782bd6685d28f522dec7ee6",
-    ("1", "0", "polar-cloud"): "0d3b1d528c6a6c5c7cf0c03f191f45d6988edb49893e268fd6d0f44b947bf689",
-    ("1", "1", "none"): "a629ae0a5d12e7cc535da2e90604a6c991228869573061a425e125cb064b40bb",
-    ("1", "1", "polar-cloud"): "e37cc2108f48d325fa7ad37590a7e9fb36003ba4c82393bfe67a325a6bdfc8e2",
+    ("1", "0", "none"): "331a053f45e42815ddbcd79f9740b9650c2f025533ad0dc3762f6d7de2dc1f0a",
+    ("1", "0", "polar-cloud"): "8add038080ddfb4c6c6ff456489280792cf52924bcb78acac14dbec2f1c808e2",
+    ("1", "1", "none"): "4bbfff223c7c639d4152aa9c30271dd2d89ddc5fa4722a5f5dcbf3c90b79c941",
+    ("1", "1", "polar-cloud"): "17d4d4ae4c45160c79c8819b9d044baa0a3d9064d6e8c7378f1c3b036fed8d9a",
 }
 
 

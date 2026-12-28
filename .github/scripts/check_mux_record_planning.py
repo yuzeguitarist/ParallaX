@@ -243,7 +243,12 @@ def mutations(semgrep):
         "let _ = timeout(idle, async { " + call + ".await }).await;\n" + helper, "record-no-whole-batch-timeout")
     add("whole_batch_outer_async_timeout_preserves_canonical_statement", writer_loop, helper,
         "let _ = timeout(idle, async {\n" + helper + "\nOk::<(), HandshakeServerError>(())\n}).await;", "record-writer-loop-timeout-boundary")
-    add("whole_batch_activity_disabled", writer_loop, "(idle, Some(&activity))", "(idle, None)", "record-no-whole-batch-timeout")
+    add("whole_batch_activity_disabled", writer_loop, "(write_stall, Some(&activity))", "(write_stall, None)", "record-no-whole-batch-timeout")
+    add("write_stall_is_the_idle_backstop", writer_loop, "(write_stall, Some(&activity))", "(idle, Some(&activity))", "record-no-whole-batch-timeout")
+    stall = "let write_stall = idle.min(SERVER_MUX_WRITE_STALL_TIMEOUT);"
+    add("write_stall_unbounded", writer_loop, stall, "let write_stall = idle;", "record-write-stall-binding")
+    add("write_stall_outlives_idle", writer_loop, stall, "let write_stall = SERVER_MUX_WRITE_STALL_TIMEOUT;", "record-write-stall-binding")
+    add("write_stall_shadowed_with_canonical_retained", writer_loop, stall, stall + "\nlet write_stall = Duration::MAX;", "record-write-stall-binding")
     add("duplicate_complete_batch_helper", writer_loop, helper, helper + "\n" + helper, "record-one-batch-helper")
 
     add("padding_off_enabled", padding, "profile == TcpMuxRecordProfile::CloudflareDynamic && has_positive_data", "has_positive_data", "record-exact-padding-scope")

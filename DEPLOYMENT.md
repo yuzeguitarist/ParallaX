@@ -158,7 +158,7 @@ The `/etc/sysctl.d/99-parallax-bbr.conf` file contains:
 ```text
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
-net.ipv4.tcp_rmem=4096 87380 67108864
+net.ipv4.tcp_rmem=4096 131072 67108864
 net.ipv4.tcp_wmem=4096 65536 67108864
 net.ipv4.tcp_mtu_probing=1
 ```
@@ -499,8 +499,7 @@ Run `bash scripts/uninstall-vps.sh --help` for the full list.
   (either `server.data_target` or a non-empty `server.allowed_targets` list,
   never both); `plx check` prints a warning when an unrestricted `"*:*"`
   wildcard rule is present.
-- Carrier stall and fallback-saturation protections — post-connect Linux
-  `TCP_USER_TIMEOUT = 30 s`, the 60 s server mux write-stall cap, and the
-  16-slot per-source ceiling on the shared 64-slot fallback/cap-shed pool — are
-  applied automatically by `plx serve` with no additional `sysctl` or `systemd`
+- Carrier stall protections — post-connect Linux `TCP_USER_TIMEOUT = 30 s` and the
+  60 s server mux write-stall cap — are applied automatically by `plx serve` with no
+  additional `sysctl` or `systemd`
   unit-file changes required.

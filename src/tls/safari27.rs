@@ -49,15 +49,13 @@ use super::{
     },
 };
 #[cfg(test)]
-use crate::crypto::auth::recover_stateful_auth_material;
+use crate::crypto::auth::{current_unix_timestamp, recover_stateful_auth_material};
 use crate::crypto::{
     auth::{
-        build_masked_stateful_auth_session_id_with_mask_key,
-        build_masked_stateful_client_random_with_mask_key, current_unix_timestamp,
-        derive_client_auth_key_from_shared, derive_mask_key,
-        recover_stateful_auth_material_from_parsed_with_mask_key,
+        build_auth_tail, build_masked_stateful_auth_session_id_with_mask_key,
+        build_masked_stateful_client_random_with_mask_key, derive_client_auth_key_from_shared,
+        derive_mask_key, recover_stateful_auth_material_from_parsed_with_mask_key,
         verify_masked_stateful_client_hello_auth_with_parsed_material, AuthError,
-        AUTH_TIMESTAMP_LEN, STATEFUL_AUTH_TAIL_LEN,
     },
     session::{
         x25519_public_and_shared, x25519_public_from_private, x25519_shared_secret, X25519KeyPair,
@@ -75,7 +73,9 @@ const POST_HANDSHAKE_DRAIN_LIMIT: usize = 4;
 const TLS_RECORD_COMPLETION_TIMEOUT: Duration = Duration::from_secs(20);
 const FATAL_ALERT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const H2_SETTINGS_RECORD_LIMIT: usize = 8;
-const H2_SETTINGS_TIMEOUT: Duration = Duration::from_millis(250);
+// Covers the round trip to an origin that sends its SETTINGS only after the
+// client's Finished; the wait ends when they arrive.
+const H2_SETTINGS_TIMEOUT: Duration = Duration::from_millis(1500);
 const H2_FRAME_BUFFER_LIMIT: usize = 64 * 1024;
 const MAX_POST_HANDSHAKE_MESSAGE: usize = 64 * 1024;
 const POST_HANDSHAKE_BUFFER_LIMIT: usize =
@@ -96,6 +96,7 @@ const TLS_ALERT_DESC_UNEXPECTED_MESSAGE: u8 = 10;
 const TLS_ALERT_DESC_RECORD_OVERFLOW: u8 = 22;
 const TLS_ALERT_DESC_BAD_CERTIFICATE: u8 = 42;
 const TLS_ALERT_DESC_ILLEGAL_PARAMETER: u8 = 47;
+const TLS_ALERT_DESC_DECODE_ERROR: u8 = 50;
 const TLS_ALERT_DESC_DECRYPT_ERROR: u8 = 51;
 const TLS_ALERT_DESC_MISSING_EXTENSION: u8 = 109;
 const TLS_ALERT_DESC_UNSUPPORTED_EXTENSION: u8 = 110;
@@ -301,16 +302,8 @@ impl Safari27TlsCamouflage {
         ServerName::try_from(sni.as_str())
             .map_err(|_| Safari27TlsError::InvalidServerName(sni.clone()))?;
 
-        // Batch all per-ClientHello randomness (parallax X25519 private [32],
-        // standalone TLS X25519 private [32], hybrid X25519MLKEM768 X25519
-        // private [32], auth tail nonce [8], GREASE seed [6]) into a single OS
-        // CSPRNG syscall and scrub the buffer on drop.
-        let mut entropy = Zeroizing::new(
-            [0_u8; 32 + 32 + 32 + (STATEFUL_AUTH_TAIL_LEN - AUTH_TIMESTAMP_LEN) + 6],
-        );
-        OsRng.fill_bytes(&mut *entropy);
         let mut parallax_priv = Zeroizing::new([0_u8; 32]);
-        parallax_priv.copy_from_slice(&entropy[..32]);
+        OsRng.fill_bytes(&mut *parallax_priv);
         let (parallax_pub, parallax_shared) =
             x25519_public_and_shared(&parallax_priv, server_public_key);
         let parallax_x25519 = X25519KeyPair {
@@ -327,7 +320,7 @@ impl Safari27TlsCamouflage {
         // recompute the masks and therefore cannot run the v3 offline PSK-guessing
         // oracle. This MUST precede the mask builds below.
         let mut tls_priv = Zeroizing::new([0_u8; 32]);
-        tls_priv.copy_from_slice(&entropy[32..64]);
+        OsRng.fill_bytes(&mut *tls_priv);
         let (tls_pub, mask_ecdh_raw) = x25519_public_and_shared(&tls_priv, server_public_key);
         let tls_x25519 = X25519KeyPair {
             private: *tls_priv,
@@ -342,17 +335,13 @@ impl Safari27TlsCamouflage {
         // `tls_x25519.public` in both shares would be a 100%-TPR / ~0%-FPR
         // single-packet DPI signature.
         let mut tls_hybrid_priv = Zeroizing::new([0_u8; 32]);
-        tls_hybrid_priv.copy_from_slice(&entropy[64..96]);
+        OsRng.fill_bytes(&mut *tls_hybrid_priv);
         let tls_hybrid_x25519 = X25519KeyPair {
             private: *tls_hybrid_priv,
             public: x25519_public_from_private(&tls_hybrid_priv),
         };
 
-        let timestamp = current_unix_timestamp()?;
-        let mut tail = [0_u8; STATEFUL_AUTH_TAIL_LEN];
-        tail[..AUTH_TIMESTAMP_LEN].copy_from_slice(&timestamp.to_be_bytes());
-        tail[AUTH_TIMESTAMP_LEN..]
-            .copy_from_slice(&entropy[96..96 + (STATEFUL_AUTH_TAIL_LEN - AUTH_TIMESTAMP_LEN)]);
+        let tail = build_auth_tail(&mut OsRng)?;
 
         let encoded_client_random = build_masked_stateful_client_random_with_mask_key(
             &mask_key,
@@ -374,7 +363,7 @@ impl Safari27TlsCamouflage {
             .and_then(|ek| ek.key_bytes())
             .map_err(|_| Safari27TlsError::MlKem)?;
         let mut grease_seed = [0_u8; 6];
-        grease_seed.copy_from_slice(&entropy[104..110]);
+        OsRng.fill_bytes(&mut grease_seed);
         let grease = GreaseSet::from_seed(grease_seed);
         let client_hello = build_safari_client_hello(
             &sni,
@@ -420,6 +409,7 @@ impl Safari27TlsCamouflage {
             sni,
             accept_language: crate::fingerprint::http2::SAFARI27_ACCEPT_LANGUAGE.to_owned(),
             retry_key_share: None,
+            tls13_selected: false,
             sent_compat_ccs: false,
             pending_http2_plaintext: Vec::new(),
             pending_post_handshake: Vec::new(),
@@ -460,6 +450,10 @@ pub struct Safari27TlsSession {
     /// Key share generated in response to a HelloRetryRequest, if one occurred.
     /// Its group supersedes the first ClientHello's shares for the ECDH step.
     retry_key_share: Option<RetryKeyShare>,
+    /// Whether a ServerHello or HelloRetryRequest has selected TLS 1.3. From then
+    /// on BoringSSL has the ChangeCipherSpec queued for whatever it sends next, also
+    /// for a fatal alert, and no longer uses the ClientHello's record version.
+    tls13_selected: bool,
     /// Whether the middlebox-compatibility ChangeCipherSpec has been sent.
     ///
     /// RFC 8446 §D.4 has the client send it exactly ONCE, immediately before its
@@ -603,17 +597,29 @@ impl Safari27TlsSession {
             return;
         };
         let alert = [2, description];
-        let record = match cipher {
+        let mut flight = Vec::new();
+        if self.tls13_selected {
+            self.append_compat_ccs_once(&mut flight);
+        }
+        match cipher {
             Some(cipher) => match cipher.encrypt_record(TLS_CONTENT_ALERT, &alert) {
-                Ok(record) => record,
+                Ok(record) => flight.extend_from_slice(&record),
                 Err(_) => return,
             },
-            None => [vec![TLS_CONTENT_ALERT, 3, 3, 0, 2], alert.to_vec()].concat(),
-        };
-        self.tap_records(RecordDirection::Outbound, &record);
+            None => {
+                let [major, minor] = if self.tls13_selected {
+                    TLS_RECORD_VERSION_TLS13
+                } else {
+                    TLS_RECORD_VERSION_CLIENT_HELLO
+                };
+                flight.extend_from_slice(&[TLS_CONTENT_ALERT, major, minor, 0, 2]);
+                flight.extend_from_slice(&alert);
+            }
+        }
+        self.tap_records(RecordDirection::Outbound, &flight);
         // Sending an alert must neither replace the original failure nor let a
         // peer that stopped reading hold establishment indefinitely.
-        let _ = timeout(FATAL_ALERT_WRITE_TIMEOUT, stream.write_all(&record)).await;
+        let _ = timeout(FATAL_ALERT_WRITE_TIMEOUT, stream.write_all(&flight)).await;
     }
 
     /// Append the TLS 1.3 middlebox-compatibility ChangeCipherSpec into `out`,
@@ -719,8 +725,9 @@ impl Safari27TlsSession {
 
         let next = self.read_server_hello_record(stream).await?;
         if is_hello_retry_request(&next) {
-            return Err(Safari27TlsError::Handshake(
-                "server sent a second HelloRetryRequest".to_owned(),
+            return Err(Safari27TlsError::protocol(
+                TLS_ALERT_DESC_UNEXPECTED_MESSAGE,
+                "server sent a second HelloRetryRequest",
             ));
         }
         // RFC 8446 §4.1.4: the ServerHello must keep the cipher suite the
@@ -772,7 +779,7 @@ impl Safari27TlsSession {
                 TLS_RECORD_HANDSHAKE => {
                     if reassembly.push_record(&record)? {
                         let records = reassembly.into_records();
-                        let _ = parse_server_hello_records(&records)?;
+                        self.tls13_selected |= parse_server_hello_records(&records)?.tls13_selected;
                         return Ok(records);
                     }
                 }
@@ -1652,7 +1659,7 @@ fn parse_safari_server_hello(
     let legacy_version = b.u16()?;
     if legacy_version != TLS12 {
         return Err(Safari27TlsError::protocol(
-            TLS_ALERT_DESC_ILLEGAL_PARAMETER,
+            TLS_ALERT_DESC_DECODE_ERROR,
             "ServerHello legacy_version is not TLS 1.2",
         ));
     }
@@ -1670,14 +1677,14 @@ fn parse_safari_server_hello(
     // `expected_session_id` is always the 32-byte value this client sent.
     if session_id != expected_session_id {
         return Err(Safari27TlsError::protocol(
-            TLS_ALERT_DESC_ILLEGAL_PARAMETER,
+            TLS_ALERT_DESC_DECODE_ERROR,
             "ServerHello did not echo the ClientHello legacy_session_id",
         ));
     }
     let cipher_suite = TlsCipherSuite::from_u16(b.u16()?)?;
     if b.u8()? != 0 {
         return Err(Safari27TlsError::protocol(
-            TLS_ALERT_DESC_ILLEGAL_PARAMETER,
+            TLS_ALERT_DESC_DECODE_ERROR,
             "ServerHello compression_method is not null",
         ));
     }
@@ -1732,7 +1739,7 @@ fn parse_safari_server_hello(
     }
     if !tls13_selected {
         return Err(Safari27TlsError::protocol(
-            TLS_ALERT_DESC_MISSING_EXTENSION,
+            TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "ServerHello missing supported_versions",
         ));
     }
@@ -1808,21 +1815,21 @@ fn parse_hello_retry_request(
     let mut b = TlsCursor::new(body);
     if b.u16()? != TLS12 {
         return Err(Safari27TlsError::protocol(
-            TLS_ALERT_DESC_ILLEGAL_PARAMETER,
+            TLS_ALERT_DESC_DECODE_ERROR,
             "HelloRetryRequest legacy_version is not TLS 1.2",
         ));
     }
     let _random = b.bytes(32)?;
     if b.vec_u8()? != expected_session_id {
         return Err(Safari27TlsError::protocol(
-            TLS_ALERT_DESC_ILLEGAL_PARAMETER,
+            TLS_ALERT_DESC_DECODE_ERROR,
             "HelloRetryRequest did not echo the ClientHello legacy_session_id",
         ));
     }
     let cipher_suite = TlsCipherSuite::from_u16(b.u16()?)?;
     if b.u8()? != 0 {
         return Err(Safari27TlsError::protocol(
-            TLS_ALERT_DESC_ILLEGAL_PARAMETER,
+            TLS_ALERT_DESC_DECODE_ERROR,
             "HelloRetryRequest compression_method is not null",
         ));
     }
@@ -1904,7 +1911,7 @@ fn parse_hello_retry_request(
     }
     if !tls13_selected {
         return Err(Safari27TlsError::protocol(
-            TLS_ALERT_DESC_MISSING_EXTENSION,
+            TLS_ALERT_DESC_ILLEGAL_PARAMETER,
             "HelloRetryRequest missing supported_versions",
         ));
     }
@@ -1986,9 +1993,9 @@ fn single_key_share_extension(group: u16, public: &[u8]) -> Result<Vec<u8>, Safa
 ///
 /// Cookie placement is the one degree of freedom: a Safari ClientHello never
 /// carries `cookie`, so there is no captured ordering to match. It is emitted
-/// immediately after `key_share`, keeping the two HRR-driven edits adjacent and
-/// every pre-existing extension at its original index. See the module tests for
-/// the byte-level invariants this pins.
+/// immediately after `supported_versions`, where BoringSSL's extension table has
+/// it, with every pre-existing extension in its original order. See the module
+/// tests for the byte-level invariants this pins.
 ///
 /// # Interaction with ParallaX authentication
 ///
@@ -2042,13 +2049,13 @@ fn rewrite_client_hello_for_retry(
         if ext_type == EXT_KEY_SHARE {
             saw_key_share = true;
             push_extension(&mut rebuilt, EXT_KEY_SHARE, key_share_body.unwrap_or(data))?;
-            if let Some(cookie) = cookie {
-                let mut cookie_body = Vec::with_capacity(2 + cookie.len());
-                push_vec_u16(&mut cookie_body, cookie)?;
-                push_extension(&mut rebuilt, EXT_COOKIE, &cookie_body)?;
-            }
         } else {
             push_extension(&mut rebuilt, ext_type, data)?;
+        }
+        if let (EXT_SUPPORTED_VERSIONS, Some(cookie)) = (ext_type, cookie) {
+            let mut cookie_body = Vec::with_capacity(2 + cookie.len());
+            push_vec_u16(&mut cookie_body, cookie)?;
+            push_extension(&mut rebuilt, EXT_COOKIE, &cookie_body)?;
         }
     }
     if !saw_key_share {
@@ -3356,11 +3363,16 @@ fn fatal_alert_description(error: &Safari27TlsError) -> Option<u8> {
     match error {
         Safari27TlsError::Protocol { description, .. } => Some(*description),
         Safari27TlsError::Aead => Some(20), // bad_record_mac
-        Safari27TlsError::Certificate(_) => Some(42), // bad_certificate
+        // certificate_unknown, BoringSSL's default for a rejected chain
+        Safari27TlsError::Certificate(_) => Some(46),
+        Safari27TlsError::ServerHello(
+            ServerHelloError::NotServerHello | ServerHelloError::NotHandshakeRecord,
+        ) => Some(10), // unexpected_message
         Safari27TlsError::Handshake(_) | Safari27TlsError::ServerHello(_) => Some(50), // decode_error
         Safari27TlsError::MissingServerHello | Safari27TlsError::Unsupported(_) => Some(10), // unexpected_message
         Safari27TlsError::Hkdf | Safari27TlsError::MlKem => Some(80), // internal_error
-        Safari27TlsError::Io(error) if error.kind() == io::ErrorKind::InvalidData => Some(50),
+        // record_overflow, the only record header error of the reader
+        Safari27TlsError::Io(error) if error.kind() == io::ErrorKind::InvalidData => Some(22),
         // A peer alert is terminal already; transport/local-configuration failures
         // do not represent a TLS protocol error to report back to the peer.
         _ => None,
@@ -5188,7 +5200,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn await_http2_settings_ack_times_out_cleanly_at_record_boundary() {
         let mut session = test_session();
         let (mut stream, _peer) = loopback().await; // peer stays open and silent
@@ -5196,10 +5208,51 @@ mod tests {
 
         // Nothing is ever sent: the read times out at a clean record boundary and
         // must resolve to Ok rather than a mid-record error.
+        let start = tokio::time::Instant::now();
         session
             .await_http2_peer_settings(&mut stream, &mut keys)
             .await
             .unwrap();
+        // PX1Q follows this wait. A server whose origin has closed gives it up
+        // that long after the client's last record, less the jitter of the path.
+        let grace = crate::handshake::server::PX1Q_AFTER_ORIGIN_CLOSE_GRACE;
+        assert!(start.elapsed() + Duration::from_millis(400) < grace);
+    }
+
+    /// Lets `duration` pass at once. The clock runs again before any socket is used,
+    /// so it cannot get ahead of one.
+    async fn skip_time(duration: Duration) {
+        tokio::time::pause();
+        tokio::time::sleep(duration).await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn settings_that_arrive_a_second_later_are_acknowledged() {
+        let mut session = test_session();
+        let (mut stream, mut peer) = loopback().await;
+        let mut keys = app_keys();
+        let mut peer_keys = app_keys();
+        let origin = async {
+            skip_time(Duration::from_secs(1)).await;
+            let settings = peer_keys
+                .server_application
+                .encrypt_record(TLS_RECORD_APPLICATION_DATA, &h2_frame(0x4, 0x0, &[]))
+                .unwrap();
+            peer.write_all(&settings).await.unwrap();
+            let ack = read_record(&mut peer).await.unwrap();
+            peer_keys.client_application.decrypt_record(&ack).unwrap()
+        };
+        let client = async {
+            let result = session.await_http2_peer_settings(&mut stream, &mut keys);
+            result.await.unwrap();
+            drop(stream);
+        };
+        let ((), ack) = tokio::join!(client, origin);
+        assert_eq!(
+            ack.plaintext,
+            Http2Fingerprint::settings_ack_frame().unwrap()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -5701,20 +5754,29 @@ mod tests {
     }
 
     #[test]
-    fn retry_client_hello_echoes_the_cookie_next_to_the_key_share() {
+    fn retry_client_hello_echoes_the_cookie_after_supported_versions() {
         let first = hrr_test_client_hello();
         let cookie = b"opaque-hrr-cookie".to_vec();
         let share = generate_retry_key_share(GROUP_SECP384R1).unwrap();
         let body = single_key_share_extension(share.group, &share.public).unwrap();
-        let second = rewrite_client_hello_for_retry(&first, Some(&body), Some(&cookie)).unwrap();
-
-        let (_, exts) = split_client_hello(&second);
-        let key_share_at = exts.iter().position(|(t, _)| *t == EXT_KEY_SHARE).unwrap();
-        let (cookie_ty, cookie_body) = &exts[key_share_at + 1];
-        assert_eq!(*cookie_ty, EXT_COOKIE, "cookie sits right after key_share");
-        let mut c = TlsCursor::new(cookie_body);
-        assert_eq!(c.vec_u16().unwrap(), cookie.as_slice());
-        assert_eq!(c.remaining(), 0);
+        // BoringSSL's order, the same for a retry with and without a new group.
+        for key_share in [Some(body.as_slice()), None] {
+            let second = rewrite_client_hello_for_retry(&first, key_share, Some(&cookie)).unwrap();
+            let (_, exts) = split_client_hello(&second);
+            let order: Vec<u16> = exts.iter().map(|(ty, _)| *ty).collect();
+            let tail = [
+                EXT_KEY_SHARE,
+                EXT_PSK_KEY_EXCHANGE_MODES,
+                EXT_SUPPORTED_VERSIONS,
+                EXT_COOKIE,
+                EXT_COMPRESS_CERTIFICATE,
+            ];
+            assert!(order.windows(tail.len()).any(|w| w == tail), "{order:04x?}");
+            let cookie_body = &exts.iter().find(|(ty, _)| *ty == EXT_COOKIE).unwrap().1;
+            let mut c = TlsCursor::new(cookie_body);
+            assert_eq!(c.vec_u16().unwrap(), cookie.as_slice());
+            assert_eq!(c.remaining(), 0);
+        }
 
         // With no cookie offered, none is invented.
         let plain = rewrite_client_hello_for_retry(&first, Some(&body), None).unwrap();
@@ -5906,12 +5968,39 @@ mod tests {
         }
     }
 
+    /// Answers the ClientHello with `reply` and returns the client's error and all
+    /// that it wrote in response.
+    async fn rejected_handshake(
+        session: Safari27TlsSession,
+        reply: &[u8],
+    ) -> (Safari27TlsError, Vec<u8>) {
+        use tokio::io::AsyncReadExt as _;
+
+        let (mut stream, mut peer) = loopback().await;
+        let client = async move { session.complete(&mut stream).await.err().unwrap() };
+        let exchange = async {
+            let client_hello = TlsRecordReader::new(&mut peer).read_record().await;
+            assert_eq!(client_hello.unwrap()[0], TLS_RECORD_HANDSHAKE);
+            peer.write_all(reply).await.unwrap();
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).await.unwrap();
+            wire
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::join!(client, exchange)
+        })
+        .await
+        .expect("a protocol rejection must produce an alert promptly")
+    }
+
     #[tokio::test]
     async fn server_hello_and_retry_send_protocol_specific_plaintext_alerts() {
+        // The first message that selects TLS 1.3 queues the ChangeCipherSpec, so an
+        // alert about that same message already follows one.
         for (retry, extra_extension, description) in [
-            (false, EXT_SUPPORTED_VERSIONS, 47),
+            (false, EXT_KEY_SHARE, 47),
             (false, 0xbeef, 110),
-            (true, EXT_SUPPORTED_VERSIONS, 47),
+            (true, EXT_KEY_SHARE, 47),
             (true, EXT_ALPN, 110),
             (true, 0xbeef, 110),
         ] {
@@ -5934,9 +6023,7 @@ mod tests {
             } else {
                 valid_sh_extensions()
             };
-            let data = if extra_extension == EXT_SUPPORTED_VERSIONS {
-                TLS13.to_be_bytes().to_vec()
-            } else if extra_extension == EXT_ALPN {
+            let data = if extra_extension == EXT_ALPN {
                 vec![0, 3, 2, b'h', b'2']
             } else {
                 Vec::new()
@@ -5957,24 +6044,67 @@ mod tests {
             );
             let session_id = parse_server_hello(&record).unwrap().session_id_range;
             record[session_id].copy_from_slice(&session.sent_session_id);
-            let (mut stream, mut peer) = loopback().await;
-            let exchange = async {
-                let mut reader = TlsRecordReader::new(&mut peer);
-                reader.read_record().await.unwrap();
-                reader.get_mut().write_all(&record).await.unwrap();
-                assert_eq!(
-                    reader.read_record().await.unwrap(),
-                    tls_record(TLS_CONTENT_ALERT, &[2, description])
-                );
+            let (error, wire) = rejected_handshake(session, &record).await;
+            assert_eq!(fatal_alert_description(&error), Some(description));
+            let alert = tls_record(TLS_CONTENT_ALERT, &[2, description]);
+            assert_eq!(wire, [change_cipher_spec(), alert].concat());
+        }
+    }
+
+    #[tokio::test]
+    async fn header_fields_that_tls13_fixes_are_decode_errors() {
+        // legacy_version, the echoed session ID and the compression method.
+        for retry in [false, true] {
+            for offset in [10, 44, 78] {
+                let session = test_session();
+                let mut record = if retry {
+                    hrr_record(GROUP_SECP256R1, &session.sent_session_id, None)
+                } else {
+                    let mut record = valid_safari_server_hello();
+                    let session_id = parse_server_hello(&record).unwrap().session_id_range;
+                    record[session_id].copy_from_slice(&session.sent_session_id);
+                    record
+                };
+                record[offset] ^= 7;
+                let (_, wire) = rejected_handshake(session, &record).await;
+                let alert = tls_record(TLS_CONTENT_ALERT, &[2, 50]);
+                assert_eq!(wire, [change_cipher_spec(), alert].concat());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn alert_after_a_retry_does_not_repeat_the_compat_ccs() {
+        for description in [10, 22, 47] {
+            let session = test_session();
+            let hrr = hrr_record(GROUP_SECP256R1, &session.sent_session_id, None);
+            let second = match description {
+                10 => hrr.clone(),
+                22 => vec![TLS_RECORD_HANDSHAKE, 3, 3, 0xff, 0xff],
+                _ => {
+                    let without_supported_versions = &valid_sh_extensions()[6..];
+                    let mut record = build_safari_server_hello(
+                        HANDSHAKE_SERVER_HELLO,
+                        TLS12,
+                        &[0x11; 32],
+                        32,
+                        TLS_AES_128_GCM_SHA256,
+                        0,
+                        without_supported_versions,
+                    );
+                    let session_id = parse_server_hello(&record).unwrap().session_id_range;
+                    record[session_id].copy_from_slice(&session.sent_session_id);
+                    record
+                }
             };
-            let (result, ()) = timeout(Duration::from_secs(2), async {
-                tokio::join!(session.complete(&mut stream), exchange)
-            })
-            .await
-            .expect("protocol rejection must produce an alert promptly");
+            let (_, wire) = rejected_handshake(session, &[hrr, second].concat()).await;
+            let records = split_records(&wire);
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[0].1, change_cipher_spec());
+            assert_eq!(records[1].0, TLS_RECORD_HANDSHAKE);
             assert_eq!(
-                fatal_alert_description(&result.err().unwrap()),
-                Some(description)
+                records[2].1,
+                tls_record(TLS_CONTENT_ALERT, &[2, description])
             );
         }
     }
@@ -6359,7 +6489,7 @@ mod tests {
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x55; 32]),
             Err(Safari27TlsError::Protocol {
-                description: 47,
+                description: 50,
                 ..
             })
         ));
@@ -6407,7 +6537,7 @@ mod tests {
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x55; 32]),
             Err(Safari27TlsError::Protocol {
-                description: 47,
+                description: 50,
                 ..
             })
         ));
@@ -6424,7 +6554,7 @@ mod tests {
         let record = valid_safari_server_hello();
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x11; 32]),
-            Err(Safari27TlsError::Protocol { description: 47, message: ref m })
+            Err(Safari27TlsError::Protocol { description: 50, message: ref m })
                 if m.contains("did not echo the ClientHello legacy_session_id")
         ));
         // The exact echo is accepted, pinning the `!=`->`==` mutant on the guard.
@@ -6445,7 +6575,7 @@ mod tests {
         assert!(matches!(
             parse_safari_server_hello(&record, &[0x55; 32]),
             Err(Safari27TlsError::Protocol {
-                description: 47,
+                description: 50,
                 ..
             })
         ));
@@ -7285,6 +7415,79 @@ mod tests {
         }
     }
 
+    /// Leaf, intermediates, server name and time, as one `verify` call got them.
+    type VerifierCall = (Vec<u8>, Vec<Vec<u8>>, String, u64);
+
+    /// Records what it was asked to verify and answers with `verdict`.
+    #[derive(Debug)]
+    struct RecordingVerifier {
+        verdict: Result<(), String>,
+        calls: std::sync::Mutex<Vec<VerifierCall>>,
+    }
+
+    impl ServerCertVerifier for RecordingVerifier {
+        fn verify(
+            &self,
+            end_entity: &[u8],
+            intermediates: &[&[u8]],
+            server_name: &str,
+            now_unix_secs: u64,
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push((
+                end_entity.to_vec(),
+                intermediates.iter().map(|der| der.to_vec()).collect(),
+                server_name.to_owned(),
+                now_unix_secs,
+            ));
+            self.verdict.clone()
+        }
+    }
+
+    #[test]
+    fn injected_verifier_decides_on_the_presented_chain() {
+        let flight = ServerFlight {
+            certificates: vec![b"leaf".to_vec(), b"issuer".to_vec(), b"cross".to_vec()],
+            ..ServerFlight::default()
+        };
+        for verdict in [Ok(()), Err("rejected by the host trust policy".to_owned())] {
+            let verifier = RecordingVerifier {
+                verdict: verdict.clone(),
+                calls: std::sync::Mutex::default(),
+            };
+            let before = current_unix_timestamp().unwrap();
+            let outcome = verify_server_certificate_with(&verifier, "cover.example", &flight);
+            let after = current_unix_timestamp().unwrap();
+
+            match verdict {
+                Ok(()) => outcome.unwrap(),
+                Err(reason) => assert!(
+                    matches!(outcome, Err(Safari27TlsError::Certificate(got)) if got == reason)
+                ),
+            }
+            let calls = verifier.calls.into_inner().unwrap();
+            let [(leaf, intermediates, name, now)] = calls.as_slice() else {
+                panic!("the verifier must be asked exactly once, got {calls:?}");
+            };
+            assert_eq!(leaf, b"leaf");
+            assert_eq!(intermediates, &[b"issuer".to_vec(), b"cross".to_vec()]);
+            assert_eq!(name, "cover.example");
+            assert!((before..=after).contains(now));
+        }
+    }
+
+    #[test]
+    fn injected_verifier_is_not_asked_without_a_leaf() {
+        let verifier = RecordingVerifier {
+            verdict: Ok(()),
+            calls: std::sync::Mutex::default(),
+        };
+        assert!(matches!(
+            verify_server_certificate_with(&verifier, "cover.example", &ServerFlight::default()),
+            Err(Safari27TlsError::Certificate(_))
+        ));
+        assert!(verifier.calls.into_inner().unwrap().is_empty());
+    }
+
     #[test]
     fn loopback_certificate_exception_requires_exact_domain_and_digest() {
         let pinned = LOOPBACK_CAMOUFLAGE_CERT_SHA256;
@@ -7916,24 +8119,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn complete_sends_plaintext_alert_before_server_hello_keys() {
-        let session = test_session();
-        let (mut stream, mut peer) = loopback().await;
-        let exchange = async {
-            let mut reader = TlsRecordReader::new(&mut peer);
-            reader.read_record().await.unwrap();
-            reader
-                .get_mut()
-                .write_all(&tls_record(TLS_RECORD_HANDSHAKE, &[1]))
-                .await
-                .unwrap();
-            assert_eq!(
-                reader.read_record().await.unwrap(),
-                tls_record(TLS_CONTENT_ALERT, &[2, 50])
-            );
-        };
-        let (result, ()) = tokio::join!(session.complete(&mut stream), exchange);
-        assert!(matches!(result, Err(Safari27TlsError::ServerHello(_))));
+    async fn alert_before_a_server_hello_keeps_the_client_hello_record_version() {
+        for (reply, description) in [
+            (tls_record(TLS_RECORD_HANDSHAKE, &[2, 0, 0, 1, 0]), 50),
+            (tls_record(TLS_RECORD_HANDSHAKE, &[1, 0, 0, 1, 0]), 10),
+            (tls_record(TLS_RECORD_APPLICATION_DATA, &[1, 1]), 10),
+            (vec![TLS_RECORD_HANDSHAKE, 3, 3, 0xff, 0xff], 22),
+        ] {
+            let (_, wire) = rejected_handshake(test_session(), &reply).await;
+            assert_eq!(wire, [TLS_CONTENT_ALERT, 3, 1, 0, 2, 2, description]);
+        }
     }
 
     #[tokio::test]
@@ -7946,7 +8141,7 @@ mod tests {
         // The generated self-signed chain is not trusted. Certificate failure
         // must take precedence over either later cryptographic error.
         for kind in [HANDSHAKE_CERTIFICATE_VERIFY, HANDSHAKE_FINISHED] {
-            assert_encrypted_server_flight_alert(Some(kind), 42).await;
+            assert_encrypted_server_flight_alert(Some(kind), 46).await;
         }
     }
 
@@ -8010,31 +8205,13 @@ mod tests {
         if invalid_message.is_none() {
             *corrupted.last_mut().unwrap() ^= 1;
         }
-        let (mut stream, mut peer) = loopback().await;
-        let exchange = async {
-            let mut reader = TlsRecordReader::new(&mut peer);
-            reader.read_record().await.unwrap();
-            reader
-                .get_mut()
-                .write_all(&[server_hello, corrupted].concat())
-                .await
-                .unwrap();
-            let alert = peer_keys
-                .client_handshake
-                .decrypt_record(&reader.read_record().await.unwrap())
-                .unwrap();
-            assert_eq!(alert.content_type, TLS_CONTENT_ALERT);
-            assert_eq!(alert.plaintext, [2, description]);
-        };
-        let (result, ()) = timeout(Duration::from_secs(2), async {
-            tokio::join!(session.complete(&mut stream), exchange)
-        })
-        .await
-        .expect("encrypted authentication failure must produce an alert promptly");
-        assert_eq!(
-            fatal_alert_description(&result.err().unwrap()),
-            Some(description)
-        );
+        let (error, wire) = rejected_handshake(session, &[server_hello, corrupted].concat()).await;
+        assert_eq!(fatal_alert_description(&error), Some(description));
+        let alert = wire.strip_prefix(change_cipher_spec().as_slice()).unwrap();
+        assert_eq!(wire.len(), 30);
+        let alert = peer_keys.client_handshake.decrypt_record(alert).unwrap();
+        assert_eq!(alert.content_type, TLS_CONTENT_ALERT);
+        assert_eq!(alert.plaintext, [2, description]);
     }
 
     #[test]
@@ -8054,7 +8231,7 @@ mod tests {
         );
         assert_eq!(
             fatal_alert_description(&Safari27TlsError::Certificate("untrusted".to_owned())),
-            Some(42)
+            Some(46)
         );
     }
 
@@ -8070,8 +8247,11 @@ mod tests {
             (Safari27TlsError::MlKem, Some(80)),
             (
                 Safari27TlsError::Io(io::Error::from(io::ErrorKind::InvalidData)),
-                Some(50),
+                Some(22),
             ),
+            (ServerHelloError::NotServerHello.into(), Some(10)),
+            (ServerHelloError::NotHandshakeRecord.into(), Some(10)),
+            (ServerHelloError::Truncated.into(), Some(50)),
         ] {
             assert_eq!(fatal_alert_description(&error), expected, "{error}");
         }
@@ -8089,8 +8269,9 @@ mod tests {
                 .unwrap();
             let (mut stream, mut peer) = loopback().await;
             peer.write_all(&record[..split]).await.unwrap();
+            stream.readable().await.unwrap();
             let tail = async {
-                tokio::time::sleep(Duration::from_millis(350)).await;
+                skip_time(H2_SETTINGS_TIMEOUT + Duration::from_millis(100)).await;
                 peer.write_all(&record[split..]).await.unwrap();
             };
             let (result, ()) = tokio::join!(
@@ -8382,7 +8563,7 @@ mod tests {
             .err()
             .expect("the random self-signed chain is not trusted");
             assert!(matches!(error, Safari27TlsError::Certificate(_)));
-            assert_eq!(fatal_alert_description(&error), Some(42));
+            assert_eq!(fatal_alert_description(&error), Some(46));
         }
     }
 
@@ -8697,7 +8878,7 @@ mod tests {
 
             // ML-KEM-768 public key (first 1152 bytes) must carry valid FIPS 203
             // 12-bit polynomial coefficients strictly < 3329 (matching Safari 27).
-            for triple in hybrid[..1152].chunks_exact(3) {
+            for triple in hybrid[..1152].as_chunks::<3>().0 {
                 let c0 = u16::from(triple[0]) | ((u16::from(triple[1]) & 0x0f) << 8);
                 let c1 = (u16::from(triple[1]) >> 4) | (u16::from(triple[2]) << 4);
                 assert!(c0 < 3329 && c1 < 3329, "invalid ML-KEM-768 coefficient");
@@ -8912,7 +9093,7 @@ mod tests {
         assert_eq!(next_sh, final_sh);
         assert!(session.retry_key_share.is_none());
 
-        // Original key_share survived verbatim and cookie was appended right after it.
+        // Original key_share survived verbatim and the cookie was added.
         let (_, ch1_exts) = split_client_hello(&session.client_hello);
         let (_, ch2_exts) = split_client_hello(&ch2);
         let ch1_ks = ch1_exts.iter().find(|(t, _)| *t == EXT_KEY_SHARE).unwrap();
