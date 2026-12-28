@@ -29,7 +29,7 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Barrier, Notify};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -337,6 +337,9 @@ async fn spawn_multi_target() -> SocketAddr {
 /// - Counts total accepted carriers (`sessions_built`) and forwarded c2s/s2c bytes.
 /// - Optionally paces client->server and/or server->client bytes once enabled
 ///   (so handshakes run at full speed, then steady-state link pacing engages).
+///   A paced direction queues [`LINK_QUEUE`] of its rate, as the bottleneck of a link
+///   does. Left to itself, the kernel grows that queue differently on every run, and
+///   the latency measured behind it is the kernel's instead of the scheduler's.
 /// - Optionally drops a specific carrier index when `kill_carrier` is triggered.
 struct CarrierBreaker {
     addr: SocketAddr,
@@ -354,7 +357,10 @@ impl CarrierBreaker {
         c2s_bytes_per_sec: Option<usize>,
         s2c_bytes_per_sec: Option<usize>,
     ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Accepted sockets inherit the size, so it holds from the first byte on.
+        let socket = link_socket(c2s_bytes_per_sec);
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1024).unwrap();
         let addr = listener.local_addr().unwrap();
         let sessions_built = Arc::new(AtomicUsize::new(0));
         let pacing_enabled = Arc::new(AtomicBool::new(false));
@@ -381,7 +387,8 @@ impl CarrierBreaker {
                 let s2c_counter = Arc::clone(&s2c_ref);
                 let bytes_notify = Arc::clone(&notify_ref);
                 tokio::spawn(async move {
-                    let Ok(server_leg) = TcpStream::connect(upstream).await else {
+                    let Ok(server_leg) = link_socket(s2c_bytes_per_sec).connect(upstream).await
+                    else {
                         return;
                     };
                     let _ = server_leg.set_nodelay(true);
@@ -468,6 +475,19 @@ impl CarrierBreaker {
             notify.notify_one();
         }
     }
+}
+
+/// How long the bottleneck of a paced link queues data: a common round-trip time.
+const LINK_QUEUE: Duration = Duration::from_millis(50);
+
+/// The socket that receives one direction of the link, with the queue of a paced one.
+fn link_socket(bytes_per_sec: Option<usize>) -> TcpSocket {
+    let socket = TcpSocket::new_v4().unwrap();
+    if let Some(rate) = bytes_per_sec {
+        let queue = rate as f64 * LINK_QUEUE.as_secs_f64();
+        socket.set_recv_buffer_size(queue as u32).unwrap();
+    }
+    socket
 }
 
 /// Deterministic token-bucket copy used to simulate realistic broadband/mobile
