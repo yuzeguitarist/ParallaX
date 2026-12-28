@@ -337,9 +337,9 @@ async fn spawn_multi_target() -> SocketAddr {
 /// - Counts total accepted carriers (`sessions_built`) and forwarded c2s/s2c bytes.
 /// - Optionally paces client->server and/or server->client bytes once enabled
 ///   (so handshakes run at full speed, then steady-state link pacing engages).
-///   A paced direction queues [`LINK_QUEUE`] of its rate, as the bottleneck of a link
-///   does. Left to itself, the kernel grows that queue differently on every run, and
-///   the latency measured behind it is the kernel's instead of the scheduler's.
+///   A paced direction holds no more than the [`LINK_CHUNK`] it forwards next, so that
+///   what a request waits for is the sender's queue. Left to itself, the kernel would
+///   queue a different amount in front of the link on every run.
 /// - Optionally drops a specific carrier index when `kill_carrier` is triggered.
 struct CarrierBreaker {
     addr: SocketAddr,
@@ -477,15 +477,14 @@ impl CarrierBreaker {
     }
 }
 
-/// How long the bottleneck of a paced link queues data: a common round-trip time.
-const LINK_QUEUE: Duration = Duration::from_millis(50);
+/// How much a paced link forwards at a time.
+const LINK_CHUNK: usize = 16 * 1024;
 
-/// The socket that receives one direction of the link, with the queue of a paced one.
+/// The socket that receives one direction of the link; see [`CarrierBreaker`].
 fn link_socket(bytes_per_sec: Option<usize>) -> TcpSocket {
     let socket = TcpSocket::new_v4().unwrap();
-    if let Some(rate) = bytes_per_sec {
-        let queue = rate as f64 * LINK_QUEUE.as_secs_f64();
-        socket.set_recv_buffer_size(queue as u32).unwrap();
+    if bytes_per_sec.is_some() {
+        socket.set_recv_buffer_size(LINK_CHUNK as u32).unwrap();
     }
     socket
 }
@@ -504,7 +503,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut buf = vec![0_u8; 16 * 1024];
+    let mut buf = vec![0_u8; LINK_CHUNK];
     let mut window_start: Option<Instant> = None;
     let mut sent_in_window = 0_usize;
     loop {
