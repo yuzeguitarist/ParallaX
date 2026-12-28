@@ -1507,19 +1507,12 @@ fn build_safari_client_hello(
         .map_err(|_| Safari27TlsError::Handshake("TLS vector too large".to_owned()))?;
     record[ext_len_pos..ext_len_pos + 2].copy_from_slice(&ext_len.to_be_bytes());
 
-    let body_len = record.len() - body_start;
-    if body_len > 0x00ff_ffff {
-        return Err(Safari27TlsError::Handshake(
-            "TLS handshake message too large".to_owned(),
-        ));
-    }
-    record[6] = ((body_len >> 16) & 0xff) as u8;
-    record[7] = ((body_len >> 8) & 0xff) as u8;
-    record[8] = (body_len & 0xff) as u8;
-
-    let handshake_len = u16::try_from(4 + body_len)
+    let handshake_len = u16::try_from(4 + record.len() - body_start)
         .map_err(|_| Safari27TlsError::Handshake("TLS vector too large".to_owned()))?;
     record[3..5].copy_from_slice(&handshake_len.to_be_bytes());
+    // The body length has 24 bits, but a hello that fits into one record needs only the
+    // lower 16.
+    record[7..9].copy_from_slice(&(handshake_len - 4).to_be_bytes());
 
     Ok(record)
 }

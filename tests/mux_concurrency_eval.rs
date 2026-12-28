@@ -29,7 +29,7 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Barrier, Notify};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -337,6 +337,9 @@ async fn spawn_multi_target() -> SocketAddr {
 /// - Counts total accepted carriers (`sessions_built`) and forwarded c2s/s2c bytes.
 /// - Optionally paces client->server and/or server->client bytes once enabled
 ///   (so handshakes run at full speed, then steady-state link pacing engages).
+///   A paced direction holds no more than the [`LINK_CHUNK`] it forwards next, so that
+///   what a request waits for is the sender's queue. Left to itself, the kernel would
+///   queue a different amount in front of the link on every run.
 /// - Optionally drops a specific carrier index when `kill_carrier` is triggered.
 struct CarrierBreaker {
     addr: SocketAddr,
@@ -354,7 +357,10 @@ impl CarrierBreaker {
         c2s_bytes_per_sec: Option<usize>,
         s2c_bytes_per_sec: Option<usize>,
     ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Accepted sockets inherit the size, so it holds from the first byte on.
+        let socket = link_socket(c2s_bytes_per_sec);
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1024).unwrap();
         let addr = listener.local_addr().unwrap();
         let sessions_built = Arc::new(AtomicUsize::new(0));
         let pacing_enabled = Arc::new(AtomicBool::new(false));
@@ -381,7 +387,8 @@ impl CarrierBreaker {
                 let s2c_counter = Arc::clone(&s2c_ref);
                 let bytes_notify = Arc::clone(&notify_ref);
                 tokio::spawn(async move {
-                    let Ok(server_leg) = TcpStream::connect(upstream).await else {
+                    let Ok(server_leg) = link_socket(s2c_bytes_per_sec).connect(upstream).await
+                    else {
                         return;
                     };
                     let _ = server_leg.set_nodelay(true);
@@ -470,6 +477,27 @@ impl CarrierBreaker {
     }
 }
 
+/// How much a paced link forwards at a time.
+const LINK_CHUNK: usize = 16 * 1024;
+/// The segment size of a network path with an MTU of 1500 bytes. A segment of Linux's
+/// loopback interface (64 KiB) would not fit into the window of a paced link, and the
+/// sender would wait for its probe timer. On macOS it fits.
+#[cfg(target_os = "linux")]
+const LINK_MSS: u32 = 1460;
+
+/// The socket that receives one direction of the link; see [`CarrierBreaker`].
+fn link_socket(bytes_per_sec: Option<usize>) -> TcpSocket {
+    let socket = TcpSocket::new_v4().unwrap();
+    if bytes_per_sec.is_some() {
+        socket.set_recv_buffer_size(LINK_CHUNK as u32).unwrap();
+        #[cfg(target_os = "linux")]
+        socket2::SockRef::from(&socket)
+            .set_tcp_mss(LINK_MSS)
+            .unwrap();
+    }
+    socket
+}
+
 /// Deterministic token-bucket copy used to simulate realistic broadband/mobile
 /// uplink or downlink rates (e.g. 2 MiB/s) once `enabled` turns true.
 async fn paced_copy<R, W>(
@@ -484,7 +512,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut buf = vec![0_u8; 16 * 1024];
+    let mut buf = vec![0_u8; LINK_CHUNK];
     let mut window_start: Option<Instant> = None;
     let mut sent_in_window = 0_usize;
     loop {
