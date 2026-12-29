@@ -75,14 +75,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_full_heap_holds_payloads_back_until_one_leaves_its_queue() {
-        let heap: &'static Semaphore = Box::leak(Box::new(Semaphore::new(2)));
+        static HEAP: Semaphore = Semaphore::const_new(2);
         let (tx, mut rx) = mpsc::channel(8);
         for item in ["first", "second"] {
-            let charge = charge_from(heap).await;
+            let charge = charge_from(&HEAP).await;
             assert!(tx.try_send(Charged::new(item, Some(charge))).is_ok());
         }
 
-        let mut third = Box::pin(charge_from(heap));
+        let mut third = Box::pin(charge_from(&HEAP));
         assert!(timeout(Duration::from_secs(60), &mut third).await.is_err());
         // Control items hold nothing, so they pass a full heap.
         assert!(tx.try_send(Charged::new("fin", None)).is_ok());
@@ -93,6 +93,6 @@ mod tests {
             .expect("the first payload left its queue");
         drop(charge);
         drop(rx);
-        assert_eq!(heap.available_permits(), 2, "a closed queue keeps no heap");
+        assert_eq!(HEAP.available_permits(), 2, "a closed queue keeps no heap");
     }
 }
