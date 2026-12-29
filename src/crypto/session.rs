@@ -536,10 +536,7 @@ pub(crate) fn record_nonce_from(nonce_base: &[u8; NONCE_LEN], sequence: u64) -> 
 /// `cargo kani` (which sets `cfg(kani)`); absent from a normal build/test.
 #[cfg(kani)]
 mod kani_proofs {
-    use super::{
-        record_nonce_from, write_substream_hkdf_info, RecordSequence, HKDF_INFO_STACK_LEN, KEY_LEN,
-        NONCE_LEN,
-    };
+    use super::{record_nonce_from, RecordSequence, NONCE_LEN};
 
     /// The catastrophic-failure guard: within one epoch (a fixed `nonce_base`)
     /// the per-record nonce MUST be unique per sequence number, or AEAD security
