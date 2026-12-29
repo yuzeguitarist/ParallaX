@@ -68,7 +68,7 @@
     "regions": [
       {"id": "wire_cipher_tag", "path": "src/crypto/session.rs", "start": "impl CipherSuite {", "end": "fn make_cipher(", "sha256": "9fc937f4f0b431a1688e26a400461eeaaa42becd925324c4cb130527d2c49be5"},
       {"id": "wire_exchange_decode", "path": "src/protocol/command.rs", "function": "decode_ref_with_suite", "sha256": "72af50bf169fe0b22bcbb01a4b0e8e916cb947b8d4f4a08bf67aea815e11d951"},
-      {"id": "data_aead_config_policy", "path": "src/config.rs", "start": "pub enum DataAeadPolicy {", "end": "pub struct ClientConfig {", "sha256": "c7db8288a8353513f8b9a36afa7dab7888d62b53d20e93534d60f23908389b18"},
+      {"id": "data_aead_config_policy", "path": "src/config.rs", "start": "pub enum DataAeadPolicy {", "end": "pub struct ClientConfig {", "sha256": "8cb005ca5c93c7980bf6e0a52cb6750e2c334bf76f53bb862cc12c1c8211efbc"},
       {"id": "data_aead_absolute_policy", "path": "src/crypto/pq.rs", "function": "check_data_cipher_suite", "sha256": "3d833ca6cf0b827a10a8a471ec2ef290c0f8f870d5ae7e9a74277f40095d7214"},
       {"id": "data_aead_server_selection", "path": "src/handshake/server.rs", "function": "server_data_cipher_suite", "sha256": "d75499f664da8500090625fe8cbf1b189ca8f6eeca00a0024321a8748ca6f6d0"},
       {"id": "data_aead_server_use", "path": "src/handshake/server.rs", "start": "let cipher_suite = server_data_cipher_suite(", "end": "crate::process_hardening::protect_secret_bytes(", "sha256": "1d1f26bb41ea20ce3b756cdef5adf353d29e387cb15e3e07ae658513e4dc5bdb"},
@@ -94,7 +94,7 @@
       {"id": "client_exchange_checks", "path": "src/handshake/client.rs", "function": "apply_server_key_exchange_record", "sha256": "5a74e279e3b6adda47b767f54fe29871a50e90df0cda5260c5c29155bb1b35e3"},
       {"id": "client_runtime_exchange_checks", "path": "src/client/runtime.rs", "function": "apply_server_key_exchange_record_blocking", "sha256": "a54bd59b7855d30d5c7111aaf50246467232f7c0a93731406ab979d858dba9c3"},
       {"id": "client_runtime_identity_check", "path": "src/client/runtime.rs", "function": "verify_server_identity_payload_blocking", "sha256": "df74301ca47a837b43e9548b38b498524dfeb757960ca2be2189263b74d3da74"},
-      {"id": "client_runtime_authentication_gate", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "2029f3ebf50fd115389e74259d61917c0bb43005a943a79c846411f63678eddf"}
+      {"id": "client_runtime_authentication_gate", "path": "src/client/runtime.rs", "function": "establish_authenticated_data_session_inner", "sha256": "bcf78334d233858b3a7ada302c3ed001fd0458a510d56b0cf6b50ccf20d540ee"}
     ]
   },
   "absolute_identity": {

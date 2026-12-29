@@ -14,24 +14,12 @@ hybrid post-quantum exchange.
 
 | In scope on current `main` | Out of scope / research-only |
 |---|---|
-| TCP/TLS as the default, fingerprint-hardened transport | QUIC/UDP as a default or fingerprint-shaped production transport |
+| TCP/TLS as the one, fingerprint-hardened transport | Further transports |
 | Safari-shaped TLS 1.3 camouflage | Generic "random bytes" obfuscation |
 | Local unauthenticated SOCKS5 bound to loopback | Public SOCKS5 listener |
 | Fallback passthrough for unauthenticated/probe traffic | Dropping scanners with proxy-shaped errors |
 | Profile-specific hybrid KEMs and pinned server identity signatures | CA-based server authentication for the ParallaX identity |
 | Source-level GFW simulator tests | Claiming the simulator proves universal bypass |
-
-There is no `--quic` CLI flag. An **experimental** UDP/QUIC fast plane *is* wired
-into the client and server runtimes, but it is **off by default**: setting
-`[udp].enabled = true` on both ends (with matched binaries) activates a QUIC
-reliable-stream carrier for single-Connect relays, mux-over-QUIC substreams, and
-`plx speed`'s optional QUIC run. While disabled, every path stays byte-identical
-on TCP. When enabled, its QUIC client already emits a
-Safari-27 H3-shaped ClientHello by default, but it stays off by default and is
-not yet a production-ready operator mode, so enabling it is for experimentation,
-not censorship-resistant production use. QUIC also appears as research and detector
-context in the simulator; see
-[GFW Simulator & QUIC Research](<GFW-Simulator-&-QUIC-Research.md>).
 
 ## Main components
 

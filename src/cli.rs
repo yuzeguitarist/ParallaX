@@ -50,7 +50,7 @@ enum Command {
     Check {
         #[arg(short, long, default_value = "parallax.toml")]
         config: PathBuf,
-        /// On success, print only the server bind address and whether UDP is enabled.
+        /// On success, print only the server bind address.
         #[arg(long)]
         server_listener: bool,
         /// Require every secret source to resolve using the current user's privileges.
@@ -152,9 +152,6 @@ enum Command {
         /// only references, so a leaked config alone is not a bearer credential.
         #[arg(long)]
         inline_secrets: bool,
-        /// Enable QUIC in both generated configurations.
-        #[arg(long)]
-        enable_quic: bool,
         /// Post-quantum mode for both profiles. Absolute requires a separate physical-entropy key.
         #[arg(long, value_enum, default_value = "standard", ignore_case = true)]
         pq_mode: PqMode,
@@ -256,7 +253,6 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
             client_listen,
             output,
             inline_secrets,
-            enable_quic,
             pq_mode,
             data_target,
             allow_targets,
@@ -268,7 +264,6 @@ async fn handle_command(command: Command) -> anyhow::Result<()> {
             &output,
             InitOptions {
                 inline_secrets,
-                enable_quic,
                 pq_mode,
                 data_target,
                 allow_targets,
@@ -305,7 +300,7 @@ fn check_config(
         let Some(server) = cfg.server.as_ref().filter(|_| cfg.mode == Mode::Server) else {
             anyhow::bail!("--server-listener requires a server configuration");
         };
-        println!("{} {}", server.listen, cfg.udp.enabled);
+        println!("{}", server.listen);
         return Ok(());
     }
     if secrets_validated {
@@ -333,9 +328,8 @@ fn check_config(
             PqMode::High => "absolute",
         };
         println!(
-            "crypto profile: pq_mode={mode_name}, data_aead={}, experimental_quic={}",
-            data_aead.as_str(),
-            cfg.udp.enabled
+            "crypto profile: pq_mode={mode_name}, data_aead={}",
+            data_aead.as_str()
         );
     }
     if secrets_validated && cfg.has_low_entropy_psk() {
@@ -518,7 +512,6 @@ async fn run_probe(dest: Option<String>, config: PathBuf) -> anyhow::Result<()> 
 #[derive(Default)]
 struct InitOptions {
     inline_secrets: bool,
-    enable_quic: bool,
     pq_mode: PqMode,
     data_target: Option<String>,
     allow_targets: Vec<String>,
@@ -581,7 +574,6 @@ fn write_init_config(
 ) -> anyhow::Result<()> {
     let InitOptions {
         inline_secrets,
-        enable_quic,
         pq_mode,
         data_target,
         allow_targets,
@@ -594,7 +586,7 @@ fn write_init_config(
         .context("generate SLH-DSA server identity")?;
     let km = generate_init_key_material(slh_keys)?;
     if inline_secrets {
-        let mut generated = render_inline_config(
+        let generated = render_inline_config(
             server_listen,
             client_listen,
             server_addr,
@@ -604,12 +596,9 @@ fn write_init_config(
             pq_mode,
             &forwarding,
         );
-        if enable_quic {
-            enable_quic_for_pair(&mut generated.server, &mut generated.client);
-        }
         write_init_files(output, &generated)?;
     } else {
-        let mut generated = generate_referenced_config(
+        let generated = generate_referenced_config(
             server_listen,
             client_listen,
             server_addr,
@@ -619,9 +608,6 @@ fn write_init_config(
             pq_mode,
             &forwarding,
         );
-        if enable_quic {
-            enable_quic_for_pair(&mut generated.server, &mut generated.client);
-        }
         write_referenced_init_files(output, &generated)?;
     }
     if pq_mode == PqMode::High {
@@ -633,12 +619,6 @@ fn write_init_config(
         );
     }
     Ok(())
-}
-
-fn enable_quic_for_pair(server: &mut String, client: &mut String) {
-    for config in [server, client] {
-        config.push_str("\n[udp]\nenabled = true\n");
-    }
 }
 
 fn import_absolute_key(entropy_file: &Path, output: &Path) -> anyhow::Result<()> {
@@ -2054,43 +2034,12 @@ mod tests {
         server.validate().unwrap();
         let client: Config = toml::from_str(&fs::read_to_string(&client_path).unwrap()).unwrap();
         client.validate().unwrap();
-        assert!(!server.udp.enabled && !client.udp.enabled);
         let client = client.client.unwrap();
         let server = server.server.unwrap();
         assert_eq!(client.server_addr, "203.0.113.10:443");
         assert_eq!(client.pq_mode, PqMode::Frodo);
         assert_eq!(server.authorized_sni, vec![String::from("example.com")]);
         assert_eq!(server.pq_mode, PqMode::Frodo);
-    }
-
-    #[test]
-    fn write_init_config_enables_quic_on_both_profiles() {
-        for inline_secrets in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            write_init_config(
-                "example.com",
-                "example.com:8443",
-                "[::]:8443",
-                "127.0.0.1:1080",
-                dir.path(),
-                InitOptions {
-                    inline_secrets,
-                    enable_quic: true,
-                    ..InitOptions::default()
-                },
-            )
-            .unwrap();
-
-            let server_path = dir.path().join("parallax.server.toml");
-            let client_path = dir.path().join("parallax.client.toml");
-            assert!(Config::load(&server_path).unwrap().udp.enabled);
-            assert!(Config::load(&client_path).unwrap().udp.enabled);
-            check_config(server_path, true, true).unwrap();
-            let error = check_config(client_path, true, false).unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("requires a server configuration"));
-        }
     }
 
     #[test]

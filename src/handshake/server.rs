@@ -13,10 +13,7 @@ use std::{
     time::Duration,
 };
 
-use rand::{
-    rngs::{OsRng, StdRng},
-    Rng, RngCore, SeedableRng,
-};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{
@@ -26,7 +23,6 @@ use tokio::{
         TcpListener, TcpStream,
     },
     sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError},
-    task::JoinSet,
     time::{sleep, sleep_until, timeout, timeout_at, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -40,7 +36,7 @@ use crate::{
     config::{
         decode_base64_secret, decode_key32_secret, AllowedTarget, Config, ConfigError,
         DataAeadPolicy, Mode, Nat64Prefix, SecretSource, ServerConfig, TcpMuxRecordProfile,
-        TrafficConfig, UdpConfig,
+        TrafficConfig,
     },
     crypto::{
         auth::{
@@ -71,8 +67,7 @@ use crate::{
         },
         data::{
             max_plaintext_len, relay_read_buffer_len, DataRecordCodec, DataRecordError,
-            SealedRecord, CLIENT_TO_SERVER_AAD, QUIC_RELAY_DONE_MARKER, RELAY_IDLE_CLOSE_CODE,
-            SERVER_TO_CLIENT_AAD, SPEED_QUIC_DONE_MARKER,
+            SealedRecord, CLIENT_TO_SERVER_AAD, SERVER_TO_CLIENT_AAD,
         },
     },
     tls::{
@@ -91,15 +86,14 @@ use crate::{
     },
     transport::{
         leg::{
-            log_mux_session_end, write_batch_with_read_ahead, H3DataFrameLegReader,
-            H3DataFrameLegWriter, LegReader, LegWriter, MuxSessionEnd, TcpLegReader, TcpLegWriter,
+            log_mux_session_end, write_batch_with_read_ahead, LegReader, LegWriter, MuxSessionEnd,
+            TcpLegReader, TcpLegWriter,
         },
         tcp::{
             connect_tuned_tcp_any, connect_tuned_tcp_host, has_unsent_data, is_fd_exhaustion_error,
             is_transient_accept_error, min_rtt, resolve_tcp_host, server_relay_limits,
             try_enter_kernel_splice_relay, tune_tcp_stream, KernelSpliceSlot, MIN_FALLBACK_POOL,
         },
-        udp::{quic::endpoint::ZeroRttKeys, zero_rtt::ReplayCacheGuard},
     },
     util::wipe::{wipe, wipe_vec, WipeOnDrop},
 };
@@ -483,16 +477,6 @@ const UPLOAD_RATE_GRACE: Duration = Duration::from_secs(15);
 
 static NEXT_SERVER_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Test-only publication of the server's retained QUIC fast-plane endpoint so a
-/// mid-relay reset test can kill the fast plane in flight and assert a clean
-/// teardown. Set to the accepted connection's `Endpoint` on the Verified+enabled
-/// retain path (the hand-rolled `Connection` is not cloneable; closing the
-/// endpoint closes its single relay connection, which is what the test needs).
-/// Not compiled in release.
-#[cfg(test)]
-static RETAINED_QUIC_CONN_FOR_TEST: Mutex<Option<crate::transport::udp::quic::endpoint::Endpoint>> =
-    Mutex::new(None);
-
 /// Test-only counter of X25519 DH ops performed on the inbound-decision path, used
 /// to assert the rejection path's DH count is input-independent (M-2). Not
 /// compiled in release.
@@ -601,15 +585,6 @@ fn reject_path_constant_work() {
 /// flow engages the pipeline (counter advances). Not compiled in release.
 #[cfg(test)]
 static DOWNLOAD_READ_AHEAD_ENGAGED: AtomicU64 = AtomicU64::new(0);
-
-/// Test accessor for [`RETAINED_QUIC_CONN_FOR_TEST`] so the mid-relay reset e2e
-/// (in the client runtime test module) can grab and kill the server's retained
-/// QUIC fast plane in flight.
-#[cfg(test)]
-pub(crate) fn retained_quic_conn_for_test(
-) -> &'static Mutex<Option<crate::transport::udp::quic::endpoint::Endpoint>> {
-    &RETAINED_QUIC_CONN_FOR_TEST
-}
 
 #[derive(Debug, Error)]
 pub enum HandshakeServerError {
@@ -780,242 +755,6 @@ enum FirstClientRead {
     FallbackPrefix(Vec<u8>),
 }
 
-/// Process-global stable origin-splice carrier (the shared QUIC `:server.listen`
-/// endpoint), built once in [`run`] when `udp.enabled`. `None` (never set) leaves
-/// the UDP fast plane on the per-session ephemeral path. A `Mutex` (not a `OnceLock`)
-/// so tests that drive [`handle_connection`] directly — bypassing `run`'s startup —
-/// can inject a carrier; production sets it exactly once at startup. See
-/// [`crate::transport::udp::stable::QuicCarrier`].
-static SERVER_QUIC_CARRIER: Mutex<Option<Arc<crate::transport::udp::stable::QuicCarrier>>> =
-    Mutex::new(None);
-
-/// Test-only injector for [`SERVER_QUIC_CARRIER`]: lets a test that calls
-/// [`handle_connection`] directly supply a stable carrier (production sets it in
-/// [`run`]).
-#[cfg(test)]
-pub(crate) fn set_quic_carrier_for_test(
-    carrier: Option<Arc<crate::transport::udp::stable::QuicCarrier>>,
-) {
-    *SERVER_QUIC_CARRIER
-        .lock()
-        .expect("quic carrier mutex poisoned") = carrier;
-}
-
-/// Drop guard that unregisters a pending UDP `offer_id` from the stable carrier on
-/// EVERY scope exit after [`crate::transport::udp::stable::QuicCarrier::register`]
-/// (item #3a). Before this, only the probe-timeout arm unregistered, so an early
-/// `?` on the offer seal / offer-record write returned first and leaked the
-/// oneshot sender in the carrier registry (an unbounded per-failed-negotiation
-/// leak). The guard unregisters unconditionally; after a successful handoff the
-/// carrier's accept loop has already `remove`d the entry, so this is then a
-/// harmless no-op. `unregister` is a synchronous lock+remove, so a `Drop` guard is
-/// sufficient (no async-drop needed).
-struct OfferRegistrationGuard {
-    carrier: Arc<crate::transport::udp::stable::QuicCarrier>,
-    offer_id: [u8; 16],
-}
-
-impl Drop for OfferRegistrationGuard {
-    fn drop(&mut self) {
-        self.carrier.unregister(&self.offer_id);
-    }
-}
-
-/// Keep QUIC cleanup armed through PX1P validation, command dispatch and the
-/// relay. A Connection handle's drop does not close its driver state, so every
-/// session exit (including `?` and cancellation) needs an explicit close.
-struct SessionQuicCloseGuard(Option<crate::transport::udp::quic::endpoint::Connection>);
-
-impl Drop for SessionQuicCloseGuard {
-    fn drop(&mut self) {
-        if let Some(conn) = &self.0 {
-            conn.close(0u32.into(), b"session-ended");
-        }
-    }
-}
-
-/// Bind the stable origin-splice carrier: marker key = the shared PSK + the server's
-/// static X25519 private key (the same REALITY static key the TCP plane authenticates
-/// with), splice origin = the camouflage origin's UDP `:443` (resolved from
-/// `fallback_addr`), and the supplied ticket key and replay guard if 0-RTT is enabled.
-/// The carrier binds UDP on `server.listen` so the QUIC port is the same stable port
-/// as the TCP face (an HTTP/3 origin shape), not a per-session ephemeral port.
-async fn build_quic_carrier(
-    server: &crate::config::ServerConfig,
-    psk: &[u8],
-    private_key: &[u8; 32],
-    zero_rtt: Option<ZeroRttKeys>,
-    max_udp_payload: usize,
-) -> Result<Arc<crate::transport::udp::stable::QuicCarrier>, crate::transport::udp::UdpTransportError>
-{
-    use crate::transport::udp::UdpTransportError;
-    // The camouflage origin's HTTP/3 endpoint: the fallback host on UDP :443.
-    let origin_ip = resolve_tcp_host(&server.fallback_addr)
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            UdpTransportError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                "fallback_addr did not resolve",
-            ))
-        })?
-        .ip();
-    let origin = std::net::SocketAddr::new(origin_ip, 443);
-    // The fronted domain (host part of fallback_addr) backs the carrier's self-signed
-    // cert; our clients accept any cert (trust is the marker + exporter token) and GFW
-    // does not inspect QUIC certs, so only the SNI label matters cosmetically.
-    let front = server
-        .fallback_addr
-        .rsplit_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or(server.fallback_addr.as_str());
-    let (cert, key) = crate::transport::udp::endpoint::ephemeral_self_signed(front)?;
-    let marker_key = (
-        zeroize::Zeroizing::new(psk.to_vec()),
-        zeroize::Zeroizing::new(*private_key),
-    );
-    // Persistent single-use anti-replay for accepted origin-splice markers (issue
-    // #74): a sibling `.marker` of the auth-handshake replay cache, keyed by the same
-    // PSK, with a window >= the marker freshness window so a captured marker stays
-    // replay-protected for as long as it is valid. If the journal cannot be
-    // loaded, leave the optional stable carrier disabled.
-    let mpath = marker_replay_cache_path(&server.replay_cache_path);
-    match mpath.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "marker replay journal must be a regular file",
-            )
-            .into());
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-    let marker_cache = ReplayCache::load_or_create_authenticated_with_window(
-        &mpath,
-        server.replay_cache_capacity,
-        psk,
-        MARKER_REPLAY_WINDOW_SECS,
-    )
-    .map_err(|err| io::Error::other(format!("marker replay journal unavailable: {err}")))?;
-    let marker_replay_guard = Some(Arc::new(
-        crate::transport::udp::marker_replay::MarkerReplayGuard::new(marker_cache),
-    ));
-    let config = crate::transport::udp::server_config_stable(
-        cert,
-        key,
-        zero_rtt,
-        marker_key,
-        marker_replay_guard,
-        origin,
-        // The same allowlist the TCP plane authenticates against: a marked QUIC client
-        // may only front operator-approved domains; any other SNI splices to the origin.
-        server.authorized_sni.clone(),
-        max_udp_payload,
-    )?;
-    if let Some(keys) = &config.zero_rtt {
-        crate::process_hardening::protect_secret_bytes(
-            "server.quic_ticket_key",
-            keys.stek.as_slice(),
-        );
-    }
-    Ok(crate::transport::udp::stable::QuicCarrier::bind(server.listen, config).await?)
-}
-
-/// Test-only carrier builder for suites that drive [`handle_connection`] directly
-/// (bypassing `run`): decodes the static X25519 private key from `server` and binds
-/// a carrier under `psk`, so the UDP fast plane is offered exactly as in production.
-#[cfg(test)]
-pub(crate) async fn build_quic_carrier_for_test(
-    server: &crate::config::ServerConfig,
-    psk: &[u8],
-) -> Result<Arc<crate::transport::udp::stable::QuicCarrier>, crate::transport::udp::UdpTransportError>
-{
-    let private_key = decode_key32_secret("server.private_key", server.private_key.as_b64())
-        .map_err(|e| crate::transport::udp::UdpTransportError::TlsConfig(e.to_string()))?;
-    // This helper binds a cold-start carrier with the default receive cap.
-    build_quic_carrier(server, psk, &private_key, None, 0).await
-}
-
-/// 0-RTT resumption-ticket lifetime (RFC 8446 §4.6.1): 7 days, matching the
-/// Safari-27 NewSessionTicket baseline. The anti-replay window is sized to this so
-/// a ticket stays replay-protected for exactly as long as it is valid.
-const ZERO_RTT_TICKET_LIFETIME_SECS: u64 = 604_800;
-/// Bind the cross-file invariant at compile time: the replay window here must be
-/// `>=` the ticket lifetime advertised by the QUIC server (`TICKET_LIFETIME_SECS`
-/// in `crate::tls::quic::server`). Ticket expiry is enforced separately by the
-/// lifetime check, so a window LONGER than the lifetime is strictly safer (more
-/// replay coverage, no downside); only a window SHORTER than the lifetime is a
-/// hole — a still-valid ticket would lose replay protection. Mirrors the marker
-/// `>=` invariant above.
-const _: () = assert!(
-    ZERO_RTT_TICKET_LIFETIME_SECS >= crate::tls::quic::TICKET_LIFETIME_SECS as u64,
-    "0-RTT replay window must outlast the advertised ticket lifetime"
-);
-
-/// The 0-RTT anti-replay cache path: a sibling of the auth-handshake replay cache
-/// (so an operator protects one directory), kept distinct because the two caches
-/// key different things (auth: handshake transcript fingerprint; 0-RTT: the
-/// resumption-ticket digest).
-fn zero_rtt_replay_cache_path(auth_cache_path: &std::path::Path) -> std::path::PathBuf {
-    let mut name = auth_cache_path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("parallax-replay.cache"));
-    name.push(".0rtt");
-    auth_cache_path.with_file_name(name)
-}
-
-fn load_quic_zero_rtt_keys(
-    server: &ServerConfig,
-    psk: &[u8],
-) -> Result<ZeroRttKeys, HandshakeServerError> {
-    let cache = ReplayCache::load_or_create_authenticated_with_window(
-        zero_rtt_replay_cache_path(&server.replay_cache_path),
-        server.replay_cache_capacity,
-        psk,
-        ZERO_RTT_TICKET_LIFETIME_SECS,
-    )?;
-    // Bind tickets to this replay guard's lifetime. Its disk writes are deferred,
-    // so another process cannot rely on having observed all of its admissions.
-    let mut stek = Zeroizing::new([0_u8; 32]);
-    OsRng
-        .try_fill_bytes(stek.as_mut_slice())
-        .map_err(io::Error::other)?;
-    Ok(ZeroRttKeys {
-        stek,
-        guard: Arc::new(ReplayCacheGuard::new(cache)),
-    })
-}
-
-/// Retention window for the persistent origin-splice marker replay cache (issue #74).
-/// MUST be `>=` the marker freshness window (`MARKER_WINDOW_SECS` in
-/// `crate::tls::quic::server`) so a captured marker stays replay-protected for at
-/// least as long as the server would still accept it.
-const MARKER_REPLAY_WINDOW_SECS: u64 = 3600;
-/// Bind the cross-file invariant at compile time: if a future change raises the
-/// marker freshness window past the replay window, a captured marker would be
-/// accepted after it left the replay cache (a validity-tail replay hole). A bare
-/// comment cannot catch that drift; this assertion does.
-const _: () = assert!(
-    MARKER_REPLAY_WINDOW_SECS >= crate::tls::quic::MARKER_WINDOW_SECS,
-    "marker replay window must outlast the marker freshness window"
-);
-
-/// The marker replay cache path: a sibling `.marker` of the auth-handshake replay
-/// cache, kept distinct because it keys the marker `(nonce, timestamp)` rather than a
-/// handshake transcript fingerprint or a resumption ticket.
-fn marker_replay_cache_path(auth_cache_path: &std::path::Path) -> std::path::PathBuf {
-    let mut name = auth_cache_path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("parallax-replay.cache"));
-    name.push(".marker");
-    auth_cache_path.with_file_name(name)
-}
-
 /// Creates the replay journal's directory if it is missing, as `plx check`
 /// announces. Without it the server would listen and then refuse every
 /// authenticated session at its first journal write.
@@ -1051,26 +790,6 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         .take()
         .ok_or(HandshakeServerError::MissingServer)?;
     server.data_aead.validate_for(server.pq_mode)?;
-    server.data_aead.validate_transport(config.udp.enabled)?;
-    // Server UDP-offer parameters, read in run_authenticated_data_mode to decide
-    // whether to offer the UDP fast plane (vs decline) and how long to wait on the
-    // probe. Threaded as a cheap-to-clone Arc, mirroring how `traffic` flows down
-    // the connection chain.
-    let udp = Arc::new(config.udp.clone());
-    if udp.enabled {
-        tracing::info!(
-            probe_timeout_ms = udp.probe_timeout_ms,
-            "UDP fast plane ENABLED (experimental): offers a QUIC reliable-stream carrier \
-             for the single-Connect relay; requires matched binaries on both ends"
-        );
-        let reserved = udp.reserved_knobs_in_use();
-        if !reserved.is_empty() {
-            tracing::warn!(
-                reserved = ?reserved,
-                "udp config sets RESERVED knobs that this version does not yet honor (no-op)"
-            );
-        }
-    }
 
     // Install deployment-wide tuning before accepting any connection. First call
     // wins (run() is one-per-process); log if a second run somehow re-sets it.
@@ -1085,15 +804,6 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         config.transport.tcp_send_buffer_bytes,
         config.transport.tcp_recv_buffer_bytes,
     );
-    // Same idea for the UDP carrier socket (wire-invisible: UDP has no advertised
-    // window). Installed only when the fast plane is on; a no-op unless an operator
-    // set the buffers, and the override is read at endpoint bind time.
-    if udp.enabled {
-        crate::transport::udp::quic::endpoint::configure_udp_socket_buffers(
-            udp.send_buffer_bytes,
-            udp.recv_buffer_bytes,
-        );
-    }
     let traffic = config.traffic;
     drop(config);
     crate::process_hardening::protect_secret_bytes("runtime.crypto.psk", psk.as_slice());
@@ -1118,61 +828,17 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
     }
     let server = Arc::new(server);
     // Install the memory-scrape seccomp denylist here: the PSK, replay cache and
-    // server identity are loaded (so all key-loading ran unfiltered), and this
-    // still precedes the UDP carrier bind below. That matters — `QuicCarrier::bind`
-    // immediately spawns an endpoint driver that begins parsing attacker-controlled
-    // QUIC Initials, so arming the filter after it left a window in which untrusted
-    // input was already being parsed with the scrape/pivot syscalls untrapped.
-    // Everything after this point (listener binds, ballast warm, the accept loop)
+    // server identity are loaded (so all key-loading ran unfiltered), and no
+    // untrusted input has been parsed yet.
+    // Everything after this point (listener bind, ballast warm, the accept loop)
     // needs none of the denied syscalls. Best-effort by construction (it warns and
     // continues on an old kernel or a blocking container) and never touches the
     // wire, so it cannot introduce an externally observable behavior change.
     crate::process_hardening::install_runtime_sandbox(server.pq_mode == PqMode::High);
-    if udp.enabled {
-        // A single carrier shares the key and guard across connections. After a
-        // restart, tickets from the previous carrier fall back to a full handshake.
-        let zero_rtt = match load_quic_zero_rtt_keys(&server, &psk) {
-            Ok(keys) => Some(keys),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "0-RTT ticket key or replay cache unavailable; UDP fast plane stays cold-start (1-RTT only)"
-                );
-                None
-            }
-        };
-        // Bind the process-wide stable origin-splice carrier on the server's listen
-        // address (UDP), with the ticket key and replay guard if available. It marker-
-        // terminates authenticated clients and splices every other Initial verbatim
-        // to the camouflage origin's UDP :443, so the stable QUIC port mirrors the
-        // real origin to an active prober. If carrier startup fails, the server
-        // continues to relay over TCP.
-        match build_quic_carrier(
-            &server,
-            psk.as_slice(),
-            secrets.private_key(),
-            zero_rtt,
-            udp.effective_max_udp_payload(),
-        )
-        .await
-        {
-            Ok(carrier) => {
-                *SERVER_QUIC_CARRIER
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(carrier);
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "stable QUIC carrier unavailable; relaying over TCP"
-                );
-            }
-        }
-    }
     let listener = TcpListener::bind(server.listen).await?;
     let max_streams = (traffic.max_concurrent_streams as usize).min(SERVER_MUX_MAX_STREAMS);
     let (connection_limit, fallback_pool) =
-        server_relay_limits(udp.enabled, max_streams, mux_session_heap(max_streams))?;
+        server_relay_limits(max_streams, mux_session_heap(max_streams))?;
     let connection_slots = Arc::new(Semaphore::new(connection_limit));
     // Both fallback budgets belong to the process, so only its first listener sets them.
     ADMITTED_FALLBACK_SLOTS.get_or_init(|| {
@@ -1264,7 +930,6 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
         let cid = NEXT_SERVER_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let server = Arc::clone(&server);
         let connection_traffic = traffic;
-        let connection_udp = Arc::clone(&udp);
         let psk = Arc::clone(&psk);
         let replay_cache = Arc::clone(&replay_cache);
         let secrets = secrets.clone();
@@ -1274,7 +939,6 @@ pub async fn run(mut config: Config) -> Result<(), HandshakeServerError> {
                 client,
                 &server,
                 connection_traffic,
-                &connection_udp,
                 &psk,
                 replay_cache,
                 &secrets,
@@ -1303,7 +967,6 @@ pub async fn handle_connection(
     client: TcpStream,
     config: &ServerConfig,
     traffic: TrafficConfig,
-    udp: &UdpConfig,
     psk: &[u8],
 ) -> Result<(), HandshakeServerError> {
     let cid = NEXT_SERVER_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
@@ -1313,7 +976,6 @@ pub async fn handle_connection(
         client,
         config,
         traffic,
-        udp,
         psk,
         Some(replay_cache),
         &secrets,
@@ -1392,7 +1054,6 @@ async fn handle_connection_with_replay(
     client: TcpStream,
     config: &ServerConfig,
     traffic: TrafficConfig,
-    udp: &UdpConfig,
     psk: &[u8],
     replay_cache: Arc<Mutex<ReplayCache>>,
     secrets: &ServerRuntimeSecrets,
@@ -1404,7 +1065,6 @@ async fn handle_connection_with_replay(
         client,
         config,
         traffic,
-        udp,
         psk,
         Some(replay_cache),
         secrets,
@@ -1420,7 +1080,6 @@ async fn handle_connection_inner(
     mut client: TcpStream,
     config: &ServerConfig,
     traffic: TrafficConfig,
-    udp: &UdpConfig,
     psk: &[u8],
     replay_cache: Option<Arc<Mutex<ReplayCache>>>,
     secrets: &ServerRuntimeSecrets,
@@ -1573,7 +1232,6 @@ async fn handle_connection_inner(
                 config.data_aead,
                 psk,
                 traffic,
-                udp,
                 pending_replay,
                 cid,
                 admission.take(),
@@ -3357,7 +3015,6 @@ async fn run_authenticated_data_mode(
     data_aead: DataAeadPolicy,
     sandwich_secret: &[u8],
     traffic: TrafficConfig,
-    udp: &UdpConfig,
     mut pending_replay: Option<PendingReplayEntry>,
     cid: u64,
     mut admission: Option<Arc<OwnedSemaphorePermit>>,
@@ -3719,11 +3376,8 @@ async fn run_authenticated_data_mode(
                         pq_shared_secret.zeroize();
                         drop(x25519_ephemeral_shared);
                         drop(pq_shared_secret);
-                        // Advance the session's live keys to the post-rekey epoch so
-                        // any later derivation root (mux-over-QUIC per-substream keys)
-                        // matches the client's post-rekey `data_session` keys. Without
-                        // this, substream codecs would derive from the stale epoch-0
-                        // chain secret and every substream AEAD-open would fail.
+                        // Advance the session's live keys to the post-rekey epoch: the
+                        // identity proof below signs that epoch and its transcript.
                         handshake.session_keys = rekeyed_keys;
                         handshake.session_keys.protect_secret_memory();
                         let identity_signature = sign_server_identity_blocking(
@@ -3815,7 +3469,7 @@ async fn run_authenticated_data_mode(
                             "server-connect-reader",
                             &client_record,
                         );
-                        let mut first_payload_range =
+                        let first_payload_range =
                             match client_open.open_in_place_payload_range(&mut client_record) {
                                 Ok(range) => range,
                                 Err(err) => {
@@ -3839,350 +3493,11 @@ async fn run_authenticated_data_mode(
                         // The global limit still bounds every session.
                         drop(source_slot.take());
 
-                        // Keep the accepted QUIC connection and H3 streams only
-                        // after a verified probe. Other sessions relay over TCP.
-                        let mut retained_quic: Option<ServerProbedQuic> = None;
-                        let mut quic_cleanup = SessionQuicCloseGuard(None);
-
-                        // Client-initiated, fail-soft UDP negotiation (PX1G). The
-                        // server NEVER offers UDP unsolicited. When udp.enabled it
-                        // offers, probes, and -- only if the client reports the
-                        // probe Verified (PX1P) -- RETAINS the QUIC connection for
-                        // the single-Connect data relay. This keeps every
-                        // config/version combination desync-free.
-                        if crate::protocol::command::UdpRequest::has_magic(
-                            &client_record[first_payload_range.clone()],
-                        ) {
-                            use crate::protocol::command::{
-                                UdpDecline, UdpOffer, UdpProbeAck, UdpProbeStatus, UDP_CC_BBR,
-                                UDP_DECLINE_DISABLED, UDP_FEC_ADAPTIVE,
-                            };
-
-                            let offered = if udp.enabled {
-                                // Route through the process-wide stable carrier (bound
-                                // on the server's listen address in `run`): register
-                                // this session's offer_id and hand the client the
-                                // stable QUIC port. The carrier marker-terminates the
-                                // client and delivers the connection here by offer_id
-                                // (the client sets it as its first-Initial DCID),
-                                // splicing every unauthenticated Initial to the origin.
-                                // No per-session endpoint is bound.
-                                let carrier = SERVER_QUIC_CARRIER
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .clone();
-                                match carrier {
-                                    Some(carrier) => match carrier.local_addr() {
-                                        Ok(addr) if addr.port() != 0 => {
-                                            let offer_id: [u8; 16] = rand::random();
-                                            let rx = carrier.register(offer_id);
-                                            // The client connects QUIC to the same
-                                            // stable host:port it reached us on over
-                                            // TCP (the carrier's bound port).
-                                            Some((carrier, offer_id, addr.port(), rx))
-                                        }
-                                        _ => None,
-                                    },
-                                    None => None,
-                                }
-                            } else {
-                                None
-                            };
-
-                            if let Some((carrier, offer_id, port, rx)) = offered {
-                                // Item #3a: from the moment `carrier.register` ran
-                                // (producing `rx`), guarantee the offer_id is
-                                // unregistered on EVERY exit — including the offer
-                                // seal / offer-record write `?` below, which return
-                                // before the probe-timeout arm that used to be the
-                                // sole unregister and would otherwise leak the
-                                // registry entry.
-                                let _offer_registration = OfferRegistrationGuard {
-                                    carrier: carrier.clone(),
-                                    offer_id,
-                                };
-                                let offer = UdpOffer {
-                                    offer_id,
-                                    udp_port: port,
-                                    port_hop_seed: 0,
-                                    cc: UDP_CC_BBR,
-                                    fec_profile: UDP_FEC_ADAPTIVE,
-                                    ignore_client_bandwidth: false,
-                                }
-                                .encode()
-                                .expect("valid udp offer");
-                                // C4: snap this PX1O onto a CONNECT size band (reuses
-                                // C3 shaping) instead of a tiny fixed control record.
-                                let offer_record = seal_control_frame_band_shaped(
-                                    &mut server_seal,
-                                    &offer,
-                                    &mut rng,
-                                )?;
-                                write_all_with_handshake_timeout(&mut client_write, &offer_record)
-                                    .await?;
-
-                                // Allow slack for offer propagation and the client's
-                                // RTT-aware budget. The handoff and H3 exchange share
-                                // one deadline.
-                                let probe_budget = Duration::from_millis(
-                                    u64::from(udp.probe_timeout_ms.max(1)),
-                                )
-                                .saturating_mul(2);
-                                let probe_deadline = Instant::now() + probe_budget;
-                                let expect_ip = client_write.peer_addr().ok().map(|a| a.ip());
-                                let (ack_status, probed_conn) = {
-                                    let probe = async {
-                                        let Ok(Ok(pending)) = timeout_at(probe_deadline, rx).await
-                                        else {
-                                            carrier.unregister(&offer_id);
-                                            return None;
-                                        };
-                                        let conn = pending.into_connection();
-                                        quic_cleanup.0 = Some(conn.clone());
-                                        // Require the authenticated TCP peer's source IP
-                                        // before using the carrier for this session.
-                                        if expect_ip
-                                            .is_none_or(|ip| conn.remote_address().ip() != ip)
-                                        {
-                                            tracing::debug!(
-                                                cid,
-                                                peer = %conn.remote_address(),
-                                                "declining fast-plane QUIC (source IP / fail-closed)"
-                                            );
-                                            conn.close(0u32.into(), b"source-ip-mismatch");
-                                            quic_cleanup.0 = None;
-                                            return None;
-                                        }
-                                        let probed = serve_probed_quic_on_conn(
-                                            conn,
-                                            sandwich_secret,
-                                            &offer_id,
-                                            cid,
-                                            probe_deadline,
-                                        )
-                                        .await;
-                                        if probed.is_none() {
-                                            quic_cleanup.0 = None;
-                                        }
-                                        probed
-                                    };
-                                    tokio::pin!(probe);
-
-                                    // An authenticated negative outcome can end the
-                                    // UDP wait early. Keep the same TCP read future
-                                    // if QUIC finishes while a record is in progress.
-                                    client_record.clear();
-                                    let (ack_read, completed_probe) = {
-                                        let ack = client_records.read_record_into(&mut client_record);
-                                        tokio::pin!(ack);
-                                        tokio::select! {
-                                            ack = &mut ack => (Ok(ack), None),
-                                            probed = &mut probe => (
-                                                tokio::time::timeout(PX1_CONTROL_READ_TIMEOUT, ack).await,
-                                                Some(probed),
-                                            ),
-                                        }
-                                    };
-                                    match ack_read {
-                                        Ok(Ok(())) => {}
-                                        Ok(Err(err)) if client_records.at_record_boundary() && is_clean_close(&err) => {
-                                            graceful_close_client_halves(client_records, client_write).await;
-                                            return Ok(());
-                                        }
-                                        Ok(Err(err)) => {
-                                            graceful_close_client_halves(client_records, client_write).await;
-                                            return Err(HandshakeServerError::Io(err));
-                                        }
-                                        Err(_) => {
-                                            tracing::warn!(
-                                                cid,
-                                                "udp PX1P ack read timed out; releasing QUIC connection"
-                                            );
-                                            graceful_close_client_halves(client_records, client_write).await;
-                                            return Err(HandshakeServerError::Io(io::Error::new(
-                                                io::ErrorKind::TimedOut,
-                                                "udp PX1P ack read timed out",
-                                            )));
-                                        }
-                                    }
-                                    let ack_range = match client_open
-                                        .open_in_place_payload_range(&mut client_record)
-                                    {
-                                        Ok(range) => range,
-                                        Err(err) => {
-                                            graceful_close_client_halves(client_records, client_write).await;
-                                            return Err(err.into());
-                                        }
-                                    };
-                                    let ack_status =
-                                        match UdpProbeAck::decode(&client_record[ack_range]) {
-                                            Ok(ack) if ack.offer_id == offer_id => {
-                                                tracing::info!(cid, status = ?ack.status, "udp probe ack");
-                                                Some(ack.status)
-                                            }
-                                            Ok(ack) => {
-                                                tracing::debug!(
-                                                    cid,
-                                                    status = ?ack.status,
-                                                    "udp probe ack offer_id mismatch; declining"
-                                                );
-                                                None
-                                            }
-                                            Err(err) => {
-                                                tracing::debug!(cid, error = %err, "udp probe ack decode failed");
-                                                None
-                                            }
-                                        };
-                                    let probed = match completed_probe {
-                                        Some(probed) => probed,
-                                        None if ack_status == Some(UdpProbeStatus::Verified) => {
-                                            probe.await
-                                        }
-                                        None => None,
-                                    };
-                                    (ack_status, probed)
-                                };
-
-                                // Retain the QUIC connection for the data relay
-                                // ONLY when the client reported the probe Verified.
-                                // The PX1P status is the single authoritative
-                                // cross-side fact (the server cannot otherwise
-                                // observe whether its queued echo reached the
-                                // client), so both ends gate on the SAME signal:
-                                // the client commits its relay to QUIC iff its probe
-                                // was Verified, and the server retains iff the ack
-                                // says Verified. Otherwise close only the accepted
-                                // connection and continue over TCP.
-                                match udp_retention_decision(ack_status, probed_conn.is_some()) {
-                                    UdpRetentionDecision::Retain => {
-                                        let probed = probed_conn
-                                            .expect("Retain implies a retained connection");
-                                        probed
-                                            .conn
-                                            .enable_large_stream_windows(probed.relay_send.id());
-                                        tracing::info!(
-                                            cid,
-                                            "retaining QUIC fast-plane connection for data relay"
-                                        );
-                                        #[cfg(test)]
-                                        {
-                                            *RETAINED_QUIC_CONN_FOR_TEST
-                                                .lock()
-                                                .expect("retained quic test hook poisoned") =
-                                                Some(carrier.endpoint_handle());
-                                        }
-                                        retained_quic = Some(probed);
-                                    }
-                                    UdpRetentionDecision::HardFail => {
-                                        // Verified ack but we no longer hold the
-                                        // probed connection (the probe budget elapsed
-                                        // after serve_probe queued its echo). The
-                                        // client has committed its relay to QUIC and
-                                        // will reset, so fail identically instead of
-                                        // silently diverging onto TCP. The shared
-                                        // carrier persists for other sessions. (L-7)
-                                        tracing::warn!(
-                                            cid,
-                                            "Verified PX1P ack but server lost the probed QUIC \
-                                             connection; resetting to stay aligned with the client"
-                                        );
-                                        return Err(HandshakeServerError::Io(io::Error::new(
-                                            io::ErrorKind::ConnectionAborted,
-                                            "Verified PX1P ack with no retained QUIC connection",
-                                        )));
-                                    }
-                                    UdpRetentionDecision::StayOnTcp => {
-                                        // Not Verified: the client also stays on TCP.
-                                        // Close any accepted connection (the shared
-                                        // carrier itself persists for other sessions).
-                                        if let Some(conn) = quic_cleanup.0.take() {
-                                            conn.close(0u32.into(), b"done");
-                                        }
-                                    }
-                                }
-                            } else {
-                                let decline = UdpDecline {
-                                    reason: UDP_DECLINE_DISABLED,
-                                }
-                                .encode();
-                                // C6: snap this PX1N onto a CONNECT size band (reuses
-                                // C3 shaping) instead of a tiny fixed control record.
-                                let decline_record = seal_control_frame_band_shaped(
-                                    &mut server_seal,
-                                    &decline,
-                                    &mut rng,
-                                )?;
-                                write_all_with_handshake_timeout(
-                                    &mut client_write,
-                                    &decline_record,
-                                )
-                                .await?;
-                            }
-
-                            // Read the client's real first command.
-                            client_record.clear();
-                            // BOUNDED read: on the Verified path we are now holding
-                            // the retained QUIC endpoint + connection in
-                            // `retained_quic` (and on the non-Verified path the
-                            // endpoint was already closed above). A misbehaving
-                            // client that sent a Verified PX1P but then withholds the
-                            // real command would pin the retained UDP fd + connection
-                            // indefinitely; bound the read and, on timeout, eagerly
-                            // release whatever is held before failing.
-                            match tokio::time::timeout(
-                                PX1_CONTROL_READ_TIMEOUT,
-                                client_records.read_record_into(&mut client_record),
-                            )
-                            .await
-                            {
-                                Ok(res) => match res {
-                                    Ok(()) => {}
-                                    Err(err) if client_records.at_record_boundary() && is_clean_close(&err) => {
-                                        drop_retained_quic(retained_quic.take());
-                                        graceful_close_client_halves(client_records, client_write).await;
-                                        return Ok(());
-                                    }
-                                    Err(err) => {
-                                        drop_retained_quic(retained_quic.take());
-                                        graceful_close_client_halves(client_records, client_write).await;
-                                        return Err(HandshakeServerError::Io(err));
-                                    }
-                                },
-                                Err(_) => {
-                                    tracing::warn!(
-                                        cid,
-                                        "udp real first-command read timed out; releasing QUIC"
-                                    );
-                                    drop_retained_quic(retained_quic.take());
-                                    graceful_close_client_halves(client_records, client_write).await;
-                                    return Err(HandshakeServerError::Io(io::Error::new(
-                                        io::ErrorKind::TimedOut,
-                                        "udp real first-command read timed out",
-                                    )));
-                                }
-                            }
-                            first_payload_range = match client_open
-                                .open_in_place_payload_range(&mut client_record)
-                            {
-                                Ok(range) => range,
-                                Err(err) => {
-                                    drop_retained_quic(retained_quic.take());
-                                    graceful_close_client_halves(client_records, client_write).await;
-                                    return Err(err.into());
-                                }
-                            };
-                        }
-
                         let first_payload = &mut client_record[first_payload_range];
                         if SpeedTestRequest::has_magic(first_payload) {
-                            // Speed test: always measure TCP, then QUIC when the probe
-                            // Verified (the retained bidi the relay would use). The
-                            // request just decoded is the TCP run's opener; the QUIC
-                            // run sends its own request on the bidi.
                             let request = match SpeedTestRequest::decode(first_payload) {
                                 Ok(req) => req,
                                 Err(err) => {
-                                    drop_retained_quic(retained_quic.take());
                                     graceful_close_client_halves(client_records, client_write).await;
                                     return Err(err.into());
                                 }
@@ -4194,9 +3509,6 @@ async fn run_authenticated_data_mode(
                                 server_seal,
                                 request,
                                 max_plaintext_len(traffic.max_padding),
-                                retained_quic,
-                                &handshake.session_keys,
-                                traffic,
                                 cid,
                             )
                             .await;
@@ -4206,49 +3518,10 @@ async fn run_authenticated_data_mode(
                             let first_frames = match MuxFrame::decode_all(first_payload) {
                                 Ok(frames) => frames,
                                 Err(err) => {
-                                    drop_retained_quic(retained_quic.take());
                                     graceful_close_client_halves(client_records, client_write).await;
                                     return Err(err.into());
                                 }
                             };
-                            // Mux-over-QUIC fast plane: enter ONLY when we hold the
-                            // retained QUIC connection AND the TCP first record is
-                            // exactly the mux-mode signal — a single zero-stream Cover
-                            // frame carrying no substream. A real client on the QUIC
-                            // fast plane sends precisely that and then opens substreams
-                            // as QUIC bidis. If instead the frames carry actual Open
-                            // requests (a version mismatch or a hostile peer mixing TCP
-                            // Opens with a Verified probe), do NOT switch to QUIC — that
-                            // would silently drop those Opens. Release the retained QUIC
-                            // and fall through to the TCP mux path, which relays them.
-                            if is_mux_quic_signal(&first_frames) {
-                                if let Some(probed) = retained_quic {
-                                    return run_authenticated_mux_quic_data_mode(
-                                        client_records,
-                                        client_write,
-                                        probed,
-                                        ServerMuxQuicContext {
-                                            session_keys: &handshake.session_keys,
-                                            traffic,
-                                            fixed_data_target,
-                                            allowed_targets,
-                                            nat64_prefixes,
-                                            cid,
-                                            admission: admission.as_ref(),
-                                        },
-                                        fallback_idle_timeout(),
-                                    )
-                                    .await;
-                                }
-                                // The signal arrived but we hold no retained QUIC
-                                // (config asymmetry / probe not Verified): fall
-                                // through to the TCP mux path below, which treats the
-                                // lone Cover frame as a no-op.
-                            }
-                            // Not the QUIC fast plane (no retained QUIC, or the first
-                            // record is real TCP mux frames): release any retained QUIC
-                            // and relay over TCP mux, byte-identical to before.
-                            drop_retained_quic(retained_quic);
                             server_seal.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
                             return run_authenticated_mux_data_mode(
                                 client_records,
@@ -4283,7 +3556,6 @@ async fn run_authenticated_data_mode(
                                 resolve_single_stream_connect_target(
                                     first_payload,
                                     fixed_data_target,
-                                    retained_quic.is_none(),
                                 )?;
                             let target = connect_outbound_target(
                                 &target_addr,
@@ -4304,7 +3576,6 @@ async fn run_authenticated_data_mode(
                         let (target_read, target_write) = match connect_target {
                             Ok(halves) => halves,
                             Err(err) => {
-                                drop_retained_quic(retained_quic.take());
                                 graceful_close_client_halves(client_records, client_write).await;
                                 return Err(err);
                             }
@@ -4320,7 +3591,6 @@ async fn run_authenticated_data_mode(
                             timing,
                             cover,
                             chunk_size: max_plaintext_len(traffic.max_padding),
-                            retained_quic,
                             cid,
                         }
                         .run()
@@ -4701,13 +3971,12 @@ fn resolve_connect_target<'a>(
 }
 
 /// Like [`resolve_connect_target`] for single-stream relays, additionally
-/// enforcing the `PX1C` authenticated-EOF capability trailer on plain TCP
-/// (`require_auth_eof == true`) so mixed-version peers fail closed before
-/// opening a target rather than silently corrupting half-closed streams.
+/// enforcing the `PX1C` authenticated-EOF capability trailer, so a peer without it
+/// fails closed before a target is opened rather than silently corrupting
+/// half-closed streams.
 fn resolve_single_stream_connect_target<'a>(
     first_payload: &'a mut [u8],
     fixed_data_target: Option<&str>,
-    require_auth_eof: bool,
 ) -> Result<(String, TargetSource, &'a mut [u8]), HandshakeServerError> {
     crate::process_hardening::exclude_from_core_dump(
         "connect_request.first_payload",
@@ -4715,7 +3984,7 @@ fn resolve_single_stream_connect_target<'a>(
     );
     match ConnectRequest::decode_ref_with_auth_eof(first_payload) {
         Ok((request, auth_eof)) => {
-            if auth_eof != require_auth_eof {
+            if !auth_eof {
                 return Err(HandshakeServerError::ConnectRequest(
                     ConnectRequestError::InvalidPayloadLength,
                 ));
@@ -4726,7 +3995,7 @@ fn resolve_single_stream_connect_target<'a>(
                 Some(fixed) => (fixed.to_owned(), TargetSource::OperatorFixed),
                 None => (request.target(), TargetSource::ClientChosen),
             };
-            let end = first_payload.len().saturating_sub(usize::from(auth_eof));
+            let end = first_payload.len() - 1;
             let start = end.saturating_sub(payload_len);
             let initial_payload = &mut first_payload[start..end];
             crate::process_hardening::exclude_from_core_dump(
@@ -4734,20 +4003,6 @@ fn resolve_single_stream_connect_target<'a>(
                 initial_payload,
             );
             Ok((target, source, initial_payload))
-        }
-        Err(ConnectRequestError::BadMagic | ConnectRequestError::Truncated)
-            if !require_auth_eof =>
-        {
-            let target = fixed_data_target.ok_or(HandshakeServerError::MissingConnectTarget)?;
-            crate::process_hardening::exclude_from_core_dump(
-                "connect_request.fixed_target_payload",
-                first_payload,
-            );
-            Ok((
-                target.to_owned(),
-                TargetSource::OperatorFixed,
-                first_payload,
-            ))
         }
         Err(err) => Err(HandshakeServerError::ConnectRequest(err)),
     }
@@ -5346,255 +4601,8 @@ struct DataRelay {
     timing: TimingProfile,
     cover: CoverTrafficProfile,
     chunk_size: usize,
-    /// Retained QUIC fast-plane endpoint + probed connection (with its HTTP/3
-    /// stream set) when the client's probe was Verified. `Some` => carry the relay
-    /// over the SAME request bidi (DATA-framed); `None` => the relay stays on the
-    /// TCP record legs exactly as before this slice.
-    retained_quic: Option<ServerProbedQuic>,
     cid: u64,
 }
-
-/// Cross-side carrier decision at the PX1P retention gate (L-7). Both ends gate
-/// the relay carrier on the SAME signal (the client's reported probe status), so
-/// the server's local view must agree. The one state that can DESYNC is a Verified
-/// ack with no retained connection: the client has already committed its relay to
-/// QUIC (and will hard-error if the stream never materializes), so the server must
-/// reset too rather than silently fall back to TCP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UdpRetentionDecision {
-    /// Verified + we still hold the connection: carry the relay over QUIC.
-    Retain,
-    /// Verified but the probed connection was lost (probe budget elapsed after
-    /// serve_probe queued its echo): reset so both ends fail identically.
-    HardFail,
-    /// Not Verified: the client also stays on TCP. Drop the conn, close, continue.
-    StayOnTcp,
-}
-
-fn udp_retention_decision(
-    ack_status: Option<crate::protocol::command::UdpProbeStatus>,
-    have_probed_conn: bool,
-) -> UdpRetentionDecision {
-    use crate::protocol::command::UdpProbeStatus;
-    match (ack_status, have_probed_conn) {
-        (Some(UdpProbeStatus::Verified), true) => UdpRetentionDecision::Retain,
-        (Some(UdpProbeStatus::Verified), false) => UdpRetentionDecision::HardFail,
-        _ => UdpRetentionDecision::StayOnTcp,
-    }
-}
-
-/// Accept the QUIC connection for the fast-plane probe, but ONLY from the
-/// authenticated TCP peer's source IP (L-6). The ephemeral endpoint is reachable
-/// by anyone who learns the port, so a racing/off-path connector could otherwise
-/// steal the single accept slot and force a TCP downgrade. Connectors from a
-/// different source IP are `ignore()`d — dropped WITHOUT a response packet, so the
-/// "nothing here" probe-resistance posture is preserved (a `refuse()` would emit
-/// an observable CONNECTION_CLOSE). `serve_probe` still gates authenticity on the
-/// exporter-bound token, so a peer that spoofs the IP cannot pass; this only closes
-/// the free downgrade. `expect_ip == None` fails closed (declines the QUIC offer;
-/// the session stays on TCP). The caller wraps this in the probe-budget timeout,
-/// which bounds the loop.
-/// The QUIC fast-plane connection the server accepted and probed, together with
-/// the HTTP/3 stream set established during the probe. On the Verified retain path
-/// these are kept alive (with the endpoint) for the single-Connect relay, which
-/// continues on the SAME request bidi (`relay_send`/`relay_recv`). The control +
-/// encoder uni streams (`h3_control`) must stay open per RFC 9114 §6.2.1.
-struct ServerProbedQuic {
-    conn: crate::transport::udp::quic::endpoint::Connection,
-    h3_control: crate::transport::udp::h3::H3ControlStreams,
-    relay_send: crate::transport::udp::quic::endpoint::SendStream,
-    relay_recv: crate::transport::udp::quic::endpoint::RecvStream,
-}
-
-/// Per-session ephemeral accept path: loop `accept()` with the L-6 source-IP filter
-/// to pick the authenticated peer's connection, then serve the probe on it. Retained
-/// as a focused test of the accept-loop + [`serve_probed_quic_on_conn`]; the live
-/// runtime now routes through the stable carrier (which does its own IP check before
-/// calling `serve_probed_quic_on_conn`), so this is exercised only by tests.
-#[cfg(test)]
-async fn accept_probed_quic_from_peer(
-    udp_ep: &crate::transport::udp::quic::endpoint::Endpoint,
-    expect_ip: Option<std::net::IpAddr>,
-    sandwich_secret: &[u8],
-    offer_id: &[u8; 16],
-    cid: u64,
-    deadline: Instant,
-) -> Option<ServerProbedQuic> {
-    // Fail closed: if the authenticated TCP peer IP could not be determined, do
-    // not accept a fast-plane QUIC connection from any source (which would let a
-    // racing off-path connector occupy the single accept slot and force a TCP
-    // downgrade). Staying on TCP is the safe fallback.
-    let Some(expect_ip) = expect_ip else {
-        tracing::warn!(
-            cid,
-            "peer IP unknown; declining fast-plane QUIC (fail closed)"
-        );
-        return None;
-    };
-    // L-6 source-IP filter: the ephemeral endpoint is reachable by anyone who
-    // learns the port, so accept ONLY a connection whose source IP matches the
-    // authenticated TCP peer. A connection from any other IP is an off-path racer
-    // trying to steal the single accept slot and force a TCP downgrade — drop it
-    // SILENTLY (no CONNECTION_CLOSE, so the port stays unobservable; the dropped
-    // connection idle-times-out in the endpoint) and keep waiting. The whole call
-    // is bounded by `probe_budget` at the call site, so a flood of mismatched
-    // connectors just times out to a safe TCP fallback.
-    let conn = loop {
-        let c = udp_ep.accept().await?;
-        if c.remote_address().ip() == expect_ip {
-            break c;
-        }
-        tracing::debug!(
-            cid,
-            peer = %c.remote_address(),
-            "declining fast-plane QUIC from an unexpected source IP (L-6)"
-        );
-        drop(c); // silent: no CONNECTION_CLOSE on the wire (no response oracle)
-    };
-
-    serve_probed_quic_on_conn(conn, sandwich_secret, offer_id, cid, deadline).await
-}
-
-/// Serve the H3 reachability probe on an already-accepted (and source-IP-validated)
-/// fast-plane connection: open the control stream, accept + serve the request bidi,
-/// open the encoder stream, verify the client's Safari-27 H3 SETTINGS, and return the
-/// retained streams. Shared by the per-session ephemeral accept path
-/// ([`accept_probed_quic_from_peer`]) and the stable carrier handoff (which performs
-/// its own source-IP check on the routed connection before calling this).
-async fn serve_probed_quic_on_conn(
-    conn: crate::transport::udp::quic::endpoint::Connection,
-    sandwich_secret: &[u8],
-    offer_id: &[u8; 16],
-    cid: u64,
-    deadline: Instant,
-) -> Option<ServerProbedQuic> {
-    // The carrier handoff and every H3 operation share one absolute deadline.
-    // Dropping our Connection handle does not close the custom QUIC transport,
-    // so retain a handle and explicitly close on timeout or failed negotiation.
-    // The timed future is polled inline: cancellation leaves no probe task behind.
-    let probe = negotiate_probed_quic_on_conn(conn.clone(), sandwich_secret, offer_id, cid);
-    match timeout_at(deadline, probe).await {
-        Ok(Some(probed)) => Some(probed),
-        result => {
-            let reason: &[u8] = if result.is_err() {
-                tracing::debug!(
-                    cid,
-                    "udp H3 negotiation deadline reached; declining fast plane"
-                );
-                b"probe-timeout"
-            } else {
-                b"probe-failed"
-            };
-            conn.close(0u32.into(), reason);
-            None
-        }
-    }
-}
-
-async fn negotiate_probed_quic_on_conn(
-    conn: crate::transport::udp::quic::endpoint::Connection,
-    sandwich_secret: &[u8],
-    offer_id: &[u8; 16],
-    cid: u64,
-) -> Option<ServerProbedQuic> {
-    // H3 stream order mirrors the client: open this endpoint's control stream
-    // (SETTINGS) first, accept the client's request bidi and serve the bidi
-    // probe (HEADERS + DATA), then open the QPACK encoder stream. The
-    // exporter-bound auth inside `serve_probe_over_bidi` is unchanged; only the
-    // carrier is H3 framing. A failure to open a control stream means the QUIC
-    // connection is unusable for H3 — decline (stay on TCP).
-    //
-    // ACTIVE-PROBING (resolved by the stable carrier): this is reached ONLY for a
-    // connection the carrier already marker-terminated — i.e. a genuine ParallaX
-    // client that proved knowledge of the PSK + the server's static X25519 key in its
-    // first Initial. Every unauthenticated v1 Initial (no / forged / replayed marker)
-    // is spliced verbatim to the real origin at datagram zero, BEFORE any ParallaX
-    // QUIC byte is emitted, so an active prober reads the TRUE origin's SETTINGS +
-    // auth-failure behaviour, never this code path. The Safari-27 *client* SETTINGS
-    // sent here are therefore seen only by our own client (which expects them — the
-    // LOCKSTEP below); they are not an origin-facing tell, and "drop on H3-probe
-    // failure" only ever drops our own misbehaving client (a prober was already
-    // spliced), so it matches no origin a prober can compare against.
-    let control_send = crate::transport::udp::h3::open_h3_control_stream(&conn)
-        .await
-        .ok()?;
-    let (mut relay_send, mut relay_recv) = conn.accept_bi().await?;
-    if let Err(err) = crate::transport::udp::probe::serve_probe_over_bidi(
-        &conn,
-        &mut relay_send,
-        &mut relay_recv,
-        sandwich_secret,
-        offer_id,
-    )
-    .await
-    {
-        // A malformed probe means the client's probe will be Failed and it will
-        // report PX1P=Failed -> the retention gate keeps the session on TCP, so
-        // returning the (now-suspect) streams is harmless. Log and continue:
-        // parity with the uni `serve_probe`.
-        tracing::debug!(cid, error = %err, "udp serve_probe_over_bidi failed");
-    }
-    let encoder_send = crate::transport::udp::h3::open_h3_encoder_stream(&conn)
-        .await
-        .ok()?;
-    // Read + verify the client's H3 SETTINGS off its control stream (opened
-    // before the bidi probe, so already in flight; no deadlock). A client that
-    // does not advertise Safari-27's SETTINGS is a protocol divergence; decline
-    // (return None) so the session stays on TCP — the client, having seen a
-    // Verified probe response, reports PX1P=Verified and the retention gate's
-    // HardFail arm resets both ends cleanly.
-    //
-    // LOCKSTEP: this requires the client's SETTINGS to be Safari-27-SHAPED — the
-    // two QPACK params exact, the GREASE setting per-connection random so only its
-    // reserved form is checked (see `is_safari27_settings`). The client sends those
-    // (client runtime SETTINGS check). Both ends keep the Safari-27 client shape:
-    // since the carrier already spliced every unauthenticated Initial to the origin,
-    // this SETTINGS exchange happens only between our own client and server (a prober
-    // sees the TRUE origin's SETTINGS via the splice, never these), so the two sides
-    // simply have to agree — they do.
-    match crate::transport::udp::h3::read_peer_h3_settings(&conn).await {
-        Ok(settings) if crate::fingerprint::http3::is_safari27_settings(&settings) => {}
-        _ => {
-            tracing::debug!(
-                cid,
-                "client H3 SETTINGS missing/mismatched; declining fast plane"
-            );
-            return None;
-        }
-    }
-    Some(ServerProbedQuic {
-        conn,
-        h3_control: crate::transport::udp::h3::H3ControlStreams::new(control_send, encoder_send),
-        relay_send,
-        relay_recv,
-    })
-}
-
-/// Drops a retained QUIC endpoint + connection (and its held H3 streams),
-/// application-closing the connection promptly so no idle fast-plane connection
-/// lingers when a dispatch path (Mux/SpeedTest) stays on TCP. A bare drop would
-/// also close it, but the explicit close gives the peer an immediate
-/// CONNECTION_CLOSE rather than waiting for an idle timeout. The shared carrier
-/// endpoint is process-wide and is never closed here.
-fn drop_retained_quic(retained: Option<ServerProbedQuic>) {
-    if let Some(probed) = retained {
-        probed.conn.close(0u32.into(), b"tcp-path");
-    }
-}
-
-/// Bound on the two PX1G control-plane reads (the PX1P probe-ack and the real
-/// first-command re-read) that run WHILE the server is holding the ephemeral QUIC
-/// endpoint (a live UDP-socket fd) and the accepted `quinn::Connection`. These
-/// reads are reached ONLY on the UDP-negotiated path; without a bound a
-/// misbehaving authenticated client that sends PX1G, lets the server bind+offer+
-/// accept, then withholds PX1P (or the real command) would pin the UDP fd +
-/// connection indefinitely (quinn's keep-alive masks the idle timeout, so the
-/// connection would not self-collect). On timeout the server eagerly closes
-/// whatever QUIC resources it holds (releasing the UDP fd promptly) and fails the
-/// connection. A real client always sends both records immediately, so this never
-/// trips a legitimate peer. The non-PX1G first-command read elsewhere is NOT
-/// affected, so the udp-off baseline is byte-identical.
-const PX1_CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Bound on a single client->target mux write (H-3). The mux reader loop
 /// processes every substream's frames serially, so a wedged target — its kernel
@@ -5630,22 +4638,6 @@ const SERVER_MUX_STALL_RESET_GRACE: Duration = Duration::from_secs(2);
 /// Longest an Open at the stream cap waits for a stream the client already ended.
 /// The ended task normally exits within one scheduler turn.
 const SERVER_MUX_ENDED_STREAM_GRACE: Duration = Duration::from_millis(100);
-
-/// Brief grace, applied AFTER the teardown DONE `select!` returns its
-/// `conn.closed()` sentinel, for the reliable TCP DONE to arrive. The peer sends
-/// its DONE over the TCP control stream and THEN closes the QUIC connection; the
-/// CONNECTION_CLOSE can reorder ahead of the already-sent TCP DONE bytes, so the
-/// biased select can take the `conn.closed()` arm even though a fully-successful
-/// relay's DONE is in flight. No data is lost (the app already has everything),
-/// but it would spuriously error without this grace. Small: the DONE was sent
-/// before the peer closed, so it is at most one TCP delivery away.
-const QUIC_RELAY_DONE_GRACE: Duration = Duration::from_secs(2);
-
-/// Generous backstop on the teardown DONE read (see the client-side twin). The
-/// read is primarily bounded on connection liveness, but the 15s keep-alive masks
-/// the idle timeout for an alive-but-stuck peer, so without a backstop a completed
-/// side could park in the DONE handshake indefinitely, pinning the connection.
-const QUIC_RELAY_DONE_BACKSTOP: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy)]
 struct ServerMuxContext<'a> {
@@ -6577,184 +5569,12 @@ impl DataRelay {
             timing,
             cover,
             chunk_size,
-            retained_quic,
             cid,
         } = self;
         let target_buf = ZeroizePrefixBuf::new(relay_read_buffer_len(chunk_size));
 
-        // QUIC fast-plane path: the client (the bidi opener) ran the probe over an
-        // HTTP/3 request bidi during establishment and committed its relay to that
-        // SAME stream, so the server already holds the bidi (`relay_send`/
-        // `relay_recv`) and its H3 control set. The relay continues on the request
-        // bidi, DATA-framed. The endpoint + connection + control streams are held
-        // alive for the whole relay. Direction mapping: the bidi's (send =
-        // server->client, recv = client->server), so server_download (server->
-        // client) writes the SendStream and server_upload (client->server) reads
-        // the RecvStream.
-        if let Some(probed) = retained_quic {
-            let ServerProbedQuic {
-                conn,
-                h3_control,
-                relay_send,
-                relay_recv,
-            } = probed;
-            conn.watch_relay_path(relay_send.id());
-            // Hold the connection + H3 control streams alive across the relay.
-            // `_h3_control` must not drop early (the control/encoder uni streams must
-            // stay open per RFC 9114 §6.2.1). The carrier endpoint is process-wide.
-            let _h3_control = h3_control;
-            // Keep the TCP control halves alive for the relay's duration so the
-            // outer TCP connection stays open (the client likewise holds its TCP
-            // halves). They carry no relay DATA, but they DO carry the teardown
-            // DONE handshake: the TCP control stream is reliable and independent
-            // of the QUIC connection close, so it coordinates a safe,
-            // truncation-free teardown after the QUIC relay finishes.
-            // `client_records` is read for the client's DONE; `client_write`
-            // needs `mut` to write our DONE marker.
-            let mut client_records = client_records;
-            let mut client_write = client_write;
-            // Idle backstop shared by both QUIC relay directions (main's DoS
-            // hardening, carried onto the fast plane): a silent-but-open target
-            // must not pin the connection slot, the fds, and the per-source/global
-            // permits forever. Only real payload bytes (either direction) reset the
-            // clock. The QUIC connection's own idle-timeout is a separate, coarser
-            // bound; this is the operator-tunable backstop that matches the TCP
-            // path's behavior.
-            let activity: RelayActivity = Arc::new(AtomicU64::new(relay_now_millis()));
-            let idle_timeout = fallback_idle_timeout();
-
-            tracing::info!(
-                cid,
-                "QUIC fast-plane relay continuing on the H3 request bidi (DATA-framed)"
-            );
-            // The relay legs wrap each record batch in an H3 DATA frame and strip
-            // DATA headers on read. No accept_bi / trigger / SETTINGS read is needed
-            // here — the probe established and rendezvoused the bidi already.
-            let mut quic_reader = H3DataFrameLegReader::buffered(relay_recv);
-            let mut quic_writer = H3DataFrameLegWriter(relay_send);
-            let upload = server_upload_loop(
-                &mut quic_reader,
-                target_write,
-                client_open,
-                activity.clone(),
-                cid,
-                idle_timeout,
-            );
-            let download = server_download_loop_with_idle_timeout(
-                target_read,
-                &mut quic_writer,
-                server_seal,
-                target_buf,
-                timing,
-                cover,
-                activity.clone(),
-                cid,
-                idle_timeout,
-            );
-            // Application-level DONE handshake over the reliable TCP
-            // control stream. quinn 0.11.9's `Connection::close` ABANDONS
-            // undelivered stream data, and `finish`/`stopped` only signal
-            // FIN / ack -- none prove the PEER's application consumed every
-            // byte. The earlier fixed 5s `conn.closed()` grace was also
-            // wrong: it dropped a HEALTHY large/slow server->client
-            // download whose client took >5s to drain to a slow local app.
-            // Instead:
-            //   1. Our `try_join` Ok means BOTH directions finished here --
-            //      we sent our FIN (download) AND fully drained the
-            //      client->server stream to the target (upload). The loops
-            //      hand back their owned codecs.
-            //   2. We seal a DONE marker on the SAME server->client (send)
-            //      codec -- its next sequence number -- and write it over the
-            //      TCP control stream, then flush.
-            //   3. We BLOCK reading exactly one record over the TCP
-            //      control stream and open it on the SAME client->server
-            //      (recv) codec; that is the client's DONE. The read is
-            //      bounded on CONNECTION LIVENESS, not a wall clock: we
-            //      `select!` it against `conn.closed()`. Because we have NOT
-            //      closed the QUIC connection yet, it stays alive while we
-            //      block, so the client keeps draining our download tail
-            //      (kept up by the 15s keep-alive PINGs) for as long as it
-            //      legitimately needs -- a multi-minute drain is fine, with
-            //      no fixed cap to truncate a slow-but-alive client. Only if
-            //      the client genuinely vanishes does the QUIC connection
-            //      idle-time-out (~60s, configured), resolving
-            //      `conn.closed()` into a clean Err.
-            //   4. Receiving the client's DONE proves the client fully
-            //      drained every byte we sent, so nothing is in flight --
-            //      only THEN do we close.
-            // On any relay error, or any DONE seal/write/read/liveness/open/
-            // marker mismatch, we close and return Err: a clean, VISIBLE
-            // reset (the accepted v1 failure mode), never a silent success.
-            //
-            // The whole relay is additionally bounded by the idle backstop
-            // (main's DoS hardening): if neither direction moves a real
-            // payload byte for `idle_timeout`, the watchdog fires, we close
-            // the QUIC connection, and return Ok WITHOUT the DONE handshake
-            // (a forced teardown -- a genuinely-idle relay has nothing left
-            // to drain). A live-but-slow drain keeps bumping `activity`, so
-            // the backstop never truncates it.
-            let relay = async { tokio::try_join!(upload, download) };
-            let relay_outcome = tokio::select! {
-                () = conn.wait_relay_failure() => {
-                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, "QUIC carrier failed during relay").into());
-                }
-                joined = relay => Some(joined),
-                _ = relay_idle_watchdog(activity, idle_timeout) => {
-                    tracing::debug!(
-                        cid,
-                        "QUIC fast-plane relay idle backstop reached; tearing down"
-                    );
-                    None
-                }
-            };
-            let join_result = match relay_outcome {
-                Some(joined) => joined,
-                None => {
-                    conn.close(RELAY_IDLE_CLOSE_CODE.into(), b"relay-idle");
-                    return Ok(());
-                }
-            };
-            match join_result {
-                Ok((mut client_open, mut server_seal)) => {
-                    let result = server_exchange_quic_done(
-                        &conn,
-                        &mut client_write,
-                        &mut client_records,
-                        &mut server_seal,
-                        &mut client_open,
-                        cid,
-                    )
-                    .await;
-                    match result {
-                        Ok(()) => {
-                            conn.close(0u32.into(), b"relay-done");
-                            return Ok(());
-                        }
-                        Err(err) => {
-                            conn.close(0u32.into(), b"relay-done-failed");
-                            return Err(err);
-                        }
-                    }
-                }
-                Err(err) => {
-                    // If the peer's own idle watchdog fired first it
-                    // surfaces as a connection error here; recognize that
-                    // benign mutual idle teardown and return Ok rather than
-                    // a relay failure (symmetric outcome regardless of which
-                    // side's watchdog fires first).
-                    if is_peer_idle_close(&conn) {
-                        return Ok(());
-                    }
-                    conn.close(0u32.into(), b"relay-error");
-                    return Err(err);
-                }
-            }
-        }
-
-        // No retained QUIC connection: TCP record legs, byte-identical to before
-        // this slice. The idle backstop (main's DoS hardening) bounds the relay so
-        // a silent target cannot pin resources forever; only real payload bytes
-        // (either direction) reset the clock.
+        // The idle backstop bounds the relay so a silent target cannot pin resources
+        // forever; only real payload bytes (either direction) reset the clock.
         let activity: RelayActivity = Arc::new(AtomicU64::new(relay_now_millis()));
         let idle_timeout = fallback_idle_timeout();
         let mut client_reader = TcpLegReader(client_records);
@@ -6781,7 +5601,7 @@ impl DataRelay {
             );
             tokio::select! {
                 res = async {
-                    tokio::try_join!(upload, download).map(|(_client_open, _server_seal)| ())
+                    tokio::try_join!(upload, download).map(|_| ())
                 } => (res, false),
                 _ = relay_idle_watchdog(activity, idle_timeout) => {
                     tracing::debug!(cid, "authenticated relay idle backstop reached; tearing down");
@@ -6797,120 +5617,6 @@ impl DataRelay {
         }
         result
     }
-}
-
-/// Performs the server side of the QUIC fast-plane teardown DONE handshake over
-/// the held TCP control stream halves, using the SAME per-direction session
-/// codecs the relay used so the sequence numbers continue uninterrupted. It
-/// seals and writes our DONE, then reads, opens, and verifies the client's DONE.
-/// The DONE read is bounded on CONNECTION LIVENESS (`conn.closed()`), not a wall
-/// clock, so a slow-but-alive client draining a large download tail is never
-/// truncated. Returns Ok only when both DONEs are exchanged; the caller closes
-/// the QUIC connection afterward (on Ok) or eagerly (on Err).
-async fn server_exchange_quic_done(
-    conn: &crate::transport::udp::quic::endpoint::Connection,
-    client_write: &mut OwnedWriteHalf,
-    client_records: &mut BufferedTlsRecordReader<OwnedReadHalf>,
-    server_seal: &mut DataRecordCodec,
-    client_open: &mut DataRecordCodec,
-    cid: u64,
-) -> Result<(), HandshakeServerError> {
-    // Seal our DONE on the server->client (send) codec -- its next sequence
-    // number -- and write it over the reliable TCP control stream.
-    let mut rng = StdRng::from_entropy();
-    let done = seal_control_frame_band_shaped(server_seal, QUIC_RELAY_DONE_MARKER, &mut rng)?;
-    // Bound the DONE write+flush with the same backstop as the DONE read below: a
-    // peer that completes its data directions but then stops reading the TCP
-    // control stream must not pin the slot/fds/permits forever.
-    match tokio::time::timeout(QUIC_RELAY_DONE_BACKSTOP, async {
-        client_write.write_all(&done).await?;
-        client_write.flush().await?;
-        Ok::<(), HandshakeServerError>(())
-    })
-    .await
-    {
-        Ok(res) => res?,
-        Err(_) => {
-            tracing::warn!(cid, "QUIC fast-plane teardown DONE write backstop elapsed");
-            return Err(HandshakeServerError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "QUIC fast-plane teardown DONE write backstop elapsed",
-            )));
-        }
-    }
-
-    // Read exactly ONE record (the client's DONE) over the TCP control stream.
-    // The read is bounded on CONNECTION LIVENESS, not a wall clock: we `select!`
-    // it against `conn.closed()`. While the client is alive (actively draining our
-    // download tail + the 15s keep-alive PINGs keeping the QUIC connection up),
-    // `conn.closed()` pends and this read blocks for as long as the client
-    // legitimately needs -- a multi-minute drain is fine, with no fixed cap to
-    // truncate a slow-but-alive peer. If the client genuinely vanishes, the QUIC
-    // connection idle-times-out (~60s, configured) and `conn.closed()` resolves,
-    // yielding a clean Err. EOF on the TCP read is likewise NOT a clean close: we
-    // require the client's explicit DONE record.
-    let mut record = Vec::new();
-    // PRIMARY bound: connection liveness; BACKSTOP: generous wall-clock timeout
-    // (the keep-alive masks the idle timeout for an alive-but-stuck peer).
-    //
-    // The inner select yields a SENTINEL rather than concluding: `Ok(true)` means
-    // the DONE record was read into `record`; `Ok(false)` means `conn.closed()`
-    // fired first. The grace read runs AFTER the select returns (so the
-    // `client_records`/`record` borrows the select held are released -- no double-
-    // mutable borrow) to absorb a teardown reorder: the client sends its DONE over
-    // the reliable TCP control stream and THEN closes the QUIC connection, so the
-    // CONNECTION_CLOSE can reorder ahead of the already-sent TCP DONE bytes and
-    // trip the `conn.closed()` arm even on a fully-successful relay. No data is
-    // lost; the grace just lets the in-flight DONE land before concluding failure.
-    let read_done = async {
-        tokio::select! {
-            // `biased`: poll the DONE read FIRST so an already-arrived peer DONE wins
-            // over a concurrently-ready `conn.closed()` (the client sends its DONE
-            // over TCP then closes the QUIC connection).
-            biased;
-            res = client_records.read_record_into(&mut record) => res.map(|()| true).map_err(HandshakeServerError::Io),
-            _ = crate::transport::udp::endpoint::conn_closed(conn) => Ok(false),
-        }
-    };
-    let done_read = match tokio::time::timeout(QUIC_RELAY_DONE_BACKSTOP, read_done).await {
-        Ok(res) => res?,
-        Err(_) => {
-            tracing::warn!(cid, "QUIC fast-plane teardown DONE backstop elapsed");
-            return Err(HandshakeServerError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "QUIC fast-plane teardown DONE backstop elapsed",
-            )));
-        }
-    };
-    if !done_read {
-        // `conn.closed()` won the select. The peer's TCP DONE was sent BEFORE it
-        // closed the QUIC connection, so give it a brief grace to arrive over the
-        // reliable control stream before concluding failure. This read runs after
-        // the select returned, so the `client_records`/`record` borrows are free.
-        match tokio::time::timeout(
-            QUIC_RELAY_DONE_GRACE,
-            client_records.read_record_into(&mut record),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            _ => {
-                return Err(HandshakeServerError::Io(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "QUIC connection closed before peer DONE",
-                )));
-            }
-        }
-    }
-    let plaintext = client_open.open_in_place_payload_range(&mut record)?;
-    if &record[plaintext] != QUIC_RELAY_DONE_MARKER {
-        tracing::warn!(cid, "QUIC fast-plane teardown DONE marker mismatch");
-        return Err(HandshakeServerError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "QUIC fast-plane teardown DONE marker mismatch",
-        )));
-    }
-    Ok(())
 }
 
 async fn run_authenticated_mux_data_mode(
@@ -6965,193 +5671,8 @@ async fn run_authenticated_mux_data_mode(
     result.map(|_| ())
 }
 
-/// Whether the TCP first record is the mux-over-QUIC mode signal: exactly one
-/// zero-stream `Cover` frame and nothing else. The client emits precisely this to
-/// say "I am multiplexing over QUIC bidis; expect no further TCP mux frames". Any
-/// other shape (real `Open`/`Data` frames, extra frames) is NOT the signal, so the
-/// server must stay on the TCP mux path and relay those frames rather than silently
-/// dropping them by switching to QUIC.
-fn is_mux_quic_signal(frames: &[MuxFrame]) -> bool {
-    matches!(
-        frames,
-        [MuxFrame {
-            stream_id: 0,
-            kind: MuxFrameKind::Cover,
-            ..
-        }]
-    )
-}
-
-/// Context for the mux-over-QUIC data mode: the per-substream key-derivation root
-/// plus the target-resolution config. Mirrors the fields [`ServerMuxContext`] needs
-/// that still apply when each substream is its own QUIC bidi (no shared frame
-/// channel / cover / chunk plumbing — those are per-substream concerns here).
-struct ServerMuxQuicContext<'a> {
-    session_keys: &'a crate::crypto::session::SessionKeys,
-    traffic: TrafficConfig,
-    fixed_data_target: Option<&'a str>,
-    allowed_targets: &'a [AllowedTarget],
-    nat64_prefixes: &'a [Nat64Prefix],
-    cid: u64,
-    admission: Option<&'a Arc<OwnedSemaphorePermit>>,
-}
-
-/// Mux-over-QUIC data mode: accept business substreams as QUIC bidis on the probed
-/// connection and relay each independently (native multiplexing — no head-of-line
-/// blocking). The TCP connection (`_client_records`/`_client_write`) is parked alive
-/// for the session so the authenticated channel stays up; all relay traffic is on
-/// QUIC. Each accepted bidi derives its own per-substream codec from the bidi's wire
-/// stream id (matching the client), reads the `ConnectRequest` as its first record,
-/// connects the target, and relays over the H3 DATA-frame legs.
-///
-/// A per-connection ceiling (`max_streams`) bounds concurrent substreams; excess
-/// bidis are reset. The accept loop ends when the client closes the connection,
-/// or when the whole-session idle backstop fires: `idle_timeout` (drawn from
-/// [`fallback_idle_timeout`] by the production call site; injected so tests can
-/// run the backstop on a short clock) bounds how long the session may sit with
-/// zero admitted and zero live substreams before it is reclaimed.
-async fn run_authenticated_mux_quic_data_mode(
-    client_records: BufferedTlsRecordReader<OwnedReadHalf>,
-    client_write: OwnedWriteHalf,
-    probed: ServerProbedQuic,
-    context: ServerMuxQuicContext<'_>,
-    idle_timeout: Duration,
-) -> Result<(), HandshakeServerError> {
-    let ServerProbedQuic {
-        conn,
-        h3_control,
-        mut relay_send,
-        relay_recv,
-    } = probed;
-    // The probe bidi carried raw H3 probe DATA; the client does not reuse it, so
-    // quiesce it (finish our send half, drop the recv half). Business substreams
-    // arrive as fresh bidis below.
-    conn.enable_mux_stream_fairness(relay_send.id());
-    conn.watch_relay_path(relay_send.id() + 4);
-    relay_send.finish();
-    drop(relay_recv);
-    // Hold the H3 control set alive for the session's duration.
-    let _h3_control = h3_control;
-
-    // Watch the parked TCP control connection in this task so cancelling the
-    // session also closes both control halves. Any TCP read result ends the
-    // whole session; per-substream teardown remains independent (QUIC FIN/RESET).
-    let mut client_read = client_records.into_inner().into_inner();
-    let _client_write = client_write;
-    let mut control_byte = [0_u8; 1];
-    let mut tasks = JoinSet::new();
-
-    let max_streams = (context.traffic.max_concurrent_streams as usize).min(SERVER_MUX_MAX_STREAMS);
-    let live = Arc::new(Semaphore::new(max_streams));
-    tracing::info!(
-        cid = context.cid,
-        "ParallaX mux-over-QUIC data mode started"
-    );
-
-    // Application-level idle backstop for the whole session, mirroring the
-    // sibling relay modes (which all bound whole-relay silence with
-    // `fallback_idle_timeout`). The QUIC connection's own idle timeout is NOT a
-    // bound here: it is refreshed by ANY received packet, and keep-alive PINGs
-    // keep both ends exchanging packets, so a client that ACKs keep-alives while
-    // opening zero substreams (and sending zero TCP bytes to trip the watcher
-    // above) would otherwise pin the connection, both fds, and the admission
-    // permit forever. The clock resets ONLY when a substream is admitted; live
-    // substreams defer expiry (each is bounded by its own idle watchdog, which
-    // releases its permit on teardown, so a later expiry still reclaims the
-    // session).
-    let idle_sleep = sleep(idle_timeout);
-    tokio::pin!(idle_sleep);
-
-    loop {
-        let accepted = tokio::select! {
-            accepted = conn.accept_bi() => accepted,
-            _ = tasks.join_next(), if !tasks.is_empty() => continue,
-            _ = client_read.read(&mut control_byte) => {
-                conn.close(0u32.into(), b"mux-session-end");
-                return Ok(());
-            },
-            _ = &mut idle_sleep => {
-                if live.available_permits() < max_streams {
-                    // Substreams are still relaying: the session is not idle.
-                    idle_sleep.as_mut().reset(Instant::now() + idle_timeout);
-                    continue;
-                }
-                tracing::debug!(
-                    cid = context.cid,
-                    "mux-over-QUIC session idle backstop reached; tearing down"
-                );
-                conn.close(RELAY_IDLE_CLOSE_CODE.into(), b"mux-idle");
-                return Ok(());
-            }
-        };
-        let Some((send, recv)) = accepted else {
-            // The QUIC connection closed (client dropped the session, surfaced via
-            // the TCP watcher, or a transport close): no further substreams.
-            return Ok(());
-        };
-        let stream_id = recv.id();
-        // Admission: cap concurrent substreams per connection. If full, reset the
-        // excess bidi (release the client's slot) rather than queue it.
-        let Ok(permit) = Arc::clone(&live).try_acquire_owned() else {
-            let mut send = send;
-            send.reset(crate::transport::udp::quic::endpoint::VarInt::from_u32(0));
-            tracing::debug!(
-                cid = context.cid,
-                stream_id,
-                "mux-over-QUIC substream cap reached; resetting bidi"
-            );
-            continue;
-        };
-        // An admitted substream is real client activity: reset the session idle
-        // clock. (Rejected bidis deliberately do not.)
-        idle_sleep.as_mut().reset(Instant::now() + idle_timeout);
-        let (client_open, server_seal) =
-            match crate::transport::udp::quic::mux::server_substream_codecs(
-                context.session_keys,
-                context.traffic,
-                stream_id,
-            ) {
-                Ok(codecs) => codecs,
-                Err(err) => {
-                    tracing::warn!(cid = context.cid, stream_id, error = %err, "substream codec derivation failed");
-                    let mut send = send;
-                    send.reset(crate::transport::udp::quic::endpoint::VarInt::from_u32(0));
-                    continue;
-                }
-            };
-        let traffic = context.traffic;
-        let fixed_data_target = context.fixed_data_target.map(str::to_owned);
-        let allowed_targets = context.allowed_targets.to_vec();
-        let nat64_prefixes = context.nat64_prefixes.to_vec();
-        let cid = context.cid;
-        let substream_conn = conn.clone();
-        let admission = context.admission.cloned();
-        tasks.spawn(async move {
-            let _admission = admission;
-            let _permit = permit;
-            if let Err(err) = serve_mux_quic_substream(
-                substream_conn,
-                send,
-                recv,
-                client_open,
-                server_seal,
-                traffic,
-                fixed_data_target.as_deref(),
-                &allowed_targets,
-                &nat64_prefixes,
-                cid,
-                stream_id,
-            )
-            .await
-            {
-                tracing::debug!(cid, stream_id, error = %err, "mux-over-QUIC substream ended");
-            }
-        });
-    }
-}
-
 /// Arm the reset before forwarding any bytes. The guard stays armed across
-/// the initial write, the QUIC response HEADERS and the upload loop.
+/// the initial write and the upload loop.
 async fn write_initial_target_payload(
     target: TcpStream,
     initial_payload: &mut [u8],
@@ -7176,247 +5697,6 @@ async fn write_initial_target_payload(
     initial_payload.zeroize();
     result?;
     Ok((read, guard))
-}
-
-/// Bounds the HTTP/3 response HEADERS write on a newly-connected QUIC business
-/// substream so exhausted aggregate QUIC send capacity cannot pin the handler
-/// and defer session idle expiry before the substream watchdog starts.
-async fn write_business_response_headers_bounded(
-    send: &mut crate::transport::udp::quic::endpoint::SendStream,
-    write_timeout: Duration,
-) -> Result<(), HandshakeServerError> {
-    match timeout(
-        write_timeout,
-        crate::transport::udp::h3::write_business_response_headers(send),
-    )
-    .await
-    {
-        Ok(res) => res.map_err(HandshakeServerError::Io),
-        Err(_) => Err(HandshakeServerError::Io(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "mux-over-QUIC substream response HEADERS write timed out",
-        ))),
-    }
-}
-
-/// Relay one mux-over-QUIC substream: read the `ConnectRequest` first record off
-/// the bidi (under the per-substream codec), connect the target, then run the
-/// upload/download loops over the H3 DATA-frame legs. Teardown is per-stream: a
-/// clean finish on the server's send half, a `RESET_STREAM` on error.
-#[allow(clippy::too_many_arguments)]
-async fn serve_mux_quic_substream(
-    conn: crate::transport::udp::quic::endpoint::Connection,
-    send: crate::transport::udp::quic::endpoint::SendStream,
-    recv: crate::transport::udp::quic::endpoint::RecvStream,
-    client_open: DataRecordCodec,
-    server_seal: DataRecordCodec,
-    traffic: TrafficConfig,
-    fixed_data_target: Option<&str>,
-    allowed_targets: &[AllowedTarget],
-    nat64_prefixes: &[Nat64Prefix],
-    cid: u64,
-    stream_id: u64,
-) -> Result<(), HandshakeServerError> {
-    serve_mux_quic_substream_with_timeouts(
-        conn,
-        send,
-        recv,
-        client_open,
-        server_seal,
-        traffic,
-        fixed_data_target,
-        allowed_targets,
-        nat64_prefixes,
-        cid,
-        stream_id,
-        MUX_TARGET_WRITE_TIMEOUT,
-        PX1_CONTROL_READ_TIMEOUT,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_mux_quic_substream_with_timeouts(
-    conn: crate::transport::udp::quic::endpoint::Connection,
-    send: crate::transport::udp::quic::endpoint::SendStream,
-    recv: crate::transport::udp::quic::endpoint::RecvStream,
-    client_open: DataRecordCodec,
-    server_seal: DataRecordCodec,
-    traffic: TrafficConfig,
-    fixed_data_target: Option<&str>,
-    allowed_targets: &[AllowedTarget],
-    nat64_prefixes: &[Nat64Prefix],
-    cid: u64,
-    stream_id: u64,
-    target_write_timeout: Duration,
-    response_headers_timeout: Duration,
-) -> Result<(), HandshakeServerError> {
-    // Any failure (a withheld/garbled ConnectRequest, a target-connect error, a
-    // mid-relay fault, or an idle teardown) must RESET_STREAM so the peer sees a
-    // prompt reset instead of waiting on the connection idle-timeout. The send half
-    // is moved into the relay writer below, so reset by id via the connection. A
-    // clean relay finish already FINs the stream inside the download loop, so the
-    // reset on the Ok path is a no-op.
-    let result = serve_mux_quic_substream_inner(
-        send,
-        recv,
-        client_open,
-        server_seal,
-        traffic,
-        fixed_data_target,
-        allowed_targets,
-        nat64_prefixes,
-        cid,
-        stream_id,
-        target_write_timeout,
-        response_headers_timeout,
-    )
-    .await;
-    // Reset unless the relay finished cleanly (`Ok(true)`): an error or an idle
-    // teardown (`Ok(false)`) RESET_STREAMs so the peer recovers promptly.
-    let clean_finish = matches!(result, Ok(true));
-    if !clean_finish {
-        conn.reset_stream(
-            stream_id,
-            crate::transport::udp::quic::endpoint::VarInt::from_u32(0),
-        );
-    }
-    result.map(|_| ())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_mux_quic_substream_inner(
-    mut send: crate::transport::udp::quic::endpoint::SendStream,
-    mut recv: crate::transport::udp::quic::endpoint::RecvStream,
-    mut client_open: DataRecordCodec,
-    server_seal: DataRecordCodec,
-    traffic: TrafficConfig,
-    fixed_data_target: Option<&str>,
-    allowed_targets: &[AllowedTarget],
-    nat64_prefixes: &[Nat64Prefix],
-    cid: u64,
-    stream_id: u64,
-    target_write_timeout: Duration,
-    response_headers_timeout: Duration,
-) -> Result<bool, HandshakeServerError> {
-    use crate::transport::udp::h3::read_business_request_headers;
-
-    let chunk_size = max_plaintext_len(traffic.max_padding);
-
-    // A business bidi opens with a Safari-27 request HEADERS frame (browser-plausible
-    // HTTP/3 request lifecycle) before its relay DATA frames. Read+validate it off
-    // the raw recv BEFORE wrapping the rest of the stream in the DATA-frame de-framer.
-    // BOUNDED by the same control-read timeout as the ConnectRequest below: a client
-    // that opens a bidi but never sends HEADERS must not pin this task + its permit.
-    match tokio::time::timeout(
-        PX1_CONTROL_READ_TIMEOUT,
-        read_business_request_headers(&mut recv),
-    )
-    .await
-    {
-        Ok(res) => res.map_err(HandshakeServerError::Io)?,
-        Err(_) => {
-            return Err(HandshakeServerError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "mux-over-QUIC substream request HEADERS read timed out",
-            )));
-        }
-    }
-
-    let mut client_reader = H3DataFrameLegReader::buffered(recv);
-
-    // First record on the substream: the ConnectRequest (mirrors MuxFrame::Open).
-    // BOUNDED: a client that opens a bidi but withholds its ConnectRequest would
-    // otherwise pin this task + its admission permit indefinitely. Same bound the
-    // TCP path's real-first-command read uses (`PX1_CONTROL_READ_TIMEOUT`).
-    let mut first_record = Vec::new();
-    match tokio::time::timeout(
-        PX1_CONTROL_READ_TIMEOUT,
-        client_reader.read_record_into(&mut first_record),
-    )
-    .await
-    {
-        Ok(res) => res.map_err(HandshakeServerError::Io)?,
-        Err(_) => {
-            return Err(HandshakeServerError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "mux-over-QUIC substream ConnectRequest read timed out",
-            )));
-        }
-    }
-    let first_range = client_open.open_in_place_payload_range(&mut first_record)?;
-    // PX1A datagram streams exist only on the TCP plane (SPEC §6.7); reset one
-    // here rather than letting a fixed `data_target` treat it as raw bytes.
-    if UdpAssociateRequest::has_magic(&first_record[first_range.clone()]) {
-        return Err(HandshakeServerError::Io(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "UDP association is not defined on the QUIC plane",
-        )));
-    }
-    let (target_addr, target_source, initial_payload) =
-        resolve_connect_target(&mut first_record[first_range], fixed_data_target)?;
-    let target =
-        connect_outbound_target(&target_addr, target_source, allowed_targets, nat64_prefixes)
-            .await?;
-    tune_tcp_stream(&target)?;
-    let (target_read, target_write) =
-        write_initial_target_payload(target, initial_payload, target_write_timeout).await?;
-
-    // Answer with the `:status 200` response HEADERS frame before the download DATA
-    // frames, completing the browser-plausible request/response lifecycle (the
-    // client opened the bidi with request HEADERS). Sent only after the target
-    // connect succeeds, mirroring a real origin emitting response headers once it
-    // has something to serve.
-    write_business_response_headers_bounded(&mut send, response_headers_timeout).await?;
-
-    let activity: RelayActivity = Arc::new(AtomicU64::new(relay_now_millis()));
-    let idle_timeout = fallback_idle_timeout();
-    let timing = TimingProfile::from_config(traffic);
-    let cover = CoverTrafficProfile::from_config(traffic);
-    let target_buf = ZeroizePrefixBuf::new(relay_read_buffer_len(chunk_size));
-    let mut server_seal = server_seal;
-    server_seal.set_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
-
-    // Direction mapping mirrors the single-Connect QUIC relay: the bidi's recv is
-    // client->server (upload to target), its send is server->client (download).
-    let mut client_reader = client_reader;
-    let mut quic_writer = H3DataFrameLegWriter(send);
-    let upload = server_upload_loop(
-        &mut client_reader,
-        target_write,
-        client_open,
-        activity.clone(),
-        cid,
-        idle_timeout,
-    );
-    let download = server_download_loop_with_idle_timeout(
-        target_read,
-        &mut quic_writer,
-        server_seal,
-        target_buf,
-        timing,
-        cover,
-        activity.clone(),
-        cid,
-        idle_timeout,
-    );
-    let relay = async { tokio::try_join!(upload, download) };
-    let outcome = tokio::select! {
-        joined = relay => Some(joined),
-        _ = relay_idle_watchdog(activity, idle_timeout) => {
-            tracing::debug!(cid, stream_id, "mux-over-QUIC substream idle backstop reached");
-            None
-        }
-    };
-    match outcome {
-        // Both directions finished cleanly: the download loop already FINned the
-        // send half. `true` => no reset needed.
-        Some(Ok(_)) => Ok(true),
-        // Idle teardown: the relay was forced down, so the caller resets the stream
-        // (`false`) — a genuinely-idle substream has nothing left to drain.
-        None => Ok(false),
-        Some(Err(err)) => Err(err),
-    }
 }
 
 async fn server_mux_client_reader_loop<R>(
@@ -9030,7 +7310,6 @@ fn log_outer_write_batch(log: RelayWriteLog, record_lens: &[usize], records_buf:
 }
 
 /// Validate a speed request against the server's per-phase and aggregate ceilings.
-/// Applied to EACH transport run (TCP and QUIC each send their own request).
 fn validate_speed_request(
     request: &SpeedTestRequest,
     cid: u64,
@@ -9075,15 +7354,12 @@ fn validate_speed_request(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_authenticated_speed_test_mode(
-    mut client_records: BufferedTlsRecordReader<OwnedReadHalf>,
-    mut client_write: OwnedWriteHalf,
+    client_records: BufferedTlsRecordReader<OwnedReadHalf>,
+    client_write: OwnedWriteHalf,
     mut client_open: DataRecordCodec,
     mut server_seal: DataRecordCodec,
     request: SpeedTestRequest,
     chunk_size: usize,
-    retained_quic: Option<ServerProbedQuic>,
-    session_keys: &crate::crypto::session::SessionKeys,
-    traffic: TrafficConfig,
     cid: u64,
 ) -> Result<(), HandshakeServerError> {
     tracing::info!(
@@ -9092,238 +7368,39 @@ async fn run_authenticated_speed_test_mode(
         download_bytes = request.download_bytes,
         upload_bytes = request.upload_bytes,
         sample_count = request.sample_count,
-        quic = retained_quic.is_some(),
         "ParallaX speed test mode started"
     );
     if chunk_size == 0 {
-        drop_retained_quic(retained_quic);
         return Err(HandshakeServerError::DataRecord(
             crate::tls::record::TlsRecordError::PayloadTooLarge(0).into(),
         ));
     }
-    // The TCP request was already decoded; reject (releasing QUIC) before measuring.
-    if let Err(err) = validate_speed_request(&request, cid) {
-        drop_retained_quic(retained_quic);
-        return Err(err);
-    }
+    validate_speed_request(&request, cid)?;
 
     let mut rng = StdRng::from_entropy();
     let mut scratch = RelaySealScratch::with_payload_capacity(chunk_size);
     let batch_len = relay_read_buffer_len(chunk_size);
     let payload = vec![0xA5; batch_len];
 
-    // TCP run: the request just decoded opens it.
-    {
-        let mut tcp_reader = TcpLegReader(client_records);
-        let mut tcp_writer = TcpLegWriter(client_write);
-        run_speed_phases_over_legs(
-            &mut tcp_reader,
-            &mut tcp_writer,
-            &mut client_open,
-            &mut server_seal,
-            &mut rng,
-            &mut scratch,
-            &payload,
-            &request,
-            cid,
-        )
-        .await?;
-        client_records = tcp_reader.0;
-        client_write = tcp_writer.0;
-    }
-
-    // QUIC run: when the probe Verified, continue on the retained single-Connect
-    // bidi. The client sends a fresh request on the bidi as the first record; we
-    // read it, validate, and run the same phases — a fair same-stream comparison.
-    if let Some(probed) = retained_quic {
-        let ServerProbedQuic {
-            conn,
-            h3_control,
-            relay_send,
-            relay_recv,
-        } = probed;
-        let _h3_control = h3_control;
-        // The QUIC run uses an INDEPENDENT codec derived from the bidi's stream id
-        // (mux-over-QUIC mechanism), NOT the shared TCP-run codec: the two
-        // transports' record/ack streams are not byte-symmetric, so a shared AEAD
-        // sequence would desync. Both ends derive the same codec by stream id.
-        let stream_id = relay_recv.id();
-        let result = match crate::transport::udp::quic::mux::server_substream_codecs(
-            session_keys,
-            traffic,
-            stream_id,
-        ) {
-            Ok((mut quic_open, mut quic_seal)) => {
-                run_quic_speed_run(
-                    &mut quic_open,
-                    &mut quic_seal,
-                    &mut rng,
-                    &mut scratch,
-                    &payload,
-                    relay_send,
-                    relay_recv,
-                    chunk_size,
-                    cid,
-                )
-                .await
-            }
-            Err(err) => Err(HandshakeServerError::Io(io::Error::other(err.to_string()))),
-        };
-        result?;
-        // Race-free teardown over the RELIABLE TCP control connection (held alive on
-        // both ends): read the client's DONE marker, which the client sends only
-        // AFTER it has received the QUIC final ack. This proves nothing is in flight,
-        // so closing the QUIC connection now cannot truncate a buffered ack. The DONE
-        // continues the TCP-run's AEAD sequence on the shared codecs.
-        let mut tcp_reader = TcpLegReader(client_records);
-        let done = read_speed_tcp_done(&mut tcp_reader, &mut client_open, cid).await;
-        client_records = tcp_reader.0;
-        conn.close(0u32.into(), b"speed-done");
-        done?;
-    }
-
-    // Keep the TCP control halves alive until here so the connection is not torn
-    // down before the QUIC run + teardown complete.
-    let _client_records = client_records;
-    let _client_write = client_write;
+    run_speed_phases_over_legs(
+        &mut TcpLegReader(client_records),
+        &mut TcpLegWriter(client_write),
+        &mut client_open,
+        &mut server_seal,
+        &mut rng,
+        &mut scratch,
+        &payload,
+        &request,
+        cid,
+    )
+    .await?;
 
     tracing::info!(cid, "ParallaX speed test mode finished");
     Ok(())
 }
 
-/// Read the client's speed QUIC-run DONE marker off the TCP control connection,
-/// bounded by an absolute deadline so neither a vanished client nor an
-/// empty-record trickle can pin the server.
-async fn read_speed_tcp_done<R>(
-    reader: &mut R,
-    client_open: &mut DataRecordCodec,
-    cid: u64,
-) -> Result<(), HandshakeServerError>
-where
-    R: LegReader,
-{
-    let mut record = Vec::new();
-    let mut consecutive_empty: u32 = 0;
-    let mut total_empty: u64 = 0;
-    // Absolute phase deadline: a per-read timeout is reset by every record
-    // received, so a client trickling empty records just inside the backstop
-    // could hold the teardown for MAX_CONSECUTIVE_EMPTY_UPLOAD_RECORDS *
-    // backstop (~34 h). Anchoring one deadline before the loop bounds the WHOLE
-    // wait regardless of how many records arrive (the upload phase's throughput
-    // floor plays this role there; the DONE read carries no data to rate-check,
-    // so a wall-clock bound is the equivalent backstop).
-    let deadline = Instant::now() + QUIC_RELAY_DONE_BACKSTOP;
-    loop {
-        match timeout_at(deadline, reader.read_record_into(&mut record)).await {
-            Ok(res) => res.map_err(HandshakeServerError::Io)?,
-            Err(_) => {
-                return Err(HandshakeServerError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "speed QUIC-run TCP DONE read timed out",
-                )))
-            }
-        }
-        let range = client_open.open_in_place_payload_range(&mut record)?;
-        if range.is_empty() {
-            // Padding-only record carries no progress. Bound how many may arrive
-            // back-to-back so a client streaming only empty records cannot pin the
-            // teardown (the same cap the upload phase applies).
-            consecutive_empty += 1;
-            if consecutive_empty > MAX_CONSECUTIVE_EMPTY_UPLOAD_RECORDS {
-                return Err(HandshakeServerError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "speed QUIC-run TCP DONE sent too many consecutive empty records",
-                )));
-            }
-            // Cumulative cap, mirroring the upload phase: counted across the whole
-            // read and never reset, so no record interleaving can extend it.
-            total_empty += 1;
-            if total_empty > MAX_TOTAL_EMPTY_UPLOAD_RECORDS {
-                return Err(HandshakeServerError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "speed QUIC-run TCP DONE sent too many empty records",
-                )));
-            }
-            continue;
-        }
-        if &record[range] != SPEED_QUIC_DONE_MARKER {
-            tracing::warn!(cid, "speed QUIC-run TCP DONE marker mismatch");
-            return Err(HandshakeServerError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "speed QUIC-run TCP DONE marker mismatch",
-            )));
-        }
-        return Ok(());
-    }
-}
-
-/// Read + validate the QUIC run's opening request off the bidi, then run the speed
-/// phases over the H3 DATA-frame legs (same protocol as TCP).
-#[allow(clippy::too_many_arguments)]
-async fn run_quic_speed_run(
-    client_open: &mut DataRecordCodec,
-    server_seal: &mut DataRecordCodec,
-    rng: &mut StdRng,
-    scratch: &mut RelaySealScratch,
-    payload: &[u8],
-    relay_send: crate::transport::udp::quic::endpoint::SendStream,
-    relay_recv: crate::transport::udp::quic::endpoint::RecvStream,
-    chunk_size: usize,
-    cid: u64,
-) -> Result<(), HandshakeServerError> {
-    let mut quic_reader = H3DataFrameLegReader::buffered(relay_recv);
-    let mut quic_writer = H3DataFrameLegWriter(relay_send);
-
-    // The QUIC run's opening SpeedTestRequest, bounded so a client that opens the
-    // bidi but withholds the request cannot pin this task.
-    let mut request_record = Vec::new();
-    match tokio::time::timeout(
-        PX1_CONTROL_READ_TIMEOUT,
-        quic_reader.read_record_into(&mut request_record),
-    )
-    .await
-    {
-        Ok(res) => res.map_err(HandshakeServerError::Io)?,
-        Err(_) => {
-            return Err(HandshakeServerError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "speed QUIC-run request read timed out",
-            )))
-        }
-    }
-    let range = client_open.open_in_place_payload_range(&mut request_record)?;
-    if !SpeedTestRequest::has_magic(&request_record[range.clone()]) {
-        return Err(HandshakeServerError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "speed QUIC-run first record is not a SpeedTestRequest",
-        )));
-    }
-    let request = SpeedTestRequest::decode(&request_record[range])?;
-    validate_speed_request(&request, cid)?;
-    let _ = chunk_size; // chunk_size is the same as the TCP run's; payload reused.
-
-    run_speed_phases_over_legs(
-        &mut quic_reader,
-        &mut quic_writer,
-        client_open,
-        server_seal,
-        rng,
-        scratch,
-        payload,
-        &request,
-        cid,
-    )
-    .await?;
-    // FIN our send half so the final ack is DELIVERED (quinn `finish` flushes
-    // buffered data, unlike `close`). The deterministic teardown handshake then
-    // happens over the reliable TCP control connection (see the caller), not on the
-    // QUIC streams, so it is race-free.
-    quic_writer.0.finish();
-    Ok(())
-}
-
 /// The transport-agnostic speed measurement: warmup + sample sets in both
-/// directions over a `LegReader`/`LegWriter` pair. Shared by the TCP and QUIC runs.
+/// directions over a `LegReader`/`LegWriter` pair.
 #[allow(clippy::too_many_arguments)]
 async fn run_speed_phases_over_legs<Reader, Writer>(
     reader: &mut Reader,
@@ -9564,7 +7641,7 @@ fn abort_tcp_write_half(target_write: Option<OwnedWriteHalf>) {
 }
 
 /// Abort an incomplete upload on error or cancellation. Only authenticated
-/// EOF or a clean QUIC FIN transfers ownership to graceful shutdown.
+/// EOF transfers ownership to graceful shutdown.
 #[derive(Debug)]
 struct TargetWriteAbortGuard {
     target_write: Option<OwnedWriteHalf>,
@@ -9584,10 +7661,7 @@ impl Drop for TargetWriteAbortGuard {
     }
 }
 
-/// Drains the client->server direction to the target. Returns the owned
-/// `client_open` codec on a clean finish so the QUIC fast-plane teardown can
-/// open the peer's DONE marker on the SAME receive-direction codec (sequence
-/// continues uninterrupted). TCP-path callers discard the returned codec.
+/// Drains the client->server direction to the target.
 async fn server_upload_loop<R>(
     client_records: &mut R,
     mut guard: TargetWriteAbortGuard,
@@ -9595,7 +7669,7 @@ async fn server_upload_loop<R>(
     activity: RelayActivity,
     cid: u64,
     idle_timeout: Duration,
-) -> Result<DataRecordCodec, HandshakeServerError>
+) -> Result<(), HandshakeServerError>
 where
     R: LegReader,
 {
@@ -9615,25 +7689,12 @@ where
     let mut batch_records = WipeOnDrop::default();
     let mut batch_plaintext = WipeOnDrop::default();
     let mut deferred_read_error: Option<io::Error> = None;
-    let require_auth_eof = client_records.requires_authenticated_eof();
 
     loop {
         match deferred_read_error.take() {
-            Some(err) if !require_auth_eof && client_records.is_clean_close(&err) => {
-                if let Some(mut tw) = target_write.take() {
-                    let _ = tw.shutdown().await;
-                }
-                return Ok(client_open);
-            }
             Some(err) => return Err(HandshakeServerError::Io(err)),
             None => match client_records.read_record_into(&mut client_record).await {
                 Ok(()) => {}
-                Err(err) if !require_auth_eof && client_records.is_clean_close(&err) => {
-                    if let Some(mut tw) = target_write.take() {
-                        let _ = tw.shutdown().await;
-                    }
-                    return Ok(client_open);
-                }
                 Err(err) => return Err(HandshakeServerError::Io(err)),
             },
         }
@@ -9684,61 +7745,40 @@ where
         // the pre-batch per-record write (see the write loop's NOTE).
         let mut saw_eof = false;
         let payload: &[u8] = if record_count == 1 {
-            if require_auth_eof {
-                match client_open
-                    .open_in_place_payload_range_or_eof(&mut client_record)
-                    .map_err(HandshakeServerError::DataRecord)?
-                {
-                    crate::protocol::data::OpenedRecord::Data(range) => &client_record[range],
-                    crate::protocol::data::OpenedRecord::Eof => {
-                        if let Some(err) = deferred_read_error.take() {
-                            if !client_records.is_clean_close(&err) {
-                                return Err(HandshakeServerError::Io(err));
-                            }
+            match client_open
+                .open_in_place_payload_range_or_eof(&mut client_record)
+                .map_err(HandshakeServerError::DataRecord)?
+            {
+                crate::protocol::data::OpenedRecord::Data(range) => &client_record[range],
+                crate::protocol::data::OpenedRecord::Eof => {
+                    if let Some(err) = deferred_read_error.take() {
+                        if !client_records.is_clean_close(&err) {
+                            return Err(HandshakeServerError::Io(err));
                         }
-                        if let Some(mut tw) = target_write.take() {
-                            let _ = tw.shutdown().await;
-                        }
-                        return Ok(client_open);
                     }
+                    if let Some(mut tw) = target_write.take() {
+                        let _ = tw.shutdown().await;
+                    }
+                    return Ok(());
                 }
-            } else {
-                let range = client_open
-                    .open_in_place_payload_range(&mut client_record)
-                    .map_err(HandshakeServerError::DataRecord)?;
-                &client_record[range]
             }
         } else {
             batch_plaintext.clear();
             let payload_bytes =
                 batch_records.len() - record_count * crate::tls::record::TLS_HEADER_LEN;
-            if require_auth_eof {
-                saw_eof = if client_open.should_parallelize_open(record_count, payload_bytes) {
-                    client_open
-                        .open_concat_records_parallel_or_eof(
-                            parallel::global(),
-                            &batch_records,
-                            &mut batch_plaintext,
-                        )
-                        .map_err(HandshakeServerError::DataRecord)?
-                } else {
-                    client_open
-                        .open_concat_records_or_eof(&mut batch_records, &mut batch_plaintext)
-                        .map_err(HandshakeServerError::DataRecord)?
-                };
-            } else if client_open.should_parallelize_open(record_count, payload_bytes) {
+            saw_eof = if client_open.should_parallelize_open(record_count, payload_bytes) {
                 client_open
-                    .open_concat_records_parallel(
+                    .open_concat_records_parallel_or_eof(
                         parallel::global(),
                         &batch_records,
                         &mut batch_plaintext,
                     )
-                    .map_err(HandshakeServerError::DataRecord)?;
+                    .map_err(HandshakeServerError::DataRecord)?
             } else {
                 client_open
-                    .open_concat_records(&mut batch_records, &mut batch_plaintext)
-                    .map_err(HandshakeServerError::DataRecord)?;
-            }
+                    .open_concat_records_or_eof(&mut batch_records, &mut batch_plaintext)
+                    .map_err(HandshakeServerError::DataRecord)?
+            };
             batch_plaintext.as_slice()
         };
         // Write in <= max_plaintext_len slices, each under its OWN idle_timeout
@@ -9777,7 +7817,7 @@ where
             if let Some(mut tw) = target_write.take() {
                 let _ = tw.shutdown().await;
             }
-            return Ok(client_open);
+            return Ok(());
         }
     }
 }
@@ -9787,32 +7827,22 @@ async fn finish_server_download_leg<W: LegWriter>(
     server_seal: &mut DataRecordCodec,
     rng: &mut StdRng,
 ) -> Result<(), HandshakeServerError> {
-    if client_write.requires_authenticated_eof() {
-        let mut eof_record = Vec::new();
-        server_seal
-            .seal_eof_into(rng, &mut eof_record)
-            .map_err(HandshakeServerError::DataRecord)?;
-        client_write.write_records(&eof_record).await?;
-    }
+    let mut eof_record = Vec::new();
+    server_seal
+        .seal_eof_into(rng, &mut eof_record)
+        .map_err(HandshakeServerError::DataRecord)?;
+    client_write.write_records(&eof_record).await?;
     let _ = client_write.shutdown().await;
     Ok(())
 }
 
 /// Drains the server->client direction (target response) into the client leg.
-/// Returns the owned `server_seal` codec on a clean finish so the QUIC
-/// fast-plane teardown can seal the local DONE marker on the SAME send-direction
-/// codec (sequence continues uninterrupted). TCP-path callers discard it.
 ///
 /// No-RST teardown (item #1): this thin wrapper owns the client-facing (censor-
 /// facing) write half and FINs it on ANY mid-relay error. The inner relay's
-/// clean-EOF paths already `shutdown()` their write half; before this, a mid-relay
-/// `?` bare-dropped `client_write`, which for the QUIC fast-plane leg
-/// (`H3DataFrameLegWriter` over a quinn `SendStream`) emits a `RESET_STREAM`
-/// (the QUIC analog of an RST / a visible truncation) instead of a clean stream
-/// finish. FIN-ing on error (mirroring `client_mux_download_loop` and
-/// `graceful_fin_then_drain`) turns that abrupt reset into a clean half-close on
-/// the error path too. (On the concrete TCP leg tokio's `OwnedWriteHalf` already
-/// FINs on drop, so there the explicit FIN just makes the send prompt/explicit.)
+/// clean-EOF paths already `shutdown()` their write half; FIN-ing on error too
+/// (mirroring `client_mux_download_loop` and `graceful_fin_then_drain`) sends the
+/// half-close at once instead of when tokio's `OwnedWriteHalf` drops.
 /// Bounds every client-facing write on single-stream downloads by `idle_timeout`
 /// so a malicious client trickling 1-byte uploads (resetting shared `activity`)
 /// while holding TCP zero-window on download cannot pin the relay indefinitely.
@@ -9837,10 +7867,6 @@ impl<W: LegWriter> LegWriter for BoundedLegWriter<'_, W> {
 
     async fn shutdown(&mut self) -> io::Result<()> {
         self.inner.shutdown().await
-    }
-
-    fn requires_authenticated_eof(&self) -> bool {
-        self.inner.requires_authenticated_eof()
     }
 }
 
@@ -9921,7 +7947,7 @@ async fn server_download_loop<W>(
     cover: CoverTrafficProfile,
     activity: RelayActivity,
     cid: u64,
-) -> Result<DataRecordCodec, HandshakeServerError>
+) -> Result<(), HandshakeServerError>
 where
     W: LegWriter,
 {
@@ -9950,7 +7976,7 @@ async fn server_download_loop_with_idle_timeout<W>(
     activity: RelayActivity,
     cid: u64,
     idle_timeout: Duration,
-) -> Result<DataRecordCodec, HandshakeServerError>
+) -> Result<(), HandshakeServerError>
 where
     W: LegWriter,
 {
@@ -9993,7 +8019,7 @@ async fn server_download_relay<W>(
     cover: CoverTrafficProfile,
     activity: RelayActivity,
     cid: u64,
-) -> Result<DataRecordCodec, HandshakeServerError>
+) -> Result<(), HandshakeServerError>
 where
     W: LegWriter,
 {
@@ -10029,7 +8055,7 @@ where
         target_buf.note_written(n);
         if n == 0 {
             finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
-            return Ok(server_seal);
+            return Ok(());
         }
         bump_relay_activity(&activity);
         (n, _) = target_read.top_up(&mut target_buf, cap, n);
@@ -10064,7 +8090,7 @@ where
                 };
                 if next_n == 0 {
                     finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
-                    return Ok(server_seal);
+                    return Ok(());
                 }
                 bump_relay_activity(&activity);
                 let (next_n, _) = target_read.top_up(spare, cap, next_n);
@@ -10143,7 +8169,7 @@ where
                         ended?;
                         finish_server_download_leg(client_write, &mut server_seal, &mut rng)
                             .await?;
-                        return Ok(server_seal);
+                        return Ok(());
                     }
                     None => {
                         // 1ms carry window elapsed without more bytes: flush the
@@ -10164,7 +8190,7 @@ where
             target_buf.note_written(n);
             if n == 0 {
                 finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
-                return Ok(server_seal);
+                return Ok(());
             }
             bump_relay_activity(&activity);
             let limit = target_buf.len();
@@ -10210,7 +8236,7 @@ where
                 target_buf.note_written(n);
                 if n == 0 {
                     finish_server_download_leg(client_write, &mut server_seal, &mut rng).await?;
-                    return Ok(server_seal);
+                    return Ok(());
                 }
                 bump_relay_activity(&activity);
                 let limit = target_buf.len();
@@ -10466,13 +8492,6 @@ fn is_write_peer_close(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
     )
-}
-
-/// True iff the QUIC connection was closed by the peer with the agreed
-/// [`RELAY_IDLE_CLOSE_CODE`], i.e. the peer's idle watchdog fired first. Lets this
-/// side treat that as a benign mutual idle teardown (Ok) instead of a relay error.
-fn is_peer_idle_close(conn: &crate::transport::udp::quic::endpoint::Connection) -> bool {
-    crate::protocol::data::is_relay_idle_close_reason(conn.close_reason().as_ref())
 }
 
 #[cfg(test)]
@@ -11707,44 +9726,6 @@ mod tests {
         drop(client);
     }
 
-    #[test]
-    fn mux_quic_signal_accepts_only_lone_zero_stream_cover() {
-        let cover = |sid: u32| MuxFrame {
-            stream_id: sid,
-            kind: MuxFrameKind::Cover,
-            payload: Vec::new(),
-        };
-        let open = MuxFrame {
-            stream_id: 1,
-            kind: MuxFrameKind::Open,
-            payload: b"connect".to_vec(),
-        };
-
-        // The canonical signal: exactly one zero-stream Cover frame.
-        let lone_cover = vec![cover(0)];
-        assert!(is_mux_quic_signal(&lone_cover));
-
-        // Anything else must NOT be treated as the QUIC mux signal (so the server
-        // stays on TCP mux and never silently drops real frames):
-        let empty: Vec<MuxFrame> = Vec::new();
-        let lone_open = vec![open.clone()];
-        let cover_plus_open = vec![cover(0), open];
-        let two_covers = vec![cover(0), cover(0)];
-        assert!(!is_mux_quic_signal(&empty), "empty is not the signal");
-        assert!(
-            !is_mux_quic_signal(&lone_open),
-            "a real Open is not the signal"
-        );
-        assert!(
-            !is_mux_quic_signal(&cover_plus_open),
-            "Cover plus a real frame is not the signal"
-        );
-        assert!(
-            !is_mux_quic_signal(&two_covers),
-            "two frames are not the signal"
-        );
-    }
-
     // --- Track A1: lock-free relay activity clock — watchdog semantics ---
     // Below the `mod tests` boundary, so the no-timeout static ratchet (which
     // scans the production region) is unaffected. Lock the preserved idle
@@ -11948,7 +9929,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires loopback sockets and the process-global fallback budget; run serially"]
     async fn admitted_fallback_on_the_kernel_splice_takes_no_pool_slot() {
-        crate::transport::tcp::server_relay_limits(false, 1, mux_session_heap(1)).unwrap();
+        crate::transport::tcp::server_relay_limits(1, mux_session_heap(1)).unwrap();
         let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fallback = origin_listener.local_addr().unwrap().to_string();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -12162,7 +10143,6 @@ mod tests {
                 DataAeadPolicy::Auto,
                 PSK,
                 TrafficConfig::default(),
-                &UdpConfig::default(),
                 Some(pending),
                 1,
                 Some(admission),
@@ -12303,7 +10283,6 @@ mod tests {
                     DataAeadPolicy::Auto,
                     PSK,
                     traffic,
-                    &UdpConfig::default(),
                     Some(pending),
                     1,
                     Some(admission),
@@ -13706,369 +11685,6 @@ mod tests {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(default)
-    }
-
-    /// L-7: a Verified PX1P ack with no retained connection must map to HardFail
-    /// (reset), not silently stay on TCP, so the carrier choice cannot desync from
-    /// the client (which has already committed its relay to QUIC).
-    #[test]
-    fn udp_retention_decision_verified_without_conn_is_hard_fail() {
-        use crate::protocol::command::UdpProbeStatus;
-        assert_eq!(
-            udp_retention_decision(Some(UdpProbeStatus::Verified), true),
-            UdpRetentionDecision::Retain
-        );
-        assert_eq!(
-            udp_retention_decision(Some(UdpProbeStatus::Verified), false),
-            UdpRetentionDecision::HardFail,
-        );
-        assert_eq!(
-            udp_retention_decision(Some(UdpProbeStatus::Unreachable), false),
-            UdpRetentionDecision::StayOnTcp
-        );
-        assert_eq!(
-            udp_retention_decision(Some(UdpProbeStatus::Unreachable), true),
-            UdpRetentionDecision::StayOnTcp
-        );
-        assert_eq!(
-            udp_retention_decision(Some(UdpProbeStatus::Failed), true),
-            UdpRetentionDecision::StayOnTcp
-        );
-        assert_eq!(
-            udp_retention_decision(None, true),
-            UdpRetentionDecision::StayOnTcp
-        );
-        assert_eq!(
-            udp_retention_decision(None, false),
-            UdpRetentionDecision::StayOnTcp
-        );
-    }
-
-    #[tokio::test]
-    async fn udp_probe_deadline_closes_peer_that_never_opens_bidi() {
-        use crate::transport::udp::{h3, test_support::loopback_pair};
-
-        let (_server_ep, _client_ep, client_conn, server_conn) = loopback_pair().await;
-        let server_observer = server_conn.clone();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let server = tokio::spawn(async move {
-            serve_probed_quic_on_conn(server_conn, PSK, &[0x61; 16], 0, deadline).await
-        });
-        // Receiving SETTINGS proves negotiation has passed the carrier handoff
-        // and opened the server control stream. The client never opens a bidi.
-        timeout(
-            Duration::from_secs(5),
-            h3::read_peer_h3_settings(&client_conn),
-        )
-        .await
-        .expect("server opened its H3 control stream")
-        .unwrap();
-
-        let result = timeout_at(deadline + Duration::from_secs(1), server)
-            .await
-            .expect("missing bidi must not escape the negotiation deadline")
-            .unwrap();
-        assert!(
-            result.is_none(),
-            "timed-out negotiation must not retain QUIC"
-        );
-        assert!(server_observer.is_closed(), "timeout must close QUIC");
-        timeout(
-            Duration::from_secs(5),
-            crate::transport::udp::endpoint::conn_closed(&client_conn),
-        )
-        .await
-        .expect("peer must observe the explicit QUIC close");
-    }
-
-    #[tokio::test]
-    async fn udp_probe_deadline_closes_peer_that_withholds_settings() {
-        use crate::transport::udp::{
-            h3,
-            probe::{probe_client_over_bidi, ProbeOutcome},
-            test_support::loopback_pair,
-        };
-
-        let (_server_ep, _client_ep, client_conn, server_conn) = loopback_pair().await;
-        let server_observer = server_conn.clone();
-        let offer_id = [0x62; 16];
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let server = tokio::spawn(async move {
-            serve_probed_quic_on_conn(server_conn, PSK, &offer_id, 0, deadline).await
-        });
-        // Materialize the client's control stream, but send no SETTINGS frame.
-        let mut incomplete_control = client_conn.open_uni();
-        incomplete_control.write_all(&[0]).await.unwrap();
-        let (mut send, mut recv) = client_conn.open_bi();
-        let outcome = probe_client_over_bidi(
-            &client_conn,
-            &mut send,
-            &mut recv,
-            "localhost",
-            PSK,
-            &offer_id,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(outcome, ProbeOutcome::Verified { .. }));
-        h3::read_peer_h3_settings(&client_conn).await.unwrap();
-        let mut encoder = timeout(Duration::from_secs(5), client_conn.accept_uni())
-            .await
-            .expect("server reached the SETTINGS verification phase")
-            .unwrap();
-        assert_eq!(encoder.read_u8().await.unwrap(), 2);
-
-        let result = timeout_at(deadline + Duration::from_secs(1), server)
-            .await
-            .expect("missing SETTINGS must not escape the original deadline")
-            .unwrap();
-        assert!(result.is_none());
-        assert!(server_observer.is_closed(), "timeout must close QUIC");
-        timeout(
-            Duration::from_secs(5),
-            crate::transport::udp::endpoint::conn_closed(&client_conn),
-        )
-        .await
-        .expect("peer must observe the explicit QUIC close");
-    }
-
-    #[tokio::test]
-    async fn udp_probe_deadline_retains_a_completed_negotiation() {
-        use crate::transport::udp::{
-            h3,
-            probe::{probe_client_over_bidi, ProbeOutcome},
-            test_support::loopback_pair,
-        };
-
-        let (_server_ep, _client_ep, client_conn, server_conn) = loopback_pair().await;
-        let offer_id = [0x63; 16];
-        let server = serve_probed_quic_on_conn(
-            server_conn,
-            PSK,
-            &offer_id,
-            0,
-            Instant::now() + Duration::from_secs(5),
-        );
-        let client = async {
-            let control = h3::open_h3_control_stream(&client_conn).await.unwrap();
-            let (mut send, mut recv) = client_conn.open_bi();
-            let outcome = probe_client_over_bidi(
-                &client_conn,
-                &mut send,
-                &mut recv,
-                "localhost",
-                PSK,
-                &offer_id,
-                Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
-            let encoder = h3::open_h3_encoder_stream(&client_conn).await.unwrap();
-            (outcome, control, encoder, send, recv)
-        };
-        let (probed, (outcome, _control, _encoder, _send, _recv)) =
-            timeout(Duration::from_secs(5), async {
-                tokio::join!(server, client)
-            })
-            .await
-            .expect("normal H3 negotiation completes within its budget");
-        assert!(matches!(outcome, ProbeOutcome::Verified { .. }));
-        let probed = probed.expect("a complete negotiation retains QUIC");
-        assert!(!probed.conn.is_closed());
-        probed.conn.close(0u32.into(), b"test-done");
-    }
-
-    #[tokio::test]
-    #[ignore = "requires loopback TCP + UDP sockets and the shared carrier injector"]
-    async fn udp_ack_failure_closes_quic_and_releases_offer() {
-        use crate::protocol::command::{
-            UdpOffer, UdpProbeAck, UdpProbeStatus, UdpRequest, UDP_NEGOTIATION_VERSION,
-        };
-        use crate::tls::quic::{AcceptAnyServerCert, ClientConfig, QuicMarkerConfig};
-        use crate::transport::udp::{
-            h3,
-            probe::{probe_client_over_bidi, ProbeOutcome},
-            quic::{endpoint::Endpoint, packet::ConnectionId},
-            stable::offer_dcid,
-        };
-
-        // Serial with other injector-based integration tests. Restore the prior
-        // carrier even if a regression makes one of the assertions panic.
-        struct RestoreCarrier(Option<Arc<crate::transport::udp::stable::QuicCarrier>>);
-        impl Drop for RestoreCarrier {
-            fn drop(&mut self) {
-                set_quic_carrier_for_test(self.0.take());
-            }
-        }
-        let _restore = RestoreCarrier(SERVER_QUIC_CARRIER.lock().unwrap().clone());
-
-        for invalid_tls in [true, false] {
-            let (fallback_addr, fallback_task) = spawn_server_hello_fallback().await;
-            let server_keys = X25519KeyPair::generate();
-            let identity_keys = identity::keypair();
-            let replay_dir = tempfile::tempdir().unwrap();
-            let config = authenticated_server_config(
-                fallback_addr,
-                &server_keys,
-                &identity_keys,
-                replay_dir.path().join("replay.cache"),
-            );
-            let carrier = build_quic_carrier_for_test(&config, PSK).await.unwrap();
-            set_quic_carrier_for_test(Some(carrier.clone()));
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let traffic = TrafficConfig::default();
-            let server = tokio::spawn(async move {
-                let (tcp, _) = listener.accept().await.unwrap();
-                let udp = UdpConfig {
-                    enabled: true,
-                    probe_timeout_ms: 5_000,
-                    ..UdpConfig::default()
-                };
-                handle_connection(tcp, &config, traffic, &udp, PSK).await
-            });
-            let (mut tcp, mut session, mut rng) = open_authenticated_data_session(
-                addr,
-                &server_keys,
-                &identity_keys.public,
-                &X25519KeyPair::generate(),
-                traffic,
-            )
-            .await;
-            let request = UdpRequest {
-                version: UDP_NEGOTIATION_VERSION,
-            }
-            .encode();
-            tcp.write_all(&session.seal_payload(&request, &mut rng).unwrap())
-                .await
-                .unwrap();
-            let mut offer_record = read_record(&mut tcp).await.unwrap();
-            session
-                .open_server_record_in_place(&mut offer_record)
-                .unwrap();
-            let offer = UdpOffer::decode(&offer_record).unwrap();
-
-            let client = Endpoint::client("127.0.0.1:0".parse().unwrap())
-                .await
-                .unwrap();
-            client.set_default_client_config(Arc::new(
-                ClientConfig::new(Arc::new(AcceptAnyServerCert), vec![b"h3".to_vec()]).with_marker(
-                    QuicMarkerConfig {
-                        psk: Zeroizing::new(PSK.to_vec()),
-                        server_static_public: server_keys.public,
-                    },
-                ),
-            ));
-            let conn = client
-                .connect_with_dcid(
-                    carrier.local_addr().unwrap(),
-                    "example.com",
-                    ConnectionId::new(&offer_dcid(&offer.offer_id)),
-                )
-                .await
-                .unwrap();
-            let _control = h3::open_h3_control_stream(&conn).await.unwrap();
-            let (mut send, mut recv) = conn.open_bi();
-            let probe = probe_client_over_bidi(
-                &conn,
-                &mut send,
-                &mut recv,
-                "example.com",
-                PSK,
-                &offer.offer_id,
-                Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
-            assert!(matches!(probe, ProbeOutcome::Verified { .. }));
-            let _encoder = h3::open_h3_encoder_stream(&conn).await.unwrap();
-
-            if invalid_tls {
-                // The real TCP record reader rejects the oversized TLS length
-                // with InvalidData, which is not one of its clean-close errors.
-                tcp.write_all(&[0x17, 0x03, 0x03, 0xff, 0xff])
-                    .await
-                    .unwrap();
-            } else {
-                let ack = UdpProbeAck {
-                    offer_id: offer.offer_id,
-                    status: UdpProbeStatus::Verified,
-                    rtt_micros: 0,
-                }
-                .encode();
-                let mut corrupt = session.seal_payload(&ack, &mut rng).unwrap();
-                *corrupt.last_mut().unwrap() ^= 1;
-                tcp.write_all(&corrupt).await.unwrap();
-            }
-            let error = timeout(Duration::from_secs(5), server)
-                .await
-                .expect("failed PX1P must release the authenticated session")
-                .unwrap()
-                .unwrap_err();
-            if invalid_tls {
-                assert!(matches!(error, HandshakeServerError::Io(ref err)
-                    if err.kind() == io::ErrorKind::InvalidData));
-            } else {
-                assert!(matches!(
-                    error,
-                    HandshakeServerError::DataRecord(DataRecordError::Aead(_))
-                ));
-            }
-            timeout(
-                Duration::from_secs(5),
-                crate::transport::udp::endpoint::conn_closed(&conn),
-            )
-            .await
-            .expect("PX1P failure must explicitly close the successfully probed QUIC peer");
-            assert_eq!(carrier.pending_offers_for_test(), 0);
-            fallback_task.await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn accept_probed_quic_pins_to_authenticated_peer_ip() {
-        let server_ep = crate::transport::udp::endpoint::bind_server_endpoint(
-            "127.0.0.1:0".parse().unwrap(),
-            "localhost",
-        )
-        .await
-        .expect("bind server endpoint");
-        let server_addr = server_ep.local_addr().unwrap();
-
-        // A loopback client connects (source IP 127.0.0.1). Establish it FIRST and
-        // assert the QUIC handshake actually completes, so the rejection below is
-        // proven to be the L-6 source-IP filter and not a failed/incomplete connect.
-        let client_ep = crate::transport::udp::endpoint::bind_client_endpoint_accept_any(
-            "127.0.0.1:0".parse().unwrap(),
-        )
-        .await
-        .expect("bind client endpoint");
-        let _client_conn = client_ep
-            .connect(server_addr, "localhost")
-            .await
-            .expect("loopback client completes the QUIC handshake (reaches the server)");
-
-        // Expect a DIFFERENT source IP (TEST-NET-3) than the loopback connector, so
-        // the now-established connection is declined (L-6 source-IP filter) and NO
-        // connection is accepted within the budget.
-        let offer_id = [7_u8; 16];
-        let accepted = tokio::time::timeout(
-            Duration::from_millis(300),
-            accept_probed_quic_from_peer(
-                &server_ep,
-                Some("203.0.113.1".parse().unwrap()),
-                PSK,
-                &offer_id,
-                0,
-                Instant::now() + Duration::from_millis(300),
-            ),
-        )
-        .await;
-        assert!(
-            matches!(accepted, Err(_) | Ok(None)),
-            "a connector from a non-authenticated source IP must not be accepted",
-        );
     }
 
     #[test]
@@ -16553,216 +14169,6 @@ mod tests {
         acceptor.abort();
     }
 
-    /// #56: a client that keeps the mux-over-QUIC session transport-alive (the
-    /// QUIC connection's idle timeout is refreshed by ANY packet, keep-alives
-    /// included) while opening ZERO substreams and sending ZERO TCP bytes must
-    /// not pin the session — connection, both TCP fds, and admission permit —
-    /// forever. The accept loop's application-level idle backstop must return
-    /// within the injected idle timeout and close the connection with the agreed
-    /// idle code so the client reads the teardown as benign.
-    #[tokio::test]
-    #[ignore = "requires loopback UDP + TCP sockets"]
-    async fn mux_quic_idle_backstop_reclaims_silent_session() {
-        check_mux_quic_teardown(false).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "requires loopback UDP + TCP sockets"]
-    async fn mux_quic_cancel_closes_target_before_releasing_admission() {
-        check_mux_quic_teardown(true).await;
-    }
-
-    async fn check_mux_quic_teardown(cancel_with_target: bool) {
-        use crate::crypto::session::derive_server_keys;
-        use crate::protocol::data::is_relay_idle_close_reason;
-        use crate::tls::quic::{AcceptAnyServerCert, ClientConfig as QuicClientConfig};
-        use crate::transport::udp::h3::H3ControlStreams;
-        use crate::transport::udp::quic::endpoint::{Endpoint, ServerConfig as QuicServerConfig};
-        use aws_lc_rs::rand::SystemRandom;
-        use aws_lc_rs::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
-
-        // In-process QUIC pair over loopback UDP (mirrors the endpoint unit tests).
-        let signing_key =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
-                .unwrap()
-                .as_ref()
-                .to_vec();
-        let quic_server = Endpoint::server(
-            "127.0.0.1:0".parse().unwrap(),
-            Arc::new(QuicServerConfig {
-                cert_chain: Arc::new(vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]]),
-                signing_key_pkcs8: signing_key,
-                alpn_protocols: vec![b"h3".to_vec()],
-                zero_rtt: None,
-                origin_udp_addr: None,
-                marker_key: None,
-                marker_replay_guard: None,
-                authorized_sni: vec!["example.com".to_owned()],
-                max_udp_payload: 0,
-            }),
-        )
-        .await
-        .unwrap();
-        let quic_addr = quic_server.local_addr().unwrap();
-        let quic_client = Endpoint::client("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        quic_client.set_default_client_config(Arc::new(QuicClientConfig::new(
-            Arc::new(AcceptAnyServerCert),
-            vec![b"h3".to_vec()],
-        )));
-        let (client_conn, server_conn) = tokio::join!(
-            quic_client.connect(quic_addr, "example.com"),
-            quic_server.accept(),
-        );
-        let client_conn = client_conn.unwrap();
-        let server_conn = server_conn.unwrap();
-
-        // The probe bidi the production path quiesces on entry: the client opens
-        // it and writes a byte so it materializes on the server.
-        let (mut probe_send, probe_recv) = client_conn.open_bi();
-        probe_send.write_all(b"p").await.unwrap();
-        let (relay_send, relay_recv) = server_conn.accept_bi().await.unwrap();
-        // The server-opened H3 control/QPACK-encoder unis the session parks.
-        let h3_control = H3ControlStreams::new(server_conn.open_uni(), server_conn.open_uni());
-
-        // The parked TCP control connection: the client half stays open and
-        // SILENT for the whole test (no EOF, no stray byte), so the TCP watcher
-        // never fires — exactly the DoS shape.
-        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tcp_addr = tcp_listener.local_addr().unwrap();
-        let (client_tcp, accepted) =
-            tokio::join!(TcpStream::connect(tcp_addr), tcp_listener.accept());
-        let client_tcp = client_tcp.unwrap();
-        let (server_tcp, _) = accepted.unwrap();
-        let (server_tcp_read, server_tcp_write) = server_tcp.into_split();
-
-        let client_x = X25519KeyPair::generate();
-        let server_x = X25519KeyPair::generate();
-        let session_keys =
-            derive_server_keys(PSK, &server_x.private, &client_x.public, &[7_u8; 32]).unwrap();
-
-        let admissions = Arc::new(Semaphore::new(1));
-        let admission = Arc::new(admissions.clone().try_acquire_owned().unwrap());
-        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_addr = target_listener.local_addr().unwrap().to_string();
-        let business = if cancel_with_target {
-            let (mut send, recv) = client_conn.open_bi();
-            let (mut seal, _) = crate::transport::udp::quic::mux::client_substream_codecs(
-                &session_keys,
-                TrafficConfig::default(),
-                send.id(),
-            )
-            .unwrap();
-            crate::transport::udp::h3::write_business_request_headers(
-                &mut send,
-                "example.com",
-                None,
-            )
-            .await
-            .unwrap();
-            let request = ConnectRequest {
-                host: "example.com".into(),
-                port: 443,
-                initial_payload: b"live".to_vec(),
-            }
-            .encode()
-            .unwrap();
-            let record = seal.seal(&request, &mut StdRng::seed_from_u64(16)).unwrap();
-            let mut writer = H3DataFrameLegWriter(send);
-            writer.write_records(&record).await.unwrap();
-            Some((writer, recv))
-        } else {
-            None
-        };
-
-        // The client opens ZERO substreams: the session must be reclaimed by the
-        // idle backstop (the call RETURNS within the wall budget) rather than
-        // pinned on `accept_bi` indefinitely.
-        let mut session = Box::pin(run_authenticated_mux_quic_data_mode(
-            BufferedTlsRecordReader::buffered(server_tcp_read),
-            server_tcp_write,
-            ServerProbedQuic {
-                conn: server_conn,
-                h3_control,
-                relay_send,
-                relay_recv,
-            },
-            ServerMuxQuicContext {
-                session_keys: &session_keys,
-                traffic: TrafficConfig::default(),
-                fixed_data_target: Some(&target_addr),
-                allowed_targets: &[],
-                nat64_prefixes: &[],
-                cid: 1,
-                admission: Some(&admission),
-            },
-            Duration::from_millis(100),
-        ));
-        if cancel_with_target {
-            let (mut target, _) = tokio::select! {
-                result = &mut session => panic!("session ended with a live target: {result:?}"),
-                accepted = timeout(Duration::from_secs(5), target_listener.accept()) => {
-                    accepted.unwrap().unwrap()
-                },
-            };
-            let mut initial = [0; 4];
-            target.read_exact(&mut initial).await.unwrap();
-            assert_eq!(&initial, b"live");
-            drop(session);
-            drop(admission);
-            assert_eq!(admissions.available_permits(), 0);
-            let target_closed = timeout(Duration::from_secs(5), target.read(&mut [0; 1]))
-                .await
-                .unwrap();
-            assert!(
-                matches!(target_closed, Ok(0))
-                    || matches!(
-                        &target_closed,
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::ConnectionAborted
-                                    | io::ErrorKind::BrokenPipe
-                            )
-                    ),
-                "cancelled session must close/reset target socket before releasing admission, got {target_closed:?}"
-            );
-            timeout(Duration::from_secs(5), async {
-                while admissions.available_permits() == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(admissions.available_permits(), 1);
-            drop(business);
-            return;
-        }
-        tokio::time::timeout(Duration::from_secs(5), session)
-            .await
-            .expect("a zero-substream silent session must be reclaimed by the idle backstop")
-            .expect("idle teardown is a clean session end, not an error");
-
-        // The client observes the agreed idle close code (benign teardown), not a
-        // generic error close.
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::transport::udp::endpoint::conn_closed(&client_conn),
-        )
-        .await
-        .expect("the idle close must reach the client");
-        assert!(
-            is_relay_idle_close_reason(client_conn.close_reason().as_ref()),
-            "the backstop must close with RELAY_IDLE_CLOSE_CODE, got {:?}",
-            client_conn.close_reason()
-        );
-
-        drop(client_tcp);
-        drop((probe_send, probe_recv));
-    }
-
     /// M-8: the speed-test DOWNLOAD phase must reclaim a zero-window stall as a
     /// Timeout (the upload phase already did). A client that connects and never
     /// reads drives the server's receive window to zero; once the send buffer
@@ -16941,214 +14347,8 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum ServerDonePeer {
-        WrongMarker,
-        BadAead,
-        Eof,
-        PartialEof,
-        GraceDone,
-        GraceMissing,
-        LiveMissing,
-    }
-
-    async fn server_done_exchange_case(case: ServerDonePeer) -> Result<(), HandshakeServerError> {
-        use crate::crypto::session::AeadCodec;
-        use crate::protocol::data::{CLIENT_TO_SERVER_AAD, SERVER_TO_CLIENT_AAD};
-        use crate::traffic::PaddingProfile;
-        use crate::transport::udp::test_support::loopback_pair;
-        use rand::rngs::OsRng;
-        use std::future::Future as _;
-        use std::task::Poll;
-
-        fn codec(aad: &'static [u8]) -> DataRecordCodec {
-            DataRecordCodec::new(
-                AeadCodec::new([0x31; 32], [0x52; 12]),
-                PaddingProfile::new(0, 0).unwrap(),
-                aad,
-            )
-        }
-        let (_server_ep, _client_ep, client_conn, server_conn) =
-            timeout(Duration::from_secs(5), loopback_pair())
-                .await
-                .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (connected, accepted) = tokio::join!(
-            TcpStream::connect(listener.local_addr().unwrap()),
-            listener.accept()
-        );
-        let (client_read, mut client_write) = connected.unwrap().into_split();
-        let (peer_read, mut peer_write) = accepted.unwrap().0.into_split();
-        let mut seal = codec(SERVER_TO_CLIENT_AAD);
-        let mut open = codec(CLIENT_TO_SERVER_AAD);
-        let mut peer_open = codec(SERVER_TO_CLIENT_AAD);
-        let mut peer_seal = codec(CLIENT_TO_SERVER_AAD);
-        // DONE must continue the relay's nonce counters in both directions.
-        assert_eq!(
-            peer_open
-                .open(&seal.seal(b"upload tail", &mut OsRng).unwrap())
-                .unwrap(),
-            b"upload tail"
-        );
-        assert_eq!(
-            open.open(&peer_seal.seal(b"download tail", &mut OsRng).unwrap())
-                .unwrap(),
-            b"download tail"
-        );
-        let mut client_records = TlsRecordReader::buffered(client_read);
-        let mut exchange = Box::pin(server_exchange_quic_done(
-            &server_conn,
-            &mut client_write,
-            &mut client_records,
-            &mut seal,
-            &mut open,
-            1,
-        ));
-        let mut peer_reader = TlsRecordReader::new(peer_read);
-        timeout(Duration::from_secs(5), async {
-            tokio::select! {
-                result = &mut exchange => panic!("server concluded before the peer DONE: {result:?}"),
-                record = peer_reader.read_record() => {
-                    assert_eq!(peer_open.open(&record.unwrap()).unwrap(), QUIC_RELAY_DONE_MARKER);
-                }
-            }
-        }).await.expect("server must first send its correctly sequenced DONE");
-        let payload = if matches!(case, ServerDonePeer::WrongMarker) {
-            b"wrong marker".as_slice()
-        } else {
-            QUIC_RELAY_DONE_MARKER
-        };
-        let mut reply = peer_seal.seal(payload, &mut OsRng).unwrap();
-        match case {
-            ServerDonePeer::WrongMarker => peer_write.write_all(&reply).await.unwrap(),
-            ServerDonePeer::BadAead => {
-                *reply.last_mut().unwrap() ^= 1;
-                peer_write.write_all(&reply).await.unwrap();
-            }
-            ServerDonePeer::Eof => peer_write.shutdown().await.unwrap(),
-            ServerDonePeer::PartialEof => {
-                peer_write.write_all(&reply[..3]).await.unwrap();
-                peer_write.shutdown().await.unwrap();
-            }
-            ServerDonePeer::GraceDone | ServerDonePeer::GraceMissing => {
-                peer_write.write_all(&reply[..3]).await.unwrap();
-                tokio::select! {
-                    result = &mut exchange => panic!("partial DONE was accepted: {result:?}"),
-                    _ = sleep(Duration::from_millis(10)) => {}
-                }
-                client_conn.close(0u32.into(), b"done-test-peer-close");
-                timeout(
-                    Duration::from_secs(2),
-                    crate::transport::udp::endpoint::conn_closed(&server_conn),
-                )
-                .await
-                .unwrap();
-                // No complete record exists yet: this poll must take the closed
-                // arm and leave the production grace read pending.
-                std::future::poll_fn(|cx| {
-                    assert!(exchange.as_mut().poll(cx).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
-                if matches!(case, ServerDonePeer::GraceDone) {
-                    peer_write.write_all(&reply[3..]).await.unwrap();
-                }
-            }
-            ServerDonePeer::LiveMissing => {
-                let (mut alive_send, _unused) = client_conn.open_bi();
-                alive_send.write_all(b"a").await.unwrap();
-                let (_unused, mut alive_recv) =
-                    timeout(Duration::from_secs(5), server_conn.accept_bi())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                let mut byte = [0];
-                alive_recv.read_exact(&mut byte).await.unwrap();
-                tokio::time::pause();
-                let wall = std::time::Instant::now();
-                for _ in 0..=QUIC_RELAY_DONE_BACKSTOP.as_secs() {
-                    tokio::time::advance(Duration::from_secs(1)).await;
-                    let state =
-                        std::future::poll_fn(|cx| Poll::Ready(exchange.as_mut().poll(cx))).await;
-                    assert!(
-                        !client_conn.is_closed() && !server_conn.is_closed(),
-                        "live QUIC must not substitute an idle/grace failure for the DONE backstop"
-                    );
-                    if let Poll::Ready(result) = state {
-                        return result;
-                    }
-                    alive_send.write_all(b"a").await.unwrap();
-                    let mut read = Box::pin(alive_recv.read_exact(&mut byte));
-                    loop {
-                        tokio::select! {
-                            biased;
-                            result = &mut read => { result.unwrap(); break; }
-                            _ = tokio::task::yield_now() => {
-                                assert!(wall.elapsed() < Duration::from_secs(10), "QUIC liveness fixture stalled");
-                            }
-                        }
-                    }
-                }
-                panic!("missing DONE exceeded its absolute backstop");
-            }
-        }
-        timeout(Duration::from_secs(5), exchange)
-            .await
-            .expect("DONE result must be bounded")
-    }
-
-    #[tokio::test]
-    #[ignore = "requires loopback TCP/UDP sockets"]
-    async fn server_quic_done_rejects_wrong_marker_bad_aead_and_tcp_eof() {
-        for case in [
-            ServerDonePeer::WrongMarker,
-            ServerDonePeer::BadAead,
-            ServerDonePeer::Eof,
-            ServerDonePeer::PartialEof,
-        ] {
-            let error = server_done_exchange_case(case).await.unwrap_err();
-            match case {
-                ServerDonePeer::WrongMarker => assert!(
-                    matches!(error, HandshakeServerError::Io(e) if e.kind() == io::ErrorKind::InvalidData)
-                ),
-                ServerDonePeer::BadAead => assert!(matches!(
-                    error,
-                    HandshakeServerError::DataRecord(DataRecordError::Aead(_))
-                )),
-                _ => assert!(
-                    matches!(error, HandshakeServerError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof)
-                ),
-            }
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires loopback TCP/UDP sockets"]
-    async fn server_quic_done_grace_completes_only_a_valid_inflight_record() {
-        server_done_exchange_case(ServerDonePeer::GraceDone)
-            .await
-            .unwrap();
-        let error = server_done_exchange_case(ServerDonePeer::GraceMissing)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, HandshakeServerError::Io(e) if e.kind() == io::ErrorKind::ConnectionAborted)
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires loopback TCP/UDP sockets and paused-clock liveness pumping"]
-    async fn server_quic_done_missing_record_hits_backstop_while_quic_is_alive() {
-        let error = server_done_exchange_case(ServerDonePeer::LiveMissing)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, HandshakeServerError::Io(e) if e.kind() == io::ErrorKind::TimedOut && e.to_string() == "QUIC fast-plane teardown DONE backstop elapsed")
-        );
-    }
-
     #[test]
-    fn quic_done_control_records_are_band_shaped_and_preserve_sequence() {
+    fn control_records_are_band_shaped_and_preserve_sequence() {
         let mut seal = DataRecordCodec::new(
             AeadCodec::new([0x11; 32], [0x22; 12]),
             PaddingProfile::new(0, 0).unwrap(),
@@ -17162,17 +14362,16 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(73);
         let preceding = seal.seal(b"relay tail", &mut rng).unwrap();
         assert_eq!(open.open(&preceding).unwrap(), b"relay tail");
+        let ack = crate::protocol::command::SpeedTestAck::download_done(1 << 22).encode();
         let mut sizes = std::collections::HashSet::new();
         for _ in 0..32 {
-            let record =
-                seal_control_frame_band_shaped(&mut seal, QUIC_RELAY_DONE_MARKER, &mut rng)
-                    .unwrap();
+            let record = seal_control_frame_band_shaped(&mut seal, &ack, &mut rng).unwrap();
             let wire_len = record.len() - crate::tls::record::TLS_HEADER_LEN;
             assert!(crate::protocol::command::connect_record_size_is_shaped(
                 wire_len
             ));
             sizes.insert(wire_len);
-            assert_eq!(open.open(&record).unwrap(), QUIC_RELAY_DONE_MARKER);
+            assert_eq!(open.open(&record).unwrap(), ack);
         }
         assert!(sizes.len() > 1);
     }
@@ -17332,38 +14531,6 @@ mod tests {
             .expect("a full record crossing the grace boundary must be credited, not rejected");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn speed_tcp_done_bounds_an_empty_record_trickle_with_an_absolute_deadline() {
-        // #54: padding-only records arriving well inside the per-read backstop
-        // must not extend the DONE wait past the anchored phase deadline. Pre-fix,
-        // every record reset the 120 s per-read clock, so the trickle ran until
-        // the ~1024-record consecutive cap (~34 h of slot pin).
-        let (sealer, opener) = upload_floor_io_codecs();
-        let mut reader = TrickleLegReader {
-            sealer,
-            rng: StdRng::seed_from_u64(8),
-            payload: Vec::new(), // padding-only: opens to an empty payload range
-            advance_per_read: Duration::from_secs(30),
-            remaining: 10_000,
-        };
-        let mut client_open = opener;
-
-        let err = read_speed_tcp_done(&mut reader, &mut client_open, 1)
-            .await
-            .expect_err("an empty-record trickle must not satisfy the DONE read");
-        match err {
-            HandshakeServerError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
-            other => panic!("expected TimedOut, got {other:?}"),
-        }
-        // The deadline must fire after ~QUIC_RELAY_DONE_BACKSTOP of trickle (a
-        // handful of 30 s records), NOT after the ~1024-record consecutive cap.
-        assert!(
-            reader.remaining > 9_900,
-            "deadline must fire within a few records (remaining {})",
-            reader.remaining
-        );
-    }
-
     // #197: a peer that sends its ClientHello promptly (every real client, and any
     // prober that actually speaks) must take exactly the pre-change path — the read
     // resolves inside phase 1, so NO speculative origin connection is opened. This
@@ -17512,7 +14679,7 @@ mod tests {
     async fn cap_shed_fallback_relays_serverhello_not_bare_fin() {
         #[cfg(target_os = "linux")]
         let kernel_paths_before = {
-            crate::transport::tcp::server_relay_limits(false, 1, mux_session_heap(1)).unwrap();
+            crate::transport::tcp::server_relay_limits(1, mux_session_heap(1)).unwrap();
             // Prove the kernel selector could admit us: staying in userspace
             // must not pass merely because the kernel-splice budget is full.
             let slot = crate::transport::tcp::try_enter_kernel_splice_relay()
@@ -18322,7 +15489,7 @@ mod tests {
                 let config = Arc::clone(&config);
                 tokio::spawn(async move {
                     let traffic = TrafficConfig::default();
-                    handle_connection(stream, &config, traffic, &UdpConfig::default(), PSK).await
+                    handle_connection(stream, &config, traffic, PSK).await
                 });
             }
         });
@@ -18423,7 +15590,6 @@ mod tests {
                 stream,
                 &config,
                 traffic,
-                &UdpConfig::default(),
                 PSK,
                 Some(replay_cache),
                 &secrets,
@@ -18503,7 +15669,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, &config, traffic, &UdpConfig::default(), PSK)
+            handle_connection(stream, &config, traffic, PSK)
                 .await
                 .unwrap();
         });
@@ -18640,92 +15806,6 @@ mod tests {
                 .unwrap(),
             crate::protocol::data::OpenedRecord::Eof
         );
-    }
-
-    #[test]
-    fn zero_rtt_replay_cache_path_is_a_sibling_with_0rtt_suffix() {
-        // The 0-RTT cache path must be the auth cache path with ".0rtt" appended to
-        // its file name (same directory). A `-> Default::default()` body replacement
-        // would yield an empty path; pin the exact derivation.
-        let auth = std::path::Path::new("/var/lib/parallax/replay.cache");
-        let zero = zero_rtt_replay_cache_path(auth);
-        assert_eq!(
-            zero,
-            std::path::PathBuf::from("/var/lib/parallax/replay.cache.0rtt")
-        );
-        // Same parent directory, distinct file name.
-        assert_eq!(zero.parent(), auth.parent());
-        assert_ne!(zero, auth.to_path_buf());
-
-        // A path with no file name falls back to the default base name + suffix.
-        let fallback = zero_rtt_replay_cache_path(std::path::Path::new("/"));
-        assert!(fallback
-            .to_string_lossy()
-            .ends_with("parallax-replay.cache.0rtt"));
-    }
-
-    #[test]
-    fn quic_ticket_key_rotates_with_the_guard_even_when_credentials_are_reused() {
-        let state = tempfile::tempdir().unwrap();
-        let server = authenticated_server_config(
-            "127.0.0.1:443".parse().unwrap(),
-            &X25519KeyPair::generate(),
-            &identity::keypair(),
-            state.path().join("replay.cache"),
-        );
-        let psk = [0x93; 32];
-        let first = load_quic_zero_rtt_keys(&server, &psk).unwrap();
-        let restarted = load_quic_zero_rtt_keys(&server, &psk).unwrap();
-        assert!(first.stek.as_slice() != restarted.stek.as_slice());
-    }
-
-    #[test]
-    fn marker_replay_cache_path_is_a_sibling_with_marker_suffix() {
-        // Mirror of the 0-RTT path test for the origin-splice marker cache: the path
-        // must be the auth cache path with ".marker" appended (same directory). Kills
-        // the `-> Default::default()` body replacement.
-        let auth = std::path::Path::new("/var/lib/parallax/replay.cache");
-        let marker = marker_replay_cache_path(auth);
-        assert_eq!(
-            marker,
-            std::path::PathBuf::from("/var/lib/parallax/replay.cache.marker")
-        );
-        assert_eq!(marker.parent(), auth.parent());
-        assert_ne!(marker, auth.to_path_buf());
-
-        let fallback = marker_replay_cache_path(std::path::Path::new("/"));
-        assert!(fallback
-            .to_string_lossy()
-            .ends_with("parallax-replay.cache.marker"));
-    }
-
-    #[tokio::test]
-    async fn stable_quic_carrier_requires_a_readable_marker_journal() {
-        let server_keys = X25519KeyPair::generate();
-        let identity_keys = identity::keypair();
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = authenticated_server_config(
-            "127.0.0.1:9".parse().unwrap(),
-            &server_keys,
-            &identity_keys,
-            dir.path().join("parallax-replay.cache"),
-        );
-        config.listen = "127.0.0.1:0".parse().unwrap();
-
-        assert!(build_quic_carrier_for_test(&config, PSK).await.is_ok());
-        std::fs::create_dir(marker_replay_cache_path(&config.replay_cache_path)).unwrap();
-        let Err(error) = build_quic_carrier_for_test(&config, PSK).await else {
-            panic!("a directory cannot be used as the marker journal");
-        };
-        assert!(error.to_string().contains("marker replay journal"));
-
-        #[cfg(unix)]
-        {
-            let journal = marker_replay_cache_path(&config.replay_cache_path);
-            std::fs::remove_dir(&journal).unwrap();
-            std::os::unix::fs::symlink(dir.path().join("missing.cache"), journal).unwrap();
-            assert!(build_quic_carrier_for_test(&config, PSK).await.is_err());
-        }
     }
 
     #[test]
@@ -19695,59 +16775,6 @@ mod tests {
         );
     }
 
-    /// Item #3a: the `OfferRegistrationGuard` must unregister its `offer_id` on
-    /// EVERY scope exit. Before this guard the only unregister lived on the
-    /// probe-timeout arm, so an early `?` on the offer seal / offer-record write
-    /// returned first and leaked the carrier's oneshot sender (an unbounded
-    /// per-failed-negotiation registry leak). Here: register an offer, confirm the
-    /// receiver is live (pending, not closed), drop the guard, then confirm the
-    /// sender was removed — the receiver observes a CLOSED channel. A leak would
-    /// keep the sender parked in the registry and the receiver open, so the
-    /// closed-channel observation is exactly the tell the fix restores.
-    #[tokio::test]
-    async fn offer_registration_guard_unregisters_on_drop() {
-        use tokio::sync::oneshot::error::TryRecvError;
-
-        // A production carrier bound on loopback: no external network is needed —
-        // the numeric fallback_addr resolves without DNS, the camouflage cert is
-        // self-signed in-process, the replay cache is a temp file, and the endpoint
-        // binds 127.0.0.1:0. This is the same build path production uses.
-        let server_keys = X25519KeyPair::generate();
-        let server_identity_keys = identity::keypair();
-        let replay_cache_dir = tempfile::tempdir().unwrap();
-        let config = authenticated_server_config(
-            "127.0.0.1:443".parse().unwrap(),
-            &server_keys,
-            &server_identity_keys,
-            replay_cache_dir.path().join("parallax-replay.cache"),
-        );
-        let carrier = build_quic_carrier_for_test(&config, PSK)
-            .await
-            .expect("bind loopback stable carrier");
-
-        let offer_id = [0x5c_u8; 16];
-        let mut rx = carrier.register(offer_id);
-        assert!(
-            matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-            "a freshly registered offer_id must have a live (pending) sender"
-        );
-
-        {
-            // The guard is the ONLY thing that unregisters here; dropping it at the
-            // end of this scope must remove the registry entry unconditionally.
-            let _guard = OfferRegistrationGuard {
-                carrier: carrier.clone(),
-                offer_id,
-            };
-        }
-
-        assert!(
-            matches!(rx.try_recv(), Err(TryRecvError::Closed)),
-            "dropping the guard must unregister the offer_id (drop its sender) so the \
-             receiver observes a closed channel — not a leaked, still-open entry",
-        );
-    }
-
     /// Item #3b: a non-reading authenticated client must not wedge the mux writer
     /// forever. Once a client-facing write exceeds the idle backstop, the writer
     /// SHEDS (returns `Timeout`) so `try_join!` tears the session down and releases
@@ -20466,201 +17493,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[ignore = "requires loopback UDP + TCP sockets"]
-    async fn mux_quic_response_headers_write_times_out_and_resets_when_send_budget_exhausted() {
-        // Regression test for F-027: when aggregate QUIC send capacity is
-        // exhausted by unacknowledged prior streams, `serve_mux_quic_substream`
-        // must time out `write_business_response_headers`, reset the stream,
-        // and release the target socket rather than pinning the admission slot.
-        use crate::crypto::session::derive_server_keys;
-        use crate::tls::quic::{AcceptAnyServerCert, ClientConfig as QuicClientConfig};
-        use crate::transport::udp::quic::endpoint::{Endpoint, ServerConfig as QuicServerConfig};
-        use aws_lc_rs::rand::SystemRandom;
-        use aws_lc_rs::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
-
-        let signing_key =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
-                .unwrap()
-                .as_ref()
-                .to_vec();
-        let quic_server = Endpoint::server(
-            "127.0.0.1:0".parse().unwrap(),
-            Arc::new(QuicServerConfig {
-                cert_chain: Arc::new(vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]]),
-                signing_key_pkcs8: signing_key,
-                alpn_protocols: vec![b"h3".to_vec()],
-                zero_rtt: None,
-                origin_udp_addr: None,
-                marker_key: None,
-                marker_replay_guard: None,
-                authorized_sni: vec!["example.com".to_owned()],
-                max_udp_payload: 0,
-            }),
-        )
-        .await
-        .unwrap();
-        let quic_addr = quic_server.local_addr().unwrap();
-        let quic_client = Endpoint::client("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        quic_client.set_default_client_config(Arc::new(QuicClientConfig::new(
-            Arc::new(AcceptAnyServerCert),
-            vec![b"h3".to_vec()],
-        )));
-        let (client_conn, server_conn) = tokio::join!(
-            quic_client.connect(quic_addr, "example.com"),
-            quic_server.accept(),
-        );
-        let client_conn = client_conn.unwrap();
-        let server_conn = server_conn.unwrap();
-
-        let client_x = X25519KeyPair::generate();
-        let server_x = X25519KeyPair::generate();
-        let session_keys =
-            derive_server_keys(PSK, &server_x.private, &client_x.public, &[9_u8; 32]).unwrap();
-        let traffic = TrafficConfig::default();
-
-        // Deterministically exhaust BOTH peer MAX_DATA (16 MiB across the 8
-        // peer-granted uni streams, 2 MiB per stream) AND the local
-        // CONN_SEND_BUFFER (16 MiB): each uni stream writes 4 MiB (2 MiB
-        // transmitted & ACKed to exhaust peer flow control, plus 2 MiB held
-        // in STREAM_SEND_BUFFER to exhaust CONN_SEND_BUFFER) so no ACK can
-        // ever free send capacity while the client holds its uni streams unread.
-        let filler = vec![0xab_u8; 256 * 1024];
-        let mut sat_tasks = Vec::new();
-        for _ in 0..8 {
-            let mut uni = server_conn.open_uni();
-            let chunk = filler.clone();
-            sat_tasks.push(tokio::spawn(async move {
-                for _ in 0..16 {
-                    timeout(Duration::from_secs(15), uni.write_all(&chunk))
-                        .await
-                        .expect("uni saturation chunk must complete within 15s")
-                        .expect("uni saturation write must succeed");
-                }
-                uni
-            }));
-        }
-        // Wait until all 8 filler streams fill both peer MAX_DATA and CONN_SEND_BUFFER.
-        let mut _sat_streams = Vec::new();
-        for task in sat_tasks {
-            _sat_streams.push(task.await.unwrap());
-        }
-
-        // Now the client opens the business bidi and sends HEADERS + ConnectRequest.
-        let (mut client_send, mut client_recv) = client_conn.open_bi();
-        let stream_id = client_send.id();
-        let (mut client_seal, _) = crate::transport::udp::quic::mux::client_substream_codecs(
-            &session_keys,
-            traffic,
-            stream_id,
-        )
-        .unwrap();
-        crate::transport::udp::h3::write_business_request_headers(
-            &mut client_send,
-            "example.com",
-            None,
-        )
-        .await
-        .unwrap();
-        let request = ConnectRequest {
-            host: "example.com".into(),
-            port: 443,
-            initial_payload: b"prefix".to_vec(),
-        }
-        .encode()
-        .unwrap();
-        let record = client_seal
-            .seal(&request, &mut StdRng::seed_from_u64(27))
-            .unwrap();
-        let mut client_writer = H3DataFrameLegWriter(client_send);
-        client_writer.write_records(&record).await.unwrap();
-
-        let (server_send, server_recv) = timeout(Duration::from_secs(5), server_conn.accept_bi())
-            .await
-            .unwrap()
-            .unwrap();
-
-        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_addr = target_listener.local_addr().unwrap().to_string();
-        let accept_target = tokio::spawn(async move {
-            let mut socket = target_listener.accept().await.unwrap().0;
-            let mut prefix = [0; 6];
-            socket.read_exact(&mut prefix).await.unwrap();
-            assert_eq!(&prefix, b"prefix");
-            socket
-        });
-
-        let (client_open, server_seal) = crate::transport::udp::quic::mux::server_substream_codecs(
-            &session_keys,
-            traffic,
-            stream_id,
-        )
-        .unwrap();
-
-        let started = Instant::now();
-        let err = timeout(
-            Duration::from_secs(3),
-            serve_mux_quic_substream_with_timeouts(
-                server_conn.clone(),
-                server_send,
-                server_recv,
-                client_open,
-                server_seal,
-                traffic,
-                Some(&target_addr),
-                &[],
-                &[],
-                27,
-                stream_id,
-                Duration::from_millis(100),
-                Duration::from_millis(100),
-            ),
-        )
-        .await
-        .expect("handler must return promptly when HEADERS write times out")
-        .expect_err("saturated QUIC send budget must time out response HEADERS write");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "response HEADERS timeout must trigger promptly (took {:?})",
-            started.elapsed()
-        );
-        match err {
-            HandshakeServerError::Io(io_err) => {
-                assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
-                assert!(
-                    io_err.to_string().contains("response HEADERS"),
-                    "expected HEADERS-specific timeout error, got: {io_err}"
-                );
-            }
-            other => panic!("expected TimedOut io error, got {other:?}"),
-        }
-
-        // Verify the client sees the stream reset and the connected target
-        // socket was closed promptly when the handler exited.
-        let mut peer_buf = [0_u8; 16];
-        let peer_read = timeout(Duration::from_secs(2), client_recv.read(&mut peer_buf))
-            .await
-            .expect("client must observe stream reset promptly");
-        assert!(
-            matches!(peer_read, Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset),
-            "expected ConnectionReset on client recv half, got {peer_read:?}"
-        );
-        drop(client_writer);
-        drop(client_conn);
-        drop(quic_client);
-
-        let mut target_sock = timeout(Duration::from_secs(2), accept_target)
-            .await
-            .unwrap()
-            .unwrap();
-        let closed = timeout(Duration::from_secs(2), target_sock.read(&mut [0; 1]))
-            .await
-            .expect("target must close after response HEADERS timeout");
-        assert_eq!(closed.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
-    }
-
     #[test]
     fn single_stream_tcp_rejects_mixed_version_connect_before_target_dial() {
         // Mixed-version F-024 regression:
@@ -20671,27 +17503,22 @@ mod tests {
         //    fixed_data_target, never leaking raw PX1C bytes to the upstream).
         // 3. New client -> new server over TCP accepts and strips the 1-byte trailer
         //    without altering initial_payload.
-        // 4. Plain PX1C over QUIC (`require_auth_eof == false`) continues working.
         let req = ConnectRequest {
             host: "example.com".into(),
             port: 443,
             initial_payload: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
         };
-        let mut legacy_wire = req.encode().unwrap();
+        let legacy_wire = req.encode().unwrap();
         let mut auth_wire = req.encode_with_auth_eof().unwrap();
 
         assert!(matches!(
-            resolve_single_stream_connect_target(&mut legacy_wire.clone(), None, true),
+            resolve_single_stream_connect_target(&mut legacy_wire.clone(), None),
             Err(HandshakeServerError::ConnectRequest(
                 ConnectRequestError::InvalidPayloadLength
             ))
         ));
         assert!(matches!(
-            resolve_single_stream_connect_target(
-                &mut legacy_wire.clone(),
-                Some("127.0.0.1:8080"),
-                true
-            ),
+            resolve_single_stream_connect_target(&mut legacy_wire.clone(), Some("127.0.0.1:8080"),),
             Err(HandshakeServerError::ConnectRequest(
                 ConnectRequestError::InvalidPayloadLength
             ))
@@ -20705,21 +17532,9 @@ mod tests {
         ));
         // New client -> new server TCP succeeds with exact initial_payload (trailer stripped).
         let (target, _, payload) =
-            resolve_single_stream_connect_target(&mut auth_wire, None, true).unwrap();
+            resolve_single_stream_connect_target(&mut auth_wire, None).unwrap();
         assert_eq!(target, "example.com:443");
         assert_eq!(payload, b"GET / HTTP/1.1\r\n\r\n");
-        // QUIC single-stream still accepts plain PX1C.
-        let (qtarget, _, qpayload) =
-            resolve_single_stream_connect_target(&mut legacy_wire, None, false).unwrap();
-        assert_eq!(qtarget, "example.com:443");
-        assert_eq!(qpayload, b"GET / HTTP/1.1\r\n\r\n");
-        // QUIC uses its own stream FIN and must reject the TCP-only tag.
-        assert!(matches!(
-            resolve_single_stream_connect_target(&mut auth_wire, None, false),
-            Err(HandshakeServerError::ConnectRequest(
-                ConnectRequestError::InvalidPayloadLength
-            ))
-        ));
     }
 
     #[tokio::test]
@@ -21146,7 +17961,6 @@ mod tests {
                 DataAeadPolicy::Auto,
                 PSK,
                 TrafficConfig::default(),
-                &UdpConfig::default(),
                 None,
                 78,
                 None,
@@ -21534,7 +18348,6 @@ mod tests {
                 DataAeadPolicy::Auto,
                 PSK,
                 TrafficConfig::default(),
-                &UdpConfig::default(),
                 Some(pending),
                 77,
                 None,
@@ -21613,7 +18426,6 @@ mod tests {
                     timing: TimingProfile::from_config(TrafficConfig::default()),
                     cover: CoverTrafficProfile::from_config(TrafficConfig::default()),
                     chunk_size: max_plaintext_len(0),
-                    retained_quic: None,
                     cid: 81,
                 }
                 .run()
@@ -21708,9 +18520,6 @@ mod tests {
             }
             async fn shutdown(&mut self) -> io::Result<()> {
                 Ok(())
-            }
-            fn requires_authenticated_eof(&self) -> bool {
-                true
             }
         }
 

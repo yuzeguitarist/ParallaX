@@ -1,13 +1,9 @@
-//! Shipped-binary E2E: SOCKS5 -> authenticated TLS/PQ/identity -> TCP or
-//! QUIC/H3 relay -> local target. By default every endpoint is loopback; only
-//! the child client trusts the temporary CA. No cfg(test) certificate bypass is involved.
+//! Shipped-binary E2E: SOCKS5 -> authenticated TLS/PQ/identity -> relay -> local
+//! target. By default every endpoint is loopback; only the child client trusts the
+//! temporary CA. No cfg(test) certificate bypass is involved.
 //!
 //! Run: cargo test --locked --test protocol_e2e -- --ignored --test-threads=1
 //! Set PARALLAX_TEST_BINARY to an absolute path to test a packaged executable.
-//! QUIC assertions require both a Verified probe and the server's actual relay
-//! selection, so silent TCP fallback cannot make a QUIC case pass. Two sequential
-//! QUIC sessions also exercise ticket-cache reuse, but acceptance of 0-RTT is
-//! asserted separately by the library's dedicated resumption test.
 //! Successful loopback relays use the operator's fixed-target setting: client-
 //! chosen loopback destinations are deliberately denied by the production SSRF
 //! policy. A separate case omits that setting and verifies the denial after a
@@ -26,7 +22,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,15 +36,14 @@ use rcgen::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 const SNI: &str = "example.com";
 const STEP: Duration = Duration::from_secs(25);
 const TARGET_QUIET_WINDOW: Duration = Duration::from_millis(250);
-const INTERRUPTED_DOWNLOAD: &[u8] = b"target sends after UDP interruption";
 
 fn write_private(path: &Path, contents: &[u8]) {
     let mut file = OpenOptions::new()
@@ -193,22 +188,10 @@ impl TargetObserver {
     }
 }
 
-fn is_expected_target_reset(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::ConnectionReset
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::ConnectionAborted
-    )
-}
-
 async fn serve_target(
     target: TcpListener,
     accepts: Arc<AtomicUsize>,
     mut checks: mpsc::UnboundedReceiver<oneshot::Sender<usize>>,
-    send_without_request: Option<Arc<Notify>>,
-    received_bytes: Option<mpsc::UnboundedSender<Vec<u8>>>,
-    allow_reset: bool,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -217,66 +200,10 @@ async fn serve_target(
             accepted = target.accept() => {
                 let (mut stream, _) = accepted.unwrap();
                 accepts.fetch_add(1, Ordering::SeqCst);
-                let send_without_request = send_without_request.clone();
-                let received_bytes = received_bytes.clone();
                 connections.spawn(async move {
                     let (mut read, mut write) = stream.split();
-                    if let Some(send_without_request) = send_without_request {
-                        tokio::select! {
-                            result = tokio::io::copy(&mut read, &mut write) => {
-                                match result {
-                                    Ok(_) => {
-                                        if let Err(err) = write.shutdown().await {
-                                            if !(allow_reset && is_expected_target_reset(&err)) {
-                                                panic!("target shutdown failed: {err}");
-                                            }
-                                        }
-                                    }
-                                    Err(err) if allow_reset && is_expected_target_reset(&err) => {}
-                                    Err(err) => panic!("target copy failed: {err}"),
-                                }
-                                return;
-                            }
-                            () = send_without_request.notified() => {
-                                if let Err(err) = write.write_all(INTERRUPTED_DOWNLOAD).await {
-                                    if allow_reset && is_expected_target_reset(&err) {
-                                        return;
-                                    }
-                                    panic!("target download write failed: {err}");
-                                }
-                            }
-                        }
-                    }
-                    if let Some(received_bytes) = received_bytes {
-                        let mut buf = [0; 8192];
-                        loop {
-                            let n = match read.read(&mut buf).await {
-                                Ok(n) => n,
-                                Err(err) if allow_reset && is_expected_target_reset(&err) => return,
-                                Err(err) => panic!("target read failed: {err}"),
-                            };
-                            if n == 0 {
-                                break;
-                            }
-                            let _ = received_bytes.send(buf[..n].to_vec());
-                            if let Err(err) = write.write_all(&buf[..n]).await {
-                                if allow_reset && is_expected_target_reset(&err) {
-                                    return;
-                                }
-                                panic!("target echo write failed: {err}");
-                            }
-                        }
-                    } else if let Err(err) = tokio::io::copy(&mut read, &mut write).await {
-                        if allow_reset && is_expected_target_reset(&err) {
-                            return;
-                        }
-                        panic!("target copy failed: {err}");
-                    }
-                    if let Err(err) = write.shutdown().await {
-                        if !(allow_reset && is_expected_target_reset(&err)) {
-                            panic!("target shutdown failed: {err}");
-                        }
-                    }
+                    tokio::io::copy(&mut read, &mut write).await.unwrap();
+                    write.shutdown().await.unwrap();
                 });
             }
             Some(check) = checks.recv() => {
@@ -285,54 +212,6 @@ async fn serve_target(
             Some(result) = connections.join_next() => result.unwrap(),
         }
     }
-}
-
-async fn relay_udp_until_replies_blocked(
-    front: UdpSocket,
-    server: SocketAddr,
-    block_replies: Arc<AtomicBool>,
-    reply_bytes: Arc<AtomicUsize>,
-    dropped_replies: Arc<AtomicUsize>,
-) {
-    let front = Arc::new(front);
-    let mut peers = std::collections::HashMap::new();
-    let mut pumps = JoinSet::new();
-    let mut requests = [0; 4096];
-    loop {
-        let (len, from) = front.recv_from(&mut requests).await.unwrap();
-        if let std::collections::hash_map::Entry::Vacant(entry) = peers.entry(from) {
-            let back = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
-            back.connect(server).await.unwrap();
-            entry.insert(Arc::clone(&back));
-            let front = Arc::clone(&front);
-            let block_replies = Arc::clone(&block_replies);
-            let reply_bytes = Arc::clone(&reply_bytes);
-            let dropped_replies = Arc::clone(&dropped_replies);
-            pumps.spawn(async move {
-                let mut replies = [0; 4096];
-                while let Ok(len) = back.recv(&mut replies).await {
-                    if block_replies.load(Ordering::Acquire) {
-                        dropped_replies.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        front.send_to(&replies[..len], from).await.unwrap();
-                        reply_bytes.fetch_add(len, Ordering::Relaxed);
-                    }
-                }
-            });
-        }
-        peers[&from].send(&requests[..len]).await.unwrap();
-    }
-}
-
-async fn echo_on_open_stream(stream: &mut TcpStream, data: &[u8]) {
-    timeout(STEP, async {
-        stream.write_all(data).await.unwrap();
-        let mut echoed = vec![0; data.len()];
-        stream.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(echoed, data);
-    })
-    .await
-    .expect("an open stream must deliver its echo");
 }
 
 fn local_pki(root_name: &str) -> (Arc<rustls::ServerConfig>, String, CertificateDer<'static>) {
@@ -676,16 +555,6 @@ async fn malformed_socks(local: SocketAddr, client: &mut Binary) {
 enum Case {
     Tcp,
     TcpMux,
-    Quic,
-    QuicMux,
-    StalledQuicMux,
-    InterruptedQuicRelay {
-        mux: bool,
-        download_only: bool,
-        brief_outage: bool,
-    },
-    BlackholeUdp,
-    DeclineUdp,
     WrongIdentity,
     DeniedTarget,
     WrongPsk,
@@ -763,26 +632,7 @@ async fn scenario(case: Case) {
     });
     let (checks, requests) = mpsc::unbounded_channel();
     let observer = TargetObserver { checks };
-    let download_trigger = matches!(
-        case,
-        Case::InterruptedQuicRelay {
-            download_only: true,
-            ..
-        }
-    )
-    .then(|| Arc::new(Notify::new()));
-    let (target_received, mut observed_bytes) = mpsc::unbounded_channel();
-    fixtures.spawn(serve_target(
-        target,
-        Arc::clone(&target_accepts),
-        requests,
-        download_trigger.clone(),
-        matches!(case, Case::StalledQuicMux).then_some(target_received),
-        matches!(
-            case,
-            Case::StalledQuicMux | Case::InterruptedQuicRelay { .. }
-        ),
-    ));
+    fixtures.spawn(serve_target(target, Arc::clone(&target_accepts), requests));
     let session = X25519KeyPair::generate();
     let identity = identity::keypair();
     let pinned_identity = if matches!(case, Case::WrongIdentity) {
@@ -792,38 +642,7 @@ async fn scenario(case: Case) {
     };
     let mut psk = [0; 32];
     OsRng.fill_bytes(&mut psk);
-    let initial_blackhole = matches!(case, Case::BlackholeUdp);
-    let interrupt_udp = matches!(
-        case,
-        Case::StalledQuicMux | Case::InterruptedQuicRelay { .. }
-    );
-    let udp_gate = if initial_blackhole || interrupt_udp {
-        Some(UdpSocket::bind("127.0.0.1:0").await.unwrap())
-    } else {
-        None
-    };
-    // The TCP bridge reaches the IPv6 server. UDP uses the IPv4 TCP peer
-    // with the server's advertised port, reaching only our test socket.
-    let server_listen = udp_gate.as_ref().map_or_else(
-        || "127.0.0.1:0".parse().unwrap(),
-        |sink| {
-            SocketAddr::new(
-                std::net::Ipv6Addr::LOCALHOST.into(),
-                sink.local_addr().unwrap().port(),
-            )
-        },
-    );
-    let server_udp = udp_gate.is_some() || matches!(case, Case::Quic | Case::QuicMux);
-    let client_udp = server_udp || matches!(case, Case::DeclineUdp);
-    let server_probe_ms = if initial_blackhole { 10_000 } else { 3000 };
-    let client_probe_ms = if initial_blackhole { 1000 } else { 3000 };
-    let mux = matches!(
-        case,
-        Case::TcpMux
-            | Case::QuicMux
-            | Case::StalledQuicMux
-            | Case::InterruptedQuicRelay { mux: true, .. }
-    );
+    let mux = matches!(case, Case::TcpMux);
     let server_path = dir.path().join("server.toml");
     let client_path = dir.path().join("client.toml");
     let traffic = if mux { 8 } else { 1 };
@@ -843,11 +662,8 @@ async fn scenario(case: Case) {
 psk = "{}"
 [traffic]
 max_concurrent_streams = {traffic}
-[udp]
-enabled = {server_udp}
-probe_timeout_ms = {server_probe_ms}
 [server]
-listen = "{server_listen}"
+listen = "127.0.0.1:0"
 fallback_addr = "{origin_addr}"
 {fixed_target}
 private_key = "{}"
@@ -863,43 +679,6 @@ authorized_sni = [{allowed_sni}]
     write_private(&server_path, server_text.as_bytes());
     let mut server = Binary::spawn("serve", &server_path, &ca_path);
     let server_addr = server.listening_addr("ParallaX server listening").await;
-    let client_peer = if udp_gate.is_some() {
-        let bridge = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = bridge.local_addr().unwrap();
-        fixtures.spawn(async move {
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = bridge.accept() => {
-                        let (mut front, _) = accepted.unwrap();
-                        connections.spawn(async move {
-                            let mut back = TcpStream::connect(server_addr).await.unwrap();
-                            let _ = tokio::io::copy_bidirectional(&mut front, &mut back).await;
-                        });
-                    }
-                    Some(result) = connections.join_next() => result.unwrap(),
-                }
-            }
-        });
-        addr
-    } else {
-        server_addr
-    };
-    let block_udp_replies = Arc::new(AtomicBool::new(false));
-    let udp_reply_bytes = Arc::new(AtomicUsize::new(0));
-    let dropped_udp_replies = Arc::new(AtomicUsize::new(0));
-    let blackhole = if interrupt_udp {
-        fixtures.spawn(relay_udp_until_replies_blocked(
-            udp_gate.unwrap(),
-            server_addr,
-            Arc::clone(&block_udp_replies),
-            Arc::clone(&udp_reply_bytes),
-            Arc::clone(&dropped_udp_replies),
-        ));
-        None
-    } else {
-        udp_gate
-    };
     let make_client_config = |client_psk: &[u8], public: &[u8; 32], sni: &str, pin: &[u8]| {
         format!(
             r#"mode = "client"
@@ -907,12 +686,9 @@ authorized_sni = [{allowed_sni}]
 psk = "{}"
 [traffic]
 max_concurrent_streams = {traffic}
-[udp]
-enabled = {client_udp}
-probe_timeout_ms = {client_probe_ms}
 [client]
 listen = "127.0.0.1:0"
-server_addr = "{client_peer}"
+server_addr = "{server_addr}"
 sni = "{sni}"
 server_public_key = "{}"
 server_identity_public_key = "{}"
@@ -1026,193 +802,6 @@ server_identity_public_key = "{}"
         );
     }
 
-    if matches!(case, Case::StalledQuicMux) {
-        roundtrip(client_addr, target_addr, 1).await;
-        server
-            .wait_for("ParallaX mux-over-QUIC data mode started")
-            .await;
-        assert!(client.logs().contains("status=Verified"));
-        observer.assert_quiet(1).await;
-        while observed_bytes.try_recv().is_ok() {}
-        block_udp_replies.store(true, Ordering::Release);
-        let payload: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
-        let mut uncertain = timeout(
-            STEP,
-            connect_socks_inner(client_addr, target_addr, 1, &payload),
-        )
-        .await
-        .unwrap();
-        // The entire request, including bytes beyond the 4 KiB captured into
-        // Open, can reach the target before any H3 response or UDP ACK returns.
-        let mut received = Vec::new();
-        timeout(Duration::from_secs(2), async {
-            while received.len() < payload.len() {
-                received.extend(observed_bytes.recv().await.unwrap());
-            }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "target received only {} bytes before the response",
-                received.len()
-            )
-        });
-        assert_eq!(received, payload);
-        // The server can consume the Open and make the target connection. Its
-        // UDP ACK and H3 response cannot reach the client, so replay is unsafe.
-        let mut byte = [0];
-        let closed = timeout(Duration::from_secs(8), uncertain.read(&mut byte))
-            .await
-            .expect("an established QUIC stall must fail the Open promptly");
-        assert!(matches!(closed, Ok(0) | Err(_)));
-        client
-            .wait_for("QUIC mux carrier stalled; using TCP for new sessions")
-            .await;
-        observer.assert_quiet(2).await;
-        roundtrip(client_addr, target_addr, 2).await;
-        server.wait_for("ParallaX mux data mode started").await;
-        assert_eq!(
-            client
-                .logs()
-                .matches("UDP fast-plane probe outcome")
-                .count(),
-            1,
-            "the next session must skip UDP negotiation on the stalled path"
-        );
-        observer.assert_quiet(3).await;
-        drop(client);
-        drop(server);
-        fixtures.shutdown().await;
-        return;
-    }
-
-    if let Case::InterruptedQuicRelay { brief_outage, .. } = case {
-        let mut established = connect_socks_inner(client_addr, target_addr, 1, b"").await;
-        echo_on_open_stream(&mut established, b"payload already delivered through QUIC").await;
-        server
-            .wait_for(if mux {
-                "ParallaX mux-over-QUIC data mode started"
-            } else {
-                "QUIC fast-plane relay continuing on the H3 request bidi"
-            })
-            .await;
-        assert!(client.logs().contains("status=Verified"));
-
-        // Keep the original application stream open and interrupt only the
-        // UDP return path. No second Open can trigger recovery for this flow.
-        if download_trigger.is_some() {
-            // Let the first upload's acknowledgments drain before loss. The
-            // local application sends nothing else in the download-only case.
-            sleep(Duration::from_millis(150)).await;
-        }
-        let interrupted_at = std::time::Instant::now();
-        block_udp_replies.store(true, Ordering::Release);
-        if let Some(download_trigger) = &download_trigger {
-            download_trigger.notify_one();
-        } else {
-            established
-                .write_all(b"delivery uncertain after outage")
-                .await
-                .unwrap();
-        }
-        if brief_outage {
-            sleep(Duration::from_secs(2)).await;
-            assert_ne!(dropped_udp_replies.load(Ordering::Relaxed), 0);
-            let restored_at = std::time::Instant::now();
-            block_udp_replies.store(false, Ordering::Release);
-            let mut received = [0; INTERRUPTED_DOWNLOAD.len()];
-            timeout(
-                Duration::from_secs(5),
-                established.read_exact(&mut received),
-            )
-            .await
-            .expect("restoring UDP must wake the original download")
-            .unwrap();
-            assert_eq!(received, INTERRUPTED_DOWNLOAD);
-            println!(
-                "original QUIC download resumed {} ms after UDP restoration (mux={mux})",
-                restored_at.elapsed().as_millis()
-            );
-            echo_on_open_stream(&mut established, b"still the original flow").await;
-            established.shutdown().await.unwrap();
-            let mut tail = Vec::new();
-            timeout(STEP, established.read_to_end(&mut tail))
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(
-                tail.is_empty(),
-                "retransmissions must not duplicate application bytes"
-            );
-            observer.assert_quiet(1).await;
-            assert_eq!(client.logs().matches("status=Verified").count(), 1);
-            drop(client);
-            drop(server);
-            fixtures.shutdown().await;
-            return;
-        }
-        let mut byte = [0];
-        let closed = timeout(Duration::from_secs(8), established.read(&mut byte))
-            .await
-            .expect("an interrupted QUIC data relay must fail promptly");
-        assert!(matches!(closed, Err(err) if err.kind() == io::ErrorKind::ConnectionReset));
-        println!(
-            "QUIC relay reset after {} ms (mux={mux}, download_only={})",
-            interrupted_at.elapsed().as_millis(),
-            download_trigger.is_some()
-        );
-        observer.assert_quiet(1).await;
-
-        let mut fallback = connect_socks_inner(client_addr, target_addr, 1, b"").await;
-        echo_on_open_stream(&mut fallback, b"payload delivered after TCP fallback").await;
-        assert_eq!(
-            client
-                .logs()
-                .matches("UDP fast-plane probe outcome")
-                .count(),
-            if download_trigger.is_some() { 2 } else { 1 },
-            "only a local UDP stall proves the next session can skip the probe"
-        );
-        observer.assert_quiet(2).await;
-        if mux && download_trigger.is_none() {
-            server.wait_for("ParallaX mux data mode started").await;
-            let restored_at = std::time::Instant::now();
-            block_udp_replies.store(false, Ordering::Release);
-            let quic_started = "ParallaX mux-over-QUIC data mode started";
-            timeout(Duration::from_secs(40), async {
-                while server.logs().matches(quic_started).count() < 2 {
-                    assert!(server.child.try_wait().unwrap().is_none());
-                    assert!(client.child.try_wait().unwrap().is_none());
-                    sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the active client must recover QUIC: {}", client.logs()));
-            println!(
-                "QUIC mux recovered after {} ms while TCP remained active",
-                restored_at.elapsed().as_millis()
-            );
-            assert_eq!(observer.snapshot().await, 2, "recovery sends no app data");
-            assert_eq!(client.logs().matches("status=Verified").count(), 2);
-
-            let before = udp_reply_bytes.load(Ordering::Relaxed);
-            roundtrip(client_addr, target_addr, 3).await;
-            assert!(
-                udp_reply_bytes
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(before)
-                    > 128 * 1024,
-                "new application bytes must traverse the recovered UDP carrier"
-            );
-            echo_on_open_stream(&mut fallback, b"original TCP stream remains live").await;
-            observer.assert_quiet(3).await;
-        }
-        drop(client);
-        drop(server);
-        fixtures.shutdown().await;
-        return;
-    }
-
     let failed_then_recover = matches!(
         case,
         Case::WrongPsk | Case::WrongX25519 | Case::UntrustedOrigin | Case::WrongOriginName
@@ -1290,78 +879,13 @@ server_identity_public_key = "{}"
             );
             assert_eq!(target_accepts.load(Ordering::SeqCst), 3);
         } else {
-            if blackhole.is_some() {
-                timeout(
-                    Duration::from_secs(8),
-                    roundtrip(client_addr, target_addr, 1),
-                )
-                .await
-                .expect("TCP relay must complete before the server's 20 s QUIC deadline");
-            } else {
-                roundtrip(client_addr, target_addr, 1).await;
-            }
-            // A second independent control session reuses the same client process
-            // (and, for QUIC, its single-use ticket cache and exporter binding).
+            roundtrip(client_addr, target_addr, 1).await;
+            // A second independent control session reuses the same client process.
             roundtrip(client_addr, target_addr, 2).await;
             assert_eq!(target_accepts.load(Ordering::SeqCst), 2);
         }
-        if let Some(sink) = blackhole {
-            let mut packet = [0; 2048];
-            assert!(
-                timeout(Duration::from_secs(1), sink.recv(&mut packet))
-                    .await
-                    .expect("a QUIC Initial must reach the UDP blackhole")
-                    .unwrap()
-                    >= 1200
-            );
-            let client_logs = client.logs();
-            assert_eq!(
-                client_logs.matches("UDP fast-plane probe outcome").count(),
-                1
-            );
-            assert!(client_logs.contains("status=Unreachable"));
-            let server_logs = server.logs();
-            assert!(server_logs.contains("udp probe ack"));
-            assert!(server_logs.contains("status=Unreachable"));
-            assert!(!server_logs.contains("retaining QUIC fast-plane connection"));
-        } else if server_udp {
-            let logs = client.logs();
-            let probes: Vec<_> = logs
-                .lines()
-                .filter(|line| line.contains("UDP fast-plane probe outcome"))
-                .collect();
-            assert!(!probes.is_empty(), "QUIC probe must run");
-            assert!(
-                probes.iter().all(|line| line.contains("Verified")),
-                "every QUIC probe must verify: {probes:?}"
-            );
-            let marker = if mux {
-                "ParallaX mux-over-QUIC data mode started"
-            } else {
-                "QUIC fast-plane relay continuing on the H3 request bidi"
-            };
-            server.wait_for(marker).await;
-            if !mux {
-                assert_eq!(
-                    server.logs().matches(marker).count(),
-                    2,
-                    "both independent sessions must relay over QUIC"
-                );
-            }
-        } else if mux {
+        if mux {
             server.wait_for("ParallaX mux data mode started").await;
-        } else if client_udp {
-            client
-                .wait_for("UDP fast plane declined by server; continuing on TCP")
-                .await;
-            assert_eq!(
-                client
-                    .logs()
-                    .matches("UDP fast plane declined by server")
-                    .count(),
-                1,
-                "decline must trip the shared circuit breaker"
-            );
         }
         if matches!(case, Case::SocksBoundaries) {
             assert_eq!(
@@ -1401,14 +925,7 @@ async fn target_observer_rejects_a_delayed_target_dial() {
     let observer = TargetObserver { checks };
     let accepts = Arc::new(AtomicUsize::new(0));
     let mut fixtures = JoinSet::new();
-    fixtures.spawn(serve_target(
-        target,
-        Arc::clone(&accepts),
-        requests,
-        None,
-        None,
-        false,
-    ));
+    fixtures.spawn(serve_target(target, Arc::clone(&accepts), requests));
     assert_eq!(observer.quiet_count(0).await, Ok(()));
 
     let check = observer.quiet_count(0);
@@ -1439,88 +956,6 @@ async fn binary_tcp_socks_pq_identity_roundtrip() {
 #[ignore = "requires loopback TCP sockets and shipped child binaries"]
 async fn binary_tcp_mux_isolates_concurrent_streams() {
     scenario(Case::TcpMux).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires loopback TCP/UDP sockets and shipped child binaries"]
-async fn binary_quic_socks_pq_identity_roundtrip() {
-    scenario(Case::Quic).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires loopback TCP/UDP sockets and shipped child binaries"]
-async fn binary_quic_mux_isolates_concurrent_streams() {
-    scenario(Case::QuicMux).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires loopback TCP sockets and shipped child binaries"]
-async fn binary_udp_decline_falls_back_and_suppresses_repeated_probes() {
-    scenario(Case::DeclineUdp).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires loopback TCP/UDP sockets and shipped child binaries"]
-async fn binary_udp_blackhole_falls_back_before_server_probe_deadline() {
-    scenario(Case::BlackholeUdp).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires loopback TCP/UDP sockets and shipped child binaries"]
-async fn binary_stalled_quic_mux_fails_the_open_and_routes_the_next_over_tcp() {
-    scenario(Case::StalledQuicMux).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires loopback TCP/UDP sockets and shipped child binaries"]
-async fn binary_interrupted_quic_mux_relay_fails_and_new_flow_uses_tcp() {
-    scenario(Case::InterruptedQuicRelay {
-        mux: true,
-        download_only: false,
-        brief_outage: false,
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires loopback TCP/UDP sockets and shipped child binaries"]
-async fn binary_interrupted_single_quic_relay_fails_and_new_flow_uses_tcp() {
-    scenario(Case::InterruptedQuicRelay {
-        mux: false,
-        download_only: false,
-        brief_outage: false,
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires loopback TCP/UDP sockets and shipped child binaries"]
-async fn binary_interrupted_download_only_quic_relays_close_via_tcp_control() {
-    scenario(Case::InterruptedQuicRelay {
-        mux: true,
-        download_only: true,
-        brief_outage: false,
-    })
-    .await;
-    scenario(Case::InterruptedQuicRelay {
-        mux: false,
-        download_only: true,
-        brief_outage: false,
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires loopback TCP/UDP sockets and shipped child binaries"]
-async fn binary_brief_quic_download_outage_preserves_original_flows() {
-    for mux in [true, false] {
-        scenario(Case::InterruptedQuicRelay {
-            mux,
-            download_only: true,
-            brief_outage: true,
-        })
-        .await;
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -8,7 +8,7 @@ async fn client_run_rejects_non_loopback_listen_before_binding() {
     // F-021 regression: client::runtime::run must enforce Config::validate
     // (including loopback-only SOCKS5 listen) even when callers construct or
     // mutate Config programmatically.
-    use crate::config::{ClientConfig, CryptoConfig, SecretSource, TransportConfig, UdpConfig};
+    use crate::config::{ClientConfig, CryptoConfig, SecretSource, TransportConfig};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     let mut psk = [0u8; 32];
@@ -23,7 +23,6 @@ async fn client_run_rejects_non_loopback_listen_before_binding() {
                 absolute_key: None,
             },
             traffic: TrafficConfig::default(),
-            udp: UdpConfig::default(),
             transport: TransportConfig::default(),
             client: Some(ClientConfig {
                 listen: "0.0.0.0:0".parse().unwrap(),

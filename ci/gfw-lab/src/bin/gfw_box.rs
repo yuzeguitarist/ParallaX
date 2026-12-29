@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use gfw_lab::analyze::{analyze_flow, FlowObservation};
@@ -53,14 +53,8 @@ struct RelayArgs {
     /// Real ParallaX server TCP address to forward to.
     #[arg(long, default_value = "127.0.0.1:8443")]
     upstream: SocketAddr,
-    /// Also relay the QUIC/UDP fast plane on this UDP ingress (optional).
-    #[arg(long)]
-    udp_listen: Option<SocketAddr>,
-    /// Real ParallaX server UDP address to forward to (required with --udp-listen).
-    #[arg(long)]
-    udp_upstream: Option<SocketAddr>,
     /// Named link profile (perfect, broadband, mobile_4g, mobile_3g,
-    /// transpacific, lossy, satellite).
+    /// transpacific, satellite).
     #[arg(long, default_value = "perfect")]
     profile: String,
     /// Where to write the JSON analysis report on shutdown.
@@ -152,13 +146,6 @@ const MAX_GAP_SAMPLES: usize = 8_000;
 const MAX_RETAINED_FLOWS: usize = 512;
 /// Process-wide cap on total retained samples across all flows.
 const MAX_TOTAL_SAMPLES: usize = 200_000;
-/// Cap on concurrent UDP peer mappings in the symmetric-NAT relay.
-const MAX_UDP_PEERS: usize = 256;
-/// Idle timeout before a UDP peer mapping and its return pump are reaped.
-const UDP_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Interval between background idle-peer sweeps in the UDP relay.
-const UDP_REAP_INTERVAL: Duration = Duration::from_secs(10);
-
 /// Shared atomic budget bounding retained observation samples process-wide
 /// along with per-flow caps.
 #[derive(Clone)]
@@ -331,17 +318,6 @@ fn drain_tls_record_lens(buf: &mut Vec<u8>) -> Vec<usize> {
     out
 }
 
-#[derive(Default)]
-struct UdpCounters {
-    forwarded: AtomicU64,
-    dropped: AtomicU64,
-    reordered: AtomicU64,
-    duplicated: AtomicU64,
-}
-
-/// Bounded UDP/QUIC datagram capture log `(len, is_c2s, t_ms)`.
-type UdpTraceLog = Arc<Mutex<Vec<(usize, bool, f64)>>>;
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -441,9 +417,6 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
 
     let flows: FlowRegistry = Arc::new(Mutex::new(FlowRegistryInner::default()));
     let sample_budget = SampleBudget::new(MAX_TOTAL_SAMPLES);
-    let udp = Arc::new(UdpCounters::default());
-    let udp_trace: UdpTraceLog = Arc::new(Mutex::new(Vec::new()));
-    let relay_started = Instant::now();
 
     // Bind BEFORE announcing readiness so the orchestrator's log-grep cannot
     // race ahead of an actually-listening socket.
@@ -451,29 +424,11 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
         .await
         .with_context(|| format!("bind TCP {}", args.listen))?;
 
-    if let (Some(ul), Some(uu)) = (args.udp_listen, args.udp_upstream) {
-        // Bind the UDP ingress synchronously here so the "udp ready" line is
-        // only printed once it is actually listening.
-        let ingress = UdpSocket::bind(ul)
-            .await
-            .with_context(|| format!("bind UDP {ul}"))?;
-        eprintln!("gfw-box udp relay listening: listen={ul} upstream={uu}");
-        let profile = profile.clone();
-        let udp = Arc::clone(&udp);
-        let udp_trace = Arc::clone(&udp_trace);
-        tokio::spawn(async move {
-            if let Err(e) = run_udp_relay(ingress, uu, profile, udp, udp_trace, relay_started).await
-            {
-                eprintln!("gfw-box udp relay ended: {e:#}");
-            }
-        });
-    }
-
     // Readiness line (TCP ingress is bound at this point).
     eprintln!(
-        "gfw-box relay listening: listen={} upstream={} profile={} (latency={}ms jitter={}ms bw={}kbps loss={}%)",
+        "gfw-box relay listening: listen={} upstream={} profile={} (latency={}ms jitter={}ms bw={}kbps)",
         args.listen, args.upstream, profile.name, profile.latency_ms, profile.jitter_ms,
-        profile.bandwidth_kbps, profile.loss_pct
+        profile.bandwidth_kbps
     );
 
     let flow_id = Arc::new(AtomicU64::new(0));
@@ -523,9 +478,9 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
 
     // Give in-flight flows a moment to finalize, then analyze + report.
     tokio::time::sleep(Duration::from_millis(400)).await;
-    write_report(&args.report, &profile, &flows, &udp)?;
+    write_report(&args.report, &profile, &flows)?;
     if let Some(path) = &args.capture {
-        write_capture(path, &args.role, &profile.name, &flows, &udp_trace)?;
+        write_capture(path, &args.role, &profile.name, &flows)?;
     }
     Ok(())
 }
@@ -533,21 +488,9 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
 /// Write a full replayable capture (ClientHello, server first records, and the
 /// record length/timing series) so the strong-pipeline replay test can judge
 /// these exact live flows with the repo's GfwSimulator detectors.
-fn write_capture(
-    path: &str,
-    role: &str,
-    profile_name: &str,
-    flows: &FlowRegistry,
-    udp_trace: &UdpTraceLog,
-) -> Result<()> {
+fn write_capture(path: &str, role: &str, profile_name: &str, flows: &FlowRegistry) -> Result<()> {
     use gfw_lab::report::{to_hex, CaptureFile, CaptureRecord, CaptureTrace};
     let accs: Vec<Arc<Mutex<FlowAcc>>> = flows.lock().unwrap().flows.clone();
-    let mut udp_records: Vec<CaptureRecord> = udp_trace
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|&(len, c2s, t_ms)| CaptureRecord { len, c2s, t_ms })
-        .collect();
     let mut traces = Vec::new();
     for acc in &accs {
         let g = acc.lock().unwrap();
@@ -570,7 +513,6 @@ fn write_capture(
                 .map(|&(len, c2s, t_ms)| CaptureRecord { len, c2s, t_ms })
                 .collect(),
             handshake_rtt_ms,
-            udp_datagrams: std::mem::take(&mut udp_records),
         });
     }
     let file = CaptureFile {
@@ -785,285 +727,7 @@ where
     })
 }
 
-struct UdpPeerEntry {
-    socket: Arc<UdpSocket>,
-    last_active_ms: Arc<AtomicU64>,
-    return_pump: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for UdpPeerEntry {
-    fn drop(&mut self) {
-        self.return_pump.abort();
-    }
-}
-
-struct UdpPeerTable {
-    entries: std::collections::HashMap<SocketAddr, UdpPeerEntry>,
-    max_peers: usize,
-    idle_timeout_ms: u64,
-}
-
-impl UdpPeerTable {
-    fn new(max_peers: usize, idle_timeout: Duration) -> Self {
-        Self {
-            entries: std::collections::HashMap::new(),
-            max_peers,
-            idle_timeout_ms: idle_timeout.as_millis() as u64,
-        }
-    }
-
-    fn get_touch(&self, client: &SocketAddr, now_ms: u64) -> Option<Arc<UdpSocket>> {
-        let entry = self.entries.get(client)?;
-        entry.last_active_ms.fetch_max(now_ms, Ordering::Relaxed);
-        Some(Arc::clone(&entry.socket))
-    }
-
-    fn reap_idle(&mut self, now_ms: u64) -> usize {
-        let timeout_ms = self.idle_timeout_ms;
-        let before = self.entries.len();
-        self.entries.retain(|_, entry| {
-            let last = entry.last_active_ms.load(Ordering::Relaxed);
-            now_ms.saturating_sub(last) < timeout_ms
-        });
-        before - self.entries.len()
-    }
-
-    fn can_admit(&mut self, now_ms: u64) -> bool {
-        if self.entries.len() >= self.max_peers {
-            self.reap_idle(now_ms);
-        }
-        self.entries.len() < self.max_peers
-    }
-
-    fn insert(&mut self, client: SocketAddr, entry: UdpPeerEntry) -> bool {
-        if self.entries.len() >= self.max_peers && !self.entries.contains_key(&client) {
-            return false;
-        }
-        self.entries.insert(client, entry);
-        true
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
-/// Symmetric-NAT UDP relay: one ingress socket, one dedicated upstream socket
-/// per client 4-tuple (subject to MAX_UDP_PEERS and idle expiration). This is
-/// what makes the QUIC fast plane's *concurrent* connections work — each client
-/// source port gets its own upstream socket, so server replies are demultiplexed
-/// back to the right client.
-async fn run_udp_relay(
-    ingress: UdpSocket,
-    upstream: SocketAddr,
-    profile: LinkProfile,
-    counters: Arc<UdpCounters>,
-    udp_trace: UdpTraceLog,
-    started: Instant,
-) -> Result<()> {
-    let ingress = Arc::new(ingress);
-    let mut table = UdpPeerTable::new(MAX_UDP_PEERS, UDP_PEER_IDLE_TIMEOUT);
-    let mut reap_tick = tokio::time::interval(UDP_REAP_INTERVAL);
-    reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    let mut buf = vec![0u8; 65535];
-    loop {
-        let (n, client) = tokio::select! {
-            _ = reap_tick.tick() => {
-                let now_ms = started.elapsed().as_millis() as u64;
-                table.reap_idle(now_ms);
-                continue;
-            }
-            res = ingress.recv_from(&mut buf) => match res {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("udp ingress recv error: {e}");
-                    continue;
-                }
-            }
-        };
-        let now_ms = started.elapsed().as_millis() as u64;
-        let datagram = buf[..n].to_vec();
-        {
-            let mut log = udp_trace.lock().unwrap();
-            if log.len() < MAX_CAPTURE_RECORDS {
-                log.push((n, true, now_ms as f64));
-            }
-        }
-
-        // Get-or-create the dedicated upstream socket for this client, enforcing
-        // peer admission limits before binding sockets or spawning pumps.
-        let up = match table.get_touch(&client, now_ms) {
-            Some(s) => s,
-            None => {
-                if !table.can_admit(now_ms) {
-                    counters.dropped.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                let s = match UdpSocket::bind(("127.0.0.1", 0)).await {
-                    Ok(s) => Arc::new(s),
-                    Err(e) => {
-                        eprintln!("udp upstream bind error: {e}");
-                        continue;
-                    }
-                };
-                if let Err(e) = s.connect(upstream).await {
-                    eprintln!("udp upstream connect error: {e}");
-                    continue;
-                }
-                let last_active = Arc::new(AtomicU64::new(now_ms));
-                let return_pump = spawn_udp_return_pump(UdpReturnPumpArgs {
-                    ingress: Arc::clone(&ingress),
-                    upstream_sock: Arc::clone(&s),
-                    client,
-                    profile: profile.clone(),
-                    counters: Arc::clone(&counters),
-                    udp_trace: Arc::clone(&udp_trace),
-                    last_active_ms: Arc::clone(&last_active),
-                    started,
-                });
-                let entry = UdpPeerEntry {
-                    socket: Arc::clone(&s),
-                    last_active_ms: last_active,
-                    return_pump,
-                };
-                if !table.insert(client, entry) {
-                    counters.dropped.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                s
-            }
-        };
-
-        forward_datagram_impaired(
-            UdpDest::Upstream(up),
-            datagram,
-            &profile,
-            Arc::clone(&counters),
-        );
-    }
-}
-
-/// Where an impaired datagram should be sent.
-enum UdpDest {
-    /// Send to the connected upstream socket.
-    Upstream(Arc<UdpSocket>),
-    /// Send back to a specific client via the ingress socket.
-    Client(Arc<UdpSocket>, SocketAddr),
-}
-
-/// Apply loss/dup/reorder/latency then deliver the datagram (spawns tasks for
-/// delayed / duplicated copies so ordering can genuinely change).
-fn forward_datagram_impaired(
-    dest: UdpDest,
-    datagram: Vec<u8>,
-    profile: &LinkProfile,
-    counters: Arc<UdpCounters>,
-) {
-    let (drop, dup, extra_reorder_ms, delay_ms) = {
-        let mut rng = rand::thread_rng();
-        let drop = rng.gen_bool((profile.loss_pct / 100.0).clamp(0.0, 1.0));
-        let dup = rng.gen_bool((profile.dup_pct / 100.0).clamp(0.0, 1.0));
-        let reorder = rng.gen_bool((profile.reorder_pct / 100.0).clamp(0.0, 1.0));
-        let extra = if reorder { rng.gen_range(5..=40) } else { 0 };
-        (drop, dup, extra, profile.sample_delay_ms(&mut rng))
-    };
-
-    if drop {
-        counters.dropped.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    if extra_reorder_ms > 0 {
-        counters.reordered.fetch_add(1, Ordering::Relaxed);
-    }
-    let copies = if dup {
-        counters.duplicated.fetch_add(1, Ordering::Relaxed);
-        2
-    } else {
-        1
-    };
-    let total_delay = delay_ms as u64 + extra_reorder_ms as u64;
-
-    for _ in 0..copies {
-        let datagram = datagram.clone();
-        let counters = Arc::clone(&counters);
-        let dest = dest.clone_dest();
-        tokio::spawn(async move {
-            if total_delay > 0 {
-                tokio::time::sleep(Duration::from_millis(total_delay)).await;
-            }
-            let ok = match dest {
-                UdpDest::Upstream(s) => s.send(&datagram).await.is_ok(),
-                UdpDest::Client(s, addr) => s.send_to(&datagram, addr).await.is_ok(),
-            };
-            if ok {
-                counters.forwarded.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-    }
-}
-
-impl UdpDest {
-    fn clone_dest(&self) -> UdpDest {
-        match self {
-            UdpDest::Upstream(s) => UdpDest::Upstream(Arc::clone(s)),
-            UdpDest::Client(s, a) => UdpDest::Client(Arc::clone(s), *a),
-        }
-    }
-}
-
-struct UdpReturnPumpArgs {
-    ingress: Arc<UdpSocket>,
-    upstream_sock: Arc<UdpSocket>,
-    client: SocketAddr,
-    profile: LinkProfile,
-    counters: Arc<UdpCounters>,
-    udp_trace: UdpTraceLog,
-    last_active_ms: Arc<AtomicU64>,
-    started: Instant,
-}
-
-fn spawn_udp_return_pump(args: UdpReturnPumpArgs) -> tokio::task::JoinHandle<()> {
-    let UdpReturnPumpArgs {
-        ingress,
-        upstream_sock,
-        client,
-        profile,
-        counters,
-        udp_trace,
-        last_active_ms,
-        started,
-    } = args;
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 65535];
-        // Note: UDP has no EOF — `Ok(0)` is a legitimate zero-length datagram,
-        // so it is forwarded like any other; only a socket error ends the pump.
-        while let Ok(n) = upstream_sock.recv(&mut buf).await {
-            let now_ms = started.elapsed().as_millis() as u64;
-            last_active_ms.fetch_max(now_ms, Ordering::Relaxed);
-            {
-                let mut log = udp_trace.lock().unwrap();
-                if log.len() < MAX_CAPTURE_RECORDS {
-                    log.push((n, false, now_ms as f64));
-                }
-            }
-            forward_datagram_impaired(
-                UdpDest::Client(Arc::clone(&ingress), client),
-                buf[..n].to_vec(),
-                &profile,
-                Arc::clone(&counters),
-            );
-        }
-    })
-}
-
-fn write_report(
-    path: &str,
-    profile: &LinkProfile,
-    flows: &FlowRegistry,
-    udp: &Arc<UdpCounters>,
-) -> Result<()> {
+fn write_report(path: &str, profile: &LinkProfile, flows: &FlowRegistry) -> Result<()> {
     let (accs, omitted_data_flows) = {
         let g = flows.lock().unwrap();
         (g.flows.clone(), g.omitted_data_flows)
@@ -1093,10 +757,6 @@ fn write_report(
         omitted_data_flows,
         incomplete_observation_flows,
         flows: features,
-        udp_datagrams_forwarded: udp.forwarded.load(Ordering::Relaxed),
-        udp_datagrams_dropped: udp.dropped.load(Ordering::Relaxed),
-        udp_datagrams_reordered: udp.reordered.load(Ordering::Relaxed),
-        udp_datagrams_duplicated: udp.duplicated.load(Ordering::Relaxed),
     };
     let json = serde_json::to_string_pretty(&report)?;
     std::fs::write(path, json).with_context(|| format!("write report {path}"))?;
@@ -1480,90 +1140,5 @@ mod tests {
         assert!(!register_flow(&flows, acc3, 2));
         assert_eq!(flows.lock().unwrap().flows.len(), 2);
         assert_eq!(flows.lock().unwrap().omitted_data_flows, 1);
-    }
-
-    #[tokio::test]
-    async fn udp_peer_table_caps_admission_and_reaps_idle_return_pumps() {
-        // F-015 regression: UDP peer mappings are bounded and idle peers are
-        // reaped with their return-pump tasks aborted (releasing their sockets).
-        let mut table = UdpPeerTable::new(2, Duration::from_millis(50));
-        let addr1: SocketAddr = "127.0.0.1:40001".parse().unwrap();
-        let addr2: SocketAddr = "127.0.0.1:40002".parse().unwrap();
-        let addr3: SocketAddr = "127.0.0.1:40003".parse().unwrap();
-
-        let make_entry = |now_ms: u64| async move {
-            let sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
-            let weak_sock = Arc::downgrade(&sock);
-            let pump_sock = Arc::clone(&sock);
-            let pump = tokio::spawn(async move {
-                let mut buf = [0u8; 16];
-                let _ = pump_sock.recv(&mut buf).await;
-            });
-            (
-                UdpPeerEntry {
-                    socket: sock,
-                    last_active_ms: Arc::new(AtomicU64::new(now_ms)),
-                    return_pump: pump,
-                },
-                weak_sock,
-            )
-        };
-
-        let (entry1, weak1) = make_entry(10).await;
-        let (entry2, weak2) = make_entry(20).await;
-        let (entry3_reject, _) = make_entry(30).await;
-
-        assert!(table.can_admit(10));
-        assert!(table.insert(addr1, entry1));
-        assert!(table.can_admit(20));
-        assert!(table.insert(addr2, entry2));
-        assert_eq!(table.len(), 2);
-
-        // At t=30ms both peers are active -> 3rd peer is rejected before bind.
-        assert!(!table.can_admit(30));
-        assert!(!table.insert(addr3, entry3_reject));
-        assert_eq!(table.len(), 2);
-
-        // Monotonic touch: out-of-order older timestamp must NOT regress last_active_ms.
-        assert!(table.get_touch(&addr2, 45).is_some());
-        assert!(table.get_touch(&addr2, 10).is_some());
-        assert!(table.can_admit(65));
-        assert_eq!(table.len(), 1);
-        assert!(table.get_touch(&addr1, 65).is_none());
-        assert!(table.get_touch(&addr2, 65).is_some());
-
-        // Evicted addr1's return pump must abort and release its socket reference.
-        let mut released1 = false;
-        for _ in 0..50 {
-            if weak1.upgrade().is_none() {
-                released1 = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            released1,
-            "evicted UDP peer return pump did not release its socket"
-        );
-
-        // Admitting addr3 succeeds in the reclaimed slot; reaping at t=200ms
-        // clears all idle peers and aborts their pumps too.
-        let (entry3, weak3) = make_entry(65).await;
-        assert!(table.insert(addr3, entry3));
-        assert_eq!(table.len(), 2);
-        assert_eq!(table.reap_idle(200), 2);
-        assert_eq!(table.len(), 0);
-        let mut released_rest = false;
-        for _ in 0..50 {
-            if weak2.upgrade().is_none() && weak3.upgrade().is_none() {
-                released_rest = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            released_rest,
-            "reaped UDP peer return pumps did not release sockets"
-        );
     }
 }

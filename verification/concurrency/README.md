@@ -200,8 +200,8 @@ sources of it.
 
 ## Coverage boundaries
 
-These models do not run a Tokio scheduler, crypto algorithms, QUIC endpoint
-drivers, kernel sockets, replay-cache fsync, or the process-wide pool. They
+These models do not run a Tokio scheduler, crypto algorithms, kernel sockets,
+replay-cache fsync, or the process-wide pool. They
 cannot establish protocol correctness, memory safety of native dependencies,
 restart replay durability, or absence of vulnerabilities across the project.
 

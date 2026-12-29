@@ -32,10 +32,8 @@ for the process controls applied alongside these cryptographic profiles.
 With `data_aead = "auto"` the server chooses a permitted data suite using CPU
 capabilities. Operators can pin `aes-256-gcm` or `chacha20-poly1305` on both ends
 for new sessions. The client rejects a different selection before installing
-data keys. Absolute always selects ChaCha20-Poly1305. Native QUIC mux substreams
-use ChaCha20-Poly1305, so enabling QUIC rejects an explicit AES pin on either
-endpoint. Auto and ChaCha20-Poly1305 remain available with QUIC. The camouflage
-handshake, epoch-zero cipher and outer QUIC packets use independent policies.
+data keys. Absolute always selects ChaCha20-Poly1305. The camouflage handshake
+and epoch-zero cipher use independent policies.
 
 ## Standard PQ rekey flow
 

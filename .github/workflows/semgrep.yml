@@ -37,14 +37,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
-      key-phase: ${{ steps.guards.outputs.key-phase }}
-      ack-mux: ${{ steps.guards.outputs.ack-mux }}
-      packets-buffers: ${{ steps.guards.outputs.packets-buffers }}
+      mux: ${{ steps.guards.outputs.mux }}
+      buffers: ${{ steps.guards.outputs.buffers }}
     strategy:
       fail-fast: false
       matrix:
         # Balance complete-source mutation costs across the hosted runners.
-        shard: ["key-phase", "ack-mux", "packets-buffers"]
+        shard: ["mux", "buffers"]
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
@@ -95,7 +94,7 @@ jobs:
           export PATH="/tmp/sg/bin:$PATH"
           # rust.lang.security.unsafe-usage is a blanket "you used `unsafe`" advisory
           # (note severity) that matches every `unsafe` keyword with no dataflow
-          # analysis. This project's libc FFI (e.g. the QUIC GSO/GRO offload) is
+          # analysis. This project's libc FFI (e.g. the memory-scrape hardening) is
           # required, audited, and carries SAFETY comments, so the rule is pure noise
           # here — exclude just that one rule, keeping the rest of p/rust active.
           /tmp/sg/bin/semgrep scan --config p/rust \
@@ -114,11 +113,9 @@ jobs:
         if: always()
         env:
           GUARD_RESULT: ${{ needs.project-guards.result }}
-          KEY_PHASE: ${{ needs.project-guards.outputs.key-phase }}
-          ACK_MUX: ${{ needs.project-guards.outputs.ack-mux }}
-          PACKETS_BUFFERS: ${{ needs.project-guards.outputs.packets-buffers }}
+          MUX: ${{ needs.project-guards.outputs.mux }}
+          BUFFERS: ${{ needs.project-guards.outputs.buffers }}
         run: |
           test "$GUARD_RESULT" = success
-          test "$KEY_PHASE" = success
-          test "$ACK_MUX" = success
-          test "$PACKETS_BUFFERS" = success
+          test "$MUX" = success
+          test "$BUFFERS" = success

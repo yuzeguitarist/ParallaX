@@ -33,10 +33,7 @@ use crate::{
         embedded_mux_pool, next_client_connection_id, relay_mux_stream, ClientMuxPool,
         ClientRelayLimits, ClientRuntimeError, ClientUdpAssociation, UdpOpenError, UdpSendError,
     },
-    config::{
-        decode_base64_bytes, decode_key32, ClientConfig, Config, ConfigError, TrafficConfig,
-        UdpConfig,
-    },
+    config::{decode_base64_bytes, decode_key32, ClientConfig, Config, ConfigError, TrafficConfig},
     protocol::data::OUTER_TLS_RECORD_LIMIT,
     tls::record::{BUFFERED_READ_CAPACITY, TLS_HEADER_LEN},
     transport::window::RecordWindow,
@@ -50,7 +47,7 @@ pub use crate::tls::safari27::ServerCertVerifier;
 /// Version of this module's public contract. An embedder pins the value it was
 /// written against and fails its build on a mismatch; see `EMBEDDING.md` for the
 /// bump policy and changelog.
-pub const API_VERSION: u32 = 13;
+pub const API_VERSION: u32 = 14;
 
 /// Datagrams an association buffers toward the embedder before dropping.
 const UDP_ASSOCIATION_QUEUE: usize = 64;
@@ -94,7 +91,6 @@ pub enum EmbedError {
 pub struct ClientProfile {
     config: ClientConfig,
     traffic: TrafficConfig,
-    udp: UdpConfig,
     psk: Zeroizing<Vec<u8>>,
     server_public: [u8; 32],
     server_identity_public: Arc<[u8]>,
@@ -132,7 +128,6 @@ impl ClientProfile {
         Ok(Self {
             config: client,
             traffic: config.traffic,
-            udp: config.udp,
             psk,
             server_public,
             server_identity_public,
@@ -175,7 +170,7 @@ impl fmt::Debug for ClientProfile {
 }
 
 /// How much memory the client data path may use. Both profiles use the same
-/// record framing. The opt-in QUIC carrier can use larger windows in Standard.
+/// record framing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MemoryProfile {
@@ -190,8 +185,8 @@ pub enum MemoryProfile {
 }
 
 /// Upper bounds for client record and relay buffers, per [`MemoryProfile`].
-/// QUIC transport, OS socket buffers, the embedder's own halves, and transient
-/// handshake state use separate memory.
+/// OS socket buffers, the embedder's own halves, and transient handshake state
+/// use separate memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MemoryBudget {
@@ -376,7 +371,6 @@ impl Client {
         let ClientProfile {
             config,
             traffic,
-            udp,
             psk,
             server_public,
             server_identity_public,
@@ -384,7 +378,6 @@ impl Client {
         let pool = embedded_mux_pool(
             config,
             traffic,
-            udp,
             psk,
             server_public,
             server_identity_public,
@@ -434,8 +427,7 @@ impl Client {
 
     /// Opens a UDP association toward `target` (SPEC §6.7).
     ///
-    /// Reuses an authenticated TCP mux session or establishes one as needed,
-    /// including when QUIC carries byte streams.
+    /// Reuses an authenticated mux session or establishes one as needed.
     pub async fn open_udp(&self, target: Target) -> Result<UdpAssociation, EmbedError> {
         let (host, port) = target.into_host_port();
         match self
@@ -454,8 +446,7 @@ impl Client {
     /// Tells the client the host's network path changed (for example Wi-Fi to
     /// cellular). Sessions built on the old path end at once — their streams
     /// fail so applications reconnect — and the next session re-resolves the
-    /// server. Byte-stream activity can probe QUIC on the new path. Callable
-    /// from any thread.
+    /// server. Callable from any thread.
     pub fn network_changed(&self) {
         let reap = self.inner.pool.network_changed();
         self.inner.runtime.spawn(reap);

@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 
 use parallax::crypto::session::{AeadCodec, CipherSuite, SessionError};
 use parallax::crypto::{auth, pq, session};
-use parallax::transport::udp::auth::derive_udp_auth_token;
 
 fn bytes(value: &str) -> Vec<u8> {
     hex::decode(value).unwrap()
@@ -232,10 +231,6 @@ fn protocol_hkdf_and_hmac_known_answers_are_frozen_independently() {
         *auth_key,
         array("51b7cd5b7ef1d25e23a862691bf305baf14f66937208796bf3bf0d0f4b01950a")
     );
-    assert_eq!(
-        *derive_udp_auth_token(&shared, &psk).unwrap(),
-        array("a9097041b03b9ff52575487d4e90018781f40805431940a7ad3c9f85d0e5a205")
-    );
     let public = array("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
     let tail = std::array::from_fn(|i| (i + 1) as u8);
     let random = std::array::from_fn(|i| (i + 32) as u8);
@@ -260,7 +255,7 @@ fn protocol_hkdf_and_hmac_known_answers_are_frozen_independently() {
 }
 
 #[test]
-fn derived_keys_separate_session_direction_epoch_substream_and_hybrid_components() {
+fn derived_keys_separate_session_direction_epoch_and_hybrid_components() {
     let psk = [0x31; 32];
     let shared = [0x42; 32];
     let hash = [0x53; 32];
@@ -270,11 +265,6 @@ fn derived_keys_separate_session_direction_epoch_substream_and_hybrid_components
         let keys = session::expand_epoch_keys(parent.chain_secret, epoch, hash, shared).unwrap();
         assert!(all_keys.insert(keys.client_key));
         assert!(all_keys.insert(keys.server_key));
-        for stream in [0, 1, u32::MAX as u64, u64::MAX] {
-            let sub = session::expand_substream_keys(&keys, stream).unwrap();
-            assert!(all_keys.insert(sub.client_key));
-            assert!(all_keys.insert(sub.server_key));
-        }
     }
     for (salt, ecdh, transcript) in [
         ([0x32; 32], shared, hash),
@@ -349,7 +339,6 @@ fn malformed_crypto_parameters_fail_before_producing_session_material() {
     ));
     assert!(auth::derive_client_auth_key_from_shared(&[], &[0x42; 32]).is_err());
     assert!(auth::derive_client_auth_key_from_shared(&[0x31; 32], &[0; 32]).is_err());
-    assert!(derive_udp_auth_token(&[0x42; 32], &[]).is_err());
     assert!(pq::hybrid_sandwich_rekey(&[0x31; 32], &[0; 32], &[0x64; 32], b"psk").is_err());
     for tag in 0..=u8::MAX {
         assert_eq!(CipherSuite::from_wire(tag).is_some(), tag <= 1);

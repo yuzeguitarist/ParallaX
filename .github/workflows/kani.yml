@@ -4,9 +4,7 @@ name: kani
 # safety-critical scoped invariants: counter-nonce injectivity, outbound
 # AEAD budgets, disjoint batch reservations, permanent failure state, and
 # padding-length and TLS KeyUpdate parser safety, the client mux activation clock,
-# QUIC replay, key-phase admission / ACK gates, protected PN allocation,
-# exhausted-key close state, mux tail / record planning bounds, peer ACK
-# decoding / canonical parameter parsing, SHAKE cache clearing, and sequential
+# mux tail / record planning bounds, SHAKE cache clearing, and sequential
 # Open receipt publication claims. These
 # are exhaustive within each harness's stated bounds and assumptions,
 # complementing sampled property tests and the Miri UB lane. PR CI invokes
@@ -27,10 +25,6 @@ on:
       - 'src/traffic.rs'
       - 'src/client/runtime.rs'
       - 'src/tls/safari27.rs'
-      - 'src/tls/quic/**'
-      - 'src/transport/udp/quic/conn.rs'
-      - 'src/transport/udp/quic/spaces.rs'
-      - 'src/transport/udp/quic/transport_params.rs'
       - 'src/handshake/server.rs'
       - 'src/config.rs'
       - '.github/workflows/kani.yml'
@@ -69,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(inputs.shards || '["crypto-buffers", "core", "quic-conn", "quic-params"]') }}
+        shard: ${{ fromJSON(inputs.shards || '["crypto-buffers", "core"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

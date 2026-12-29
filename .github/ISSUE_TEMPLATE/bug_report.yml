@@ -36,7 +36,6 @@ body:
         - Server runtime (handshake / fallback)
         - TLS camouflage (src/tls, src/fingerprint)
         - Crypto / PQ / identity (src/crypto)
-        - UDP / QUIC fast plane (experimental)
         - Deployment (scripts/deploy-vps.sh, systemd)
         - Build / CI
         - Documentation

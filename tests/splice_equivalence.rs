@@ -57,7 +57,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-use parallax::config::{ServerConfig, TrafficConfig, UdpConfig};
+use parallax::config::{ServerConfig, TrafficConfig};
 use parallax::crypto::identity;
 use parallax::crypto::session::X25519KeyPair;
 use parallax::handshake::server;
@@ -364,14 +364,7 @@ async fn spawn_parallax(fallback_addr: SocketAddr) -> (SocketAddr, tokio::task::
     let (config, replay_dir) = fallback_server_config(fallback_addr);
     let task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let _ = server::handle_connection(
-            stream,
-            &config,
-            TrafficConfig::default(),
-            &UdpConfig::default(),
-            PSK,
-        )
-        .await;
+        let _ = server::handle_connection(stream, &config, TrafficConfig::default(), PSK).await;
         drop(replay_dir);
     });
     (addr, task)

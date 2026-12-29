@@ -70,22 +70,14 @@ class FormalModelTests(unittest.TestCase):
         self.assertEqual(
             names,
             {
-                "ParallaXSession": 114,
-                "ParallaXQuic": 260,
-                "ParallaXZeroRtt": 418,
+                "ParallaXSession": 108,
                 "ParallaXReplay": 26,
-                "ParallaXProbe": 224,
                 "ParallaXInbound": 32,
-                "ParallaXKeys": 141,
-                "ParallaXClose": 21,
-                "ParallaXBbr": 56,
-                "ParallaXPacket": 14,
                 "ParallaXRecords": 176,
                 "ParallaXFragments": 23,
                 "ParallaXMux": 17762,
                 "ParallaXIdentityChunks": 5464,
                 "ParallaXSources": 96022,
-                "ParallaXSplice": 2968,
             },
         )
         for machine in plx_formal.machines():
@@ -109,52 +101,6 @@ class FormalModelTests(unittest.TestCase):
         self.assertIn("StaleIsNotAReplay", message)
         self.assertIn("StaleLooksLikeReplay", message)
 
-    def test_bad_mac_cannot_retain_quic(self):
-        machine = plx_formal.probe_machine()
-        bug = plx_formal.act(
-            "RetainBadMac",
-            'obs = "bad_mac" /\\ outcome = "pending"',
-            outcome='"verified"',
-            decision='"retain"',
-            status='"verified"',
-        )
-        broken = replace(machine, actions=machine.actions + (bug,))
-        with self.assertRaises(plx_formal.FormalError) as caught:
-            plx_formal.check_machine(broken)
-        message = str(caught.exception)
-        self.assertIn("VerifiedOnlyIfAuthentic", message)
-        self.assertIn("RetainBadMac", message)
-
-    def test_probe_deadline_must_report_unreachable(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for relative in ("src/protocol/command.rs", "src/client/runtime.rs"):
-                target = root / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text((plx_formal.ROOT / relative).read_text())
-            runtime = root / "src/client/runtime.rs"
-            source = runtime.read_text()
-            outcome = "outcome: crate::transport::udp::probe::ProbeOutcome::Unreachable,"
-            self.assertEqual(source.count(outcome), 1)
-            runtime.write_text(source.replace(outcome, outcome.replace("Unreachable", "Failed")))
-            with self.assertRaisesRegex(plx_formal.FormalError, "must time out the entire probe as Unreachable"):
-                plx_formal.check_probe_status_bytes(root)
-
-    def test_bbr_loss_cannot_reenter_startup_full(self):
-        machine = plx_formal.bbr_machine()
-        bug = plx_formal.act(
-            "LossResetsStartup",
-            'mode = "probe_bw"',
-            mode='"startup"',
-            loss="TRUE",
-        )
-        broken = replace(machine, actions=machine.actions + (bug,))
-        with self.assertRaises(plx_formal.FormalError) as caught:
-            plx_formal.check_machine(broken)
-        message = str(caught.exception)
-        self.assertIn("StartupIsUnfilled", message)
-        self.assertIn("LossResetsStartup", message)
-
     def test_app_data_before_identity_is_rejected(self):
         machine = plx_formal.session_machine()
         bug = plx_formal.act(
@@ -169,21 +115,6 @@ class FormalModelTests(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("AppOnlyAfterIdentity", message)
         self.assertIn("AppBeforeIdentity", message)
-
-    def test_second_ticket_accept_is_rejected(self):
-        machine = plx_formal.zero_rtt_machine()
-        bug = plx_formal.act(
-            "SecondAccept",
-            "accepts = 1",
-            accepts="accepts + 1",
-            early="FALSE",
-        )
-        broken = replace(machine, actions=machine.actions + (bug,))
-        with self.assertRaises(plx_formal.FormalError) as caught:
-            plx_formal.check_machine(broken)
-        message = str(caught.exception)
-        self.assertIn("AcceptsAtMostOnce", message)
-        self.assertIn("SecondAccept", message)
 
     def test_session_distinguishes_early_pending_splice_and_late_commit_close(self):
         machine = plx_formal.session_machine()
@@ -419,78 +350,6 @@ class FormalModelTests(unittest.TestCase):
                     plx_formal.check_machine(replace(machine, actions=machine.actions + bad_actions))
             self.assertIn(invariant, str(caught.exception))
 
-    def test_splice_rejects_marker_fallback_and_offer_handoff_bypasses(self):
-        machine = plx_formal.splice_machine()
-        cases = (
-            (
-                plx_formal.act(
-                    "TerminateForgedMarker",
-                    'phase = "held"',
-                    phase='"accepted"',
-                    input='"forged"',
-                    decision='"terminate"',
-                ),
-                "TerminateOnlyColdOrValidFirstMarker",
-            ),
-            (
-                plx_formal.act(
-                    "SpliceWithoutOrigin",
-                    'phase = "held" /\\ ~origin',
-                    phase='"spliced"',
-                    input='"forged"',
-                    decision='"splice"',
-                    splice_active="TRUE",
-                ),
-                "SpliceRequiresOriginAndBudget",
-            ),
-            (
-                plx_formal.act(
-                    "SpliceBeyondGlobalCap",
-                    'phase = "held" /\\ origin /\\ ~preplanted /\\ splices = globalcap',
-                    phase='"spliced"',
-                    input='"forged"',
-                    decision='"splice"',
-                    splice_active="TRUE",
-                    splices="splices + 1",
-                    same_source="same_source + 1",
-                ),
-                "SpliceRequiresOriginAndBudget",
-            ),
-            (
-                plx_formal.act(
-                    "CloseSpliceBelowZero",
-                    'phase = "held" /\\ same_source = 0',
-                    splices="splices - 1",
-                    same_source="same_source - 1",
-                ),
-                "SpliceCountsStayInBounds",
-            ),
-            (
-                plx_formal.act(
-                    "DropDespiteSpliceCapacity",
-                    'phase = "held" /\\ origin /\\ ~preplanted /\\ splices < globalcap /\\ same_source < sourcecap',
-                    phase='"dropped"',
-                    input='"forged"',
-                    decision='"drop"',
-                ),
-                "DropOnlyWhenFallbackUnavailable",
-            ),
-            (
-                plx_formal.act(
-                    "DeliverInvalidOfferDcid",
-                    'phase = "accepted" /\\ ~dcid_valid',
-                    phase='"delivered"',
-                    route='"delivered"',
-                ),
-                "DeliveryRequiresRegisteredValidOffer",
-            ),
-        )
-        for bad_action, invariant in cases:
-            with self.subTest(invariant=invariant):
-                with self.assertRaises(plx_formal.FormalError) as caught:
-                    plx_formal.check_machine(replace(machine, actions=machine.actions + (bad_action,)))
-            self.assertIn(invariant, str(caught.exception))
-
     def test_snapshot_assignments_read_pre_step_fields(self):
         copy = plx_formal._compile_rhs("source", {"source": 0, "destination": 1})
         self.assertEqual(copy(("relaying", "none")), "relaying")
@@ -504,8 +363,6 @@ class FormalModelTests(unittest.TestCase):
              "streams.tasks.remove(&frame.stream_id)", "without releasing the task slot early"),
             ("src/client/runtime.rs", "chunk.offset as usize != assembled.len()",
              "false", "PX1I caller authenticates"),
-            ("src/transport/udp/quic/endpoint.rs", "*self.splice_sources.entry(source).or_default() += 1;",
-             "", "UDP origin-splice admission budget"),
         )
         for relative, before, after, message in cases:
             with self.subTest(file=relative), tempfile.TemporaryDirectory() as tmp:
@@ -587,18 +444,18 @@ class FormalModelTests(unittest.TestCase):
 
     def test_extract_fn_does_not_bind_a_longer_name(self):
         src = (
-            "fn insert_new_outcome_deferred() {\n"
-            "    deferred_body\n"
+            "fn stage_insert_for_source() {\n"
+            "    per_source_body\n"
             "}\n"
-            "fn insert_new_outcome() {\n"
-            "    immediate_body\n"
+            "fn stage_insert() {\n"
+            "    insert_body\n"
             "}\n"
         )
-        body = plx_formal._extract_fn(src, "insert_new_outcome")
-        self.assertIn("immediate_body", body)
-        self.assertNotIn("deferred_body", body)
-        generic = "fn probe_client_read_and_verify<T>(x: T) {\n    verify_body\n}\n"
-        self.assertIn("verify_body", plx_formal._extract_fn(generic, "probe_client_read_and_verify"))
+        body = plx_formal._extract_fn(src, "stage_insert")
+        self.assertIn("insert_body", body)
+        self.assertNotIn("per_source_body", body)
+        generic = "fn read_server_identity_payload<T>(x: T) {\n    read_body\n}\n"
+        self.assertIn("read_body", plx_formal._extract_fn(generic, "read_server_identity_payload"))
 
 
 EXPECTED_INVARIANTS = {
@@ -635,21 +492,6 @@ EXPECTED_INVARIANTS = {
         "AggregateRejectRequiresFullAggregate": 'last = "reject_aggregate" => (aggcount = aggcap)',
         "AggregateDoesNotCountOutsideSource": 'f /\\ aggcount = 0 => last # "reject_aggregate"',
     },
-    "ParallaXSplice": {
-        "TerminateOnlyColdOrValidFirstMarker": 'decision = "terminate" => ((~marker_key /\\ input = "initial") \\/ (marker_key /\\ input = "valid"))',
-        "RejectedMarkerNeverTerminates": 'input \\in {"forged", "replay", "stale", "unauthorized", "incomplete", "noninitial"} => decision # "terminate"',
-        "SpliceRequiresOriginAndBudget": 'decision = "splice" => (origin /\\ ((globalcap = 2 /\\ splices < 3) \\/ (globalcap = 3 /\\ splices < 4)) /\\ ((sourcecap = 1 /\\ same_source < 2) \\/ (sourcecap = 2 /\\ same_source < 3)))',
-        "DropOnlyWhenFallbackUnavailable": 'decision = "drop" => (~origin \\/ (~preplanted /\\ ~(splices < globalcap /\\ same_source < sourcecap)))',
-        "GlobalSpliceCapNeverExceeded": '(globalcap = 2 => splices < 3) /\\ (globalcap = 3 => splices < 4)',
-        "SourceSpliceCapNeverExceeded": '(sourcecap = 1 => same_source < 2) /\\ (sourcecap = 2 => same_source < 3)',
-        "SpliceCountsStayInBounds": 'splices \\in {0, 1, 2, 3} /\\ same_source \\in {0, 1, 2}',
-        "SameSourceSplicesAreWithinGlobal": '(splices = 0 => same_source = 0) /\\ (splices = 1 => same_source < 2) /\\ (splices = 2 => same_source < 3)',
-        "HeldFlightHasNoDecision": 'phase = "held" => decision = "none"',
-        "TerminationLeavesNoOriginRelay": 'decision = "terminate" => ~splice_active',
-        "DeliveryRequiresRegisteredValidOffer": 'route = "delivered" => (registered /\\ dcid_valid)',
-        "MissingOfferClosesWithoutDelivery": 'route = "closed_offer" => (~registered /\\ dcid_valid)',
-        "InvalidOfferDcidNeverWaits": 'route = "closed_invalid" => ~dcid_valid',
-    },
     "ParallaXRecords": {
         "ReservedRangesNeverOverlap": 'phase = "reserved" => (base = prior_end /\\ base < next /\\ next = high)',
         "ReservationIsNeverRolledBack": "next = high /\\ (epoch = 0 => next = reserved0) /\\ (epoch = 1 => next = reserved1)",
@@ -674,55 +516,17 @@ EXPECTED_INVARIANTS = {
         "PendingRefusalSplicesWithoutKeys": 'admission \\in {"stale", "committed_nonce", "committed_transcript", "duplicate_pending", "pending_full", "busy"} => (phase = "failed" /\\ how = "splice" /\\ epoch = 0 /\\ ~keys /\\ ~usable /\\ ~binding /\\ ~app)',
         "EpochZeroRequiresAdmission": 'keys => admission \\in {"reserved", "missing"}',
         "AdmittedStillHasNoKeys": 'phase = "admitted" => (admission \\in {"reserved", "missing"} /\\ epoch = 0 /\\ ~keys /\\ ~usable /\\ ~binding)',
-        "IdleAndReconnectAreFresh": 'phase = "idle" => (epoch = 0 /\\ ~binding /\\ ~keys /\\ ~usable /\\ ~app /\\ udp = "none" /\\ admission = "none" /\\ replay = "none" /\\ how = "none")',
+        "IdleAndReconnectAreFresh": 'phase = "idle" => (epoch = 0 /\\ ~binding /\\ ~keys /\\ ~usable /\\ ~app /\\ admission = "none" /\\ replay = "none" /\\ how = "none")',
         "AuthedHasNoKeys": 'phase = "authed" => (epoch = 0 /\\ ~keys /\\ ~usable /\\ ~binding /\\ admission = "none" /\\ how = "none")',
         "PostAuthDegenerateDoesNotSplice": 'how = "degen" => (phase = "failed" /\\ ~keys /\\ ~usable /\\ epoch = 0 /\\ ~binding /\\ ~app)',
         "RekeyDegenerateStaysAtEpochZero": 'how = "rekey_degen" => (phase = "failed" /\\ epoch = 0 /\\ keys /\\ ~usable /\\ ~binding /\\ ~app /\\ replay = "inserted")',
         "SpliceIsTheInboundReject": 'how = "splice" => (phase = "failed" /\\ ~keys /\\ epoch = 0 /\\ ~binding)',
-        "TerminalDropsUsableKeys": 'phase \\in {"rejected", "closed", "failed"} => (~usable /\\ ~app /\\ udp = "none")',
-        "UdpRetainOnlyAfterApp": 'udp = "retained" => (phase = "app" /\\ app /\\ usable)',
-        "UdpDeclineStaysOnApp": 'udp = "tcp_only" => (phase = "app" /\\ app /\\ usable)',
+        "TerminalDropsUsableKeys": 'phase \\in {"rejected", "closed", "failed"} => (~usable /\\ ~app)',
         "UsableKeysImplyAuth": '(usable => keys) /\\ (keys => (phase # "idle"))',
         "EpochIsZeroOrOne": "epoch \\in {0, 1}",
         "RejectedOnlyAfterReplay": 'phase = "rejected" => replay \\in {"replayed", "stale", "full", "source_quota", "missing"}',
         "BindingMeansRekeyedEpoch": 'binding => (epoch = 1 /\\ admission = "reserved" /\\ replay = "inserted" /\\ phase \\in {"rekeyed", "verified", "app", "closed", "failed"})',
         "AttemptInBounds": "attempt \\in {0, 1, 2}",
-    },
-    "ParallaXQuic": {
-        "CompleteOnlyAfterFinished": 'complete => (client = "done" /\\ saw_fin /\\ ~client_alert)',
-        "ServerCompleteOnlyAfterBothMessages": 'server_complete => (server = "done" /\\ saw_ch /\\ saw_sfin /\\ ~server_alert)',
-        "ResumptionSkipsCertificate": "complete /\\ psk => (~saw_cert /\\ ~saw_cv)",
-        "FullHandshakeSeesCertificate": "complete /\\ ~psk => (saw_cert /\\ saw_cv /\\ saw_fin)",
-        "AlertBeforeCompleteIsNotSuccess": 'client = "alert" => (client_alert /\\ ~complete /\\ ~post_alert)',
-        "AlertAfterCompleteDoesNotUndo": 'post_alert => (complete /\\ client = "done" /\\ saw_fin /\\ ~client_alert)',
-        "ServerAlertIsNotComplete": 'server = "alert" => (server_alert /\\ ~server_complete /\\ ~server_post_alert)',
-        "ServerAlertAfterCompleteDoesNotUndo": 'server_post_alert => (server_complete /\\ server = "done" /\\ saw_sfin /\\ ~server_alert)',
-        "VerifyFollowsCertificate": "saw_cv => saw_cert",
-        "PskNeverEntersCertificate": 'psk => (~saw_cert /\\ ~saw_cv /\\ client # "cert" /\\ client # "cv")',
-        "TicketOnlyAfterComplete": 'nst => (complete /\\ client = "done")',
-        "ServerTicketOnlyAfterComplete": 'server_ticket => (server_complete /\\ server = "done" /\\ saw_sfin)',
-        "ServerNoStekIssuesNoTicket": "~stek => ~server_ticket",
-        "PostAlertFollowsTheTicketCall": "server_post_alert => (~stek \\/ server_ticket)",
-    },
-    "ParallaXZeroRtt": {
-        "EarlyDataRequiresFreshAccept": 'early => (offered /\\ decided /\\ burned /\\ accepts = 1 /\\ binder = "ok" /\\ guard = "free")',
-        "FailClosedDoesNotBurnOrAccept": 'guard # "free" => (~early /\\ ~burned /\\ accepts = 0)',
-        "BadBinderDoesNotBurnOrAccept": 'binder = "bad" => (~early /\\ ~burned /\\ accepts = 0)',
-        "AcceptsAtMostOnce": "accepts \\in {0, 1}",
-        "DurableAcceptStaysBurned": 'durable => (burned /\\ early /\\ accepts = 1 /\\ journal = "back")',
-        "CheckoutIsUndurableAccept": 'journal = "out" => (burned /\\ early /\\ accepts = 1 /\\ ~durable /\\ guard = "free")',
-        "CheckoutRejectsTheConcurrentOffer": 'journal = "out" /\\ replay_decided => (replay_rejected /\\ accepts = 1 /\\ burned /\\ ~durable)',
-        "RestartUndoesUndurableAccept": 'restarted /\\ accepts = 0 => (~burned /\\ ~early /\\ ~durable /\\ journal = "idle")',
-        "FullOrClashDoesNotBurn": 'reject \\in {"full", "clash"} => (decided /\\ ~burned /\\ ~early /\\ accepts = 0 /\\ guard = "free" /\\ binder = "ok")',
-        "RelayWaitsForHandshake": 'relay => (hs /\\ ~dead /\\ probe = "verified" /\\ settings = "ok")',
-        "RetainOnlyVerified": 'retained => (probe = "verified" /\\ settings = "ok" /\\ hs /\\ ~dead)',
-        "StoreTicketOnlyVerified": 'stored => (probe = "verified" /\\ settings = "ok" /\\ hs /\\ ~dead)',
-        "SettingsFailDoesNotStore": 'settings = "bad" => (~stored /\\ ~retained /\\ probe = "settings_fail")',
-        "VerifiedProbeImpliesHandshake": 'probe = "verified" => (hs /\\ ~dead)',
-        "ReplayDoesNotAcceptAgain": "replay_rejected => (replay_decided /\\ accepts = 1 /\\ burned)",
-        "DeadDropsTheAttempt": "dead => (~hs /\\ ~relay /\\ ~retained /\\ ~stored)",
-        "DecidedImpliesOffered": "decided => offered",
-        "HandshakeFollowsEarlyProbe": 'hs => (probe = "early" \\/ probe = "verified" \\/ probe = "failed" \\/ probe = "settings_fail")',
     },
     "ParallaXReplay": {
         "OffStoresNothing": 'prot = "off" => (slot_n = "none" /\\ slot_t = "none" /\\ ~stored /\\ ~pruned)',
@@ -738,66 +542,11 @@ EXPECTED_INVARIANTS = {
         "ProtectionOffIsInsert": 'prot = "off" /\\ kind # "none" => (kind = "off" /\\ last = "inserted")',
         "ExpireClearsTheSlot": 'kind = "expire" => (slot_n = "none" /\\ slot_t = "none" /\\ ~stored /\\ pruned)',
     },
-    "ParallaXProbe": {
-        "VerifiedOnlyIfAuthentic": 'outcome = "verified" => obs = "ok"',
-        "BadMacIsFailed": 'obs = "bad_mac" /\\ outcome # "pending" => outcome = "failed"',
-        "TimeoutIsUnreachable": 'obs = "timeout" /\\ outcome # "pending" => outcome = "unreachable"',
-        "LostConnectionIsUnreachable": 'obs = "lost" /\\ outcome # "pending" => outcome = "unreachable"',
-        "ShortReplyIsFailed": 'obs = "short" /\\ outcome # "pending" => outcome = "failed"',
-        "LongBodyIsFailed": 'obs = "long" /\\ outcome # "pending" => outcome = "failed"',
-        "SetupIsFailed": 'obs = "setup" /\\ outcome # "pending" => outcome = "failed"',
-        "RetainOnlyMatchingAck": 'decision = "retain" => (status = "verified" /\\ offer = "match" /\\ have /\\ read = "ok")',
-        "VerifiedWithoutConnHardFails": 'decision = "hard_fail" => (status = "verified" /\\ offer = "match" /\\ read = "ok" /\\ ~have)',
-        "MismatchStaysOnTcp": 'offer = "mismatch" => (decision = "stay" /\\ read = "ok")',
-        "VerifiedStayIsARejectedAck": 'decision = "stay" /\\ status = "verified" => (offer = "mismatch" \\/ read = "decode")',
-        "Px1pTimeoutAborts": 'read = "timeout" => decision = "abort"',
-        "Px1pEofAborts": 'read = "eof" => decision = "abort"',
-    },
     "ParallaXInbound": {
         "MissingSniOnlyAfterAuth": 'gate = "missing" => (record_ok /\\ material /\\ ~has_sni)',
         "UnauthorizedOnlyAfterSni": 'gate = "unauth" => (record_ok /\\ material /\\ has_sni /\\ ~sni_ok)',
         "AuthenticatedClearsEveryGate": 'gate = "ok" => (record_ok /\\ material /\\ has_sni /\\ sni_ok)',
         "AuthFailIsNotASniDecision": 'gate = "auth_fail" => (~record_ok \\/ ~material)',
-    },
-    "ParallaXKeys": {
-        "ClientZeroRttOnlyIfOffered": '(c_zrtt => offer) /\\ (c = "zrtt" => c_zrtt)',
-        "ServerZeroRttOnlyIfAccepted": '(s_zrtt => accept) /\\ (s = "zrtt" => s_zrtt)',
-        "AcceptImpliesOffer": "accept => offer",
-        "ClientHandshakeKeysBeforeOneRtt": 'c_1rtt => (c_hs /\\ c = "app")',
-        "ServerHandshakeKeysBeforeOneRtt": "s_1rtt => s_hs",
-        "OfferedZeroRttBeforeHandshakeKeys": '(c = "hs" \\/ c = "app") /\\ offer => c_zrtt',
-        "AcceptedZeroRttBeforeServerHello": '(s = "sh" \\/ s = "hs" \\/ s = "app" \\/ s = "nst") /\\ accept => s_zrtt',
-        "FullHandshakeSkipsZeroRtt": "~offer => (~c_zrtt /\\ ~s_zrtt)",
-        "TicketOnlyAfterServerOneRtt": 's = "nst" => (s_1rtt /\\ s_hs)',
-        "NoStekEmitsNoTicket": '~stek => s # "nst"',
-        "EarlyDataRequiresGuardedStek": "accept => (stek /\\ guard)",
-        "NoGuardEmitsNoTicket": '~guard => s # "nst"',
-        "NoKeysBeforeClientHello": 'c = "start" => (~c_zrtt /\\ ~c_hs /\\ ~c_1rtt)',
-    },
-    "ParallaXClose": {
-        "OpenHasNoClose": 'phase = "open" => (reason = "none" /\\ ~sent /\\ after # "close")',
-        "ClosePacketOnlyForLocal": 'sent => (reason = "local" /\\ after = "close")',
-        "PeerCloseIsSilent": 'reason = "peer" => (~sent /\\ after = "none")',
-        "IdleCloseIsSilent": 'reason = "idle" => (~sent /\\ after = "none")',
-        "TransmitAfterCloseIsTheClosePacket": '(phase \\in {"closing", "drained"} => after \\in {"none", "close"}) /\\ (after \\in {"appdata", "ack", "stream", "probe"} => phase = "open")',
-        "DrainedHasAReason": 'phase = "drained" => reason \\in {"local", "peer", "idle"}',
-    },
-    "ParallaXBbr": {
-        "StartupIsUnfilled": 'mode = "startup" => (~filled /\\ quiet < 3 /\\ phase = 0)',
-        "ProbeBwMeansFull": 'mode = "probe_bw" => (filled /\\ quiet = 3)',
-        "ProbeRttMeansFull": 'mode = "probe_rtt" => (filled /\\ quiet = 3 /\\ probe_due)',
-        "ZeroSampleDoesNotCount": 'undid => (quiet = 0 /\\ mode = "startup" /\\ ~filled)',
-        "PhaseInCycle": "phase \\in {0, 1, 2, 3, 4, 5, 6, 7}",
-        "QuietInBounds": "quiet \\in {0, 1, 2, 3}",
-    },
-    "ParallaXPacket": {
-        "ShortHeaderIsOneRtt": '(form = "short" /\\ space # "pending" => space = "1rtt") /\\ (space = "1rtt" => form = "short")',
-        "LongTypesMatchTheirSpace": '(form = "initial" /\\ space # "pending" => space = "initial") /\\ (form = "zerortt" /\\ space # "pending" => space = "0rtt") /\\ (form = "handshake" /\\ space # "pending" => space = "handshake")',
-        "RetryIsNotASpace": 'form = "retry" /\\ space # "pending" => space = "none"',
-        "ClearFixedBitIsNotASpace": 'form = "bad_fixed" /\\ space # "pending" => space = "none"',
-        "EmptyIsNotASpace": 'form = "empty" /\\ space # "pending" => space = "none"',
-        "ZeroRttIsItsOwnSpace": 'space = "0rtt" => form = "zerortt"',
-        "NoneOnlyForRejects": 'space = "none" => form \\in {"empty", "bad_fixed", "retry"}',
     },
 }
 

@@ -80,7 +80,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use parallax::client::runtime::handle_local_connection;
-use parallax::config::{ClientConfig, ServerConfig, TrafficConfig, UdpConfig};
+use parallax::config::{ClientConfig, ServerConfig, TrafficConfig};
 use parallax::crypto::identity::{self, MlDsaKeyPair};
 use parallax::crypto::session::X25519KeyPair;
 use parallax::handshake::server;
@@ -372,15 +372,9 @@ async fn spawn_parallax_server(config: ServerConfig, tasks: &mut FixtureTasks) -
     let addr = listener.local_addr().unwrap();
     tasks.spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        server::handle_connection(
-            stream,
-            &config,
-            TrafficConfig::default(),
-            &UdpConfig::default(),
-            PSK,
-        )
-        .await
-        .unwrap();
+        server::handle_connection(stream, &config, TrafficConfig::default(), PSK)
+            .await
+            .unwrap();
         "server"
     });
     addr
@@ -415,7 +409,6 @@ async fn spawn_local_client(
             stream,
             &client_config,
             TrafficConfig::default(),
-            &UdpConfig::default(),
             PSK,
             &server_public_key,
             &server_identity_public_key,

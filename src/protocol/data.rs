@@ -1974,51 +1974,6 @@ pub fn should_parallelize_aead(record_count: usize, total_bytes: usize) -> bool 
 pub const CLIENT_TO_SERVER_AAD: &[u8] = b"ParallaX v1 client appdata";
 pub const SERVER_TO_CLIENT_AAD: &[u8] = b"ParallaX v1 server appdata";
 
-/// Fixed plaintext payload of the QUIC fast-plane teardown DONE marker. After a
-/// side has fully drained both relay directions (its `try_join` is Ok), it seals
-/// exactly one record carrying this marker on its send-direction codec and
-/// writes it over the reliable TCP control stream; the peer opens one record on
-/// the matching receive-direction codec and verifies this payload. It is a
-/// normal sealed ApplicationData record on the wire (camouflage-consistent), and
-/// it consumes exactly the next per-direction sequence number — the codec
-/// continues monotonically (Connect rode TCP, the relay rode the QUIC stream,
-/// this DONE is the next record on each direction over TCP). The payload is a
-/// fixed, non-empty marker so it can never be confused with the empty
-/// cover/rendezvous records (whose plaintext is `&[]` and which the relay loops
-/// skip). Follows the PX1* command convention used elsewhere on the wire.
-pub const QUIC_RELAY_DONE_MARKER: &[u8] = b"PX1Z-quic-relay-done";
-
-/// Fixed plaintext of the `parallax speed` QUIC-run teardown DONE marker. After the
-/// QUIC speed run completes, the client sends this over the reliable TCP control
-/// connection; the server reads it before closing the QUIC connection, so the close
-/// cannot truncate a buffered final ack (a race-free teardown). Same wire shape and
-/// monotonic-sequence discipline as [`QUIC_RELAY_DONE_MARKER`].
-pub const SPEED_QUIC_DONE_MARKER: &[u8] = b"PX1Z-speed-quic-done";
-
-/// QUIC application close code for a graceful, mutually-recognized idle teardown
-/// of the fast-plane relay. Code 0 stays the generic/abrupt close; when one side's
-/// idle watchdog fires it closes the connection with this code so the peer can
-/// distinguish a benign idle teardown (return Ok) from a real relay error — making
-/// the outcome symmetric regardless of which side's watchdog fires first.
-pub const RELAY_IDLE_CLOSE_CODE: u32 = 1;
-
-/// True iff a QUIC connection's close reason is the agreed relay idle teardown
-/// (`ApplicationClosed` carrying exactly [`RELAY_IDLE_CLOSE_CODE`]). A pure
-/// classifier so the client and server idle-close recognizers share one tested
-/// implementation; it must match ONLY the agreed code — never a generic code-0
-/// application close, a transport close, or the QUIC idle-timeout abort — so a
-/// real relay error is never mistaken for a benign idle teardown.
-pub(crate) fn is_relay_idle_close_reason(
-    reason: Option<&crate::transport::udp::quic::endpoint::ConnectionError>,
-) -> bool {
-    use crate::transport::udp::quic::endpoint::{ApplicationClose, ConnectionError, VarInt};
-    matches!(
-        reason,
-        Some(ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. }))
-            if *error_code == VarInt::from_u32(RELAY_IDLE_CLOSE_CODE)
-    )
-}
-
 pub fn max_plaintext_len(max_padding: u16) -> usize {
     OUTER_TLS_RECORD_LIMIT.saturating_sub(max_padding as usize + AEAD_TAG_LEN + PADDING_LEN_FIELD)
 }
@@ -4194,31 +4149,8 @@ mod tests {
     }
 
     #[test]
-    fn relay_idle_close_reason_matches_only_the_agreed_code() {
-        use crate::transport::udp::quic::endpoint::{ApplicationClose, ConnectionError, VarInt};
-
-        let idle = ConnectionError::ApplicationClosed(ApplicationClose {
-            error_code: VarInt::from_u32(RELAY_IDLE_CLOSE_CODE),
-            reason: Vec::new(),
-        });
-        assert!(is_relay_idle_close_reason(Some(&idle)));
-
-        // A generic code-0 application close, a transport close, and "no reason
-        // yet" (live connection) must NOT be mistaken for the idle teardown.
-        let generic = ConnectionError::ApplicationClosed(ApplicationClose {
-            error_code: VarInt::from_u32(0),
-            reason: Vec::new(),
-        });
-        assert!(!is_relay_idle_close_reason(Some(&generic)));
-        assert!(!is_relay_idle_close_reason(Some(
-            &ConnectionError::TimedOut
-        )));
-        assert!(!is_relay_idle_close_reason(None));
-    }
-
-    #[test]
     fn band_shaped_control_frames_round_trip_and_land_on_a_band() {
-        // C4/C6: every fixed-length in-band control frame, when sealed via the
+        // C6: every fixed-length in-band control frame, when sealed via the
         // CONNECT (C3) band-shaping primitive (`control_frame_shaping_pad` +
         // `seal_into_exact_padded`), must (a) land its on-wire TLS payload length
         // on one of the CONNECT shaping bands — never its tiny fixed size — and
@@ -4226,48 +4158,11 @@ mod tests {
         // self-describing trailer, so the wire frame layout is unchanged).
         use crate::protocol::command::{
             connect_record_size_is_shaped, control_frame_shaping_pad, SpeedTestAck,
-            SpeedTestRequest, UdpDecline, UdpOffer, UdpProbeAck, UdpProbeStatus, UdpRequest,
-            UDP_CC_BBR, UDP_DECLINE_DISABLED, UDP_FEC_ADAPTIVE, UDP_NEGOTIATION_VERSION,
+            SpeedTestRequest,
         };
 
-        // One sample of each C4/C6 control frame's encoded bytes.
+        // One sample of each C6 control frame's encoded bytes.
         let frames: Vec<(&str, Vec<u8>)> = vec![
-            (
-                "PX1G",
-                UdpRequest {
-                    version: UDP_NEGOTIATION_VERSION,
-                }
-                .encode(),
-            ),
-            (
-                "PX1O",
-                UdpOffer {
-                    offer_id: [7_u8; 16],
-                    udp_port: 4433,
-                    port_hop_seed: 0,
-                    cc: UDP_CC_BBR,
-                    fec_profile: UDP_FEC_ADAPTIVE,
-                    ignore_client_bandwidth: false,
-                }
-                .encode()
-                .unwrap(),
-            ),
-            (
-                "PX1P",
-                UdpProbeAck {
-                    offer_id: [7_u8; 16],
-                    status: UdpProbeStatus::Verified,
-                    rtt_micros: 12_345,
-                }
-                .encode(),
-            ),
-            (
-                "PX1N",
-                UdpDecline {
-                    reason: UDP_DECLINE_DISABLED,
-                }
-                .encode(),
-            ),
             (
                 "PX1T",
                 SpeedTestRequest {
@@ -4331,7 +4226,7 @@ mod tests {
                 }
             }
             // The random choice must actually spread across multiple bands (no
-            // collapse to a single fixed size — the very tell C4/C6 removes).
+            // collapse to a single fixed size — the very tell C6 removes).
             assert!(
                 bands_seen.len() >= 3,
                 "band shaping must spread control frames across bands; saw {}",

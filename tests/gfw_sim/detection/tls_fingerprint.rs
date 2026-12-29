@@ -204,7 +204,7 @@ fn md5_hex_lower(bytes: &[u8]) -> String {
 // ---------------------- JA4 ----------------------
 
 fn build_ja4(parsed: &ParsedClientHello) -> (String, String) {
-    let protocol = if has_alpn_only_quic(parsed) { 'q' } else { 't' };
+    let protocol = 't';
     let version = ja4_version(parsed);
     let sni = if parsed.sni.is_some() { 'd' } else { 'i' };
 
@@ -317,15 +317,6 @@ fn ja4_alpn_pair(alpn: &[String]) -> String {
     format!("{}{}", format_char(first_char), format_char(last_char))
 }
 
-fn has_alpn_only_quic(parsed: &ParsedClientHello) -> bool {
-    // Heuristic for the simulator: a ClientHello carried inside a QUIC Crypto
-    // frame is identical to a TCP one. The caller (in quic_initial.rs) sets the
-    // protocol flag explicitly when computing JA4 for a QUIC handshake; for
-    // standalone TCP records we always return 't'.
-    let _ = parsed;
-    false
-}
-
 fn sha256_lower_truncated(bytes: &[u8], n: usize) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(n);
@@ -346,24 +337,6 @@ fn nibble_hex(n: u8) -> char {
         10..=15 => (b'a' + (n - 10)) as char,
         _ => '0',
     }
-}
-
-/// JA4 variant for QUIC ClientHellos. The only difference from the TCP variant
-/// is that the protocol prefix is `q` instead of `t`.
-pub fn ja4_quic(parsed: &ParsedClientHello) -> (String, String) {
-    let (ja4_tcp, ja4_raw_tcp) = build_ja4(parsed);
-    // Patch protocol prefix.
-    let mut chars: Vec<char> = ja4_tcp.chars().collect();
-    if !chars.is_empty() {
-        chars[0] = 'q';
-    }
-    let ja4 = chars.into_iter().collect();
-    let mut chars: Vec<char> = ja4_raw_tcp.chars().collect();
-    if !chars.is_empty() {
-        chars[0] = 'q';
-    }
-    let ja4_raw = chars.into_iter().collect();
-    (ja4, ja4_raw)
 }
 
 #[cfg(test)]
@@ -420,13 +393,5 @@ mod tests {
     #[test]
     fn malformed_input_returns_not_tls() {
         assert_eq!(evaluate(b"random bytes"), TlsFingerprintVerdict::NotTls);
-    }
-
-    #[test]
-    fn quic_variant_swaps_protocol_prefix() {
-        let bytes = test_client_hello();
-        let parsed = parse_client_hello(&bytes).unwrap();
-        let (ja4_q, _) = ja4_quic(&parsed);
-        assert!(ja4_q.starts_with("q13"), "got {ja4_q}");
     }
 }

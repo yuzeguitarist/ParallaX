@@ -47,12 +47,8 @@ pub(crate) const MAX_PRE_KEY_EXCHANGE_CAMOUFLAGE_BYTES: usize =
         * (crate::tls::record::MAX_TLS_RECORD_PAYLOAD + crate::tls::record::TLS_HEADER_LEN);
 
 /// Whether `sni` is on the operator's authorized list (case-insensitive exact
-/// match). The SINGLE source of truth for the authorized-SNI check across both
-/// transports: the TCP plane gates an authenticated ClientHello on it
-/// (`server::authenticated_decision`) and the QUIC plane gates a valid auth marker
-/// on it (`tls::quic::server::ServerHandshake::process_client_hello`). Keeping one
-/// implementation prevents the two transports from drifting into "one strict, one
-/// lax" — an unauthorized SNI is fronted to the camouflage origin on both.
+/// match). `server::authenticated_decision` gates an authenticated ClientHello on
+/// it: an unauthorized SNI is fronted to the camouflage origin.
 pub(crate) fn is_authorized_sni(sni: &str, authorized_sni: &[String]) -> bool {
     authorized_sni
         .iter()

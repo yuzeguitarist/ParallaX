@@ -12,11 +12,6 @@ CARGO = ["cargo", "+nightly", "miri", "test", "--locked", "--lib", "--"]
 # Each Miri interpreter is single-threaded. Give the expensive tests their own
 # processes and keep all remaining tests together, including any new tests.
 SLOW_GROUPS = {
-    "transport::udp::quic::varint::": (),
-    "transport::udp::quic::frame::": (
-        ("generated_properties::generated_frame_families_preserve_fields_and_concatenation",),
-        ("generated_properties::generated_length_frames_reject_truncation_and_ack_underflow",),
-    ),
     "traffic::": (("tests::unpadded_len_never_panics_on_arbitrary_bytes",),),
     "protocol::command::": (
         ("tests::connect_shaped_sizes_are_dequantized_not_a_uniform_comb",),

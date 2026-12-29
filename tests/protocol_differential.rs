@@ -1,17 +1,16 @@
 //! Independent oracles for the protocol surfaces not covered by
 //! `security_protocol_differential`: authentication, key schedules, signed
-//! transcript serialization, PQ/diagnostic/UDP commands, and TLS framing.
+//! transcript serialization, PQ/diagnostic commands, and TLS framing.
 //! The cryptographic oracle implements RFC 5869 using aws-lc HMAC, independently
 //! of production RustCrypto HKDF/HMAC. Wire oracles use SPEC.md's literal labels,
 //! offsets and bounds, never production parsers or framing helpers. These are
-//! bounded conformance checks, not an independent complete TLS/QUIC peer.
+//! bounded conformance checks, not an independent complete TLS peer.
 
 use aws_lc_rs::{digest, hmac};
-use parallax::crypto::{auth, identity, pq, quic_marker, session};
+use parallax::crypto::{auth, identity, pq, session};
 use parallax::handshake::transcript::transcript_hash;
 use parallax::protocol::command::*;
 use parallax::tls::record;
-use parallax::transport::udp::auth::derive_udp_auth_token;
 
 fn mac(key: &[u8], input: &[u8]) -> [u8; 32] {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), input)
@@ -34,34 +33,22 @@ fn prefixed(out: &mut Vec<u8>, field: &[u8]) {
     out.extend_from_slice(field);
 }
 
-fn key_info(label: &[u8], epoch: u64, stream: Option<u64>, hash: &[u8; 32]) -> Vec<u8> {
+fn key_info(label: &[u8], epoch: u64, hash: &[u8; 32]) -> Vec<u8> {
     let mut info = Vec::new();
     prefixed(&mut info, label);
     info.extend_from_slice(&epoch.to_be_bytes());
-    if let Some(id) = stream {
-        info.extend_from_slice(&id.to_be_bytes());
-    }
     prefixed(&mut info, hash);
     info
 }
 
-fn check_keys(keys: &session::SessionKeys, stream: Option<u64>) {
-    let labels: [&[u8]; 4] = if stream.is_some() {
-        [
-            b"ParallaX v1 mux substream client key",
-            b"ParallaX v1 mux substream server key",
-            b"ParallaX v1 mux substream client nonce",
-            b"ParallaX v1 mux substream server nonce",
-        ]
-    } else {
-        [
-            b"client appdata key",
-            b"server appdata key",
-            b"client appdata nonce",
-            b"server appdata nonce",
-        ]
-    };
-    let info = labels.map(|label| key_info(label, keys.epoch, stream, &keys.transcript_hash));
+fn check_keys(keys: &session::SessionKeys) {
+    let labels: [&[u8]; 4] = [
+        b"client appdata key",
+        b"server appdata key",
+        b"client appdata nonce",
+        b"server appdata nonce",
+    ];
+    let info = labels.map(|label| key_info(label, keys.epoch, &keys.transcript_hash));
     assert_eq!(keys.client_key, expand::<32>(&keys.chain_secret, &info[0]));
     assert_eq!(keys.server_key, expand::<32>(&keys.chain_secret, &info[1]));
     assert_eq!(
@@ -88,7 +75,7 @@ fn check_metadata(
 }
 
 #[test]
-fn initial_hybrid_epoch_and_substream_schedules_match_rfc5869_oracle() {
+fn initial_hybrid_and_epoch_schedules_match_rfc5869_oracle() {
     for size in [1, 31, 32, 64, 65, 255, 256, 300] {
         let psk = vec![size as u8; size];
         let shared = [0x42; 32];
@@ -97,17 +84,12 @@ fn initial_hybrid_epoch_and_substream_schedules_match_rfc5869_oracle() {
         let initial = session::derive_client_keys_from_shared(&psk, &shared, &hash).unwrap();
         let server = session::derive_server_keys_from_shared(&psk, &shared, &hash).unwrap();
         let prk = mac(&psk, &shared);
-        let info = key_info(
-            b"ParallaX v2 initial psk+x25519 chain secret",
-            0,
-            None,
-            &hash,
-        );
+        let info = key_info(b"ParallaX v2 initial psk+x25519 chain secret", 0, &hash);
         let expected_chain = expand::<32>(&prk, &info);
         check_metadata(&initial, &expected_chain, 0, &hash, &shared);
         check_metadata(&server, &expected_chain, 0, &hash, &shared);
-        check_keys(&initial, None);
-        check_keys(&server, None);
+        check_keys(&initial);
+        check_keys(&server);
 
         let mut ikm = b"x25519:".to_vec();
         ikm.extend_from_slice(&shared);
@@ -122,20 +104,13 @@ fn initial_hybrid_epoch_and_substream_schedules_match_rfc5869_oracle() {
         for epoch in [0, 1, 255, 256, u64::MAX] {
             let keys = session::expand_epoch_keys(chain, epoch, hash, shared).unwrap();
             check_metadata(&keys, &chain, epoch, &hash, &shared);
-            check_keys(&keys, None);
-            for id in [0, 1, 255, 256, u32::MAX as u64, u64::MAX] {
-                let sub = session::expand_substream_keys(&keys, id).unwrap();
-                check_metadata(&sub, &chain, epoch, &hash, &shared);
-                check_keys(&sub, Some(id));
-            }
+            check_keys(&keys);
         }
         let auth_key = auth::derive_client_auth_key_from_shared(&psk, &shared).unwrap();
         assert_eq!(
             *auth_key,
             expand::<32>(&prk, b"ParallaX v1 ClientHello authentication")
         );
-        let token = derive_udp_auth_token(&shared, &psk).unwrap();
-        assert_eq!(*token, expand::<32>(&prk, b"ParallaX v1 TUDP auth key"));
     }
 }
 
@@ -220,58 +195,6 @@ fn tcp_auth_carrier_bytes_match_independent_hkdf_hmac_oracle() {
     }
 }
 
-#[test]
-fn quic_marker_bytes_tampering_and_freshness_match_independent_oracle() {
-    let psk = b"0123456789abcdef0123456789abcdef";
-    let shared = [0x51; 32];
-    let prk = mac(psk, &shared);
-    let mask = expand::<32>(&prk, b"ParallaX v1 QUIC marker keystream");
-    let key = expand::<32>(&prk, b"ParallaX v1 QUIC marker auth key");
-    let nonce = [0xa5; 12];
-    let dcid = [0x75; 8];
-    for sni in [b"x".as_slice(), b"cloudflare.com"] {
-        for timestamp in [0, 1, 255, 256, u64::MAX - 5, u64::MAX] {
-            let mut msg = b"ParallaX v1 QUIC marker tag".to_vec();
-            prefixed(&mut msg, sni);
-            prefixed(&mut msg, &dcid);
-            msg.extend_from_slice(&nonce);
-            msg.extend_from_slice(&timestamp.to_be_bytes());
-            let mut plain = mac(&key, &msg)[..12].to_vec();
-            plain.extend_from_slice(&nonce);
-            plain.extend_from_slice(&timestamp.to_be_bytes());
-            let expected: [u8; 32] = std::array::from_fn(|i| plain[i] ^ mask[i]);
-            assert_eq!(
-                quic_marker::seal(psk, &shared, sni, &dcid, timestamp, &nonce),
-                expected
-            );
-            for now in [
-                0,
-                timestamp.saturating_sub(6),
-                timestamp.saturating_sub(5),
-                timestamp,
-                timestamp.saturating_add(60),
-                timestamp.saturating_add(61),
-                u64::MAX,
-            ] {
-                // u128 arithmetic expresses mathematical freshness without
-                // copying production's saturating-add implementation.
-                let fresh = u128::from(timestamp) <= u128::from(now) + 5
-                    && u128::from(now) <= u128::from(timestamp) + 60;
-                let actual = quic_marker::open(psk, &shared, sni, &dcid, &expected, now, 60);
-                assert_eq!(
-                    actual.map(|m| (m.nonce, m.timestamp)),
-                    fresh.then_some((nonce, timestamp))
-                );
-            }
-            for at in 0..32 {
-                let mut bad = expected;
-                bad[at] ^= 1;
-                assert!(quic_marker::open(psk, &shared, sni, &dcid, &bad, timestamp, 60).is_none());
-            }
-        }
-    }
-}
-
 fn hashed_pair(label: &[u8], a: &[u8], b: &[u8]) -> [u8; 32] {
     let mut msg = label.to_vec();
     msg.extend_from_slice(&(a.len() as u32).to_be_bytes());
@@ -317,10 +240,6 @@ enum Control {
     Identity,
     Speed,
     Ack,
-    Offer,
-    Probe,
-    Request,
-    Decline,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -391,43 +310,6 @@ fn spec_control(kind: Control, input: &[u8]) -> Option<View> {
             view.numbers = vec![code, uint(input, 4, 8)?];
             (input.get(..4)?.try_into().ok()?, 12)
         }
-        Control::Offer => {
-            view.bytes.extend_from_slice(input.get(4..20)?);
-            let port = uint(input, 20, 2)?;
-            if port == 0 {
-                return None;
-            }
-            // Unknown CC/FEC codes are deliberately retained for forward
-            // compatibility; the deployed bool decoder normalizes nonzero.
-            view.numbers = vec![
-                port,
-                uint(input, 22, 8)?,
-                uint(input, 30, 1)?,
-                uint(input, 31, 1)?,
-                u64::from(*input.get(32)? != 0),
-            ];
-            (b"PX1O", 33)
-        }
-        Control::Probe => {
-            view.bytes.extend_from_slice(input.get(4..20)?);
-            let status = uint(input, 20, 1)?;
-            if status > 2 {
-                return None;
-            }
-            view.numbers = vec![status, uint(input, 21, 4)?];
-            (b"PX1P", 25)
-        }
-        Control::Request | Control::Decline => {
-            view.numbers.push(uint(input, 4, 1)?);
-            (
-                if matches!(kind, Control::Request) {
-                    b"PX1G"
-                } else {
-                    b"PX1N"
-                },
-                5,
-            )
-        }
     };
     (input.len() == size && input.starts_with(magic)).then_some(view)
 }
@@ -485,41 +367,6 @@ fn production_control(kind: Control, input: &[u8]) -> Option<(View, Result<Vec<u
                 },
                 v.bytes,
             ];
-            Ok(v.encode())
-        }
-        Control::Offer => {
-            let v = UdpOffer::decode(input).ok()?;
-            view.bytes.extend_from_slice(&v.offer_id);
-            view.numbers = vec![
-                u64::from(v.udp_port),
-                v.port_hop_seed,
-                u64::from(v.cc),
-                u64::from(v.fec_profile),
-                u64::from(v.ignore_client_bandwidth),
-            ];
-            v.encode().map_err(|error| error.to_string())
-        }
-        Control::Probe => {
-            let v = UdpProbeAck::decode(input).ok()?;
-            view.bytes.extend_from_slice(&v.offer_id);
-            view.numbers = vec![
-                match v.status {
-                    UdpProbeStatus::Verified => 0,
-                    UdpProbeStatus::Unreachable => 1,
-                    UdpProbeStatus::Failed => 2,
-                },
-                u64::from(v.rtt_micros),
-            ];
-            Ok(v.encode())
-        }
-        Control::Request => {
-            let v = UdpRequest::decode(input).ok()?;
-            view.numbers.push(u64::from(v.version));
-            Ok(v.encode())
-        }
-        Control::Decline => {
-            let v = UdpDecline::decode(input).ok()?;
-            view.numbers.push(u64::from(v.reason));
             Ok(v.encode())
         }
     };
@@ -625,31 +472,12 @@ fn remaining_control_codecs_match_independent_wire_oracle() {
         wire.extend_from_slice(&u64::MAX.to_be_bytes());
         seeds.push((Control::Ack, wire));
     }
-    let mut offer = b"PX1O".to_vec();
-    offer.extend_from_slice(&[0x53; 16]);
-    offer.extend_from_slice(&443u16.to_be_bytes());
-    offer.extend_from_slice(&u64::MAX.to_be_bytes());
-    offer.extend_from_slice(&[0, 2, 1]);
-    seeds.push((Control::Offer, offer));
-    for status in 0..=2 {
-        let mut wire = b"PX1P".to_vec();
-        wire.extend_from_slice(&[0x53; 16]);
-        wire.push(status);
-        wire.extend_from_slice(&257u32.to_be_bytes());
-        seeds.push((Control::Probe, wire));
-    }
-    seeds.push((Control::Request, b"PX1G\x01".to_vec()));
-    seeds.push((Control::Decline, b"PX1N\x00".to_vec()));
     for (kind, seed) in seeds {
         let (mut accepted, mut rejected) = (0, 0);
         corpus(&seed, |input| {
             let expected = spec_control(kind, input);
             let actual = production_control(kind, input);
-            let mut canonical = input.to_vec();
-            if matches!(kind, Control::Offer) && canonical.len() == 33 {
-                canonical[32] = u8::from(canonical[32] != 0);
-            }
-            if assert_control_matches(kind, expected, actual, &canonical) {
+            if assert_control_matches(kind, expected, actual, input) {
                 accepted += 1;
             } else {
                 rejected += 1;

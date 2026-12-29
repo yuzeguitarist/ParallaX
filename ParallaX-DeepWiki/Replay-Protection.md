@@ -9,13 +9,7 @@ its freshness window and refuses stale handshakes.
 
 ## Current scope
 
-Replay protection applies to the TCP/TLS product handshake. The experimental
-UDP/QUIC fast plane has separate replay guards: the QUIC origin-splice marker is
-single-use via `src/transport/udp/marker_replay.rs`, and 0-RTT tickets are
-single-use via `src/transport/udp/zero_rtt.rs`. These guards decide in memory
-before their background workers persist state. The new server instance uses a
-fresh ticket-encryption key, so tickets cannot resume across that restart. A
-marker can remain eligible across restart if its decision had yet to persist.
+Replay protection applies to the TCP/TLS product handshake.
 
 ## Replay cache
 

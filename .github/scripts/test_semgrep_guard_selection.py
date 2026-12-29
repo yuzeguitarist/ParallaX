@@ -76,12 +76,11 @@ class SemgrepGuardSelectionTests(unittest.TestCase):
         # Stop exactly at the install boundary; a failure must never publish success.
         script = script.replace("python3 -m venv /tmp/sg", "exit 42")
         for shard, paths, event, empty in (
-            ("key-phase", '["src/cli.rs"]', "pull_request", True),
-            ("ack-mux", '["src/cli.rs"]', "pull_request", True),
-            ("packets-buffers", '["src/cli.rs"]', "pull_request", False),
-            ("key-phase", '["src/tls/quic/suite.rs"]', "pull_request", False),
-            ("ack-mux", "malformed", "pull_request", False),
-            ("key-phase", '["src/cli.rs"]', "push", False),
+            ("mux", '["src/cli.rs"]', "pull_request", True),
+            ("buffers", '["src/cli.rs"]', "pull_request", False),
+            ("mux", '["src/handshake/server.rs"]', "pull_request", False),
+            ("mux", "malformed", "pull_request", False),
+            ("mux", '["src/cli.rs"]', "push", False),
         ):
             with self.subTest(shard=shard, paths=paths, event=event), tempfile.TemporaryDirectory() as temp:
                 output = Path(temp) / "output"

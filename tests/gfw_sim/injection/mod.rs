@@ -6,8 +6,7 @@
 //!    client (and ideally the server) tear down the connection. Implemented as
 //!    a record of "what would have been sent" since the simulator does not
 //!    actually emit raw IP/TCP frames.
-//!  * **UDP drop** - silently swallow UDP datagrams matching a 3-tuple. Used
-//!    for QUIC after the Initial SNI fires.
+//!  * **UDP drop** - silently swallow a DNS query for a blocked name.
 //!  * **Residual block** - after either of the above, retain the 3-tuple
 //!    `(client_ip, server_ip, server_port)` for ~180 s and drop any new flow
 //!    that matches.

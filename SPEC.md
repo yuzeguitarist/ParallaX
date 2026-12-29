@@ -18,20 +18,12 @@ source file.
 ParallaX is a **circumvention transport**: a client forwards application traffic
 (typically SOCKS5) to a server, which relays it to arbitrary destinations. Its
 design goal is that, to a passive or active network observer, a ParallaX flow is
-**byte-for-byte indistinguishable from a Safari 27/27 connection to a real TLS or
-QUIC origin**, while authenticated peers run a fully independent
+**byte-for-byte indistinguishable from a Safari 27/27 connection to a real TLS
+origin**, while authenticated peers run a fully independent
 post-quantum-secure tunnel inside that carrier.
 
-Two transport planes exist and are interoperable peers of the same handshake
-secrets:
-
-- **TCP plane** — disguised as Safari 27 **TLS 1.3 over TCP + HTTP/2**.
-- **QUIC plane** — disguised as Safari **QUIC v1 + HTTP/3** (wire shape
-  recaptured against Safari 27.3 and 27.2; §12).
-
-A conforming implementation MAY implement only one plane. The TCP plane is the
-normative baseline; the QUIC plane is an optional accelerated path that reuses
-the same identities and command/data framing.
+The one transport, called the **TCP plane** in this document, is disguised as
+Safari 27 **TLS 1.3 over TCP + HTTP/2**.
 
 ### 0.1 Requirements language
 
@@ -47,8 +39,8 @@ interpreted as in RFC 2119.
 - `X[a..b]` denotes bytes `a` (inclusive) through `b` (exclusive) of `X`,
   zero-indexed.
 - Byte-string literals are written `b"..."` (ASCII) or as hex `0xNN`.
-- "Carrier" = the cover protocol (TLS/QUIC record stream) that transports
-  ParallaX messages.
+- "Carrier" = the cover protocol (TLS record stream) that transports ParallaX
+  messages.
 - "Inner" = the ParallaX protocol running inside the carrier's encrypted records.
 
 ---
@@ -60,7 +52,7 @@ interpreted as in RFC 2119.
         │  SOCKS5  (CONNECT)
         ▼
    ┌──────────────┐        Carrier: Safari-27 TLS1.3/H2  (TCP)         ┌──────────────┐
-   │ ParallaX     │  ════  or Safari-27 QUIC v1/H3       (UDP)  ════►  │ ParallaX     │
+   │ ParallaX     │  ═══════════════════════════════════════════════►  │ ParallaX     │
    │ Client       │        camouflaged, authenticated                  │ Server       │
    └──────────────┘                                                    └──────┬───────┘
                                                                               │ TCP/UDP
@@ -73,15 +65,13 @@ interpreted as in RFC 2119.
 A ParallaX session proceeds in four phases:
 
 1. **Carrier handshake / authentication (Phase A).** The client opens what
-   looks like an ordinary Safari TLS (or QUIC) connection to the server's
-   public address. The client's identity and freshness proof are **steganographically
-   embedded** in fields a real Safari client randomizes — the TLS
-   `ClientHello.random` and `session_id` (TCP plane), or the QUIC
-   `Initial`'s `ClientHello.random` (QUIC plane). The server **always** bridges
-   the connection to a real fallback origin and relays that origin's genuine
-   TLS/QUIC handshake to the client (origin-splice; §7.1, §13); an unauthenticated
-   or replayed peer is relayed to the origin indefinitely, so probing reveals
-   nothing.
+   looks like an ordinary Safari TLS connection to the server's public address.
+   The client's identity and freshness proof are **steganographically embedded**
+   in fields a real Safari client randomizes — the TLS `ClientHello.random` and
+   `session_id`. The server **always** bridges the connection to a real fallback
+   origin and relays that origin's genuine TLS handshake to the client
+   (origin-splice; §7.1, §13); an unauthenticated or replayed peer is relayed to
+   the origin indefinitely, so probing reveals nothing.
 
 2. **Inner cryptographic handshake (Phase B).** Once the carrier is established
    and the client authenticated, the peers run a post-quantum-hybrid key
@@ -111,7 +101,7 @@ them defeats the protocol's purpose:
 
 - **I1 — Indistinguishable bytes.** Every byte a passive observer sees on the
   carrier MUST be a value a real Safari 27 client/server could emit, in the same
-  order and with the same record/packet sizing distribution (§11, §12).
+  order and with the same record sizing distribution (§11, §12).
   Existing sizing-parity measurements cover Standard. Fortress and Absolute
   retain the outer carrier and record framing, with larger inner handshake
   flights whose aggregate sizes are observable.
@@ -137,19 +127,19 @@ them defeats the protocol's purpose:
 
 | Term | Definition |
 |------|------------|
-| **Carrier** | The cover protocol stream (Safari TLS 1.3 record layer over TCP, or QUIC v1/H3 over UDP) that transports ParallaX messages inside its encrypted records. |
+| **Carrier** | The cover protocol stream (Safari TLS 1.3 record layer over TCP) that transports ParallaX messages inside its encrypted records. |
 | **Inner protocol** | The ParallaX command/data protocol that runs inside the carrier's encrypted records, invisible to observers. |
 | **PSK** | Effective ParallaX pre-shared symmetric secret, identical on both peers. Standard and Fortress use the configured PSK. Absolute derives its PSK from two independently provisioned secrets (§5.2.1). |
 | **Server static identity (X25519)** | Long-term X25519 keypair. The client knows the server's static public key; used to derive the ClientHello carrier mask and to authenticate the embedded auth tag. |
 | **Server signing identity** | Long-term ML-DSA-87 keypair, with an additional SLH-DSA-SHA2-256f keypair in `absolute`, proving server authenticity in Phase B. |
-| **Carrier auth** | The steganographic embedding of `{parallax_x25519_public, timestamp, nonce, tag}` in the ClientHello's `random`+`session_id` (TCP) or `random` (QUIC). |
+| **Carrier auth** | The steganographic embedding of `{parallax_x25519_public, timestamp, nonce, tag}` in the ClientHello's `random`+`session_id`. |
 | **Transcript hash** | `SHA-256` over a domain-separated concatenation of the carrier ClientHello and ServerHello records; binds all later keys to the exact handshake bytes. |
 | **Chain secret** | The 32-byte master secret derived after Phase B; root of the traffic-key schedule, ratcheted forward on PQ rekey. |
 | **Epoch** | A `u64` counter, starting at 0, incremented on each rekey. Bound into every derived key. |
-| **Record** | One AEAD-sealed unit on the carrier (a TLS 1.3 application-data record on the TCP plane). |
+| **Record** | One AEAD-sealed unit on the carrier (a TLS 1.3 application-data record). |
 | **Sequence** | Per-direction `u64` record counter (starts at 0, resets to 0 on rekey) that perturbs the AEAD nonce. |
 | **MUX frame** | The inner stream-multiplexing unit (`PX1M`) carrying a stream id, a kind, and a payload. |
-| **Origin-splice** | The server's default behavior of transparently bridging the carrier to a real fallback origin so the connection is a genuine TLS/QUIC session to that origin. The server **always** bridges to the origin on every accepted connection; it diverges from this only when an authenticated client sends `PX1Q` (then it takes the connection over). An unauthenticated or replayed peer is therefore relayed to the origin indefinitely. |
+| **Origin-splice** | The server's default behavior of transparently bridging the carrier to a real fallback origin so the connection is a genuine TLS session to that origin. The server **always** bridges to the origin on every accepted connection; it diverges from this only when an authenticated client sends `PX1Q` (then it takes the connection over). An unauthenticated or replayed peer is therefore relayed to the origin indefinitely. |
 | **0-RTT initial payload** | Application bytes the client speculatively attaches to the `CONNECT` so the first request reaches the destination target (not the fallback origin) without an extra round trip. |
 
 ---
@@ -174,10 +164,6 @@ encrypted records.
 | `PX1F` | `50 58 31 46` | FRAMED_CHUNK (generic chunk reassembly) | both | 5.8 |
 | `PX1M` | `50 58 31 4D` | MUX_FRAME | both | 7 |
 | `PX1A` | `50 58 31 41` | UDP_ASSOCIATE (MUX OPEN payload; status reply) | both | 6.7 |
-| `PX1G` | `50 58 31 47` | UDP_REQUEST (negotiate QUIC plane) | C→S | 9.1 |
-| `PX1O` | `50 58 31 4F` | UDP_OFFER | S→C | 9.1 |
-| `PX1P` | `50 58 31 50` | UDP_PROBE_ACK | C→S | 9.1 |
-| `PX1N` | `50 58 31 4E` | UDP_DECLINE | S→C | 9.1 |
 | `PX1T` | `50 58 31 54` | SPEED_TEST request | C→S | (diagnostic) |
 | `PX1W` | `50 58 31 57` | SPEED warmup-download-done | S↔C | (diagnostic) |
 | `PX1V` | `50 58 31 56` | SPEED warmup-upload-done | S↔C | (diagnostic) |
@@ -189,20 +175,6 @@ omitted by a minimal implementation. The reference bounds each speed phase to at
 most `MAX_EMPTY_RECORDS_PER_PHASE = 4096` payload-less (padding-only) records in
 total — not per consecutive run — and aborts the phase beyond that, so a peer
 that pads indefinitely cannot pin the loop.
-
-**Teardown markers (fixed plaintext, not magic-prefixed messages).** Two
-fixed-byte markers are sealed as ordinary records to coordinate clean teardown
-between the TCP and QUIC planes (used only when both planes are active):
-
-| Marker bytes (ASCII) | Meaning |
-|----------------------|---------|
-| `b"PX1Z-quic-relay-done"` (20 B) | the QUIC-plane relay finished; signals the TCP side to tear down |
-| `b"PX1Z-speed-quic-done"` (20 B) | the QUIC-plane speed test finished |
-
-A TCP-only implementation never emits or sees these. Separately, when a QUIC
-relay drains cleanly the connection is closed with QUIC **application close code
-`RELAY_IDLE_CLOSE_CODE = 1`** (not 0), distinguishing a normal idle teardown
-from an error.
 
 ### 3.2 MUX frame kinds (1 byte)
 
@@ -295,18 +267,6 @@ Carried as the trailing byte of `SERVER_KEY_EXCHANGE` (§5.6).
 | `PQ_FLIGHT_RECORD_MIN` | `144` |
 | `PQ_FLIGHT_AGGREGATE_PAD_MIN` / `_MAX` | `64` / `512` |
 
-### 3.8 UDP-negotiation constants
-
-| Name | Value |
-|------|-------|
-| `UDP_NEGOTIATION_VERSION` | 1 |
-| `UDP_OFFER_ID_LEN` | 16 |
-| `OFFER_DCID_LEN` | 8 (the first-Initial DCID is the first 8 bytes of `offer_id`, §12.5) |
-| `SAFARI_INITIAL_CRYPTO_CHUNK` | 999 (max client Initial CRYPTO bytes per packet, §12.5) |
-| `UDP_DECLINE_DISABLED` / `_UNSUPPORTED` | 0 / 1 |
-| `UDP_CC_BBR` / `UDP_CC_BRUTAL` | 0 / 1 |
-| `UDP_FEC_OFF` / `_ADAPTIVE` / `_RS` | 0 / 1 / 2 |
-
 ### 3.9 Domain-separation labels (exact ASCII)
 
 These labels are security-critical: an implementation MUST use the exact byte
@@ -329,12 +289,6 @@ strings below or it will not interoperate.
 - `b"ParallaX v1 client appdata"` (AAD, C→S)
 - `b"ParallaX v1 server appdata"` (AAD, S→C)
 
-**Substream (mux) keys:**
-- `b"ParallaX v1 mux substream client key"`
-- `b"ParallaX v1 mux substream server key"`
-- `b"ParallaX v1 mux substream client nonce"`
-- `b"ParallaX v1 mux substream server nonce"`
-
 **Server identity / PQ rekey:**
 - `b"ParallaX v2 ML-DSA-87 server identity"` (ML-DSA signing context)
 - `b"ParallaX v2 SLH-DSA-SHA2-256f server identity"` (SLH-DSA signing context)
@@ -348,16 +302,6 @@ strings below or it will not interoperate.
 - `b"ParallaX v1 replay cache journal header MAC"`
 - `b"ParallaX v1 replay cache journal entry MAC"`
 - `b"parallax-replay-cache-v4"` (current on-disk journal version line; v3 is legacy read/upgrade input)
-
-**QUIC origin-splice marker:**
-- `b"ParallaX v1 QUIC marker keystream"`
-- `b"ParallaX v1 QUIC marker auth key"`
-- `b"ParallaX v1 QUIC marker tag"`
-
-**QUIC-plane exporter-bound auth token (§14.1):**
-- `b"ParallaX v1 TUDP auth exporter binding"` (RFC 5705 exporter label)
-- `b"ParallaX v1 TUDP auth key"` (HKDF-Expand info)
-- `b"ParallaX v1 TUDP auth context"` (exporter-context hash label)
 
 ---
 
@@ -378,10 +322,6 @@ strings below or it will not interoperate.
 │ TCP                                                         │
 └─────────────────────────────────────────────────────────────┘
 ```
-
-On the QUIC plane the bottom three layers are replaced by QUIC 1-RTT
-stream bytes (§9); the inner-message and data-record-framing layers are
-identical.
 
 ### 4.2 Carrier TLS record (TCP plane)
 
@@ -501,7 +441,7 @@ Every X25519 shared secret MUST be checked, in constant time, against the
 all-zero value before use. A zero shared secret (small-order / non-contributory
 point) MUST abort the operation (`DegenerateSharedSecret`). This applies to the
 initial KEX and to every PQ rekey. The check (and likewise the ClientHello auth
-tag comparison, §7.2, and the QUIC marker tag comparison, §12.7) MUST use a
+tag comparison, §7.2) MUST use a
 **constant-time** comparison — never `==`/`memcmp` on secret-derived bytes — to
 avoid timing oracles (the reference uses `subtle::ConstantTimeEq`).
 
@@ -534,10 +474,9 @@ psk = HKDF-Extract(salt = b"ParallaX v1 Absolute PSK combiner",
 
 HKDF uses SHA-256. Its 32-byte PRK is the effective PSK. Every ParallaX
 operation that takes `psk` MUST use this same value, including carrier auth
-and masking, replay-journal key derivation, epoch 0, the Phase B rekey, and
-the optional QUIC marker and exporter authentication. Provisioning adds no
-wire field or handshake flight. The `entropy_source` declaration is local
-provisioning metadata. The outer TLS resumption PSK is separate.
+and masking, replay-journal key derivation, epoch 0 and the Phase B rekey.
+Provisioning adds no wire field or handshake flight. The `entropy_source`
+declaration is local provisioning metadata.
 
 The reference rejects identical inputs and runs its low-entropy heuristic on
 both inputs. The private key package carries the operator declaration
@@ -629,35 +568,6 @@ The client→server direction uses the *client* key+nonce and AAD
 key+nonce and AAD `b"ParallaX v1 server appdata"`. The HKDF-Expand output-length
 counter (RFC 5869) is standard: with SHA-256 a 32-byte key is one block `T(1)`,
 a 12-byte nonce is the first 12 bytes of `T(1)`.
-
-### 5.4.1 Per-substream keys (MUX / QUIC)
-
-When a session multiplexes streams (§9), each stream derives its **own** four
-key/nonce values so no two streams share an AEAD nonce. The derivation is
-identical to §5.4 (PRK = `chain_secret`, no extra Extract) except the `info`
-adds a `u64_be(stream_id)` field **between** `epoch` and the transcript hash, and
-uses distinct labels:
-
-```
-value = HKDF-Expand(PRK = chain_secret, info, out_len)
-info  = u16_be(len(L)) || L
-      || u64_be(epoch)
-      || u64_be(stream_id)
-      || u16_be(32) || transcript_hash
-```
-
-| Output | Label `L` | `out_len` |
-|--------|-----------|-----------|
-| client substream key | `b"ParallaX v1 mux substream client key"` | 32 |
-| server substream key | `b"ParallaX v1 mux substream server key"` | 32 |
-| client substream nonce | `b"ParallaX v1 mux substream client nonce"` | 12 |
-| server substream nonce | `b"ParallaX v1 mux substream server nonce"` | 12 |
-
-On the QUIC plane `stream_id` is the QUIC wire stream id of the bidi (so both
-ends derive the same codec from the id they observe). For TCP-plane `PX1M`
-muxing the per-stream id is used identically. The length-prefixed,
-fixed-width-integer `info` is injective in `(label, epoch, stream_id,
-transcript_hash)`, so distinct streams never collide on a nonce base.
 
 ### 5.5 AEAD record sealing and nonce
 
@@ -784,8 +694,7 @@ The fixed IKM prefix is 91 bytes (`7 + 32 + 11 + 32 + 5 + 4`). Using the old
 chain secret as **salt** (not IKM) means a leaked old secret alone cannot derive
 the new one without the fresh ephemeral shares. After rekey, `epoch` increments,
 `sequence` resets to 0, and new traffic keys are derived per §5.4.
-When the optional QUIC plane is negotiated, it uses the resulting authenticated
-session keys. The profile does not select the outer TLS or QUIC key share.
+The profile does not select the outer TLS key share.
 
 ### 5.8 Chunked handshake reassembly (`PX1F` / `PX1I`)
 
@@ -839,7 +748,7 @@ offset  size      field
 6+H     2         port       (u16 BE, non-zero)
 8+H     4         payload_len (u32 BE)
 12+H    payload_len  initial_payload  (0-RTT application bytes, may be empty)
-12+H+payload_len  0 or 1    auth_eof_tag (0x01; REQUIRED on single-stream TCP, ABSENT on QUIC single-stream and mux Open)
+12+H+payload_len  0 or 1    auth_eof_tag (0x01; REQUIRED on single-stream TCP, ABSENT on mux Open)
 ```
 
 Validation (each maps to a `ConnectRequestError`, §16): empty host → `EmptyHost`; host > 255
@@ -856,9 +765,8 @@ be forged to truncate a stream. Servers reject untagged single-stream TCP `PX1C`
 requests before dialing any target, and older servers reject tagged requests with
 `InvalidPayloadLength` before dialing any target (including when `data_target` is
 configured). Single-stream TCP deployments therefore require a coordinated
-client/server upgrade; QUIC single-stream relays (which use QUIC's authenticated
-stream `FIN`) and multiplexed relays (which use authenticated `MuxFrameKind::Fin`
-on `Open` payloads) keep the untagged `PX1C` wire format.
+client/server upgrade; multiplexed relays (which use authenticated
+`MuxFrameKind::Fin` on `Open` payloads) keep the untagged `PX1C` wire format.
 
 `host` is a textual host (e.g. `"example.com"`, `"93.184.216.34"`,
 `"2606:2800:220:1:248:1893:25c8:1946"`), not a typed address — the server
@@ -1006,8 +914,8 @@ complete `UDP_ASSOCIATE` (`PX1A`) message that opens a datagram stream (§6.7).
 
 ### 6.7 UDP_ASSOCIATE (`PX1A`) — datagram streams over MUX
 
-A client relays one UDP flow (one local socket to one target) as a TCP-plane
-MUX stream. No new frame kind exists: the stream is an ordinary `OPEN` whose
+A client relays one UDP flow (one local socket to one target) as a MUX stream.
+No new frame kind exists: the stream is an ordinary `OPEN` whose
 payload is a `PX1A` request, so a peer that predates `PX1A` resets only that
 stream (an unknown OPEN payload) and never the session.
 
@@ -1050,55 +958,13 @@ forwards a `PX1A` payload as raw bytes.
 **Client behavior.** A `RESET` before an association status fails that
 attempt. Older peers also use a statusless reset when their stream limit is
 temporarily reached, so later attempts on the same connection can still
-succeed. `PX1A` is not defined on the QUIC plane (§9.2); a QUIC-plane server
-resets a substream whose first record is `PX1A`.
-
-### 6.6 UDP negotiation messages (optional, QUIC plane)
-
-Used over the established TCP session to bootstrap the QUIC plane (§9.1). All
-lengths are fixed.
-
-**UDP_REQUEST (`PX1G`, C→S, 5 bytes):** `magic || version(u8 = 1)`.
-
-**UDP_OFFER (`PX1O`, S→C, `4 + 16 + 2 + 8 + 1 + 1 + 1 = 33` bytes):**
-
-```
-offset  size  field
-0       4     magic = "PX1O"
-4       16    offer_id            (ties a later PROBE_ACK to this offer)
-20      2     udp_port    (u16 BE, non-zero)
-22      8     port_hop_seed (u64 BE; seeds optional UDP port hopping)
-30      1     cc          (congestion control: 0 BBR, 1 Brutal)
-31      1     fec_profile (0 off, 1 adaptive, 2 Reed-Solomon)
-32      1     ignore_client_bandwidth (0 or 1; if 1 the server ignores the
-                client's advertised bandwidth when pacing)
-```
-
-**UDP_PROBE_ACK (`PX1P`, C→S, `4 + 16 + 1 + 4 = 25` bytes):**
-
-```
-offset  size  field
-0       4     magic = "PX1P"
-4       16    offer_id     (echoes the UDP_OFFER it responds to)
-20      1     status       (0 Verified, 1 Unreachable, 2 Failed)
-21      4     rtt_micros   (u32 BE, measured round-trip time in microseconds)
-```
-
-`status` values: `0` = a verified application round-trip succeeded over the UDP
-leg; `1` = the UDP leg was unreachable / black-holed; `2` = the probe failed for
-another reason. A status byte outside 0..=2 is rejected (`InvalidStatus`).
-
-**UDP_DECLINE (`PX1N`, S→C, 5 bytes):** `magic || reason(u8)`, with
-`reason ∈ {0 disabled, 1 unsupported}`.
-
-A minimal TCP-only implementation MAY ignore all `PX1G/O/P/N` messages.
+succeed.
 
 ---
 
 ## 7. Handshake Specification
 
-This section gives the full ordered exchange for the TCP plane. (QUIC differs
-only in the carrier; §9.)
+This section gives the full ordered exchange.
 
 > **The carrier is a real, complete TLS 1.3 handshake completed by the fallback
 > origin — the ParallaX server holds no TLS certificate.** This is the single
@@ -1401,7 +1267,7 @@ connection over.
               │
               ▼
         AWAIT_FIRST_RECORD ── dispatch on magic (§9 mode selection) ──┐
-              │ PX1C → single CONNECT   PX1M → MUX   PX1G → QUIC nego │
+              │ PX1C → single CONNECT   PX1M → MUX                    │
               ▼                                                       │
         DIAL_TARGET ──► RELAY ──► CLOSED ◄────────────────────────────┘
 ```
@@ -1451,7 +1317,6 @@ ParallaX supports two relay modes over an authenticated session:
 record after the PQ rekey** (§7.3), which the server dispatches on:
 - `PX1M` (MuxFrame) → MUX mode for the whole session;
 - `PX1C` (ConnectRequest) → single-CONNECT mode;
-- `PX1G` (UdpRequest, §6.6) → enter QUIC-plane negotiation;
 - `PX1T` (SpeedTest) → the optional bandwidth self-test.
 
 There is no separate mode-select message; a conforming server branches on this
@@ -1463,13 +1328,13 @@ Each logical stream is identified by a `u32` `stream_id`.
 
 - **Allocation.** The client allocates stream ids as **odd** values starting at
   1, incrementing by 2 (`next = fetch_add(2) | 1`). `stream_id = 0` is reserved
-  for `COVER` frames. (A server-initiated stream scheme is not used in the TCP
-  plane; the client always initiates.)
+  for `COVER` frames. (A server-initiated stream scheme is not used; the client
+  always initiates.)
 - **OPEN (kind 1).** Carries a complete `CONNECT` (`PX1C`) as its payload,
   telling the server the target for this stream (or a `UDP_ASSOCIATE` (`PX1A`)
   for a datagram stream, §6.7). After OPEN the server dials and
   the stream is established. The first DATA, FIN or RESET implicitly acknowledges
-  receipt. Otherwise the TCP-plane server queues one empty DATA receipt by an
+  receipt. Otherwise the server queues one empty DATA receipt by an
   absolute deadline of half the shared 5 s client suspect budget, measured before
   Open registration can wait on the writer. DNS, dial, upload and target reads
   continue concurrently with that deadline. This is a receipt, not target
@@ -1493,27 +1358,13 @@ A `MuxFrame` is self-delimiting via its `payload_len`; a record may contain one
 or more concatenated frames (decode-prefix then continue). Frames from different
 streams may be freely interleaved across records.
 
-### 9.2 QUIC-plane multiplexing
-
-On the QUIC plane, each logical stream maps to its **own QUIC bidirectional
-stream** (native multiplexing) rather than `PX1M` framing. The per-substream
-AEAD record codec is keyed by the QUIC wire stream id (so both ends derive the
-matching substream keys; §5 substream labels). The first record on a substream
-is the sealed `CONNECT`. Teardown is per-QUIC-stream (clean FIN on success,
-`RESET_STREAM` on error). Business streams are opened as HTTP/3 request streams
-carrying a `GET` HEADERS frame, with ParallaX records riding inside H3 `DATA`
-frames (§12). The first request stream the client opens on a connection is the
-cancelled, unused one of §12.6, so the first business stream is the second client
-bidi (stream id 4), and a server MUST grant the client at least two bidi streams
-(§12.5).
-
 ### 9.3 Mux scheduling and liveness (implementation behavior, wire-transparent)
 
 The following uses only ordinary `PX1M` frames, without new frame kinds or
 version negotiation, to keep a multiplexed session usable under bulk
 transfer and path failure, so a production reimplementation SHOULD match them.
 
-**Server download fairness (TCP-plane mux).** Each substream queues its
+**Server download fairness.** Each substream queues its
 target→client frames into its **own** bounded channel (an equal share of a
 1024-frame per-connection bound, clamped to 4..16 frames per substream, so
 per-connection memory is the same as one shared FIFO but no substream queues behind
@@ -1527,7 +1378,7 @@ otherwise full 64-frame batches are kept so the parallel-seal pool can fan out
 (§10.1). A single shared FIFO instead lets one bulk stream delay every other
 stream's response (an HTML page, a TLS ServerHello) by `backlog / link_rate`.
 
-**Client upload fairness (TCP-plane mux).** Client uploads mirror server
+**Client upload fairness.** Client uploads mirror server
 download fairness via `ClientMuxUplink` / `ClientMuxScheduler`: each byte
 substream writes into its **own** bounded channel (`8` frames in `Standard`,
 `2` frames in `Constrained`, enforcing `MemoryProfile::budget()`; UDP
@@ -1616,33 +1467,19 @@ extend it.
 
 ## 10. Flow Control
 
-ParallaX does **not** define an application-layer credit/window protocol in the
-TCP plane. Flow control is delegated:
-
-- **TCP plane.** Backpressure is the underlying TCP socket plus bounded internal
-  channels: a reader stops pulling from the carrier when the per-stream writer
-  channel is full, which stalls the sealer, which stalls TCP reads, propagating
-  the destination's or client's pace end-to-end. There are no `WINDOW_UPDATE`
-  frames in the ParallaX inner protocol (the only `WINDOW_UPDATE` on the wire is
-  the **camouflage** HTTP/2 one, §12, which is a fixed cosmetic value, not real
-  flow control). In v1, TCP `PX1M` defines neither per-stream credit grants nor
-  cross-carrier byte-offset replay; applications recover from interrupted
-  streams over a fresh carrier (for example via reconnect or HTTP `Range`).
-- **QUIC plane.** Native QUIC connection- and stream-level flow control governs
-  pacing, using the Safari transport-parameter values (§12.5): connection
-  `initial_max_data` 16 MiB, per-stream `initial_max_stream_data_*` 2 MiB,
-  `initial_max_streams_uni` 8; the client's `active_connection_id_limit` is 64
-  (the server's is the RFC minimum 2). Connection-level credit MUST be released
-  for every byte charged to the window, including bytes of a stream that is reset
-  (RFC 9000 §4.5: a `RESET_STREAM`'s bytes count as delivered, exactly once —
-  a duplicate reset or a post-reset retransmit credits nothing further) and of a
-  receive half dropped unread (e.g. a substream rejected at the per-connection cap
-  with no `STOP_SENDING`); otherwise a handful of rejected or reset streams can
-  fill the 16 MiB connection window with nothing consumed and wedge the session.
+ParallaX does **not** define an application-layer credit/window protocol.
+Backpressure is the underlying TCP socket plus bounded internal
+channels: a reader stops pulling from the carrier when the per-stream writer
+channel is full, which stalls the sealer, which stalls TCP reads, propagating
+the destination's or client's pace end-to-end. There are no `WINDOW_UPDATE`
+frames in the ParallaX inner protocol (the only `WINDOW_UPDATE` on the wire is
+the **camouflage** HTTP/2 one, §12, which is a fixed cosmetic value, not real
+flow control). In v1, `PX1M` defines neither per-stream credit grants nor
+cross-carrier byte-offset replay; applications recover from interrupted
+streams over a fresh carrier (for example via reconnect or HTTP `Range`).
 
 Consequently, an interoperable peer needs only to honor carrier-level
-backpressure and the QUIC transport parameters; it does not implement a bespoke
-windowing scheme.
+backpressure; it does not implement a bespoke windowing scheme.
 
 ### 10.1 Record batching and parallel sealing
 
@@ -1659,13 +1496,6 @@ numbers are never rolled back, and rekeying does not revive a failed codec.
 ---
 
 ## 11. Data Record Framing & Record-Size Shaping
-
-This section describes the **TCP plane**. The padded-plaintext + AEAD sealing of
-§11.1 applies on both planes (the inner ParallaX record is AEAD-sealed the same
-way on QUIC, §9.2), but the TLS record header and the record-size shaping of
-§11.2 are TCP/TLS-specific: on the QUIC plane the sealed record rides inside an
-H3 `DATA` frame with **no** TLS record header, and packet sizing/camouflage is
-handled by the QUIC/H3 layer (§12.5–12.6), not by the §11.2 bands.
 
 ### 11.1 Plaintext layout (recap)
 
@@ -1709,10 +1539,10 @@ target sizes drawn from fixed bands:
   In `absolute`, the reference batches identity records in one write buffer
   without applying the optional timing profile between those records. The
   chunk wire format stays the same.
-- **Control frames.** The fixed-length in-band control frames — UDP negotiation
-  (`PX1G`/`PX1O`/`PX1P`/`PX1N`) and the `SPEED_*` diagnostics — are **also** padded
-  up to a `CONNECT_RECORD_SIZE_BANDS` target, so a tiny fixed-size control record
-  does not stand out as a non-browser tell. Same random-band selection as CONNECT.
+- **Control frames.** The fixed-length in-band `SPEED_*` diagnostics are **also**
+  padded up to a `CONNECT_RECORD_SIZE_BANDS` target, so a tiny fixed-size control
+  record does not stand out as a non-browser tell. Same random-band selection as
+  CONNECT.
 - **Steady-state data.** Records are filled toward `MAX_TLS_RECORD_PAYLOAD`
   (16384 plaintext) to mirror Safari's bulk-transfer record packing (one app
   write → one record → one TCP segment in steady state; no `1/n−1` split, no
@@ -1756,12 +1586,7 @@ This section is normative for invariant I1. The values below are the exact
 Safari fingerprint the reference implementation reproduces; deviating from
 them in field order or value is a distinguishing tell.
 
-**Capture provenance.** The TCP-plane values (§12.1–12.4) come from Safari 27
-captures (2026-06). The QUIC-plane values (§12.5–12.6) were re-captured on
-Safari 27.3 and 27.2 (2026-10-27, clean network, real sites plus a keylogged
-H2/H3 server): where the two differ (QUIC transport parameters) the reference
-follows **27.2**; where they agree (Initial CRYPTO split, first-Initial DCID
-length, cancelled H3 request stream) the shape is common to both.
+**Capture provenance.** The values come from Safari 27 captures (2026-06).
 
 ### 12.1 GREASE
 
@@ -1824,7 +1649,7 @@ X25519), then **X25519** (`0x001d`, 32 bytes). Note: this PQ group is the
 uses ML-KEM-1024 (§5).
 
 **supported_versions:** contains TLS 1.3 (`0x0304`) plus a version GREASE.
-**ALPN:** `h2` and `http/1.1` (TCP plane).
+**ALPN:** `h2` and `http/1.1`.
 
 The ParallaX auth material overwrites `ClientHello.random` (32 B) and
 `ClientHello.session_id` (32 B) per §7.2. A real Safari client randomizes both,
@@ -1917,220 +1742,7 @@ handled within the existing residual-origin budget. This is still origin-bridged
 traffic. The first **ParallaX inner**
 record is then `PX1Q` (§7.3), and after takeover subsequent ParallaX records use
 `DataRecordCodec` directly; they are not wrapped in an ongoing HTTP/2 DATA
-stream. HTTP/3 DATA framing on the QUIC plane is a separate, live carrier
-(§9.2/§12.6).
-
-### 12.5 QUIC ClientHello (QUIC plane)
-
-> **QUIC-plane architecture differs fundamentally from the TCP plane.** On the
-> TCP plane the ParallaX server holds no TLS key and *borrows* the fallback
-> origin's real TLS handshake (§7.1). On the QUIC plane the ParallaX server **is
-> itself the QUIC/TLS endpoint** (it terminates QUIC with its own, e.g.
-> self-signed, certificate) and the client **does not verify that certificate**
-> (it accepts any server cert — authentication is the covert marker, not PKI).
-> The single process-wide endpoint bound on `:443/UDP`:
-> - **marker-terminates** a client whose first Initial carries a valid + fresh +
->   non-replayed covert marker (§12.7) — these are the only connections the
->   server accepts as ParallaX;
-> - **splices every other v1 Initial verbatim to the real origin** (no / forged /
->   replayed marker, junk, or non-v1) inside the endpoint, so a prober reaches the
->   true origin and ParallaX emits nothing of its own (the QUIC analogue of TCP
->   origin-splice).
->
-> The client sets the first Initial's QUIC **Destination Connection ID to
-> `offer_dcid(offer_id)` = the first `OFFER_DCID_LEN = 8` bytes of the session's
-> 16-byte `offer_id`** (from `PX1O`, §6.6); the server registers pending sessions
-> under that 8-byte prefix and uses the DCID to correlate the incoming QUIC
-> connection back to the TCP session that offered the fast plane (it cannot
-> predict the client's UDP source port). The DCID is 8 bytes, not 16, because
-> Initial packets are decryptable by any on-path observer and Safari's first-Initial
-> DCID is 8 bytes on every captured connection; a 16-byte DCID would be a tell.
-> (`offer_id` is CSPRNG output, so a prefix collision between two pending sessions
-> is negligible.) The full 16-byte `offer_id` is still the `context` of the
-> exporter-bound token (§14.1). The QUIC plane reuses the PSK +
-> server-static-X25519 trust, not the TCP session's traffic keys; it runs its own
-> QUIC handshake and (after it) the exporter-bound auth token of §14.1.
-
-- **QUIC version:** v1 (`0x00000001`) only.
-- **Cipher suites (4):** `[GREASE], 0x1302, 0x1303, 0x1301` — pruned to TLS 1.3
-  AEADs only (UNLIKE the 21-suite TCP list).
-- **Connection IDs:** the client SCID is **zero-length**
-  (`initial_source_connection_id` empty), matching Safari; the first-Initial DCID
-  is 8 bytes (above).
-- **Initial packetization (observable: Initial keys are public).** The
-  ClientHello's CRYPTO data is cut `999 + rest`: every client Initial but the last
-  carries exactly `SAFARI_INITIAL_CRYPTO_CHUNK = 999` CRYPTO bytes, the datagram
-  padded to 1200 with PADDING (RFC 9000 §14.1) — not max-packed. The same padding
-  applies to an **ACK-only** client Initial (ACK + PADDING to 1200). The client
-  holds its Initial ACK until the server's ServerHello is complete, so a
-  ServerHello spanning several Initial datagrams draws **one** padded ACK (as
-  Safari does), not one per datagram; a client that still owes an Initial ACK when
-  a Handshake packet arrives sends it before discarding the Initial space (RFC 9001
-  §4.9.1 lets a client keep Initial keys until its first Handshake packet).
-- **key_share:** includes the PQ group X25519MLKEM768 plus X25519, like the TCP
-  hello, GREASE-led.
-- **ParallaX auth marker:** the 32-byte `ClientHello.random` of the QUIC Initial
-  carries `tag(12) || nonce(12) || timestamp(8)`, each XORed with a keystream
-  derived from `X25519(client_ephemeral, server_static)` and the PSK (§12.7).
-
-**QUIC transport parameters (client, Safari 27.2).** The client emits exactly
-this 8-id set, in **ascending id order rotated to a random start per
-connection** — the list is ascending, but the position it begins at is drawn per
-connection (e.g. `0x0e, 0x0f, 0x01, 0x04, …`), then wraps. Safari's measured
-start distribution is skewed (105 captured connections), so the start is drawn
-from that **weighted** distribution, not uniformly (a uniform pick would itself be
-a distribution tell):
-
-| start id (position) | `0x01` | `0x04` | `0x05` | `0x06` | `0x07` | `0x09` | `0x0e` | `0x0f` |
-|---------------------|--------|--------|--------|--------|--------|--------|--------|--------|
-| weight (of 105)     | 16     | 19     | 7      | 6      | 7      | 9      | 35     | 6      |
-
-| id | parameter | value |
-|----|-----------|-------|
-| `0x01` | `max_idle_timeout` | 300 s (300000 ms) |
-| `0x04` | `initial_max_data` | 16 MiB (16777216) |
-| `0x05` | `initial_max_stream_data_bidi_local` | 2 MiB (2097152) |
-| `0x06` | `initial_max_stream_data_bidi_remote` | 2 MiB |
-| `0x07` | `initial_max_stream_data_uni` | 2 MiB |
-| `0x09` | `initial_max_streams_uni` | 8 |
-| `0x0e` | `active_connection_id_limit` | 64 |
-| `0x0f` | `initial_source_connection_id` | zero-length |
-
-`max_idle_timeout` is **wire-only**: the advertised 300 s is what Safari sends,
-while the local idle timer stays shorter (30 s) — keep-alive PINGs every 10–20 s
-mean it never fires on a live path, so the difference is not observable. There is
-**no vendor/GREASE codepoint**: Safari 26.3 appended a trailing vendor id
-(`0xff080808`; earlier ParallaX builds emitted `0x17f7586d2cb571`), but 27.2 sends
-none, and emitting an id Safari does not send is a tell.
-`initial_max_streams_bidi` (id `0x08`) is intentionally **omitted** from the
-client parameters (matching Safari, which relies on the peer's grant); omitting a
-parameter is not the same as sending value 0. Both omissions are non-negotiable
-for camouflage.
-
-**QUIC transport parameters (server).** The server is the origin's role here, so
-it is not bound to Safari *client* fingerprinting; it is encoded plainly in
-ascending id order, **without** `max_idle_timeout`. Flow control matches the
-client's (16 MiB conn data, 2 MiB per stream, uni-streams 8), with two
-differences: it sends `initial_max_streams_bidi` (id `0x08`) = **2**, granting the
-client two bidirectional streams — the cancelled-unused H3 request stream (§12.6)
-and the relay's request stream — and `active_connection_id_limit` is the RFC 9000
-minimum **2** (not 64). A server MUST grant at least two bidi streams or the
-client's cancelled stream consumes the only one and the relay cannot open.
-
-### 12.6 HTTP/3 fingerprint (QUIC plane)
-
-- **Stream open order (fingerprint).** Safari opens streams in the order:
-  **control stream (uni, type 0x00) → request bidi → QPACK encoder stream (uni,
-  type 0x02)**, interleaving the request bidi between the two uni opens. Both
-  control and encoder uni-streams stay open for the connection's life (RFC 9114
-  §6.2.1). Deviating from this open order is detectable.
-- **Cancelled request stream (every connection).** Right after the handshake,
-  after the control stream and before the real request, Safari opens one
-  request bidi stream and cancels it unused: a single packet carrying
-  `STOP_SENDING` then `RESET_STREAM` (frame types `0x05`, `0x04`) with error code
-  `H3_REQUEST_CANCELLED = 0x10c` and no data (26.3 and 27.2, cold and 0-RTT). The
-  relay's real request therefore rides the **next** client bidi stream (QUIC
-  stream id 4, not 0). The cancellation never overtakes data already queued on
-  other streams — the control-stream SETTINGS goes out first — and on a 0-RTT
-  resumption it follows the early request (it is sent under 1-RTT keys). A server
-  skips a peer stream that was reset before any byte arrived rather than handing
-  it to the application, so the server side needs no special casing beyond granting
-  the extra bidi stream (§12.5).
-- **Control stream (uni, type 0x00):** a SETTINGS frame with exactly three
-  settings, in this on-wire order: `QPACK_MAX_TABLE_CAPACITY = 16383`,
-  `QPACK_BLOCKED_STREAMS = 100`, then one per-connection GREASE setting. Safari
-  (and therefore ParallaX) does **NOT** send `MAX_FIELD_SECTION_SIZE` (0x06);
-  emitting it is a tell. A receiver validates the shape as `[cap(16383),
-  blocked(100), grease]` and nothing else.
-- **GREASE setting derivation.** The GREASE setting's id is a reserved value of
-  the form `0x1f * N + 0x21` (RFC 9114 §7.2.4.1), with `N = u32_be(seed[0..4])`;
-  the value is `u32_be(seed[4..8])`. Both id and value vary per connection (a
-  fixed GREASE id/value is itself a tell); receivers validate only the *form*
-  (`(id − 0x21) mod 0x1f == 0`), not the exact value.
-- **QPACK encoder/decoder uni-streams** are opened (encoder type 0x02, decoder
-  type 0x03). Although a non-zero table capacity is advertised, ParallaX uses the
-  RFC 9204 **static table only** (no dynamic-table inserts; required-insert-count
-  0); do not depend on dynamic-table insertions for interop.
-- **Business (tunnel) bidi streams.** Each carries a full, browser-plausible H3
-  request/response lifecycle:
-  - **Client → server:** opens the bidi with a `GET` request HEADERS frame. The
-    field order (confirmed against real Safari 27 H3 wire) is the **same** field
-    sequence as the H2 main-document request: pseudo-headers `:method`,
-    `:scheme`, `:authority`, `:path`, then regular headers `sec-fetch-dest`,
-    `user-agent`, `accept`, `sec-fetch-site`, `sec-fetch-mode`,
-    `accept-language`, `priority`, `accept-encoding`. (`:method = GET`,
-    `:scheme = https`, `:authority` = the camouflage authority, `:path = /`.) The
-    server validates the first frame is HEADERS (rejecting any non-HEADERS first
-    frame, over-cap, or truncation; HEADERS frame capped at 4096 bytes).
-  - **Server → client:** responds with a `:status 200` response HEADERS frame as
-    the **first** frame it sends on that bidi.
-  - **Both directions:** after their respective HEADERS, ParallaX records ride
-    inside H3 `DATA` frames. The first client record on the stream is the sealed
-    `CONNECT` (§9.2). H3 frames use QUIC varints for `frame_type` and `length`
-    (RFC 9000 §16 / RFC 9114).
-
-### 12.7 QUIC origin-splice marker derivation
-
-```
-ecdh    = X25519(server_static_priv, client_ephemeral_pub)   // = X25519(client_eph_priv, server_static_pub)
-ks      = HKDF(salt=psk, IKM=ecdh) expand b"ParallaX v1 QUIC marker keystream" → 32
-ak      = HKDF(salt=psk, IKM=ecdh) expand b"ParallaX v1 QUIC marker auth key"  → 32
-tag     = HMAC-SHA256(ak,
-            b"ParallaX v1 QUIC marker tag"
-         || u16_be(len(sni)) || sni
-         || u16_be(len(dcid)) || dcid       // dcid = first-Initial DCID = offer_id[0..8] (8 B), §12.5
-         || nonce[12] || u64_be(timestamp) )[0..12]
-
-// carrier plaintext = tag[12] || nonce[12] || u64_be(timestamp)[8]  (32 B),
-// then XORed byte-for-byte with the 32-byte keystream `ks`:
-random  = (tag XOR ks[0..12]) || (nonce XOR ks[12..24]) || (u64_be(ts) XOR ks[24..32])   // 32B
-```
-
-The `dcid` bound into the tag is the QUIC Destination Connection ID **as it appears
-on the wire in the first Initial** — the 8-byte `offer_dcid(offer_id)` prefix
-(§12.5), so the HMAC input is `u16_be(8) || dcid[8]`, not the 16-byte `offer_id`;
-both peers therefore compute the same tag. The server recomputes `tag`
-(constant-time compare) and applies the same freshness window as the TCP replay
-check (§7.4). A non-matching/replayed marker triggers QUIC origin-splice (§13).
-
-### 12.8 QUIC 0-RTT resumption (optional)
-
-The QUIC plane optionally supports TLS 1.3 / RFC 9001 session resumption with
-0-RTT early data. This is an optional acceleration; a conforming implementation
-MAY omit it (always do a full 1-RTT handshake).
-
-- **NewSessionTicket.** After a QUIC handshake the server MAY issue a standard
-  `NewSessionTicket` (handshake type `0x04`) whose `early_data` extension body is
-  `max_early_data_size = 0xFFFFFFFF` (RFC 9001 §4.6.1 requires this exact value
-  for QUIC). Ticket issuance and early-data acceptance require a configured
-  server ticket key and an active replay guard.
-- **Opaque ticket.** The ticket's `ticket` field is **opaque to the client** — it
-  is an AEAD-sealed server-side state (negotiated suite, ALPN, resumption PSK,
-  issue time, and lifetime). The server creates the ticket key from OS randomness
-  for each running carrier and couples it to that carrier's replay guard. On
-  restart or connection to another instance, a ticket from the old key falls
-  back to a full handshake. The client stores a ticket in its current runtime
-  profile, discards it at expiry, and consumes it on one `pre_shared_key` offer.
-  The sealed ticket is padded to a per-ticket random
-  length from `MIN_SEALED_TICKET_LEN = 157` through
-  `MAX_SEALED_TICKET_LEN = 160` bytes, inclusive, on the wire
-  (Safari 27.4's observed resumption-ticket range)
-  so the `pre_shared_key` identity length is not a ParallaX tell. Ticket
-  `lifetime_secs` is capped at 604800 (7 days) per RFC 8446.
-- **Anti-replay.** 0-RTT early data is **single-use**: the server keeps a
-  resumption-ticket replay cache and rejects a re-presented ticket, falling back
-  to 1-RTT. The server discards its early receive keys on the first authenticated
-  and newly accepted 1-RTT packet (RFC 9001 §4.9.3).
-- **early_data echo is gated on the accepted PSK.** A client MUST accept an
-  `early_data` extension in EncryptedExtensions only if the ServerHello actually
-  selected its `pre_shared_key` (RFC 8446 §4.2.10): a server that answers a
-  ticket-bearing ClientHello with no `pre_shared_key` has rejected 0-RTT and may
-  not echo `early_data`. (The TCP-plane client applies the same strict
-  EncryptedExtensions validation.)
-- **Early data.** The ParallaX runtime sends H3 control setup and a probe
-  challenge as early data. The relay waits for the 1-RTT exporter-based probe
-  check and authenticated TCP control authorization. QUIC 0-RTT and 1-RTT packets
-  share a packet-number space per RFC 9001.
+stream.
 
 ---
 
@@ -2139,9 +1751,9 @@ MAY omit it (always do a full 1-RTT handshake).
 ParallaX's defense against active probing is **origin-splice**: the server always
 bridges the connection to a real fallback origin and only "takes it over" if and
 when an authenticated client signals so. A prober — or any non-authenticating
-peer — therefore sees nothing but an ordinary TLS/QUIC session to that origin.
+peer — therefore sees nothing but an ordinary TLS session to that origin.
 
-**TCP plane.** On accept, the server reads the ClientHello and attempts carrier
+On accept, the server reads the ClientHello and attempts carrier
 auth (§7.2) + freshness (§7.4). **In both outcomes it connects to
 `fallback_addr` (e.g. `cloudflare.com:443`), forwards the ClientHello, and
 relays the origin's handshake back to the client** (§7.1), so the client always
@@ -2174,39 +1786,6 @@ completes a real TLS 1.3 handshake against the origin's genuine certificate for
   never distinguish itself from the auth-failed path before the relay — the two
   paths are byte-identical up to `PX1Q`.
 
-**QUIC plane.** The model is **not** the same as TCP — here the ParallaX server
-is the real QUIC/TLS endpoint and the covert **marker IS the authentication**
-(there is no `PX1Q` equivalent; §12.5). Decision is made on the **first UDP
-datagram**: the server parses the Initial and recovers the marker (§12.7). A
-valid + fresh + non-replayed marker → the endpoint **terminates** the connection
-as ParallaX. Any other v1 Initial (no / forged / replayed marker), junk, or a
-non-v1 datagram → the endpoint **splices it verbatim to the real origin** inside
-the endpoint, so a prober reaches the true origin. To avoid a tell from holding
-an ambiguous first packet forever, there is a bounded decide delay (≈50 ms): a
-stalled/incomplete first flight times out and is spliced, rather than silently
-held.
-
-Two further QUIC-plane rules follow from "ParallaX emits nothing the origin would
-not":
-
-- **Over-cap datagrams are spliced, not dropped.** The configured
-  `max_udp_payload_bytes` receive ceiling bounds only what the server *parses*
-  locally (an over-cap datagram never reaches the terminate path or allocates
-  connection state). A datagram larger than the ceiling from an unknown 4-tuple —
-  including a well-formed v1 Initial padded past it — is relayed **verbatim** to
-  the origin, which decides how to answer. Dropping it would leave ParallaX silent
-  across `[recv_cap, 64 KiB]` where the fronted origin would respond. (On an
-  already-established connection or a held pending Initial the cap simply holds.)
-  The splice socket asks the kernel to fragment (`IP_PMTUDISC_DONT` /
-  `IPV6_PMTUDISC_DONT` on Linux) so an over-MTU relay is not refused with
-  `EMSGSIZE`.
-- **No Retry, no address validation.** The server never sends a QUIC `Retry`: the
-  fronted origin does not, so one would itself be a distinguisher. A
-  source-spoofable Initial therefore costs the server a short-lived pending entry
-  (held at most ≈50 ms, §13 above; at most 4 Initials buffered per peer) and, once
-  spliced, a flow-table slot (capped at 4096 concurrent splice flows); the
-  per-Initial handshake state is not address-validated.
-
 **Normative requirements:**
 
 - The auth path and the splice path MUST be indistinguishable to the peer in
@@ -2217,9 +1796,6 @@ not":
   origin forwarding or install epoch-1 traffic keys.
 - The fallback origin's certificate MUST validly chain for `sni`, which is why a
   live deployment requires the fallback host to be reachable.
-- A residual, bounded (~50 ms) timing characteristic on the QUIC decide path is
-  an accepted design limit and MUST NOT be "fixed" by introducing a new
-  observable branch.
 
 ### 13.1 Server timing parameters (normative for I2)
 
@@ -2311,83 +1887,6 @@ data is buffered reports a truncation rather than success.
 
 ---
 
-## 14. UDP/QUIC Fast-Plane Specification
-
-This section describes ParallaX's experimental QUIC carrier over UDP. It is an
-alternate transport for ParallaX's authenticated stream protocol, not SOCKS5 UDP
-proxy semantics: the SOCKS5 ingress supports CONNECT only (§15.1), and SOCKS5
-UDP ASSOCIATE is rejected.
-
-1. **QUIC transport plane (carrier acceleration).** The QUIC plane (§9.2, §12.5)
-   is an alternative carrier for the same `CONNECT`/record protocol; it is
-   negotiated over an established TCP session via the `PX1G/O/P/N` messages
-   (§6.6), then a real QUIC/H3 connection is brought up. It carries
-   single-Connect relays, mux-over-QUIC substreams, and the optional QUIC
-   `plx speed` run. This is an optimization, not a separate proxy semantics.
-
-2. **Negotiation handshake (over TCP):**
-
-```
-CLIENT                                 SERVER
-  │─── PX1G UDP_REQUEST (version=1) ────►│
-  │                                      │ (UDP enabled?)
-  │◄── PX1O UDP_OFFER (port, cc, fec) ───│ or ◄─── PX1N UDP_DECLINE (reason)
-  │─── PX1P UDP_PROBE_ACK ──────────────►│ (path probe result)
-  │    ... bring up QUIC plane ...       │
-```
-
-The offer advertises a UDP `port`, a congestion-control choice (`cc`: BBR or
-Brutal), and a FEC mode (`fec`: off / adaptive / Reed-Solomon). A 16-byte
-`offer_id` ties the probe ack to the offer. `UDP_DECLINE` reasons: `0` disabled,
-`1` unsupported.
-
-A minimal implementation MAY skip the QUIC plane entirely and serve all supported
-SOCKS CONNECT traffic over the TCP carrier.
-
-### 14.1 QUIC-plane auth token (RFC 5705 exporter binding)
-
-The QUIC plane uses **two distinct** authentication mechanisms — do not confuse
-them:
-
-1. **Origin-splice marker (§12.7).** Embedded in the QUIC Initial's
-   `ClientHello.random`. Decided on the **first datagram**, before the TLS
-   handshake completes, to choose authenticate-vs-splice. Replay window 3600 s
-   (`MARKER_WINDOW_SECS`), single-use via a marker replay cache.
-2. **Exporter-bound auth token (this section).** Computed **after** the QUIC TLS
-   handshake completes, binding ParallaX authentication to that specific TLS
-   session so a token captured on one session is useless on another.
-
-The auth token is derived as follows. The `context` input is the **16-byte
-`offer_id`** from the `UDP_OFFER` (`PX1O`, §6.6) that set up this QUIC plane —
-both peers already hold it, so both derive the same token. First fold `context`
-into a fixed-size exporter context, then export RFC 5705 keying material from the
-live QUIC TLS connection:
-
-```
-context         = offer_id[16]                                          // from PX1O
-ctx             = SHA-256( b"ParallaX v1 TUDP auth context"
-                        || u64_be(len(context)) || context )           // 32 B
-exporter_secret = TLS-Exporter( label  = b"ParallaX v1 TUDP auth exporter binding",
-                                context = ctx,
-                                length = 32 )                          // RFC 5705 / RFC 9001 §4.4
-```
-
-Then fold in the PSK (PSK as HKDF salt, exporter as IKM — the "need both"
-posture):
-
-```
-auth_token = HKDF-Expand( HKDF-Extract(salt = psk, IKM = exporter_secret),
-                          info = b"ParallaX v1 TUDP auth key",
-                          32 )
-```
-
-Both peers compute the same 32-byte `auth_token` over the same connection, PSK,
-and `context`; a mismatch fails the QUIC-plane admission (and the connection is
-handled like any other unauthenticated peer — no distinguishable signal). Sizes:
-`UDP_AUTH_EXPORTER_LEN = UDP_AUTH_TOKEN_LEN = 32`.
-
----
-
 ## 15. Address Format
 
 ParallaX uses **textual** destination addressing in `CONNECT` (§6.1), not the
@@ -2450,11 +1949,6 @@ fail-closed / splice behavior. None of these names appear on the wire.
 chunks), `OutOfOrder` (offset ≠ next expected). `ServerIdentityProofError`:
 `Truncated`, `BadMagic`, `EmptySignature`, `InvalidSignatureLength`.
 
-`UdpOfferError` / `UdpProbeAckError` / `UdpRequestError` / `UdpDeclineError`
-(the `PX1O`/`PX1P`/`PX1G`/`PX1N` messages, §6.6): `Truncated`, `BadMagic`,
-`InvalidLength`, and for the offer `ZeroPort`, for the probe ack
-`InvalidStatus` (status byte ∉ 0..=2).
-
 ### 16.2 Crypto errors
 
 `SessionError`: `Hkdf`, `Aead` (open/seal failure → fail-closed),
@@ -2470,8 +1964,6 @@ chunks), `OutOfOrder` (offset ≠ next expected). `ServerIdentityProofError`:
 
 `PqError` (ML-KEM, §5.7): `InvalidPublicKey`, `InvalidSecretKey`,
 `InvalidCiphertext`, `DegenerateSharedSecret` (all-zero X25519 in the rekey).
-`UdpAuthError` (QUIC auth token, §14.1): `EmptyPsk`, `Exporter` (keying-material
-export failed), `Derive`.
 
 ### 16.3 Server handshake errors
 
@@ -2559,8 +2051,8 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
   only needs the *semantics* (single-use within the freshness window, tamper-evident
   persistence), not byte-compatibility with this journal layout.
 - **Nonce reuse.** Per-direction sequence counters make AEAD nonces unique;
-  exhaustion aborts. Substreams derive independent keys (distinct HKDF info
-  containing the stream id), so two streams never share a nonce base.
+  exhaustion aborts. All mux streams of a session share its one record sequence
+  per direction.
 - **Active probing.** Origin-splice (§13) forwards unauthenticated carriers and
   ClientHellos refused by pending admission to the fallback origin, including
   already committed replays. For an admitted session, a later persistent commit
@@ -2575,9 +2067,8 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
   discipline. On Linux the server additionally arms a seccomp **denylist** against
   same-user memory scraping (`ptrace`, `process_vm_readv`/`writev`), installed
   once the long-lived keys are loaded and **before** anything ingests untrusted
-  input — in particular before the UDP carrier binds, since that immediately
-  spawns a driver parsing attacker-controlled QUIC Initials. It is skipped when
-  `PARALLAX_DISABLE_SECCOMP` is truthy (logged, never silent). It is a denylist, not
+  input. It is skipped when `PARALLAX_DISABLE_SECCOMP` is truthy (logged, never
+  silent). It is a denylist, not
   an allowlist: `open`+`pread` on `/proc/<pid>/mem` is not blocked, so hosts should
   also set `kernel.yama.ptrace_scope >= 1`. ML-KEM decapsulation returns its secret
   in a self-scrubbing wrapper. ML-DSA uses branchless arithmetic for `make_hint`.
@@ -2587,14 +2078,13 @@ identity"`; the signed message is per §5.6. Verification is FIPS 204
   (`/tmp/parallax-<euid>/…`) is validated component-wise: the leaf AND its parent
   must be euid-owned directories opened `O_NOFOLLOW|O_DIRECTORY`, so a co-tenant
   cannot pre-create the predictable parent.
-- **Constant time.** Auth-tag and marker comparisons, and the X25519 zero-check,
-  MUST be constant-time.
+- **Constant time.** Auth-tag comparisons and the X25519 zero-check MUST be
+  constant-time.
 - **Egress target authorization.** Because a listener shares its static
   authentication credentials across clients (§18.1), an operator can limit the
   targets that they are good for with `allowed_targets`. The
-  server enforces it uniformly across single-stream TCP
-  `CONNECT`, TCP mux `OPEN`, QUIC mux substreams, and UDP `PX1A` associations
-  (§6.1, canonicalizing IPv4-mapped IPv6 so IPv6-only CIDRs never match
+  server enforces it uniformly across single-stream `CONNECT`, mux `OPEN`, and
+  UDP `PX1A` associations (§6.1, canonicalizing IPv4-mapped IPv6 so IPv6-only CIDRs never match
   `::ffff:<ipv4>`), limiting shared-PSK forward-proxy
   blast radius without weakening mandatory private/NAT64 SSRF screening (even
   when `"*:*"` is configured) and without producing external tells (I2) or target
@@ -2615,8 +2105,7 @@ The Phase A key schedule uses the carrier transcript defined in §5.3,
 dedicated ParallaX X25519 material, and the PSK. It takes no input from the TLS
 traffic keys or origin certificate keys. Phase B adds the configured KEMs and
 verifies the pinned server proof, then the inner AEAD protects commands and
-application data. The optional QUIC plane still depends on a working TCP
-bootstrap and its own outer QUIC/TLS connection.
+application data.
 
 The table treats each named failure as practical cryptanalysis of that
 primitive, assuming trusted endpoints, secure remaining primitives, a secret
@@ -2634,7 +2123,7 @@ attacks on deployed ML-KEM and ML-DSA parameters ahead of the announced method.
 | Outer TLS unavailable | Phase A cannot complete when no usable TLS carrier remains. Switching to another usable origin can recover from an origin-specific failure. Complete loss of the TLS carrier requires a new bootstrap transport, which the current implementation does not supply. |
 | ML-KEM-1024 shared-secret recovery | `standard` loses its sole post-quantum KEM contribution. `fortress` and `absolute` bind a separate unstructured-LWE KEM secret into the rekey. Migrate new sessions before decommissioning Standard listeners. |
 | ML-DSA-87 signature forgery | `standard` and `fortress` lose their independent server signature assurance. `absolute` also verifies the pinned hash-based SLH-DSA-SHA2-256f signature before allowing commands. A trusted profile update supplies the additional pin. |
-| AES-256 or AES-256-GCM break | Affected sessions that selected AES-256-GCM lose the guarantee of their inner record protection. `absolute` requires ChaCha20-Poly1305 for the inner TCP data, and QUIC substream inner codecs already use ChaCha20-Poly1305. If the origin cannot complete outer TLS with a viable cipher, the separate carrier failure applies. |
+| AES-256 or AES-256-GCM break | Affected sessions that selected AES-256-GCM lose the guarantee of their inner record protection. `absolute` requires ChaCha20-Poly1305 for the inner TCP data. If the origin cannot complete outer TLS with a viable cipher, the separate carrier failure applies. |
 | RSA, X25519, outer TLS confidentiality, ML-KEM-1024, ML-DSA-87, and AES-256 all fail | For a new, usable `absolute` session, the remaining ingredients are the combined PSK, FrodoKEM-1344-AES, SLH-DSA-SHA2-256f, ChaCha20-Poly1305 and the hash/KDF assumptions. Loss of the carrier itself prevents setup. A later policy change cannot retroactively protect recorded traffic, which depends on what that session used and what failed. |
 | PSK disclosure | A party holding the effective PSK can attempt new client authentication using that credential. In Absolute, exposing one independently provisioned input leaves derivation dependent on the other input under the HKDF assumption. Scope the incident by affected profiles, replace the exposed credentials through a trusted channel, and close sessions on the revoked endpoint. |
 | Break in a shared hash or KDF assumption | All profiles share SHA-256 for transcript binding, HMAC, and HKDF. A break that defeats a property these uses require can cut across profiles. Recovery requires a new profile with an unaffected binding and key schedule. |
@@ -2670,9 +2159,7 @@ the server to choose an existing suite based on its profile and CPU. A server
 pin selects that suite and a client pin rejects a different suite in the
 authenticated `PX1K` response before installing data keys. Absolute allows
 ChaCha20-Poly1305. The policy controls the post-rekey session record cipher.
-The explicit AES pin requires experimental QUIC to be disabled because native
-QUIC mux substreams use ChaCha20-Poly1305. The camouflage handshake, epoch-zero
-record cipher and outer QUIC packet cipher have independent policies.
+The camouflage handshake and epoch-zero record cipher have independent policies.
 AES-GCM record codecs enforce `2^23` records per key in each direction for
 sending and receiving. A deployment that changes the pin should validate both
 ends before retiring existing sessions.
@@ -2702,8 +2189,6 @@ cryptanalytic failures. [NIST IR 8545 on HQC](https://csrc.nist.gov/pubs/ir/8545
   (mapping to consecutive sequence numbers) amortizes setup; the reference
   fans out only above thresholds (≈3 records / ≈48 KiB) — below that, inline
   sealing is faster.
-- **Transport racing.** A client MAY race TCP and QUIC and use the faster plane;
-  both share the same identities and secrets.
 - **Socket tuning.** Send/receive buffer sizes are tunable (`[transport]`
   `SO_SNDBUF`/`SO_RCVBUF`); on constrained uplinks the dominant limiter is
   usually the operator path, not the proxy.
@@ -2750,11 +2235,8 @@ this document; an implementer should reproduce these checks:
 - **Frame round-trip.** Every `CONNECT`, `MuxFrame` (all 5 kinds), `PqRekey`,
   `ServerKeyExchange` encode/decode MUST be a perfect round-trip; the `kind`
   byte 0 and 6 MUST be rejected (`InvalidKind`).
-- **Safari fingerprint baselines.** The TCP ClientHello, H2 settings, and the H3
-  ClientHello/SETTINGS are pinned against captured Safari 27 wire bytes
-  (`tests/safari_*_baseline.rs`); the QUIC transport-parameter set, Initial CRYPTO
-  split, first-Initial DCID length and cancelled H3 request stream follow the
-  26.3/27.2 recapture (§12) and are guarded by `tests/gfw_simulator.rs`. A port
+- **Safari fingerprint baselines.** The ClientHello and H2 settings are pinned
+  against captured Safari 27 wire bytes (`tests/safari_*_baseline.rs`). A port
   SHOULD diff its emitted bytes against the same captures.
 
 ### 20.1 Worked size constants (sanity checks)
@@ -2779,11 +2261,9 @@ A second implementation claiming interoperability with the reference SHOULD pass
 
 1. **Carrier auth interop.** Reference server accepts the new client's
    ClientHello (auth tag verifies, freshness passes) and vice-versa.
-2. **Fingerprint parity.** The new client's TLS ClientHello, H2 SETTINGS +
-   WINDOW_UPDATE, and (if QUIC) the QUIC ClientHello + transport parameters are
-   byte-identical to the reference's for the same SNI/seed inputs (modulo the
-   randomized GREASE/key-share/random fields and, on QUIC, the per-connection
-   rotation start of the transport-parameter list, §12.5).
+2. **Fingerprint parity.** The new client's TLS ClientHello and H2 SETTINGS +
+   WINDOW_UPDATE are byte-identical to the reference's for the same SNI/seed
+   inputs (modulo the randomized GREASE/key-share/random fields).
 3. **Full tunnel.** New client ↔ reference server: complete Phase A–D, fetch a
    known resource through the tunnel, compare bytes.
 4. **PQ rekey.** Epoch advances to 1 and both sides derive identical traffic
@@ -2812,10 +2292,9 @@ A second implementation claiming interoperability with the reference SHOULD pass
 ## 22. Reference Implementation Notes
 
 - **Language/architecture.** The reference is a single Rust binary (`parallax`,
-  alias `plx`) with no external services. The live visible TLS/QUIC state
-  machines are hand-written and quinn-free so every carrier byte is controlled;
-  rustls/webpki/pki helper crates may still appear for certificate
-  parsing/verification support and tests.
+  alias `plx`) with no external services. The live visible TLS state machine is
+  hand-written so every carrier byte is controlled; rustls/webpki/pki helper
+  crates may still appear for certificate parsing/verification support and tests.
 - **AEAD/KEM backends.** AES-GCM/ChaCha and ML-KEM use vetted libraries
   (`aws-lc-rs`, RustCrypto); ML-DSA-87 is implemented in-tree and validated
   against ACVP + a reference oracle.
@@ -2854,7 +2333,7 @@ sni = "cloudflare.com"               # camouflage SNI (must match fallback origi
 pq_mode = "standard"                 # standard (default), fortress, or absolute. Must match server
 server_public_key = "<base64>"        # server static X25519 public
 server_identity_public_key = "<base64>"  # ML-DSA-87 public, followed by SLH-DSA public in absolute
-accept_language = "en-US,en;q=0.9"   # optional; overrides the H2/H3 camouflage request header
+accept_language = "en-US,en;q=0.9"   # optional; overrides the H2 camouflage request header
 
 # Server:
 [server]
@@ -2867,7 +2346,7 @@ data_target = "host:port"             # OPTIONAL. If set, every
 allowed_targets = ["*:80", "*:443"]   # OPTIONAL. Default: every public target (`["*:*"]`). Rules
                                       #   use `<host-pattern>:<port-spec>` (`example.com:443`, `*.example.com:8000-8443`,
                                       #   `203.0.113.0/24:443`, `[2001:db8::/32]:*`, `*:443`, `*:*`). Enforced on
-                                      #   TCP CONNECT, TCP/QUIC mux, and UDP PX1A; never weakens the SSRF denylist.
+                                      #   CONNECT, mux OPEN, and UDP PX1A; never weakens the SSRF denylist.
 private_key = "<base64>"              # ParallaX server static X25519 secret — used for auth unmask + ParallaX KEX,
                                       #   NOT a TLS key (pairs with client.server_public_key)
 identity_secret_key = "<base64>"      # ML-DSA-87 secret, followed by SLH-DSA secret in absolute
@@ -2891,16 +2370,6 @@ max_concurrent_streams = 16           # default; mux streams per session
 [transport]
 tcp_send_buffer_bytes = <bytes>       # OPTIONAL. SO_SNDBUF for relay sockets; unset = kernel autotuning. Wire-invisible.
 tcp_recv_buffer_bytes = <bytes>       # OPTIONAL. SO_RCVBUF for relay sockets; unset = kernel autotuning. Affects advertised TCP window (server data-sink side only).
-
-[udp]       # optional QUIC plane; LIVE: enabled, probe_timeout_ms, max_udp_payload_bytes,
-            # send_buffer_bytes, recv_buffer_bytes. RESERVED (parsed, not honored):
-            # cc, brutal_up_mbps, brutal_down_mbps, ignore_client_bandwidth, fec_profile,
-            # port_hop, masque_front, ech.
-enabled = false                      # default; generated configs omit the table entirely
-probe_timeout_ms = 1000              # default; clamp 6x observed control RTT to [this, 1.75x this]
-max_udp_payload_bytes = 2048         # optional; unset uses this conservative effective default
-send_buffer_bytes = <bytes>           # OPTIONAL. SO_SNDBUF for the UDP carrier socket; unset = autotuning. Wire-invisible.
-recv_buffer_bytes = <bytes>           # OPTIONAL. SO_RCVBUF for the UDP carrier socket; unset = autotuning. Wire-invisible.
 ```
 
 ### 22.2 CLI (reference)
@@ -2939,7 +2408,7 @@ active forwarding policy. Other subcommands: `serve`, `client`, `keygen`, `crypt
 
 ## 23. Examples
 
-### 23.1 End-to-end (TCP plane), `curl` through the client
+### 23.1 End-to-end, `curl` through the client
 
 ```
 # server                         # client
@@ -2983,16 +2452,6 @@ record it is padded up to one randomly chosen `CONNECT_RECORD_SIZE_BANDS` value
 50 58 31 43 00 02 61 62 01 BB 00 00 00 00   <CONNECT "ab":443>
 ```
 
-### 23.4 Negotiating the QUIC plane (illustrative)
-
-```
-client → server :  50 58 31 47 01                 "PX1G" version=1
-server → client :  50 58 31 4F <id[16]> <port> .. "PX1O" offer (cc, fec)
-client → server :  50 58 31 50 <id[16]> <st> ..   "PX1P" probe ack
-   ... client brings up Safari QUIC v1 / H3 with the marker in the Initial,
-       first-Initial DCID = offer_id[0..8] (8 B), ClientHello cut 999 + rest ...
-```
-
 ---
 
 ## 24. Conformance Summary
@@ -3002,9 +2461,8 @@ A minimal interoperable implementation MUST implement: §4 (carrier records), §
 PQ_REKEY, SERVER_KEY_EXCHANGE, SERVER_IDENTITY, MUX), §7 (handshake, including the
 origin-bridged Phase A model of §7.1), §11 (record framing + shaping), §12.1–12.4
 (TLS/H2 fingerprint), §15 (addressing + SOCKS5). It MAY additionally implement
-§9.2/§12.5–12.7/§14 (QUIC plane), §6.6 (UDP negotiation), and the `fortress` and
-`absolute` additions to the Phase B handshake (§5.6–§5.8 and §6.2–§6.4). It MUST
-preserve invariants I1–I4 throughout.
+the `fortress` and `absolute` additions to the Phase B handshake (§5.6–§5.8 and
+§6.2–§6.4). It MUST preserve invariants I1–I4 throughout.
 
 Role-specific obligations:
 - A conforming **client** MUST be a real TLS 1.3 client that verifies the

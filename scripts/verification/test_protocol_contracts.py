@@ -55,7 +55,7 @@ class ProtocolContractControls(unittest.TestCase):
         return path, report
 
     def test_real_references_are_valid_without_claiming_execution(self):
-        self.assertEqual(len(self.entries), 45)
+        self.assertEqual(len(self.entries), 27)
         self.assertEqual({entry["id"] for entry in self.entries}, contracts.REQUIRED_IDS)
 
     def test_empty_missing_duplicate_and_stale_references_are_rejected(self):
@@ -182,23 +182,20 @@ fn production_only() {}
                 functions, _ = contracts.production_index(source)
                 self.assertEqual("helper" in functions, expected is not False)
 
-    def test_ledger_rejects_removed_h3_implementations_despite_surviving_helpers(self):
+    def test_ledger_rejects_a_removed_method_despite_a_surviving_helper(self):
         original_file = contracts.relative_file
-        source = (ROOT / "src/transport/leg.rs").read_text()
+        name = "src/tls/server_hello.rs"
+        source = (ROOT / name).read_text()
+        self.assertEqual(source.count("fn push_record("), 1)
+        changed = source.replace("fn push_record(", "fn removed_push_record(") + "\nfn push_record() {}\n"
+        self.assertIn("push_record", contracts.rust_index(changed, "tls::server_hello")[0])
         with tempfile.TemporaryDirectory() as directory:
-            fixture = Path(directory) / "leg.rs"
-            for symbol in ("poll_read", "is_clean_close"):
-                start = source.index("impl<R> AsyncRead for H3DataFrameReader<R>" if symbol == "poll_read"
-                                     else "impl LegReader for H3DataFrameLegReader")
-                changed = source[:start] + source[start:].replace(f"fn {symbol}(", f"fn removed_{symbol}(", 1)
-                changed = changed.replace("#[cfg(test)]", "#[cfg(any(test))]")
-                fixture.write_text(changed)
-                self.assertIn(symbol, contracts.rust_index(changed, "transport::leg")[0])
-                with self.subTest(symbol=symbol), \
-                        mock.patch.object(contracts, "relative_file", side_effect=lambda root, name:
-                                          fixture if name == "src/transport/leg.rs" else original_file(root, name)), \
-                        self.assertRaisesRegex(ValueError, "missing production symbol"):
-                    contracts.validate_ledger(self.document)
+            fixture = Path(directory) / "server_hello.rs"
+            fixture.write_text(changed)
+            with mock.patch.object(contracts, "relative_file", side_effect=lambda root, path:
+                                   fixture if path == name else original_file(root, path)), \
+                    self.assertRaisesRegex(ValueError, "missing production symbol"):
+                contracts.validate_ledger(self.document)
 
     def test_complete_matching_evidence_is_accepted(self):
         with tempfile.TemporaryDirectory() as directory:

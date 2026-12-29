@@ -27,7 +27,7 @@ results can be compared across releases. See
 `speed` performs a real ParallaX handshake and data transfer against the
 configured server. It emits text or JSON evidence with:
 
-- schema `parallax.speed.evidence.v2`
+- schema `parallax.speed.evidence.v3`
 - config fingerprint
 - server address and SNI
 - traffic profile
@@ -36,10 +36,8 @@ configured server. It emits text or JSON evidence with:
 - three measured upload samples
 - median/mean/min/max/stddev throughput summaries
 
-JSON output uses `runs[]`: TCP is always the first transport run, and a second
-QUIC run is included only when `[udp].enabled` is on and the UDP probe verifies.
-Text output mirrors this with `[transport=tcp]` and, when applicable,
-`[transport=quic]` sections.
+JSON output has `warmup_download`, `warmup_upload`, `download`, and `upload` at
+the top level. Text output prints them in the same order.
 
 Upload timing runs from before the first write through the authenticated
 server byte-count confirmation, including the confirmation's return delay.
@@ -52,9 +50,9 @@ the runtime guard is designed to fail fast in that case.
 
 ## `plx netmatrix`
 
-`netmatrix` (`src/netmatrix.rs`) measures the `plx speed` TCP path through an
-**emulated loopback shaper**. Use `scripts/netem-bdp-bench.sh` to measure both
-TCP and QUIC through a shaped link. The TCP matrix
+`netmatrix` (`src/netmatrix.rs`) measures the `plx speed` path through an
+**emulated loopback shaper**. Use `scripts/netem-bdp-bench.sh` to measure it
+through a shaped Linux link. The matrix
 sweeps a fixed 8-cell matrix of network impairments, each applied symmetrically to
 both directions:
 

@@ -71,7 +71,7 @@ done
 # shellcheck source=/dev/null
 . "$CORPUS_ARCHIVE_LIB"
 if ! declare -p ALL_TARGETS >/dev/null 2>&1; then
-  ALL_TARGETS="tls_client_hello tls_server_hello tls_compressed_cert mux_frame server_decide_inbound client_hello_auth command_codecs http2_frame_header data_record_open replay_journal socks_connect_request udp_envelope udp_reorder replay_dedup"
+  ALL_TARGETS="tls_client_hello tls_server_hello tls_compressed_cert mux_frame server_decide_inbound client_hello_auth command_codecs http2_frame_header data_record_open replay_journal socks_connect_request replay_dedup"
 fi
 type shard_sanitizer >/dev/null 2>&1 || shard_sanitizer() { echo address; }
 type shard_rustflags >/dev/null 2>&1 || shard_rustflags() { :; }

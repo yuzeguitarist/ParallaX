@@ -19,9 +19,8 @@ import subprocess
 import tempfile
 import time
 
-from check_crypto_rules import replace_once, run
+from check_crypto_rules import method, replace_once, run
 from check_mux_receipts import findings, rust_parser
-from check_quic_key_phase import method
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "src/crypto/replay.rs"

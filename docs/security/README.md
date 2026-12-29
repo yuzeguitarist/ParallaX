@@ -100,7 +100,7 @@ Independent parsers use literal SPEC layouts, accepted/rejected/truncated/mutate
 corpora, and compare semantic fields and consumption. The record oracle uses
 RustCrypto against production aws-lc, with independent nonce/direction derivation,
 sequence carry, rekey and serial/parallel batches. This is not a second complete
-TLS/QUIC implementation.
+TLS implementation.
 
 Fault fixtures cover partial reads, Pending, cancellation, EOF, errors,
 authentication failure, poisoning and output rollback. Listener tests spawn the

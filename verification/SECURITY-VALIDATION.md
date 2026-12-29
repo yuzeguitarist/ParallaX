@@ -1,8 +1,8 @@
 # Security validation catalogue
 
-The [machine-readable catalogue](security_catalog.json) records all 47 requested
-categories: 17 cryptographic, 20 protocol and 10 traffic/privacy checks. Each
-entry names its bounded claim, exact additional Rust test selectors, existing
+The [machine-readable catalogue](security_catalog.json) records the requested
+categories of cryptographic, protocol and traffic/privacy checks. Each entry
+names its bounded claim, exact additional Rust test selectors, existing
 [protocol contracts](protocol_contracts.json), analysis files, limitations and
 external prerequisites. The catalogue supplements the
 [protocol verification guide](PROTOCOL.md); it does not replace those contracts.
@@ -25,24 +25,24 @@ an empty, skipped, failing, stale or dirty run cannot stand in for execution.
 Feature-gated timing tests need their own report. Missing optional model/timing
 reports remain unexecuted evidence. The aggregate report must retain these
 different states, including external requirements and missing real traffic
-measurements, rather than marking all 47 categories as security PASS.
+measurements, rather than marking every category as security PASS.
 
 ## Cryptographic checks
 
 | Requested category | Concrete evidence and boundary |
 | --- | --- |
-| Known Answer Testing (KAT) | Shipping X25519/RFC 7748, ChaCha20-Poly1305/RFC 8439 and AES-256-GCM/NIST interfaces; ML-DSA ACVP key/sign/verify fixtures; RFC 9001 QUIC initial keys. |
+| Known Answer Testing (KAT) | Shipping X25519/RFC 7748, ChaCha20-Poly1305/RFC 8439 and AES-256-GCM/NIST interfaces; ML-DSA ACVP key/sign/verify fixtures. |
 | Cryptographic Algorithm Validation | KATs, independent-backend comparisons and malformed-input tests are conformance prerequisites; no CAVP certificate is asserted. |
 | Cryptographic Module Validation | Dependency/interface, secret handling and error controls are identified; no validated FIPS module boundary/security policy is claimed. |
 | Encryption Correctness Testing | Both record ciphers/directions and independent backend answers, including carry/rekey and serial/parallel paths. |
 | Authenticated Encryption Verification | Every bit change/truncation of the selected published ciphertext/tag inputs; changed key/nonce/AAD, reflection, replay and failed-batch publication. |
-| Message Authentication Code Verification | RFC 4231 short/long HMAC-SHA256 keys, independently frozen protocol HMAC values, carrier/exporter context and binder rejection. |
+| Message Authentication Code Verification | Independently frozen protocol HMAC values and carrier context. |
 | Digital Signature Verification Testing | ML-DSA ACVP and independent cross-sign/verify, malformed hint data, pinned identity and signed transcript/epoch/PQ binding. |
 | Cryptographic Key Generation Testing | Published deterministic answers plus bounded OS-backed key-generation/encapsulation/signing consistency smoke checks. |
-| Key Derivation Function Testing (KDF) | RFC 5869 Extract, independently frozen protocol-specific answers, hybrid component/epoch/direction/substream separation. |
+| Key Derivation Function Testing (KDF) | Independently frozen protocol-specific answers, hybrid component/epoch/direction separation. |
 | Key Management Testing | Live zeroization and redacted Debug output, declared drop contracts and secret-comparison API doctests; no inspection of freed memory. |
 | Random Number Generator Testing | Small OS RNG smoke samples check generated material/nonce consistency and distinctness; they do not estimate entropy or validate a DRBG. |
-| Initialization Vector / Nonce Reuse Testing | Shared serial/parallel budgets, irreversible reservations, sticky poison, fresh-key epochs and protected QUIC packet-number allocation. |
+| Initialization Vector / Nonce Reuse Testing | Shared serial/parallel budgets, irreversible reservations, sticky poison and fresh-key epochs. |
 | Cryptographic Parameter Validation | Low-order/all-zero DH, empty PSK, KEM lengths, suite tags and parameter tampering; well-sized ML-KEM corruption uses implicit rejection. |
 | Cryptographic Error Handling Testing | No accepted plaintext/session material after malformed input; implicit-rejection keys cannot authenticate legitimate records; failed batches publish no partial output. |
 | Side-channel Analysis | Selected rejection timing experiment and direct secret-disclosure/API controls; no cache/power/EM or native-assembly completeness claim. |
@@ -50,10 +50,8 @@ measurements, rather than marking all 47 categories as security PASS.
 | Constant-time Implementation Verification | Selected operation-count/timing regression evidence; no whole-implementation source/assembly noninterference theorem. |
 
 The published vector sources are [RFC 7748 section 6.1](https://www.rfc-editor.org/rfc/rfc7748.html#section-6.1),
-[RFC 8439 section 2.8.2](https://www.rfc-editor.org/rfc/rfc8439.html#section-2.8.2),
-[NIST AES-GCM examples](https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Standards-and-Guidelines/documents/examples/AES_GCM.pdf),
-[RFC 4231](https://www.rfc-editor.org/rfc/rfc4231.html) and
-[RFC 5869](https://www.rfc-editor.org/rfc/rfc5869.html).
+[RFC 8439 section 2.8.2](https://www.rfc-editor.org/rfc/rfc8439.html#section-2.8.2) and
+[NIST AES-GCM examples](https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Standards-and-Guidelines/documents/examples/AES_GCM.pdf).
 The protocol-specific frozen HKDF/HMAC answers are independent oracles for this
 protocol's labels; they are not relabeled RFC arbitrary-info OKM vectors.
 
@@ -67,25 +65,20 @@ proxy's complete build, platform, module boundary or operational configuration.
 
 | Requested category | Concrete evidence and boundary |
 | --- | --- |
-| Replay Attack Testing | Actual freshness/pending/committed cache gates, persistent journal cases, record replay and packet-number replay windows. |
-| Man-in-the-Middle Attack Testing (MITM) | Wrong PSK/static/ML-DSA pins, origin trust/name and transcript/PQ/exporter context; active symbolic attacker. |
-| Downgrade Attack Testing | TLS 1.3 selection, authenticated suite binding and correctly protected wrong-version QUIC packets rejected before state commit. |
+| Replay Attack Testing | Actual freshness/pending/committed cache gates, persistent journal cases and record replay. |
+| Man-in-the-Middle Attack Testing (MITM) | Wrong PSK/static/ML-DSA pins, origin trust/name and transcript/PQ context; active symbolic attacker. |
+| Downgrade Attack Testing | TLS 1.3 selection and authenticated suite binding. |
 | Forward Secrecy Verification | Two-phase completed-session rekey model with later signing-key disclosure, plus actual traffic-key/early-signing-key disclosure attack controls. |
 | Mutual Authentication Verification | Shared-PSK group admission and pinned server identity; no unique-client identity or symbolic mutual-authentication theorem. |
-| Key Confirmation Testing | Real Finished verification, matching exporters, authenticated UDP probe and exact TCP DONE transitions. |
+| Key Confirmation Testing | Real Finished verification. |
 | Authentication and Key Exchange (AKE) Security Analysis | Symbolic injective pinned-server correspondence, derived-key agreement and application secrecy, with reachable acceptance required. |
 | Key Compromise Impersonation (KCI) Analysis | Narrow client-side pinned-server check despite shared-PSK exposure; early signing-key compromise is an expected attack. |
-| Session Key Independence Verification | Independent KDF answers and fresh production PQ sessions reject cross-session/direction/epoch/substream record use. |
-| Protocol State Machine Testing | Finite models and production transition checks from admission through identity/reassembly/MUX/QUIC/UDP/close. |
-| Protocol Version Negotiation Testing | TLS selection/retry validation and authentic unsupported-version QUIC packets that preserve state and allow v1 recovery. |
-| Message Integrity Verification | Ciphertext/tag/AAD, transcript binding, command lengths, partial stream framing and DONE corruption. |
+| Session Key Independence Verification | Independent KDF answers and fresh production PQ sessions reject cross-session/direction/epoch record use. |
+| Protocol State Machine Testing | Finite models and production transition checks from admission through identity/reassembly/MUX/close. |
+| Protocol Version Negotiation Testing | TLS selection/retry validation. |
+| Message Integrity Verification | Ciphertext/tag/AAD, transcript binding, command lengths and partial stream framing. |
 | Certificate Chain Validation Testing | Actual binary trust/name, validity, usage, signature and missing-intermediate rejection, with a valid intermediate-chain control. |
 | Certificate Revocation Checking | Explicit boundary: current TCP verifier supplies no CRL/OCSP information; ordinary chain validation is not revocation enforcement. |
-| Early Data / 0-RTT Replay Analysis | Actual early acceptance, replay-to-1RTT fallback, guard-call order and controlled restart persistence; documented asynchronous crash window remains. |
-| Packet Reordering Testing | Reordered key phases/packets and reverse-order fragment reassembly with bounded state. |
-| Duplicate Packet Handling Testing | Replay watermark/ranges and bounded duplicate-fragment handling without duplicate delivery. |
-| Connection Migration Security Testing | Different source IP/port cannot take over the existing connection; migration/NAT rebinding/path validation remain unsupported. |
-| Anti-Amplification Verification | Real resumed early data cannot lift the three-times received-byte bound; later authenticated handshake permits the remainder. |
 | Denial-of-Service Resistance Testing | Finite admission/queue/reassembly/decompression/flow/resource budgets and sibling isolation; no volumetric availability guarantee. |
 
 The [ordered-disclosure model documentation](proverif/README.md#ordered-credential-disclosure)
@@ -96,12 +89,8 @@ proof or whole-protocol forward-secrecy/KCI claim follows from that model.
 The initial root and shared PSK are public in this model. Shared PSK possession
 identifies a credential group rather than one client.
 
-The QUIC cover certificate intentionally uses a different trust boundary from
-the TCP origin's web-PKI verification. It relies on TCP-session exporter and
-pinned PQ identity binding; QUIC's accepting cover verifier is not evidence of
-independent certificate-chain or revocation validation. Adding revocation or
-migration enforcement needs a specified policy/protocol change and new tests;
-these validation additions do not silently add either feature.
+Adding certificate revocation enforcement needs a specified policy/protocol
+change and new tests; these validation additions do not silently add it.
 
 ## Traffic and privacy checks
 
@@ -114,7 +103,7 @@ these validation additions do not silently add either feature.
 | Metadata Leakage Analysis | Production CONNECT ciphertext lacks selected destination/payload markers and decodes exact fields; visible addresses/SNI/sizes/timing remain separate. |
 | DNS Leak Testing | Actual unresolved-domain SOCKS flow and exact encoded domain preservation; no successful client target lookup required, but zero query generation is not proved. |
 | IP Leak Testing | Unavailable-proxy SOCKS flow produces zero accepts at an owned direct-target listener; no system kill switch or unrelated-app guarantee. |
-| Protocol Identification Testing | TLS/H2/H3 structure and fixture/detector controls with held-out real-corpus tooling; no deployed-censor verdict. |
+| Protocol Identification Testing | TLS/H2 structure and fixture/detector controls with held-out real-corpus tooling; no deployed-censor verdict. |
 | Active Probing Resistance Testing | Known unauthenticated/malformed/replay/credential cases preserve owned-origin behavior and block target use; remote timing remains statistical. |
 | Traffic Classification Evaluation | Capture-group separation, train-only fitting/calibration, identifier exclusion and AUC/TPR/FPR uncertainty. |
 

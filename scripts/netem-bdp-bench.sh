@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # netem-bdp-bench.sh — Linux netns + tc/netem single-connection throughput
-# bench for the ParallaX TCP and QUIC data planes over a shaped link.
+# bench for the ParallaX data plane over a shaped link.
 #
 # WHY THIS EXISTS
 # ---------------
@@ -142,7 +142,7 @@ ip netns exec "$SNS_R" sysctl -qw net.ipv4.ip_forward=1
 QUEUE_PKTS=$(( (BDP_BYTES / 2 + 10#$QUEUE_KB * 1024 + 1499) / 1500 ))
 QUEUE_PKTS=$(( QUEUE_PKTS > 32 ? QUEUE_PKTS : 32 ))
 disable_offloads() {
-  ip netns exec "$1" ethtool -K "$2" tso off gso off gro off tx-udp-segmentation off
+  ip netns exec "$1" ethtool -K "$2" tso off gso off gro off
 }
 disable_offloads "$SNS_S" "$VETH_S"
 disable_offloads "$SNS_C" "$VETH_C"
@@ -200,9 +200,6 @@ source = re.sub(r"^replay_cache_path = .*$",
                 lambda _: f"replay_cache_path = {json.dumps(str(work / 'replay.cache'))}",
                 source, count=1, flags=re.MULTILINE)
 server.write_text(source)
-for config in [server, work / "parallax.client.toml"]:
-    with config.open("a") as out:
-        out.write("\n[udp]\nenabled = true\n")
 PY
 
 # --- run server in server-ns, speed client in client-ns ------------------------------
@@ -216,8 +213,7 @@ if ! kill -0 "$SRV_PID" 2>/dev/null; then
 fi
 # Confirm the origin and server bound their intended sockets before dialing.
 if ! ip netns exec "$SNS_S" ss -ltnH "sport = :$COVER_PORT" | grep -Fq "127.0.0.1:$COVER_PORT" ||
-   ! ip netns exec "$SNS_S" ss -ltnH "sport = :$PORT" | grep -Fq "$IP_S:$PORT" ||
-   ! ip netns exec "$SNS_S" ss -lunH "sport = :$PORT" | grep -Fq "$IP_S:$PORT"; then
+   ! ip netns exec "$SNS_S" ss -ltnH "sport = :$PORT" | grep -Fq "$IP_S:$PORT"; then
   log "the origin or the server did not bind its expected sockets"
   cat "$WORKDIR/cover.log" >&2
   cat "$WORKDIR/server.log" >&2
@@ -234,15 +230,13 @@ else
 fi
 
 for side in server client; do
-  if [[ "$side" == server ]]; then ns="$SNS_S"; dev="$VETH_RS"; else ns="$SNS_C"; dev="$VETH_RC"; fi
+  if [[ "$side" == server ]]; then dev="$VETH_RS"; else dev="$VETH_RC"; fi
   ip netns exec "$SNS_R" tc -s qdisc show dev "$dev" >"$WORKDIR/$side.qdisc"
-  ip netns exec "$ns" awk '/^Udp:/' /proc/net/snmp >"$WORKDIR/$side.udp"
 done
 
 if [[ "$speed_status" -ne 0 ]] ||
-   ! jq -e '.schema == "parallax.speed.evidence.v2" and
-             [.runs[].transport] == ["tcp", "quic"]' "$OUT_JSON" >/dev/null; then
-  log "speed run did not measure both TCP and QUIC (exit=$speed_status)"
+   ! jq -e '.schema == "parallax.speed.evidence.v3"' "$OUT_JSON" >/dev/null; then
+  log "speed run failed (exit=$speed_status)"
   echo "----- speed.err -----" >&2; cat "$WORKDIR/speed.err" >&2
   echo "----- server.log -----" >&2; cat "$WORKDIR/server.log" >&2
   echo "----- tc stats (towards server) -----" >&2; cat "$WORKDIR/server.qdisc" >&2
@@ -252,4 +246,4 @@ fi
 
 cat "$OUT_JSON"
 log "JSON written to $OUT_JSON"
-log "qdisc and UDP socket counters saved in $WORKDIR"
+log "qdisc counters saved in $WORKDIR"

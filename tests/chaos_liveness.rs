@@ -32,7 +32,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
-use parallax::config::{ServerConfig, TrafficConfig, UdpConfig};
+use parallax::config::{ServerConfig, TrafficConfig};
 use parallax::crypto::{identity, session::X25519KeyPair};
 use parallax::handshake::server;
 
@@ -117,14 +117,7 @@ async fn spawn_one_shot_server(
         // fine — both mean the task RETURNED, releasing its permits/fds. Only a
         // hang (never returning) is a failure, and that is what the outer
         // timeout detects.
-        let _ = server::handle_connection(
-            stream,
-            &config,
-            TrafficConfig::default(),
-            &UdpConfig::default(),
-            PSK,
-        )
-        .await;
+        let _ = server::handle_connection(stream, &config, TrafficConfig::default(), PSK).await;
         drop(replay_dir);
     });
     (addr, handle)

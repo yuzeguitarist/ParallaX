@@ -261,66 +261,11 @@ where
             }
         };
 
-        // QUIC fast plane: open a dedicated bidi for this substream and relay it
-        // natively (its own per-substream codec), independent of every other substream.
-        if let MuxCarrier::Quic {
-            conn,
-            session_keys,
-            traffic,
-            authority,
-            accept_language,
-            ..
-        } = &mux.carrier
-        {
-            if conn.is_closed()
-                || conn.relay_failed()
-                || mux_pool.signals.current_epoch() != mux.epoch
-            {
-                mux_pool.observe_relay_path_stall(conn, mux.epoch);
-                drop(stream_permit);
-                drop(mux);
-                if !retried && !mux_pool.is_shut_down() {
-                    tracing::debug!(
-                        cid,
-                        "pooled QUIC mux carrier died before Open; retrying on a fresh session"
-                    );
-                    connect_request = Some(req);
-                    retried = true;
-                    continue;
-                }
-                abort_local_writer(&mut local_write);
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "QUIC mux carrier closed before Open",
-                )
-                .into());
-            }
-            let _stream_permit = stream_permit;
-            return client_mux_quic_substream(
-                local_read,
-                local_write.take().expect("local_write present"),
-                conn.clone(),
-                session_keys,
-                *traffic,
-                req,
-                authority,
-                accept_language.as_deref(),
-                cid,
-                mux_pool,
-                mux.epoch,
-            )
-            .await;
-        }
-
-        // TCP path: serialize this substream's frames onto the shared record stream.
-        let MuxCarrier::Tcp {
+        let MuxCarrier {
             uplink,
             register_tx,
             ..
-        } = &mux.carrier
-        else {
-            unreachable!("QUIC carrier handled above");
-        };
+        } = &mux.carrier;
         let connect_payload = req.encode()?;
 
         // Wait for BOTH writer and reader queue capacity before consuming
@@ -333,7 +278,7 @@ where
                 if !retried && !mux_pool.is_shut_down() {
                     tracing::debug!(
                         cid,
-                        "pooled TCP mux writer died before Open; retrying on a fresh session"
+                        "pooled mux writer died before Open; retrying on a fresh session"
                     );
                     connect_request = Some(req);
                     retried = true;
@@ -350,7 +295,7 @@ where
                 if !retried && !mux_pool.is_shut_down() {
                     tracing::debug!(
                         cid,
-                        "pooled TCP mux reader died before Open; retrying on a fresh session"
+                        "pooled mux reader died before Open; retrying on a fresh session"
                     );
                     connect_request = Some(req);
                     retried = true;
@@ -371,7 +316,7 @@ where
             if !retried && !mux_pool.is_shut_down() {
                 tracing::debug!(
                     cid,
-                    "pooled TCP mux carrier closed before Open; retrying on a fresh session"
+                    "pooled mux carrier closed before Open; retrying on a fresh session"
                 );
                 connect_request = Some(req);
                 retried = true;
@@ -425,14 +370,11 @@ where
         );
     };
 
-    let MuxCarrier::Tcp {
+    let MuxCarrier {
         uplink,
         register_tx,
         payload_pool,
-    } = &mux.carrier
-    else {
-        unreachable!("QUIC carrier returned above");
-    };
+    } = &mux.carrier;
     // From here the stream exists on both ends. If the caller drops this future
     // (an embedder cancelling a flow), the guard still resets the server side,
     // cancels any detached local writer shutdown, releases the reader's

@@ -225,15 +225,9 @@ pub fn harden_current_process() {
 ///
 /// Wired in the long-running server path in `src/handshake/server.rs::run`, right
 /// after the PSK, replay cache and server identity are loaded — so all key loading
-/// runs unfiltered — and *before* the UDP origin-splice carrier is bound. That
-/// ordering is deliberate: `QuicCarrier::bind` immediately spawns an endpoint
-/// driver that starts parsing attacker-controlled QUIC Initials, so installing
-/// after it would leave a window in which untrusted input is parsed with the
-/// scrape/pivot syscalls still untrapped. Everything that follows — the 0-RTT
-/// replay-cache load, the STEK derivation, `QuicCarrier::bind` (including its
-/// `lookup_host` DNS resolution and rcgen certificate generation), the TCP listener
-/// bind, the reject-path ballast warm and the `accept()` loop — issues none of the
-/// denied syscalls, so arming the filter this early costs nothing.
+/// runs unfiltered — and before any untrusted input is parsed. Everything that
+/// follows — the TCP listener bind, the reject-path ballast warm and the `accept()`
+/// loop — issues none of the denied syscalls.
 /// The CLI SOCKS5 client installs it after acquiring its runtime guard and
 /// before binding its listener. The embedded client's process policy is owned
 /// by the host application.

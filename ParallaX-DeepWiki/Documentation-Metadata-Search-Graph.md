@@ -11,15 +11,9 @@ The current documentation contract is:
 - **Product path:** TCP/TLS camouflage, local SOCKS5 ingress, authenticated
   ClientHello, fallback passthrough, profile-specific PQ rekey, pinned server
   identity, AEAD data records.
-- **Research path:** the GFW simulator and QUIC detection research under
+- **Research path:** the GFW simulator under
   [`../tests/gfw_sim/`](../tests/gfw_sim/) and
   [`../tests/gfw_simulator.rs`](../tests/gfw_simulator.rs).
-- **Experimental path:** an off-by-default UDP/QUIC fast plane (`[udp].enabled`
-  on both ends) is wired into the client/server runtimes for single-Connect
-  relays, mux-over-QUIC substreams, and `plx speed`'s optional QUIC run; there is
-  still no `--quic` CLI flag. When enabled, its QUIC client already emits a
-  Safari-27 H3-shaped ClientHello by default, but the plane stays off by default
-  and is not yet a production-ready operator mode.
 
 ## Metadata schema
 
@@ -51,7 +45,7 @@ rg -n "ML-KEM|ML-DSA|identity proof|sandwich rekey" README.md ParallaX-DeepWiki 
 | Binaries | `parallax`, `plx` | [`../src/main.rs`](../src/main.rs), [`../src/bin/plx.rs`](../src/bin/plx.rs), [`../Cargo.toml`](../Cargo.toml) |
 | Toolchain | Recent stable Rust. `Cargo.toml` declares Rust 1.89 as its minimum. | [`../Cargo.toml`](../Cargo.toml), [`../Cargo.lock`](../Cargo.lock) |
 | CLI commands | `check`, `keygen`, `crypto-self-test`, `serve`, `client`, `speed`, `netmatrix`, `bench`, `config-template`, `probe`, `init`, `seal` | [`../src/cli.rs`](../src/cli.rs), `plx --help` |
-| Default product transport | TCP with TLS-shaped camouflage records; experimental opt-in UDP/QUIC fast plane via `[udp].enabled` | [`../src/transport/tcp.rs`](../src/transport/tcp.rs), [`../src/transport/udp/`](../src/transport/udp/), [`Transport Layer`](Transport-Layer.md) |
+| Transport | TCP with TLS-shaped camouflage records | [`../src/transport/tcp.rs`](../src/transport/tcp.rs), [`Transport Layer`](Transport-Layer.md) |
 | Local ingress | Loopback-only SOCKS5 CONNECT | [`../src/client/socks.rs`](../src/client/socks.rs), [`Client Runtime & SOCKS5 Proxy`](Client-Runtime-&-SOCKS5-Proxy.md) |
 | Server probe behavior | Malformed, unauthorized, or partial traffic is relayed to fallback origin | [`../src/handshake/server.rs`](../src/handshake/server.rs), [`Server Runtime & Probing Resistance`](Server-Runtime-&-Probing-Resistance.md) |
 | Data plane | Inner AEAD records with a configured post-rekey suite policy and a 96-bit nonce | [`../src/config.rs`](../src/config.rs), [`../src/protocol/data.rs`](../src/protocol/data.rs), [`Session Key Derivation & AEAD Transport`](Session-Key-Derivation-&-AEAD-Transport.md) |
@@ -94,7 +88,7 @@ flowchart TD
 
   Validation --> Probe["Camouflage target probe"]
   Validation --> Bench["Protocol benchmarks"]
-  Validation --> GFW["GFW simulator and QUIC research"]
+  Validation --> GFW["GFW simulator"]
 ```
 
 ## Search-first index
@@ -110,9 +104,8 @@ flowchart TD
 | Authentication before data plane | `ClientHello.random`, `SessionID`, `PSK`, `X25519`, `replay cache` | [`ClientHello Authentication (PSK + X25519)`](<ClientHello-Authentication-(PSK-+-X25519).md>) |
 | PQ rekey and server identity | `ML-KEM`, `ML-DSA`, `identity proof`, `server key exchange`, `sandwich rekey` | [`Post-Quantum Cryptography (ML-KEM & ML-DSA)`](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md>) |
 | Encrypted records and relay payloads | `PX1C`, `PX1Q`, `PX1K`, `PX1S`, `ApplicationData`, `ChaCha20-Poly1305`, `AES-256-GCM` | [`Protocol Commands & Data Records`](Protocol-Commands-&-Data-Records.md) |
-| Performance or throughput evidence | `plx speed`, `runs`, `quic`, `plx bench`, `network evidence`, `benchmark`, `59 cases` | [`Probing & Benchmarking`](<Probing-&-Benchmarking.md>), [`Protocol Benchmarks`](Protocol-Benchmarks.md) |
-| Censorship model and QUIC notes | `GFW`, `JA3`, `JA4`, `active prober`, `QUIC Initial`, `research-only` | [`GFW Simulator & QUIC Research`](<GFW-Simulator-&-QUIC-Research.md>) |
-| Experimental QUIC fast plane internals | `[udp].enabled`, `mux-over-QUIC`, `0-RTT`, `BBR`, `origin splice`, `quic_marker` | [`QUIC Fast Plane`](QUIC-Fast-Plane.md), [`QUIC Origin-Splice & Active-Probing Resistance`](QUIC-Origin-Splice-&-Active-Probing-Resistance.md) |
+| Performance or throughput evidence | `plx speed`, `plx bench`, `network evidence`, `benchmark`, `59 cases` | [`Probing & Benchmarking`](<Probing-&-Benchmarking.md>), [`Protocol Benchmarks`](Protocol-Benchmarks.md) |
+| Censorship model | `GFW`, `JA3`, `JA4`, `active prober`, `research-only` | [`GFW Simulator`](GFW-Simulator.md) |
 | Machine-bound secret sealing | `plx seal`, `sealed bundle`, `host.key`, `KEK`, `machine-bind` | [`Secret Store & Sealed Configs`](Secret-Store-&-Sealed-Configs.md) |
 | Hand-rolled ML-DSA implementation | `ML-DSA-87`, `FIPS 204`, `PQClean`, `pqcrypto oracle`, `ACVP` | [`Hand-Rolled ML-DSA-87`](Hand-Rolled-ML-DSA-87.md) |
 | Terminology | `product path`, `fallback origin`, `camouflage`, `AEAD`, `sandwich rekey` | [`Glossary`](Glossary.md) |
@@ -123,7 +116,7 @@ flowchart TD
 |---|---|---|---|---|---|---|
 | `doc-id:index.deepwiki` | [`DeepWiki index`](README.md) | all | Reading paths, page index, maintenance rules. | Markdown tree | This page, [`Glossary`](Glossary.md) | index, reading path, navigation, knowledge base |
 | `doc-id:metadata.search` | This page | maintainer, reviewer | Search schema, page graph, source-to-doc mapping. | [`../Cargo.toml`](../Cargo.toml), [`../src/`](../src/), [`../tests/`](../tests/) | [`DeepWiki index`](README.md), [`Glossary`](Glossary.md) | metadata, graph, search, doc-id, source of truth |
-| `doc-id:overview.product` | [`ParallaX Overview`](ParallaX-Overview.md) | operator, reviewer | Product boundaries, threat model at a glance, TCP/TLS product path. | [`../src/cli.rs`](../src/cli.rs), [`../src/transport/tcp.rs`](../src/transport/tcp.rs) | [`Core Architecture`](Core-Architecture.md), [`Transport Layer`](Transport-Layer.md) | overview, product path, TCP, TLS, not QUIC |
+| `doc-id:overview.product` | [`ParallaX Overview`](ParallaX-Overview.md) | operator, reviewer | Product boundaries, threat model at a glance, TCP/TLS product path. | [`../src/cli.rs`](../src/cli.rs), [`../src/transport/tcp.rs`](../src/transport/tcp.rs) | [`Core Architecture`](Core-Architecture.md), [`Transport Layer`](Transport-Layer.md) | overview, product path, TCP, TLS |
 | `doc-id:operator.cli` | [`Getting Started & CLI Reference`](Getting-Started-&-CLI-Reference.md) | operator | Build, install, command surface, first run. | [`../src/cli.rs`](../src/cli.rs), [`../Cargo.toml`](../Cargo.toml) | [`Configuration Reference`](Configuration-Reference.md), [`Deployment`](Deployment.md) | plx, init, check, probe, speed, bench |
 | `doc-id:config.schema` | [`Configuration Reference`](Configuration-Reference.md) | operator, implementer | TOML fields, defaults, validation constraints. | [`../src/config.rs`](../src/config.rs), [`../src/cli.rs`](../src/cli.rs) | [`Getting Started & CLI Reference`](Getting-Started-&-CLI-Reference.md), [`Systemd Service & Security Hardening`](Systemd-Service-&-Security-Hardening.md) | parallax.toml, psk, authorized_sni, replay_cache_path |
 | `doc-id:architecture.core` | [`Core Architecture`](Core-Architecture.md) | implementer, reviewer | End-to-end topology and layer boundaries. | [`../src/lib.rs`](../src/lib.rs), [`../src/cli.rs`](../src/cli.rs) | [`Client Runtime & SOCKS5 Proxy`](Client-Runtime-&-SOCKS5-Proxy.md), [`Server Runtime & Probing Resistance`](Server-Runtime-&-Probing-Resistance.md) | topology, layer boundary, startup flow |
@@ -141,15 +134,12 @@ flowchart TD
 | `doc-id:camouflage.clienthello_builder` | [`ClientHello Builder & Browser Profiles`](ClientHello-Builder-&-Browser-Profiles.md) | implementer, researcher | Browser profile fields, GREASE, ALPN, extension ordering. | [`../src/tls/safari27.rs`](../src/tls/safari27.rs), [`../tests/fixtures/`](../tests/fixtures/) | [`TLS Camouflage Layer`](TLS-Camouflage-Layer.md), [`HTTP/2 Fingerprinting`](HTTP-2-Fingerprinting.md) | Safari 27, GREASE, ALPN, cipher suites, fixtures |
 | `doc-id:camouflage.safari_backend` | [`Stateful Safari TLS Camouflage Backend`](Stateful-Safari-TLS-Camouflage-Backend.md) | implementer | Stateful ClientHello construction and patched entropy slots. | [`../src/tls/safari27.rs`](../src/tls/safari27.rs), [`../src/tls/client_hello.rs`](../src/tls/client_hello.rs) | [`ClientHello Authentication (PSK + X25519)`](<ClientHello-Authentication-(PSK-+-X25519).md>), [`TLS Camouflage Layer`](TLS-Camouflage-Layer.md) | Safari TLS, random patching, entropy slots |
 | `doc-id:camouflage.http2` | [`HTTP/2 Fingerprinting`](HTTP-2-Fingerprinting.md) | implementer, researcher | HTTP/2 preface and browser-like fallback traffic hints. | [`../src/fingerprint/http2.rs`](../src/fingerprint/http2.rs), [`../tests/fixtures/`](../tests/fixtures/) | [`TLS Camouflage Layer`](TLS-Camouflage-Layer.md), [`Traffic Obfuscation`](Traffic-Obfuscation.md) | h2, HTTP/2 preface, ALPN, headers |
-| `doc-id:camouflage.http3` | [`HTTP/3 Fingerprint Façade`](HTTP-3-Fingerprint-Facade.md) | implementer, researcher | H3/QPACK codec façade: Safari-27 SETTINGS, control/encoder uni streams, request fields. | [`../src/fingerprint/http3.rs`](../src/fingerprint/http3.rs) | [`HTTP/2 Fingerprinting`](HTTP-2-Fingerprinting.md), [`QUIC Fast Plane`](QUIC-Fast-Plane.md) | h3, QPACK, SETTINGS, GREASE, uni stream |
 | `doc-id:traffic.obfuscation` | [`Traffic Obfuscation`](Traffic-Obfuscation.md) | operator, researcher | Padding, timing, cover traffic, and operational caveats. | [`../src/traffic.rs`](../src/traffic.rs), [`../src/config.rs`](../src/config.rs) | [`Padding & Timing Profiles`](<Padding-&-Timing-Profiles.md>), [`Cover Traffic`](Cover-Traffic.md) | padding, jitter, cover traffic, traffic profile |
 | `doc-id:traffic.padding_timing` | [`Padding & Timing Profiles`](<Padding-&-Timing-Profiles.md>) | operator, researcher | Padding and delay configuration semantics. | [`../src/traffic.rs`](../src/traffic.rs), [`../src/config.rs`](../src/config.rs) | [`Traffic Obfuscation`](Traffic-Obfuscation.md), [`Configuration Reference`](Configuration-Reference.md) | min_padding, max_padding, min_delay_ms, max_delay_ms |
 | `doc-id:traffic.cover` | [`Cover Traffic`](Cover-Traffic.md) | operator, researcher | Cover interval semantics and disabled-by-default stance. | [`../src/traffic.rs`](../src/traffic.rs) | [`Traffic Obfuscation`](Traffic-Obfuscation.md), [`Configuration Reference`](Configuration-Reference.md) | cover_min_interval_ms, cover_max_interval_ms, dummy traffic |
-| `doc-id:transport.index` | [`Transport Layer`](Transport-Layer.md) | implementer, operator | Transport boundaries: TCP default plus the experimental opt-in UDP/QUIC fast plane. | [`../src/transport/`](../src/transport/) | [`TCP Camouflage Transport`](TCP-Camouflage-Transport.md), [`GFW Simulator & QUIC Research`](<GFW-Simulator-&-QUIC-Research.md>) | TCP, transport, experimental UDP/QUIC, [udp].enabled, no --quic flag |
+| `doc-id:transport.index` | [`Transport Layer`](Transport-Layer.md) | implementer, operator | Transport boundaries. | [`../src/transport/`](../src/transport/) | [`TCP Camouflage Transport`](TCP-Camouflage-Transport.md), [`GFW Simulator`](GFW-Simulator.md) | TCP, transport, record leg |
 | `doc-id:transport.tcp` | [`TCP Camouflage Transport`](TCP-Camouflage-Transport.md) | implementer, operator | TCP socket tuning, relay buffers, lifecycle behavior. | [`../src/transport/tcp.rs`](../src/transport/tcp.rs), [`../src/client/runtime.rs`](../src/client/runtime.rs) | [`Transport Layer`](Transport-Layer.md), [`Client Runtime & SOCKS5 Proxy`](Client-Runtime-&-SOCKS5-Proxy.md) | TCP_NODELAY, keepalive, relay buffer, half-close |
-| `doc-id:transport.quic_plane` | [`QUIC Fast Plane`](QUIC-Fast-Plane.md) | implementer, reviewer | Experimental UDP/QUIC fast plane: clean-room QUIC, mux-over-QUIC, 0-RTT, BBR, H3 face. | [`../src/transport/udp/`](../src/transport/udp/), [`../src/tls/quic/`](../src/tls/quic/) | [`Transport Layer`](Transport-Layer.md), [`QUIC Origin-Splice & Active-Probing Resistance`](QUIC-Origin-Splice-&-Active-Probing-Resistance.md) | UDP, QUIC, fast plane, mux-over-QUIC, 0-RTT, BBR, [udp].enabled |
-| `doc-id:transport.quic_splice` | [`QUIC Origin-Splice & Active-Probing Resistance`](QUIC-Origin-Splice-&-Active-Probing-Resistance.md) | implementer, reviewer | QUIC origin-splice marker, replay guard, and the bounded ~50ms timing residual. | [`../src/crypto/quic_marker.rs`](../src/crypto/quic_marker.rs), [`../src/transport/udp/marker_replay.rs`](../src/transport/udp/marker_replay.rs), [`../src/transport/udp/quic/`](../src/transport/udp/quic/), [`../src/transport/udp/stable.rs`](../src/transport/udp/stable.rs) | [`QUIC Fast Plane`](QUIC-Fast-Plane.md), [`Replay Protection`](Replay-Protection.md) | origin splice, marker, active probing, DCID, 50ms residual |
-| `doc-id:validation.gfw_quic_research` | [`GFW Simulator & QUIC Research`](<GFW-Simulator-&-QUIC-Research.md>) | researcher, reviewer | Source-level DPI model and research-only QUIC detection. | [`../tests/gfw_simulator.rs`](../tests/gfw_simulator.rs), [`../tests/gfw_sim/`](../tests/gfw_sim/) | [`Probing & Benchmarking`](<Probing-&-Benchmarking.md>), [`Transport Layer`](Transport-Layer.md) | GFW, JA3, JA4, QUIC Initial, active prober |
+| `doc-id:validation.gfw_simulator` | [`GFW Simulator`](GFW-Simulator.md) | researcher, reviewer | Source-level DPI model. | [`../tests/gfw_simulator.rs`](../tests/gfw_simulator.rs), [`../tests/gfw_sim/`](../tests/gfw_sim/) | [`Probing & Benchmarking`](<Probing-&-Benchmarking.md>), [`Transport Layer`](Transport-Layer.md) | GFW, JA3, JA4, active prober |
 | `doc-id:validation.probe_bench` | [`Probing & Benchmarking`](<Probing-&-Benchmarking.md>) | operator, reviewer | When to use probe, speed, bench, tests. | [`../src/probe.rs`](../src/probe.rs), [`../src/speed.rs`](../src/speed.rs), [`../src/bench.rs`](../src/bench.rs) | [`Camouflage Target Probe`](Camouflage-Target-Probe.md), [`Protocol Benchmarks`](Protocol-Benchmarks.md) | probe, speed, bench, validation, evidence |
 | `doc-id:validation.probe` | [`Camouflage Target Probe`](Camouflage-Target-Probe.md) | operator | Fallback-origin suitability checks and score interpretation. | [`../src/probe.rs`](../src/probe.rs), [`../src/cli.rs`](../src/cli.rs) | [`Getting Started & CLI Reference`](Getting-Started-&-CLI-Reference.md), [`Deployment`](Deployment.md) | plx probe, fallback origin, TLS 1.3, ALPN |
 | `doc-id:validation.benchmarks` | [`Protocol Benchmarks`](Protocol-Benchmarks.md) | reviewer, maintainer | Fixed CPU benchmark suite and result interpretation. | [`../src/bench.rs`](../src/bench.rs) | [`Probing & Benchmarking`](<Probing-&-Benchmarking.md>), [`Protocol Commands & Data Records`](Protocol-Commands-&-Data-Records.md) | 59 cases, quick, JSON, CPU benchmark |
@@ -178,9 +168,6 @@ flowchart TD
 | [`../src/fingerprint/http2.rs`](../src/fingerprint/http2.rs) | [`HTTP/2 Fingerprinting`](HTTP-2-Fingerprinting.md) | [`ClientHello Builder & Browser Profiles`](ClientHello-Builder-&-Browser-Profiles.md) |
 | [`../src/protocol/command.rs`](../src/protocol/command.rs), [`../src/protocol/data.rs`](../src/protocol/data.rs) | [`Protocol Commands & Data Records`](Protocol-Commands-&-Data-Records.md) | [`Session Key Derivation & AEAD Transport`](Session-Key-Derivation-&-AEAD-Transport.md) |
 | [`../src/transport/tcp.rs`](../src/transport/tcp.rs) | [`TCP Camouflage Transport`](TCP-Camouflage-Transport.md), [`Transport Layer`](Transport-Layer.md) | [`Deployment`](Deployment.md) |
-| [`../src/transport/udp/`](../src/transport/udp/) (incl. `quic/`), [`../src/tls/quic/`](../src/tls/quic/) | [`QUIC Fast Plane`](QUIC-Fast-Plane.md) | [`QUIC Origin-Splice & Active-Probing Resistance`](QUIC-Origin-Splice-&-Active-Probing-Resistance.md), [`Transport Layer`](Transport-Layer.md), [`Configuration Reference`](Configuration-Reference.md) |
-| [`../src/crypto/quic_marker.rs`](../src/crypto/quic_marker.rs), [`../src/transport/udp/marker_replay.rs`](../src/transport/udp/marker_replay.rs), [`../src/transport/udp/stable.rs`](../src/transport/udp/stable.rs) | [`QUIC Origin-Splice & Active-Probing Resistance`](QUIC-Origin-Splice-&-Active-Probing-Resistance.md) | [`Replay Protection`](Replay-Protection.md), [`QUIC Fast Plane`](QUIC-Fast-Plane.md) |
-| [`../src/fingerprint/http3.rs`](../src/fingerprint/http3.rs) | [`HTTP/3 Fingerprint Façade`](HTTP-3-Fingerprint-Facade.md) | [`HTTP/2 Fingerprinting`](HTTP-2-Fingerprinting.md), [`QUIC Fast Plane`](QUIC-Fast-Plane.md) |
 | [`../src/crypto/mldsa/`](../src/crypto/mldsa/) | [`Hand-Rolled ML-DSA-87`](Hand-Rolled-ML-DSA-87.md) | [`Post-Quantum Cryptography (ML-KEM & ML-DSA)`](<Post-Quantum-Cryptography-(ML-KEM-&-ML-DSA).md>), [`Cryptographic Subsystems`](Cryptographic-Subsystems.md) |
 | [`../src/secret_store.rs`](../src/secret_store.rs) | [`Secret Store & Sealed Configs`](Secret-Store-&-Sealed-Configs.md) | [`Configuration Reference`](Configuration-Reference.md), [`Systemd Service & Security Hardening`](Systemd-Service-&-Security-Hardening.md) |
 | [`../src/netmatrix.rs`](../src/netmatrix.rs) | [`Probing & Benchmarking`](<Probing-&-Benchmarking.md>) | [`Getting Started & CLI Reference`](Getting-Started-&-CLI-Reference.md) |
@@ -190,7 +177,7 @@ flowchart TD
 | [`../src/bench.rs`](../src/bench.rs) | [`Protocol Benchmarks`](Protocol-Benchmarks.md) | [`Probing & Benchmarking`](<Probing-&-Benchmarking.md>) |
 | [`../src/process_hardening.rs`](../src/process_hardening.rs) | [`Systemd Service & Security Hardening`](Systemd-Service-&-Security-Hardening.md) | [`Configuration Reference`](Configuration-Reference.md) |
 | [`../scripts/deploy-vps.sh`](../scripts/deploy-vps.sh) | [`Deployment`](Deployment.md), [`VPS Deployment Script`](VPS-Deployment-Script.md) | [`Systemd Service & Security Hardening`](Systemd-Service-&-Security-Hardening.md) |
-| [`../tests/gfw_simulator.rs`](../tests/gfw_simulator.rs), [`../tests/gfw_sim/`](../tests/gfw_sim/) | [`GFW Simulator & QUIC Research`](<GFW-Simulator-&-QUIC-Research.md>) | [`Probing & Benchmarking`](<Probing-&-Benchmarking.md>) |
+| [`../tests/gfw_simulator.rs`](../tests/gfw_simulator.rs), [`../tests/gfw_sim/`](../tests/gfw_sim/) | [`GFW Simulator`](GFW-Simulator.md) | [`Probing & Benchmarking`](<Probing-&-Benchmarking.md>) |
 
 ## Freshness and drift checks
 
@@ -266,7 +253,7 @@ if missing:
 print('all local markdown links resolve')
 PY
 
-rg -n "QUIC-Transport|ParallaxDeepWiki|blob/[0-9a-f]{7}|Devin" \
+rg -n "ParallaxDeepWiki|blob/[0-9a-f]{7}|Devin" \
   README.md ParallaX-DeepWiki --glob '!Documentation-Metadata-Search-Graph.md' || true
 rg -n "\.\./docs/" README.md ParallaX-DeepWiki \
   --glob '!Documentation-Metadata-Search-Graph.md' || true
@@ -277,8 +264,5 @@ Use this interpretation:
 - Root deployment material should link to [`Deployment`](Deployment.md) or the
   root deployment file deliberately, not through stale prose copied from older
   docs.
-- The `--quic` spelling should appear only as a negative statement that the CLI has no
-  such flag; the experimental UDP/QUIC fast plane is configured via `[udp].enabled`,
-  not a CLI flag.
 - A parent-level docs-directory reference should not appear unless a real
   documentation directory exists again.

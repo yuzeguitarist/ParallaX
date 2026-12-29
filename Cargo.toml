@@ -20,11 +20,6 @@ stubbing = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(kani)'] }
 
 [features]
-# (No Safari-QUIC feature gate: the Safari-27 H3 ClientHello carrier — the
-# clean-room QUIC + TLS stack (`src/transport/udp/quic` + `src/tls/quic`) — is the
-# DEFAULT QUIC client backend in `udp::client_config`. The QUIC plane itself is
-# gated at the config level by `[udp].enabled = false`, which is the real off-switch.)
-
 # `dudect`: gate for the bounded wall-clock timing regression experiment of the
 # inbound-reject path (src/handshake/server.rs, `mod tests`). It runs a
 # dudect-style Welch t-test over ~1e5–1e6 timed samples per reject shape, which is
@@ -44,11 +39,6 @@ base64 = "0.22"
 bytes = "1"
 aes-gcm = "0.10"
 chacha20poly1305 = { version = "0.10", features = ["alloc"] }
-# Independent RustCrypto QUIC header-protection oracles (RFC 9001 §5.4).
-# The runtime header-protection keys and masks use AWS-LC.
-aes = "0.8"
-chacha20 = "0.9"
-cipher = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
 fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256f"] }
 flate2 = "1"
@@ -110,8 +100,8 @@ sha2 = { version = "0.10", features = ["asm"] }
 seccompiler = "=0.5.0"
 
 [dev-dependencies]
-# Test-only TLS 1.3 / QUIC server oracle (loopback camouflage origins and HRR/retry
-# conformance fixtures). Production TLS and QUIC engines are clean-room in `src/tls/`.
+# Test-only TLS 1.3 server oracle (loopback camouflage origins and HRR/retry
+# conformance fixtures). The production TLS engine is clean-room in `src/tls/`.
 rustls = { version = "=0.23.46", features = ["std", "aws_lc_rs"] }
 tempfile = "3"
 # Test-only: enables tokio's paused-clock controls (`time::pause`/`advance`,
@@ -128,8 +118,6 @@ serde_json = "1"
 hex = "0.4"
 # Crypto used exclusively by the GFW simulator (tests/gfw_sim/):
 # - md-5: JA3 fingerprint hash (matches the original JA3 spec)
-# (`aes`/`cipher` moved to [dependencies] — the hand-written QUIC TLS engine uses
-#  them for header protection; the simulator still sees them as normal deps.)
 md-5 = "0.10"
 
 [profile.profiling]

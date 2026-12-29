@@ -8,8 +8,7 @@ import check_spec
 class RegistryTests(unittest.TestCase):
     def setUp(self):
         self.spec = (check_spec.ROOT / "SPEC.md").read_text()
-        self.sources = {path: (check_spec.ROOT / path).read_text()
-                        for path in (check_spec.COMMAND, check_spec.TICKET)}
+        self.sources = {check_spec.COMMAND: (check_spec.ROOT / check_spec.COMMAND).read_text()}
 
     def test_current_registry_matches(self):
         self.assertGreater(check_spec.check(self.spec, self.sources), 16)
@@ -43,16 +42,11 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SPEC disagrees"):
             check_spec.check(self.spec.replace(current, current.replace("96", "97")), self.sources)
 
-    def test_ticket_and_jitter_bound_drift_is_rejected(self):
-        for name, value in [("MIN_SEALED_TICKET_LEN", 157),
-                            ("MAX_SEALED_TICKET_LEN", 160),
-                            ("SHAPED_RECORD_SIZE_JITTER", 96)]:
-            with self.subTest(name=name):
-                current = f"{name} = {value}"
-                self.assertIn(current, self.spec)
-                with self.assertRaisesRegex(ValueError, "SPEC disagrees"):
-                    check_spec.check(self.spec.replace(current, f"{name} = {value + 1}"),
-                                     self.sources)
+    def test_jitter_prose_drift_is_rejected(self):
+        current = "SHAPED_RECORD_SIZE_JITTER = 96"
+        self.assertIn(current, self.spec)
+        with self.assertRaisesRegex(ValueError, "SPEC disagrees"):
+            check_spec.check(self.spec.replace(current, "SHAPED_RECORD_SIZE_JITTER = 97"), self.sources)
 
     def test_missing_duplicate_or_incorrect_magic_is_rejected(self):
         row = '| `PX1C` | `50 58 31 43` |'

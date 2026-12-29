@@ -2,8 +2,7 @@
 use libfuzzer_sys::fuzz_target;
 use parallax::protocol::command::{
     ConnectRequest, FramedChunk, FramedReassembler, PqRekeyRequest, ServerIdentityChunk,
-    ServerIdentityProof, ServerKeyExchange, SpeedTestAck, SpeedTestRequest, UdpDecline, UdpOffer,
-    UdpProbeAck, UdpRequest,
+    ServerIdentityProof, ServerKeyExchange, SpeedTestAck, SpeedTestRequest,
 };
 
 // All protocol/command.rs wire codecs. Every decoder enforces canonical strict
@@ -11,11 +10,7 @@ use parallax::protocol::command::{
 // A fired assert means a non-canonical codec (a real bug), not a false positive.
 //
 // rt_eq! covers codecs whose encode() returns Result; rt_eq_vec! covers those
-// returning Vec<u8> directly (SpeedTestAck + the TUDP-negotiation codecs). The
-// UDP codecs (UdpOffer/UdpProbeAck/UdpRequest/UdpDecline) were added with PR#19
-// but had been LEFT OUT of this selector — their decode/encode sat at 0% fuzz
-// coverage. Wiring them in here closes that blind spot; the fuzzer grows their
-// corpus from zero.
+// returning Vec<u8> directly (SpeedTestAck).
 macro_rules! rt_eq {
     ($t:ty, $b:expr) => {{
         if let Ok(v1) = <$t>::decode($b) {
@@ -112,18 +107,14 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let (sel, body) = (data[0], &data[1..]);
-    match sel % 12 {
+    match sel % 8 {
         0 => rt_eq!(ConnectRequest, body),
         1 => rt_eq!(PqRekeyRequest, body),
         2 => rt_ske(body),
         3 => rt_eq!(ServerIdentityProof, body),
         4 => rt_eq!(ServerIdentityChunk, body),
         5 => rt_eq!(SpeedTestRequest, body),
-        6 => rt_eq!(UdpOffer, body),
-        7 => rt_eq_vec!(SpeedTestAck, body),
-        8 => rt_eq_vec!(UdpProbeAck, body),
-        9 => rt_eq_vec!(UdpRequest, body),
-        10 => rt_framed(body),
-        _ => rt_eq_vec!(UdpDecline, body),
+        6 => rt_eq_vec!(SpeedTestAck, body),
+        _ => rt_framed(body),
     }
 });

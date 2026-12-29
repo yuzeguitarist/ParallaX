@@ -1,7 +1,7 @@
 name: miri
 
 # Nightly Miri (undefined-behavior interpreter) over the FFI-free pure-logic
-# modules: the QUIC varint/frame codecs, the padding math, and the protocol command
+# modules: the padding math and the protocol command
 # codecs -- the untrusted-input parsers and arithmetic where a UB bug (OOB
 # slice, integer-overflow-derived index, invalid-value transmute) would be most
 # dangerous. The crypto, TLS-record and relay paths call FFI or network syscalls,
@@ -16,8 +16,6 @@ on:
   pull_request:
     branches: [main, master]
     paths:
-      - 'src/transport/udp/quic/varint.rs'
-      - 'src/transport/udp/quic/frame.rs'
       - 'src/traffic.rs'
       - 'src/protocol/command.rs'
       - '.github/workflows/miri.yml'
@@ -25,8 +23,6 @@ on:
   push:
     branches: [main, master]
     paths:
-      - 'src/transport/udp/quic/varint.rs'
-      - 'src/transport/udp/quic/frame.rs'
       - 'src/traffic.rs'
       - 'src/protocol/command.rs'
       - '.github/workflows/miri.yml'
@@ -57,10 +53,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - module: QUIC varint
-            filter: 'transport::udp::quic::varint::'
-          - module: QUIC frame
-            filter: 'transport::udp::quic::frame::'
           - module: traffic
             filter: 'traffic::'
           - module: protocol command

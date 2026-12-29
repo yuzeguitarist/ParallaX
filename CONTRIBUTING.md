@@ -89,9 +89,7 @@ Notes:
 
 The current product path is intentionally narrow: local SOCKS5 ingress, a
 TCP/TLS Safari-shaped camouflage transport, ClientHello-embedded authentication,
-fallback passthrough, and a post-quantum-rekeyed AEAD data plane. The UDP/QUIC
-fast plane is **experimental and off by default** (`[udp].enabled = false`); the
-TCP path must stay byte-identical whether or not it is enabled.
+fallback passthrough, and a post-quantum-rekeyed AEAD data plane.
 
 Before proposing a feature, ask whether it fits that boundary. Changes that add
 speculative configurability, or that widen the gap between ParallaX traffic and a

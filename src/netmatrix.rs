@@ -34,7 +34,7 @@ use tokio::time::{sleep_until, Instant};
 
 use crate::config::{Config, Mode};
 use crate::crypto::pq::PqMode;
-use crate::speed::{self, SpeedReport, TransportRun};
+use crate::speed::{self, SpeedReport};
 
 /// One network-impairment profile applied symmetrically to both directions.
 #[derive(Debug, Clone, Copy)]
@@ -238,10 +238,7 @@ pub async fn run(config: Config, json: bool) -> anyhow::Result<()> {
     for imp in MATRIX {
         let (shaper_addr, shaper) = spawn_shaper(upstream.clone(), *imp).await?;
 
-        // The shaper terminates and forwards TCP. A UDP probe would target
-        // the loopback shaper's address and never traverse the shaped path.
         let mut cell_config = config.clone();
-        cell_config.udp.enabled = false;
         if let Some(client) = cell_config.client.as_mut() {
             client.server_addr = shaper_addr.to_string();
         }
@@ -275,31 +272,18 @@ fn render_text(upstream: &str, cells: &[NetCell]) -> String {
             .bandwidth_mbit
             .map(|m| m.to_string())
             .unwrap_or_else(|| "inf".to_string());
-        // `speed::run` always measures TCP, so `primary_run()` is `Some` for any
-        // report it produced; the `None` arm only guards an externally-built
-        // report with empty `runs` (the fields are public) so the renderer
-        // degrades to an ERROR row instead of panicking.
         match &cell.outcome {
-            Ok(report) => match report.primary_run() {
-                Some(run) => {
-                    let _ = writeln!(
-                        out,
-                        "{:<18} {:>9} {:>12} {:>14.2} {:>14.2}",
-                        cell.imp.label,
-                        cell.imp.rtt_ms,
-                        bw,
-                        run.download.summary.median_mbps,
-                        run.upload.summary.median_mbps,
-                    );
-                }
-                None => {
-                    let _ = writeln!(
-                        out,
-                        "{:<18} {:>9} {:>12}  ERROR: speed report has no transport runs",
-                        cell.imp.label, cell.imp.rtt_ms, bw
-                    );
-                }
-            },
+            Ok(report) => {
+                let _ = writeln!(
+                    out,
+                    "{:<18} {:>9} {:>12} {:>14.2} {:>14.2}",
+                    cell.imp.label,
+                    cell.imp.rtt_ms,
+                    bw,
+                    report.run.download.summary.median_mbps,
+                    report.run.upload.summary.median_mbps,
+                );
+            }
             Err(err) => {
                 let _ = writeln!(
                     out,
@@ -325,19 +309,8 @@ fn render_json(upstream: &str, cells: &[NetCell]) -> String {
             .bandwidth_mbit
             .map(|m| m.to_string())
             .unwrap_or_else(|| "null".to_string());
-        // Flatten "speed failed" and "report has no transport runs" into one
-        // error arm so the emitted cell shape stays consistent. `speed::run`
-        // always measures TCP, so the empty-runs case only guards an
-        // externally-built report (the fields are public).
-        let outcome: Result<(&SpeedReport, &TransportRun), &str> = match &cell.outcome {
-            Ok(report) => report
-                .primary_run()
-                .map(|run| (report, run))
-                .ok_or("speed report has no transport runs"),
-            Err(err) => Err(err.as_str()),
-        };
-        match outcome {
-            Ok((report, run)) => {
+        match &cell.outcome {
+            Ok(report) => {
                 let _ = writeln!(out, "    {{");
                 // The MATRIX labels are static and escape-free today; routing
                 // them through json_escape keeps the emitter consistent with
@@ -357,12 +330,12 @@ fn render_json(upstream: &str, cells: &[NetCell]) -> String {
                 let _ = writeln!(
                     out,
                     "      \"download_median_mbps\": {},",
-                    json_f64(run.download.summary.median_mbps, 4)
+                    json_f64(report.run.download.summary.median_mbps, 4)
                 );
                 let _ = writeln!(
                     out,
                     "      \"upload_median_mbps\": {}",
-                    json_f64(run.upload.summary.median_mbps, 4)
+                    json_f64(report.run.upload.summary.median_mbps, 4)
                 );
                 let _ = writeln!(out, "    }}{comma}");
             }
@@ -552,8 +525,8 @@ server_identity_public_key = ""
     /// untouched.
     fn sample_report() -> SpeedReport {
         use crate::speed::{
-            DirectionReport, DirectionSummary, PhaseMeasurement, SpeedPlan, TrafficEvidence,
-            Transport, TransportRun,
+            DirectionReport, DirectionSummary, PhaseMeasurement, SpeedPlan, SpeedRun,
+            TrafficEvidence,
         };
         let summary = |median: f64| DirectionSummary {
             sample_count: 1,
@@ -596,13 +569,12 @@ server_identity_public_key = ""
                 bytes: 0,
                 elapsed: Duration::from_millis(42),
             },
-            runs: vec![TransportRun {
-                transport: Transport::Tcp,
+            run: SpeedRun {
                 warmup_download: zero,
                 warmup_upload: zero,
                 download: dir(123.5),
                 upload: dir(67.25),
-            }],
+            },
         }
     }
 
@@ -721,25 +693,6 @@ server_identity_public_key = ""
     }
 
     #[test]
-    fn renderers_degrade_to_error_for_empty_runs_report() {
-        // An externally-built SpeedReport with empty `runs` (public fields)
-        // must render as an error cell in both formats, not panic.
-        let mut report = sample_report();
-        report.runs.clear();
-        let cells = vec![NetCell {
-            imp: MATRIX[0],
-            outcome: Ok(report),
-        }];
-
-        let text = render_text("vps.example:443", &cells);
-        assert!(text.contains("ERROR: speed report has no transport runs"));
-
-        let json = render_json("vps.example:443", &cells);
-        assert!(json.contains("\"error\": \"speed report has no transport runs\""));
-        assert!(!json.contains("download_median_mbps"));
-    }
-
-    #[test]
     fn json_f64_emits_null_for_non_finite() {
         assert_eq!(json_f64(1.5, 4), "1.5000");
         assert_eq!(json_f64(42.0, 3), "42.000");
@@ -754,8 +707,8 @@ server_identity_public_key = ""
         // renderer. It must emit `null` instead of `NaN`/`inf` so the document
         // stays valid JSON for strict parsers.
         let mut report = sample_report();
-        report.runs[0].download.summary.median_mbps = f64::NAN;
-        report.runs[0].upload.summary.median_mbps = f64::INFINITY;
+        report.run.download.summary.median_mbps = f64::NAN;
+        report.run.upload.summary.median_mbps = f64::INFINITY;
         let cells = vec![NetCell {
             imp: MATRIX[0],
             outcome: Ok(report),

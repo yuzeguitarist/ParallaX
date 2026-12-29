@@ -8,7 +8,7 @@ worktrees. Baseline: `cargo test --locked --lib -j 4` passed 1,248 tests, with
 42 ignored tests, before implementation.
 
 The requested controls supplement the existing fuzz, Kani, Miri, constant-time,
-cryptographic differential, browser-fixture, QUIC simulation and real TLS tests.
+cryptographic differential, browser-fixture and real TLS tests.
 No combination of these tools proves universal memory safety, censorship
 indistinguishability, absence of vulnerabilities, or OpenSSF/SLSA certification.
 A tool exit code must identify the tested source, configuration, workload and
@@ -20,15 +20,13 @@ The TCP product path consists of a loopback SOCKS5 listener, a Safari-shaped
 ClientHello carrying PSK/X25519 authentication, real origin TLS certificate
 verification, transcript-bound ML-KEM/X25519 rekey plus ML-DSA server identity,
 and authenticated record/stream relay. Unauthenticated traffic follows the
-fallback origin path. The experimental QUIC/H3 path is disabled by default;
-it has a separate marker, exporter-bound admission, stream lifecycle, replay
-and flow-control surface. Configuration secrets, journal persistence, native
+fallback origin path.
+Configuration secrets, journal persistence, native
 crypto/syscalls, deployment and release automation are additional boundaries.
 
 Read sources include `SPEC.md`, `README.md`, `SECURITY.md`, the client/server
 runtimes, `crypto/{auth,session,replay,parallel}.rs`, `handshake/source_limit.rs`,
-`protocol/{command,data}.rs`, TLS record/camouflage code, QUIC endpoint/offload/
-netsim, the three existing Cargo workspaces, and current Actions workflows.
+`protocol/{command,data}.rs`, TLS record/camouflage code, the three existing Cargo workspaces, and current Actions workflows.
 Source implementation takes precedence where older descriptive prose differs.
 
 ## Design decisions after adversarial review

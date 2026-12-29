@@ -106,16 +106,15 @@ jobs:
   # Full networked end-to-end lab on Linux.
   # ---------------------------------------------------------------------------
   linux-e2e:
-    name: linux e2e (${{ matrix.transport }}${{ matrix.profile_group != 'full' && format(', {0}', matrix.profile_group) || '' }})
+    name: linux e2e${{ matrix.profile_group != 'full' && format(' ({0})', matrix.profile_group) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Build and run independently of the three-OS smoke tests. PRs run each
-    # transport's two profile groups concurrently. Scheduled and manual runs
+    # Build and run independently of the three-OS smoke tests. PRs run the
+    # two profile groups concurrently. Scheduled and manual runs
     # exercise the entire profile ladder in order against one server.
     strategy:
       fail-fast: false
       matrix:
-        transport: [tcp, quic]
         profile_group: ${{ fromJSON(github.event_name == 'pull_request' && '["fast-links", "slow-links"]' || '["full"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -137,19 +136,13 @@ jobs:
         working-directory: ci/gfw-lab
         run: cargo build --release --locked
 
-      # The extra loopback address 127.0.0.2 is used in QUIC mode so the MITM box
-      # can own the advertised UDP port without colliding with the server.
-      - name: Enable loopback alias 127.0.0.2
-        run: sudo ip addr add 127.0.0.2/8 dev lo || true
-
-      - name: Run the GFW lab (${{ matrix.transport }})
+      - name: Run the GFW lab
         env:
           PLX: ${{ github.workspace }}/target/release/plx
           LAB_BIN_DIR: ${{ github.workspace }}/ci/gfw-lab/target/release
-          TRANSPORT: ${{ matrix.transport }}
           PROFILE_GROUP: ${{ matrix.profile_group }}
-          FAST_LINKS: ${{ matrix.transport == 'quic' && 'perfect mobile_4g' || 'perfect broadband mobile_4g' }}
-          SLOW_LINKS: ${{ matrix.transport == 'quic' && 'lossy' || 'mobile_3g transpacific' }}
+          FAST_LINKS: perfect broadband mobile_4g
+          SLOW_LINKS: mobile_3g transpacific
           FALLBACK_HOST: www.cloudflare.com
           FALLBACK_PORT: "443"
           WORKDIR: ${{ github.workspace }}/lab-artifacts
@@ -189,11 +182,11 @@ jobs:
       - name: Summarize verdict
         if: always()
         env:
-          LAB_LABEL: ${{ matrix.transport }}${{ matrix.profile_group != 'full' && format(', {0}', matrix.profile_group) || '' }}
+          PROFILE_GROUP: ${{ matrix.profile_group }}
         run: |
           report="$GITHUB_WORKSPACE/lab-artifacts/lab-report.json"
           if [ -f "$report" ]; then
-            printf '### GFW lab (%s)\n' "$LAB_LABEL" >> "$GITHUB_STEP_SUMMARY"
+            printf '### GFW lab (%s)\n' "$PROFILE_GROUP" >> "$GITHUB_STEP_SUMMARY"
             python3 - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
           d = json.load(open(sys.argv[1]))
@@ -217,7 +210,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gfw-lab-${{ matrix.transport }}${{ matrix.profile_group != 'full' && format('-{0}', matrix.profile_group) || '' }}
+          name: gfw-lab-${{ matrix.profile_group }}
           path: |
             lab-artifacts/*.json
             lab-artifacts/*.log

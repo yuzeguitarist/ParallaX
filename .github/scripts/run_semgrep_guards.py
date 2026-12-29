@@ -12,20 +12,16 @@ from time import monotonic
 
 
 SHARDS = {
-    "key-phase": ("check_quic_key_phase.py",),
-    "ack-mux": (
+    "mux": (
         "check_client_activation.py",
         "check_tls_drain.py",
-        "check_quic_ack.py",
-        "check_peer_ack.py",
         "check_mux_coalescing.py",
         "check_client_mux_tail.py",
         "check_mux_record_planning.py",
     ),
-    "packets-buffers": (
+    "buffers": (
         "check_crypto_rules.py",
         "check_mldsa_buffers.py",
-        "check_quic_packet_guards.py",
         "check_mux_receipts.py",
         "check_replay_persistence.py",
     ),
@@ -43,11 +39,6 @@ RUST_INPUTS = {
     # ENCODER_SCOPES contains observation labels, all evaluated on server.rs.
     "check_mux_record_planning.py": {"src/bench.rs", "src/config.rs", "src/handshake/server.rs"},
     "check_mux_receipts.py": {"src/client/runtime.rs", "src/handshake/server.rs", "src/protocol/command.rs"},
-    "check_peer_ack.py": {"src/transport/udp/quic/conn.rs", "src/transport/udp/quic/transport_params.rs"},
-    "check_quic_ack.py": {"src/transport/udp/quic/conn.rs"},
-    "check_quic_key_phase.py": {"src/tls/quic/suite.rs", "src/transport/udp/quic/conn.rs",
-                                "src/transport/udp/quic/spaces.rs"},
-    "check_quic_packet_guards.py": {"src/transport/udp/quic/conn.rs"},
     "check_replay_persistence.py": {"src/crypto/replay.rs"},
     "check_tls_drain.py": {"src/tls/safari27.rs"},
 }

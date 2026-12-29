@@ -280,7 +280,7 @@ def correlate(path, bin_ms, max_lag_ms):
                   ingress_vantage=document["ingress_vantage"], egress_vantage=document["egress_vantage"],
                   limitations=["Scores measure this two-vantage detector, not resistance to correlation attacks.",
                                "Each trace is normalized to its first application record; lag is relative origin alignment, not network latency.",
-                               "TLS-record bytes omit TCP/QUIC packet headers, retransmissions and non-TLS traffic.",
+                               "TLS-record bytes omit TCP packet headers, retransmissions and non-TLS traffic.",
                                "Pair ground truth and independent collection require external provenance review."])
 
 

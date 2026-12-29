@@ -24,9 +24,8 @@ dashboard. No SSH, no professional knowledge, no per-box config.
 
 ### 1. Pick the commit
 
-This campaign is pinned to **`d240e663`**. It schedules all 18 fuzz targets in
-`fuzz/Cargo.toml`, incl. the TUDP targets, `mldsa_verify`, and the H3/QPACK
-targets. To run a different commit, substitute its SHA
+This campaign is pinned to **`d240e663`**. It schedules the fuzz targets of
+`lib/shard-table.sh`. To run a different commit, substitute its SHA
 everywhere below **and** in the paste line — the Release tag, the bootstrap URL,
 and every box's checkout all key off it.
 
@@ -146,9 +145,9 @@ The shard table inside the bootstrap derives the per-box plan from the node-id
 (caps are loose backstops; real RSS is far lower):
 
 - **box-a** — sanitizer `address` (parsers; catches OOB/UAF/leaks):
-  `server_decide_inbound`, `tls_client_hello`, `tls_server_hello`, `client_hello_auth`, `tls_compressed_cert`, `socks_connect_request`, `h3_frame_decode`, `h3_settings_parse`, `h3_qpack_field_section`.
+  `server_decide_inbound`, `tls_client_hello`, `tls_server_hello`, `client_hello_auth`, `tls_compressed_cert`, `socks_connect_request`.
 - **box-b** — sanitizer `none`, `RUSTFLAGS=-C overflow-checks=on` (codecs/arithmetic; catches overflow, runs faster):
-  `mux_frame`, `data_record_open`, `http2_frame_header`, `command_codecs`, `replay_journal`, `udp_envelope`, `udp_reorder`, `replay_dedup`, `mldsa_verify`.
+  `mux_frame`, `data_record_open`, `http2_frame_header`, `command_codecs`, `replay_journal`, `replay_dedup`, `mldsa_verify`.
 
 Each target runs as **one in-process fuzzer** (no `-jobs`/`-workers`/`-fork`, which
 can hide crashes); box parallelism comes from running several such units. Corpus

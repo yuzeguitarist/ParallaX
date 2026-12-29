@@ -56,9 +56,7 @@ pub enum TcpResetReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpDropReason {
-    QuicSniBlocklist,
-    QuicInitialDecryptFailed,
-    QuicTimingAnomaly,
+    DnsBlocklist,
     ResidualBlock,
 }
 
@@ -155,7 +153,6 @@ pub struct BlockingPolicy {
     pub enforce_dl_classifier: bool,
     pub enforce_regional_firewall: bool,
     pub enforce_cross_flow: bool,
-    pub enforce_quic_timing: bool,
     pub enforce_maat_rules: bool,
     pub residual_block_seconds: u64,
 }
@@ -176,7 +173,6 @@ impl Default for BlockingPolicy {
             enforce_dl_classifier: true,
             enforce_regional_firewall: true,
             enforce_cross_flow: true,
-            enforce_quic_timing: true,
             enforce_maat_rules: true,
             residual_block_seconds: 180,
         }
@@ -199,7 +195,6 @@ impl BlockingPolicy {
             enforce_dl_classifier: false,
             enforce_regional_firewall: false,
             enforce_cross_flow: false,
-            enforce_quic_timing: false,
             enforce_maat_rules: false,
             residual_block_seconds: 0,
         }
@@ -269,7 +264,6 @@ mod tests {
         assert!(!p.enforce_dl_classifier);
         assert!(!p.enforce_regional_firewall);
         assert!(!p.enforce_cross_flow);
-        assert!(!p.enforce_quic_timing);
         assert!(!p.enforce_maat_rules);
     }
 }

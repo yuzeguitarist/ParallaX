@@ -16,7 +16,7 @@ from test_select_pr_checks import DOC, SOURCE, TARGET, GitSelectorFixture, modif
 
 
 FULL = full_plan()
-RUST = {"test", "clippy", "gfw_sim", "kani/core", "kani/quic-conn", "kani/quic-params", "kani/crypto-buffers"}
+RUST = {"test", "clippy", "gfw_sim", "kani/core", "kani/crypto-buffers"}
 ALL = RUST | {"wiki", "audit"}
 REF = "refs/pull/42/merge"
 
@@ -115,16 +115,19 @@ class HistoryTests(GitSelectorFixture):
         first = run_record(1, self.revision(SOURCE, "code"))
         second = run_record(2, self.revision(DOC, "first edit"))
         current = self.revision(DOC, "second edit")
-        jobs = {1: [job(first, f"kani / kani ({name})", reuse.PROOF) for name in reuse.KANI_SHARDS],
-                2: [job(second, "kani / kani (core)", result="skipped"),
-                    job(second, "kani / kani (quic-conn)", reuse.PROOF, result="failure"),
-                    job(second, "kani / kani (quic-params)", result="cancelled"),
-                    job(second, "kani / kani (crypto-buffers)"),
-                    job(second, "gfw-sim", "cargo test --test gfw_simulator")]}
-        self.assertEqual(self.replay(current, [first, second], jobs),
-                         {"kani/core": 1, "kani/quic-params": 1, "gfw_sim": 2})
-        jobs[2][2]["steps"] = [{"name": reuse.PROOF, "conclusion": "failure"}]
-        self.assertEqual(self.replay(current, [first, second], jobs), {"kani/core": 1, "gfw_sim": 2})
+        for outcome, kept in (
+            (job(second, "kani / kani (crypto-buffers)", reuse.PROOF, result="failure"), {}),
+            (job(second, "kani / kani (crypto-buffers)", result="cancelled"), {"kani/crypto-buffers": 1}),
+            (job(second, "kani / kani (crypto-buffers)"), {}),
+            ({**job(second, "kani / kani (crypto-buffers)", result="cancelled"),
+              "steps": [{"name": reuse.PROOF, "conclusion": "failure"}]}, {}),
+        ):
+            jobs = {1: [job(first, f"kani / kani ({name})", reuse.PROOF) for name in reuse.KANI_SHARDS],
+                    2: [job(second, "kani / kani (core)", result="skipped"), outcome,
+                        job(second, "gfw-sim", "cargo test --test gfw_simulator")]}
+            with self.subTest(conclusion=outcome["conclusion"], steps=outcome["steps"]):
+                self.assertEqual(self.replay(current, [first, second], jobs),
+                                 {"kani/core": 1, "gfw_sim": 2, **kept})
 
     def test_tree_identity_not_push_order_and_new_fixture_reads(self):
         first = run_record(1, self.revision(SOURCE, 'include_str!("../CONTRIBUTING.md");'))

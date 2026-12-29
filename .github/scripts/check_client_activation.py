@@ -45,8 +45,8 @@ def mutations(semgrep):
     task_end = single.index("    // A failed initial-payload read", task_start)
     demand_task = single[task_start:task_end]
     extra_dial = """    let _spare = establish_authenticated_data_session_with_resolver(
-        &server_addr, config, traffic, udp, &reachability, psk,
-        server_public, server_identity_public.clone(), None, None,
+        &server_addr, config, traffic, psk,
+        server_public, server_identity_public.clone(), None,
     ).await?;
 """
     late_single = replace_once(single, guard, "")

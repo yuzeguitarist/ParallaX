@@ -30,7 +30,7 @@ done
 
 echo "==> embedding guard: no process-global effects in the embedding modules"
 guard_files=(src/embed.rs src/client/local.rs)
-forbidden='std::env|env::var|set_var|std::fs|fs::|File::|OpenOptions|setrlimit|getrlimit|prctl|tracing_subscriber|process::exit|signal::|harden_current_process|install_late_seccomp|RuntimeGuard|bump_nofile_soft_limit|configure_socket_buffers|configure_udp_socket_buffers|TcpListener|UdpSocket::bind'
+forbidden='std::env|env::var|set_var|std::fs|fs::|File::|OpenOptions|setrlimit|getrlimit|prctl|tracing_subscriber|process::exit|signal::|harden_current_process|install_late_seccomp|RuntimeGuard|bump_nofile_soft_limit|configure_socket_buffers|TcpListener|UdpSocket::bind'
 if grep -nE "$forbidden" "${guard_files[@]}"; then
   echo "error: the embedding modules must not touch process-global state (EMBEDDING.md section 3)" >&2
   exit 1

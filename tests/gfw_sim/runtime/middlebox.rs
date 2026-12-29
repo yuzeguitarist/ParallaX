@@ -15,8 +15,6 @@ use crate::gfw_sim::detection::{
     fully_encrypted::{evaluate as fe_evaluate, FullyEncryptedVerdict},
     http_host::{HttpHostFilter, HttpHostVerdict},
     maat_rules::{AttrValue, MatchContext, RuleSet},
-    quic_initial::{QuicInitialDetector, QuicInitialVerdict, QuicTriple},
-    quic_timing::{QuicPacket, QuicTimingDetector},
     regional_firewall::{RegionalFirewall, RegionalPolicy, RegionalVerdict},
     sni_filter::{parse_client_hello, SniFilter, SniVerdict},
     tcp_dual_mb::{DualMbDecision, DualMiddlebox, FlowKey, MbrStage},
@@ -53,8 +51,6 @@ pub enum ClientToServerEvent {
     /// TCP payload from client - the first such event of a flow is treated as
     /// the candidate ClientHello / first packet.
     TcpPayload { bytes: Vec<u8> },
-    /// UDP datagram (QUIC) from client.
-    UdpDatagram { bytes: Vec<u8> },
     /// DNS query (UDP/53).
     DnsQuery { bytes: Vec<u8> },
 }
@@ -81,8 +77,6 @@ pub struct GfwSimulator {
     config: GfwSimulatorConfig,
     sni_filter: SniFilter,
     dual_mb: DualMiddlebox,
-    quic_detector: QuicInitialDetector,
-    quic_timing: QuicTimingDetector,
     dns_injector: DnsInjector,
     http_host_filter: HttpHostFilter,
     burst_detector: BurstDetector,
@@ -108,8 +102,6 @@ impl GfwSimulator {
             config,
             sni_filter: SniFilter::default(),
             dual_mb,
-            quic_detector: QuicInitialDetector::default(),
-            quic_timing: QuicTimingDetector::default(),
             dns_injector: DnsInjector::default(),
             http_host_filter: HttpHostFilter::default(),
             burst_detector: BurstDetector::default(),
@@ -180,7 +172,7 @@ impl GfwSimulator {
                 }
                 DnsAction::Drop { .. } => {
                     egress_actions.push(EgressAction::UdpDrop {
-                        reason: UdpDropReason::QuicSniBlocklist,
+                        reason: UdpDropReason::DnsBlocklist,
                     });
                 }
                 DnsAction::Allow => {}
@@ -188,7 +180,7 @@ impl GfwSimulator {
             layer_verdicts.push(LayerVerdict::from(action));
         }
 
-        // ---------------- 3. Client→server TCP/UDP ----------------
+        // ---------------- 3. Client→server TCP and DNS ----------------
         for event in &scenario.events_c2s {
             match event {
                 ClientToServerEvent::DnsQuery { bytes } => {
@@ -199,7 +191,7 @@ impl GfwSimulator {
                         }
                         DnsAction::Drop { .. } => {
                             egress_actions.push(EgressAction::UdpDrop {
-                                reason: UdpDropReason::QuicSniBlocklist,
+                                reason: UdpDropReason::DnsBlocklist,
                             });
                         }
                         DnsAction::Allow => {}
@@ -208,14 +200,6 @@ impl GfwSimulator {
                 }
                 ClientToServerEvent::TcpPayload { bytes } => {
                     self.handle_tcp_payload(
-                        bytes,
-                        &scenario,
-                        &mut layer_verdicts,
-                        &mut egress_actions,
-                    );
-                }
-                ClientToServerEvent::UdpDatagram { bytes } => {
-                    self.handle_udp_datagram(
                         bytes,
                         &scenario,
                         &mut layer_verdicts,
@@ -363,22 +347,6 @@ impl GfwSimulator {
                 });
             }
             layer_verdicts.push(cf_derived);
-        }
-
-        // ---------------- 5g. QUIC pacing / timing plausibility ----------------
-        if !scenario.quic_packets.is_empty() {
-            let qt = self.quic_timing.evaluate(&scenario.quic_packets);
-            let qt_derived = LayerVerdict::from(qt);
-            if matches!(
-                qt_derived.kind,
-                crate::gfw_sim::runtime::verdict::VerdictKind::Block
-            ) && self.config.blocking_policy.enforce_quic_timing
-            {
-                egress_actions.push(EgressAction::UdpDrop {
-                    reason: UdpDropReason::QuicTimingAnomaly,
-                });
-            }
-            layer_verdicts.push(qt_derived);
         }
 
         // ---------------- 6. Active prober ----------------
@@ -599,31 +567,6 @@ impl GfwSimulator {
             }
         }
     }
-
-    fn handle_udp_datagram(
-        &mut self,
-        bytes: &[u8],
-        scenario: &ScenarioInputs<'_>,
-        layer_verdicts: &mut Vec<LayerVerdict>,
-        egress_actions: &mut Vec<EgressAction>,
-    ) {
-        let triple = scenario.quic_triple();
-        let verdict = self.quic_detector.inspect(bytes, triple.clone());
-        let derived = LayerVerdict::from(verdict.clone());
-        if let QuicInitialVerdict::BlockSni { .. } = verdict {
-            if self.config.blocking_policy.enforce_sni_blocklist {
-                egress_actions.push(EgressAction::UdpDrop {
-                    reason: UdpDropReason::QuicSniBlocklist,
-                });
-                if let Some(triple) = triple {
-                    if let Some(udp_triple) = scenario.residual_udp_tuple(&triple) {
-                        self.residual.record(udp_triple);
-                    }
-                }
-            }
-        }
-        layer_verdicts.push(derived);
-    }
 }
 
 /// Inputs for a single scenario run.
@@ -644,8 +587,6 @@ pub struct ScenarioInputs<'a> {
     pub rtt_observations: Option<RttObservations>,
     /// Optional cross-flow connection topology events (multipath/fleet fan-out).
     pub cross_flow_events: Vec<ConnectionEvent>,
-    /// Optional QUIC packet timing observations (constant-rate pacing check).
-    pub quic_packets: Vec<QuicPacket>,
     /// Optional server certificate metadata for SNI/CA consistency checks.
     pub certificate_meta: Option<CertificateMetadata>,
     /// Optional Geedge/TSG Maat CNF ruleset evaluated against flow attributes.
@@ -677,7 +618,6 @@ impl<'a> Default for ScenarioInputs<'a> {
             server_port: None,
             rtt_observations: None,
             cross_flow_events: Vec::new(),
-            quic_packets: Vec::new(),
             certificate_meta: None,
             maat_rules: None,
             regional_policy: RegionalPolicy::Disabled,
@@ -693,25 +633,6 @@ impl<'a> ScenarioInputs<'a> {
             return None;
         };
         Some(ResidualBlockTuple::tcp(c, s, p))
-    }
-
-    pub fn quic_triple(&self) -> Option<QuicTriple> {
-        let (Some(c), Some(s), Some(p)) = (self.client_ip, self.server_ip, self.server_port) else {
-            return None;
-        };
-        Some(QuicTriple {
-            client_ip: c,
-            server_ip: s,
-            server_port: p,
-        })
-    }
-
-    pub fn residual_udp_tuple(&self, triple: &QuicTriple) -> Option<ResidualBlockTuple> {
-        Some(ResidualBlockTuple::udp(
-            triple.client_ip,
-            triple.server_ip,
-            triple.server_port,
-        ))
     }
 }
 

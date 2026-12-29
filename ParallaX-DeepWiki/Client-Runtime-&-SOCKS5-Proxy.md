@@ -21,10 +21,7 @@ ParallaX data sessions. It is implemented in `src/client/runtime.rs` and
 6. The client builds its session pool from `traffic.max_concurrent_streams`: the
    default (`4`, i.e. `> 1`) selects a `ClientMuxPool` that multiplexes SOCKS
    streams as substreams over one authenticated session; `1` selects a
-   `WarmSessionPool` of one-stream-per-session connections. With `[udp].enabled`
-   the client also tries the experimental UDP/QUIC fast plane (see below): mux
-   mode can switch the shared session to mux-over-QUIC after a verified probe,
-   while single-stream mode can use a retained QUIC leg for that one relay.
+   `WarmSessionPool` of one-stream-per-session connections.
 7. Each accepted local TCP connection is dispatched to the mux pool (default) or
    a warm session, in an async task under the fd-derived relay connection limit.
 
@@ -71,7 +68,7 @@ before the ParallaX key-exchange record arrives. This prevents normal fallback
 origin output from being mistaken for data-plane records, while still failing
 closed if the expected key exchange never appears.
 
-## Stream multiplexing and the UDP/QUIC fast plane
+## Stream multiplexing
 
 **Multiplexing (default).** With `traffic.max_concurrent_streams > 1` — the
 generated default is `4` — the client runs a `ClientMuxPool` that carries
@@ -102,26 +99,6 @@ A warm-keeper proactively rebuilds a dead shared mux tunnel *during active use*
 (resilience to a mid-session RST/blackhole), but only within a short activity
 window (`MUX_WARM_KEEPER_ACTIVE_WINDOW`, 90 s after the last stream) — so an idle
 client does not re-handshake on a timer, which would be a behavioral tell.
-
-**UDP/QUIC fast plane (experimental, opt-in).** When `[udp].enabled = true`, the
-client additionally tries to negotiate the QUIC fast plane before falling back to
-TCP:
-
-1. it sends a `UdpRequest` (`PX1G`) and expects a `UdpOffer` (`PX1O`) or a
-   fail-soft `UdpDecline` (`PX1N`);
-2. it probes the offered QUIC endpoint within `udp.probe_timeout_ms` and reports
-   the outcome with a `UdpProbeAck` (`PX1P`);
-3. a process-shared circuit breaker (`UdpReachability`) suppresses re-negotiation
-   for 30 s after a failed probe, so a UDP black hole degrades to TCP once rather
-   than re-probing on every connection.
-
-If the probe verifies, `max_concurrent_streams = 1` uses a retained QUIC request
-bidi for the single-Connect relay. With mux enabled (`> 1`), the shared mux
-session switches to native mux-over-QUIC: each SOCKS substream opens its own
-H3-shaped request bidi instead of carrying all mux traffic inside one TCP stream.
-
-While `[udp].enabled = false` (the default) none of this runs and the client
-stays byte-identical on TCP.
 
 ## Data relay
 

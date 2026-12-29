@@ -9,7 +9,6 @@ use parallax::crypto::auth::{
     build_masked_stateful_auth_session_id, build_masked_stateful_client_random,
     derive_client_auth_key, derive_server_auth_key, recover_stateful_auth_material,
 };
-use parallax::crypto::quic_marker;
 use parallax::crypto::replay::{ReplayCache, ReplayEntry, ReplayInsertOutcome};
 use parallax::crypto::session::{x25519_public_from_private, AeadCodec, CipherSuite};
 use parallax::protocol::command::*;
@@ -191,23 +190,8 @@ fn mux_concatenation_preserves_each_frame_and_exact_consumption() {
 }
 
 #[test]
-fn udp_and_speed_control_commands_enforce_exact_framing() {
-    property::check("udp-speed", |case| {
-        let offer_id = case.array::<16>(0);
-        let offer = UdpOffer {
-            offer_id,
-            udp_port: (case.a as u16).max(1),
-            port_hop_seed: case.b,
-            cc: case.a as u8,
-            fec_profile: case.b as u8,
-            ignore_client_bandwidth: case.c & 1 != 0,
-        };
-        let request = UdpRequest {
-            version: case.a as u8,
-        };
-        let decline = UdpDecline {
-            reason: case.b as u8,
-        };
+fn speed_control_commands_enforce_exact_framing() {
+    property::check("speed", |case| {
         let speed = SpeedTestRequest {
             warmup_bytes: case.a.max(1),
             download_bytes: case.b.max(1),
@@ -215,27 +199,9 @@ fn udp_and_speed_control_commands_enforce_exact_framing() {
             sample_count: (case.c as u16).max(1),
         };
         prop_assert_eq!(
-            UdpOffer::decode(&offer.encode().unwrap()).unwrap(),
-            offer.clone()
-        );
-        prop_assert_eq!(UdpRequest::decode(&request.encode()).unwrap(), request);
-        prop_assert_eq!(UdpDecline::decode(&decline.encode()).unwrap(), decline);
-        prop_assert_eq!(
             SpeedTestRequest::decode(&speed.encode().unwrap()).unwrap(),
             speed
         );
-        for status in [
-            UdpProbeStatus::Verified,
-            UdpProbeStatus::Unreachable,
-            UdpProbeStatus::Failed,
-        ] {
-            let ack = UdpProbeAck {
-                offer_id,
-                status,
-                rtt_micros: case.c as u32,
-            };
-            prop_assert_eq!(UdpProbeAck::decode(&ack.encode()).unwrap(), ack);
-        }
         for ack in [
             SpeedTestAck::warmup_download_done(case.a),
             SpeedTestAck::warmup_upload_done(case.b),
@@ -244,9 +210,6 @@ fn udp_and_speed_control_commands_enforce_exact_framing() {
         ] {
             prop_assert_eq!(SpeedTestAck::decode(&ack.encode()).unwrap(), ack);
         }
-        let mut bad = offer.encode().unwrap();
-        bad.push(0);
-        prop_assert!(UdpOffer::decode(&bad).is_err());
         let mut bad = speed.encode().unwrap();
         bad[4..12].fill(0);
         prop_assert!(SpeedTestRequest::decode(&bad).is_err());
@@ -401,86 +364,6 @@ fn tcp_auth_keys_and_masked_carrier_recover_generated_material() {
             decide_inbound(&hello, &psk, &["denied.example".into()], &server_private).unwrap(),
             InboundDecision::Fallback(FallbackReason::UnauthorizedSni(sni.to_owned()))
         );
-        Ok(())
-    });
-}
-
-#[test]
-fn quic_marker_binds_context_freshness_and_each_carrier_bit() {
-    property::check("quic-marker", |case| {
-        let psk = case.array::<32>(0);
-        let shared = case.array::<32>(32);
-        let nonce = case.array::<12>(64);
-        let dcid = case.payload(20);
-        let timestamp = 1000 + case.a % (u64::MAX - 2000);
-        let window = case.b % 300;
-        let marker = quic_marker::seal(&psk, &shared, b"test.example", dcid, timestamp, &nonce);
-        let accepted = quic_marker::open(
-            &psk,
-            &shared,
-            b"test.example",
-            dcid,
-            &marker,
-            timestamp,
-            window,
-        )
-        .unwrap();
-        prop_assert_eq!(accepted.nonce, nonce);
-        prop_assert_eq!(accepted.timestamp, timestamp);
-        let mut bad = marker;
-        bad[case.b as usize % 32] ^= 1 << (case.c % 8);
-        prop_assert!(quic_marker::open(
-            &psk,
-            &shared,
-            b"test.example",
-            dcid,
-            &bad,
-            timestamp,
-            window
-        )
-        .is_none());
-        let mut wrong_dcid = dcid.to_vec();
-        wrong_dcid.push(0);
-        prop_assert!(quic_marker::open(
-            &psk,
-            &shared,
-            b"test.example",
-            &wrong_dcid,
-            &marker,
-            timestamp,
-            window
-        )
-        .is_none());
-        prop_assert!(quic_marker::open(
-            &psk,
-            &shared,
-            b"other.example",
-            dcid,
-            &marker,
-            timestamp,
-            window
-        )
-        .is_none());
-        prop_assert!(quic_marker::open(
-            &psk,
-            &shared,
-            b"test.example",
-            dcid,
-            &marker,
-            timestamp + window + 1,
-            window
-        )
-        .is_none());
-        prop_assert!(quic_marker::open(
-            &psk,
-            &shared,
-            b"test.example",
-            dcid,
-            &marker,
-            timestamp - 6,
-            window
-        )
-        .is_none());
         Ok(())
     });
 }

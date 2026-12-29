@@ -8,10 +8,9 @@ body:
       value: |
         ParallaX has a deliberately **narrow product path** (local SOCKS5 in, a
         Safari-shaped TCP/TLS camouflage transport, fallback passthrough, a
-        PQ-rekeyed AEAD data plane; the UDP/QUIC plane is experimental and off by
-        default). Changes that add speculative configurability, or that widen the
-        gap between ParallaX traffic and a real browser, are unlikely to be
-        accepted. Please frame your proposal against that boundary.
+        PQ-rekeyed AEAD data plane). Changes that add speculative configurability,
+        or that widen the gap between ParallaX traffic and a real browser, are
+        unlikely to be accepted. Please frame your proposal against that boundary.
   - type: checkboxes
     id: preflight
     attributes:

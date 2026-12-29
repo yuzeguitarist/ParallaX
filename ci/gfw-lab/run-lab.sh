@@ -3,7 +3,7 @@
 #
 # Topology (single host, loopback):
 #
-#   trafficgen --SOCKS5--> plx client --TCP/UDP--> [ gfw-box ] --> plx server --> origin (HTTP)
+#   trafficgen --SOCKS5--> plx client --TCP--> [ gfw-box ] --> plx server --> origin (HTTP)
 #                                                   (MITM censor)
 #                                                   link impairment
 #                                                   + traffic analysis
@@ -19,8 +19,7 @@
 #
 # Exit codes:
 #   0 = PASS.
-#   1 = a genuine lab FAILURE (a scenario failed, a QUIC-only check saw TCP,
-#       a ParallaX flow was flagged, the active probe found a distinguisher,
+#   1 = a genuine lab FAILURE (a scenario failed, a ParallaX flow was flagged, the active probe found a distinguisher,
 #       or the strong-pipeline replay blocked ParallaX / missed the control).
 #   2 = a HARNESS/SETUP error (plx init/check, config rewrite, readiness wait) —
 #       a real bug that must fail CI.
@@ -34,10 +33,7 @@ set -uo pipefail
 # --------------------------------------------------------------------------
 PLX="${PLX:?set PLX to the plx binary path}"
 LAB_BIN_DIR="${LAB_BIN_DIR:?set LAB_BIN_DIR to the gfw-lab target dir}"
-TRANSPORT="${TRANSPORT:-tcp}"            # tcp | quic
 PROFILES="${PROFILES:-perfect broadband mobile_4g transpacific}"
-# Both generated configurations use mux, so both carriers run the parallel
-# download, web-object and mixed video/call workloads as well.
 SCENARIOS="${SCENARIOS:-download upload bidirectional serial parallel single-stream video call web \
 large-upload video-hd web-heavy chat burst api-poll mixed download-ramp}"
 FALLBACK_HOST="${FALLBACK_HOST:-www.cloudflare.com}"
@@ -50,24 +46,15 @@ ORIGIN="$LAB_BIN_DIR/origin"
 TRAFFICGEN="$LAB_BIN_DIR/trafficgen"
 LABREPORT="$LAB_BIN_DIR/labreport"
 
-# Addresses. In QUIC mode the server lives on 127.0.0.2 so the box can own the
-# advertised UDP port on 127.0.0.1 without colliding with the server.
 ORIGIN_ADDR="127.0.0.1:18080"
-if [ "$TRANSPORT" = "quic" ]; then
-  SERVER_LISTEN="127.0.0.2:8443"
-  SERVER_HOST="127.0.0.2"
-else
-  SERVER_LISTEN="127.0.0.1:8443"
-  SERVER_HOST="127.0.0.1"
-fi
+SERVER_HOST="127.0.0.1"
 SERVER_PORT="8443"
+SERVER_LISTEN="$SERVER_HOST:$SERVER_PORT"
 BOX_TCP="127.0.0.1:9443"          # client dials this (the censor's ingress)
-BOX_UDP="127.0.0.1:${SERVER_PORT}" # QUIC fast plane ingress (advertised port)
 CLIENT_SOCKS="127.0.0.1:1080"
 
 mkdir -p "$WORKDIR"
 echo "== ParallaX GFW lab =="
-echo "   transport   : $TRANSPORT"
 echo "   profiles    : $PROFILES"
 echo "   scenarios   : $SCENARIOS"
 echo "   fallback    : $FALLBACK_HOST:$FALLBACK_PORT"
@@ -94,51 +81,6 @@ wait_for_log() { # <file> <pattern> <timeout>
   done
   echo "!! timed out waiting for '$pat' in $file"; tail -n 20 "$file" 2>/dev/null || true
   return 1
-}
-
-record_quic_relay_evidence() { # <server log> <client-start log offset> <scenario JSON> <relay policy>
-  # A verified probe alone cannot prove the relay selected QUIC. The generated
-  # clients use mux and share sessions across scenarios, so inspect the isolated
-  # client's whole server-log window through each completed application transfer.
-  # A successful workload plus QUIC mux and zero TCP mux sessions rules out a
-  # successful transfer on a TCP fallback, even when both modes were negotiated.
-  python3 - "$@" <<'PY'
-import json
-import sys
-
-log_path, offset, report_path, policy = sys.argv[1:]
-if policy not in ("quic-only", "allow-fallback", "observe-fallback"):
-    sys.exit(f"invalid QUIC relay evidence policy: {policy}")
-try:
-    with open(log_path, "rb") as log:
-        if log.seek(0, 2) < int(offset):
-            raise OSError("server log was truncated during QUIC measurement")
-        log.seek(int(offset))
-        lines = log.read()
-except OSError as err:
-    verified = False
-    evidence = f"relay evidence unavailable: {err}"
-else:
-    tcp = lines.count(b"ParallaX mux data mode started")
-    quic = lines.count(b"ParallaX mux-over-QUIC data mode started")
-    if policy == "quic-only":
-        verified = quic > 0 and tcp == 0
-    elif policy == "allow-fallback":
-        verified = quic > 0
-    else:
-        verified = (quic + tcp) > 0
-    evidence = f"relay sessions since client startup ({policy}): QUIC={quic}, TCP={tcp}"
-
-with open(report_path, encoding="utf-8") as report:
-    outcome = json.load(report)
-outcome["ok"] = outcome["ok"] and verified
-outcome["detail"] += f" | {evidence}"
-with open(report_path, "w", encoding="utf-8") as report:
-    json.dump(outcome, report, indent=2)
-    report.write("\n")
-print(f"   {evidence}")
-sys.exit(0 if outcome["ok"] else 1)
-PY
 }
 
 # --------------------------------------------------------------------------
@@ -203,14 +145,6 @@ fi
 # no-op, since the script runs without `set -e`).
 grep -q '^data_target' "$SERVER_CFG" || { echo "!! data_target not injected into server config"; exit 2; }
 
-if [ "$TRANSPORT" = "quic" ]; then
-  # In the QUIC-only suite the lossy link must have enough time to establish
-  # the carrier and finish HTTP/3 setup even when initial packets are lost.
-  # Pair the fixture budgets so the server holds its offer for the full probe.
-  for cfg in "$SERVER_CFG" "$CLIENT_CFG"; do
-    printf '\n[udp]\nenabled = true\nprobe_timeout_ms = 5000\n' >> "$cfg" || exit 2
-  done
-fi
 chmod 600 "$SERVER_CFG" "$CLIENT_CFG"
 
 "$PLX" check -c "$SERVER_CFG" >/dev/null 2>&1 || { echo "!! server config invalid"; "$PLX" check -c "$SERVER_CFG"; exit 2; }
@@ -241,70 +175,40 @@ for PROFILE in $PROFILES; do
   BOX_REPORT="$WORKDIR/box-$PROFILE.json"
   BOX_LOG="$WORKDIR/box-$PROFILE.log"
 
-  UDP_ARGS=()
-  if [ "$TRANSPORT" = "quic" ]; then
-    UDP_ARGS=(--udp-listen "$BOX_UDP" --udp-upstream "$SERVER_HOST:$SERVER_PORT")
-  fi
   "$GFW_BOX" relay --listen "$BOX_TCP" --upstream "$SERVER_HOST:$SERVER_PORT" \
-    "${UDP_ARGS[@]}" --profile "$PROFILE" --report "$BOX_REPORT" \
+    --profile "$PROFILE" --report "$BOX_REPORT" \
     --role parallax --capture "$WORKDIR/box-$PROFILE.capture.json" >"$BOX_LOG" 2>&1 &
   BOX_PID="$!"
   PIDS+=("$BOX_PID")
   # Wait for the post-bind readiness line (printed only once the ingress socket
   # is actually listening).
   wait_for_log "$BOX_LOG" "gfw-box relay listening" 10 || { FAIL=1; }
-  if [ "$TRANSPORT" = "quic" ]; then
-    wait_for_log "$BOX_LOG" "gfw-box udp relay listening" 10 || { FAIL=1; }
-  fi
 
   # Start the client (dials the box).
   CLIENT_LOG="$WORKDIR/client-$PROFILE.log"
-  if [ "$TRANSPORT" = "quic" ]; then
-    SERVER_LOG_OFFSET=$(wc -c <"$SERVER_LOG") || exit 2
-  fi
   RUST_LOG=parallax=info "$PLX" client -c "$CLIENT_CFG" >"$CLIENT_LOG" 2>&1 &
   CLIENT_PID="$!"
   PIDS+=("$CLIENT_PID")
   wait_for_log "$CLIENT_LOG" "client SOCKS5 listening on" "$READY_TIMEOUT" || { FAIL=1; }
 
-  # Hostile links (high loss/latency) legitimately need a bigger budget for the
+  # Slow links legitimately need a bigger budget for the
   # large bulk transfers than a fast link does.
   case "$PROFILE" in
-    lossy|satellite|mobile_3g) SCEN_TIMEOUT=300 ;;
+    satellite|mobile_3g) SCEN_TIMEOUT=300 ;;
     *) SCEN_TIMEOUT=120 ;;
   esac
 
   # Run each traffic scenario through the SOCKS port.
-  # Clean profiles require QUIC with zero TCP fallback on every workload. On
-  # the hostile `lossy` link (5% loss / 3% reorder), an initial UDP probe may
-  # legitimately fall back to TCP while later sessions recover onto QUIC; record
-  # relay sessions throughout and enforce QUIC > 0 by the final workload (before
-  # `plx speed` runs) so pure-TCP regressions still fail.
   # shellcheck disable=SC2206
   SCEN_LIST=($SCENARIOS)
-  SCEN_TOTAL="${#SCEN_LIST[@]}"
-  SCEN_IDX=0
   for S in "${SCEN_LIST[@]}"; do
-    SCEN_IDX=$((SCEN_IDX + 1))
-    if [ "$PROFILE" = "lossy" ]; then
-      if [ "$SCEN_IDX" -lt "$SCEN_TOTAL" ]; then
-        RELAY_POLICY=observe-fallback
-      else
-        RELAY_POLICY=allow-fallback
-      fi
-    else
-      RELAY_POLICY=quic-only
-    fi
     OUT="$WORKDIR/scenario-$PROFILE-$S.json"
-    # On hostile links (high loss/latency, esp. over QUIC) the big bulk
-    # transfers are far too slow to finish in a CI time budget — a 32 MiB upload
-    # over 5% loss can exceed several minutes. Shrink the payloads there: the
-    # goal on these profiles is to prove loss/latency are SURVIVED (recovery
-    # works, stream still completes), not to measure raw throughput. Fast links
-    # keep the full sizes.
+    # On slow links the big bulk transfers cannot finish in a CI time budget.
+    # Shrink the payloads there: the goal on these profiles is to prove the link
+    # is SURVIVED, not to measure raw throughput. Fast links keep the full sizes.
     SIZE_ARGS=()
     case "$PROFILE" in
-      lossy | satellite | mobile_3g)
+      satellite | mobile_3g)
         case "$S" in
           large-upload) SIZE_ARGS=(--bytes 2097152) ;;   # 32 MiB -> 2 MiB
           single-stream) SIZE_ARGS=(--bytes 2097152) ;;  # 16 MiB -> 2 MiB
@@ -320,8 +224,7 @@ for PROFILE in $PROFILES; do
     if "$TRAFFICGEN" --socks "$CLIENT_SOCKS" --connect-host origin.internal --connect-port 80 \
         --scenario "$S" --link-name "$PROFILE" --timeout-secs "$SCEN_TIMEOUT" \
         "${SIZE_ARGS[@]}" \
-        --report "$OUT" >>"$WORKDIR/trafficgen.log" 2>&1 &&
-       { [ "$TRANSPORT" != "quic" ] || record_quic_relay_evidence "$SERVER_LOG" "$SERVER_LOG_OFFSET" "$OUT" "$RELAY_POLICY"; }; then
+        --report "$OUT" >>"$WORKDIR/trafficgen.log" 2>&1; then
       echo "   [ok]   $S"
     else
       echo "   [FAIL] $S"
@@ -337,19 +240,7 @@ for PROFILE in $PROFILES; do
   # Throughput evidence over the impaired link (also analysed by the box).
   SPEED_OUT="$WORKDIR/speed-$PROFILE.json"
   if timeout 120 "$PLX" speed -c "$CLIENT_CFG" --json >"$SPEED_OUT" 2>"$WORKDIR/speed-$PROFILE.err"; then
-    if [ "$TRANSPORT" = "quic" ] && ! python3 - "$SPEED_OUT" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as report:
-    runs = json.load(report)["runs"]
-sys.exit(0 if [run["transport"] for run in runs] == ["tcp", "quic"] else 1)
-PY
-    then
-      echo "   [warn] plx speed lacks verified TCP and QUIC measurements (see speed-$PROFILE.json)"
-    else
-      echo "   [ok]   plx speed"
-    fi
+    echo "   [ok]   plx speed"
   else
     echo "   [warn] plx speed did not complete (see speed-$PROFILE.err)"
   fi
@@ -468,10 +359,6 @@ if [ "${REACH_ENV_ERROR:-0}" -eq 1 ]; then
   echo "::warning::live-reachability skipped (no direct internet)" 2>/dev/null || true
 elif [ "$REACH_OK" -eq 1 ]; then
   printf '{"scenario":"live-reachability","link_profile":"real-internet","ok":true,"detail":"fetched real public HTTPS sites through the tunnel"}\n' >"$LIVE_SCEN"
-  if [ "$TRANSPORT" = "quic" ] && ! record_quic_relay_evidence "$WORKDIR/server.live.log" 0 "$LIVE_SCEN" quic-only; then
-    echo "   [FAIL] live reachability lacked a QUIC-only relay"
-    FAIL=1
-  fi
 else
   printf '{"scenario":"live-reachability","link_profile":"real-internet","ok":false,"detail":"could not fetch real HTTPS sites through the tunnel"}\n' >"$LIVE_SCEN"
   FAIL=1
@@ -535,7 +422,7 @@ CONTROL_ARG=()
 [ -f "$CONTROL_REPORT" ] && CONTROL_ARG=(--control-report "$CONTROL_REPORT")
 
 echo "== verdict =="
-if "$LABREPORT" --transport "$TRANSPORT" "${SCEN_ARGS[@]}" \
+if "$LABREPORT" "${SCEN_ARGS[@]}" \
     "${PROBE_ARG[@]}" "${BOX_ARG[@]}" "${CONTROL_ARG[@]}" --out "$WORKDIR/lab-report.json"; then
   LAB_PASS=0
 else

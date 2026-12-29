@@ -11,7 +11,7 @@ connections into ParallaX data sessions.
 
 After loading the replay journal and decoding its keys, the Linux server
 installs the [runtime sandbox](Systemd-Service-&-Security-Hardening.md#in-process-hardening)
-before it opens either the TCP listener or the optional UDP carrier.
+before it opens the TCP listener.
 
 ## First-record decision tree
 
@@ -126,7 +126,7 @@ resource-resistance mechanisms. Defaults are configurable under `[server]`; see
 
 ## Mux download scheduling
 
-On the TCP-plane mux, each substream queues its target-to-client frames into its own
+Each mux substream queues its target-to-client frames into its own
 bounded channel (an equal share of a 1024-frame per-connection bound, clamped to
 4..16 frames), and the single writer serves the queues round-robin, one frame per
 substream per turn. A client `RESET` (or a shed) purges that substream's queued

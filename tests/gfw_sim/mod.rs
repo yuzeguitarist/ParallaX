@@ -15,7 +15,7 @@
 //! - [`data`] - reference tables (SNI blocklist, JA3/JA4 fingerprint DB,
 //!   USENIX'23 ASCII tables, protocol-fingerprint registry)
 //! - [`detection`] - per-layer detectors (SNI, DNS, USENIX'23, JA3/JA4,
-//!   QUIC Initial, burst statistics, active prober, dual MB)
+//!   burst statistics, active prober, dual MB)
 //! - [`injection`] - blocking actions (TCP RST, UDP drop, residual table)
 //! - [`runtime`] - the full pipeline + scenario report
 //!

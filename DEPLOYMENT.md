@@ -64,16 +64,10 @@ The uploaded server config is installed at:
 /etc/parallax/parallax.toml
 ```
 
-## Deploy with QUIC enabled
-
-TCP is the default transport. To opt in to experimental QUIC, add
-`--enable-quic` when generating a new pair of configs. This sets `enabled = true`
-in the `[udp]` section of both files. With `--reuse-config`, the existing files
-determine the transport settings. To enable QUIC for an existing pair, edit
-both files before reusing them.
+## Listen address and firewall
 
 ```bash
-bash scripts/deploy-vps.sh --enable-quic --server-listen 0.0.0.0:8443 \
+bash scripts/deploy-vps.sh --server-listen 0.0.0.0:8443 \
   root@YOUR_VPS_IP cloudflare.com
 ```
 
@@ -82,11 +76,10 @@ the server's listen port. Use `--server-addr` when the address or port reached
 by clients differs. In the guided wizard, supply the public `host:port` when
 changing the listen port in the advanced options.
 
-QUIC-enabled deployment requires systemd and `ss` from `iproute2`. After
-systemd restarts the service, the deployer verifies that its process owns both
-TCP and UDP listeners at the configured address. An active UFW receives rules
-for the configured address and TCP port, plus its UDP port after that
-verification. Wildcard binds authorize only the configured address family.
+After systemd restarts the service, the deployer verifies that its process owns
+the TCP listener at the configured address, provided that `ss` from `iproute2` is
+installed on the VPS. An active UFW then receives a rule for the configured
+address and TCP port. Wildcard binds authorize only the configured address family.
 An IPv6 wildcard adds an IPv6 rule even on a host where the socket also accepts
 IPv4-mapped peers. An explicit IPv4-mapped bind uses the corresponding IPv4
 destination in UFW. Use an unscoped IPv6 listen address, since deployment rejects

@@ -23,7 +23,7 @@
 //! SCOPE (not whole-tree): this scans only `src/handshake/server.rs` and
 //! `src/client/runtime.rs` — the TCP handshake/relay read-loop surface — and
 //! only the `read_record_into` / `read_exact` / `.read(` token shapes. An untimed
-//! read introduced in another module (e.g. a UDP/QUIC datagram path) or via a
+//! read introduced in another module or via a
 //! different read primitive is OUT of scope and would NOT trip this ratchet; a
 //! green build means "no new untimed read of the watched shapes in those two
 //! files", not "no new untimed read anywhere".
@@ -41,7 +41,7 @@
 //!      on would-block and so cannot hang), `read_exact(`, or `.read(`.
 //!   2. Classify each TIMED vs UNTIMED by whether the literal token `timeout(`
 //!      or `timeout_at(` appears within a symmetric ±`WINDOW`-line window around
-//!      the call. The window is symmetric on purpose: the QUIC teardown reads sit
+//!      the call. The window is symmetric on purpose: a read can sit
 //!      *inside* a `select!` whose `timeout(...)` wrapper is a few lines *below*
 //!      the read (the async block is defined first, then awaited under a
 //!      timeout), so a backward-only window would misclassify a genuinely-bounded
@@ -77,8 +77,8 @@ use std::fs;
 /// Symmetric half-window (in lines) searched around each inbound-read call site
 /// for a `timeout(` / `timeout_at(` token. Small enough that an unrelated nearby
 /// timeout cannot leak in (the tightest untimed-read-to-foreign-timeout gap in
-/// the current tree is ~31 lines), large enough to catch the QUIC teardown reads
-/// whose `timeout(...)` wrapper sits ~4 lines below the read.
+/// the current tree is ~31 lines), large enough to catch a read
+/// whose `timeout(...)` wrapper sits a few lines below it.
 const WINDOW: usize = 6;
 
 /// Untimed inbound-read sites in `src/handshake/server.rs` production code.
@@ -92,13 +92,7 @@ const WINDOW: usize = 6;
 /// read, the `write_batch_with_read_ahead` read-ahead in the saturated branch, and
 /// the serial read in the non-saturated branch), each bounded only by the external
 /// `relay_idle_watchdog` future raced in a sibling `select!` arm and by the loop's
-/// own EOF termination; and the mux-over-QUIC session-end watcher's one-shot TCP
-/// read (`run_authenticated_mux_quic_data_mode`): not a relay loop and holds no
-/// per-substream resources (each substream has its own `relay_idle_watchdog`), so
-/// an unbounded wait here only delays the whole-session end until the QUIC
-/// connection's own idle-timeout closes it — no per-read DoS to bound. The
-/// substream's ConnectRequest read IS bounded (`PX1_CONTROL_READ_TIMEOUT`) and
-/// classifies as TIMED, so it does not appear here.
+/// own EOF termination.
 ///
 /// +3 vs the prior baseline of 8: `server_download_loop`'s saturated-gate
 /// read-ahead pipeline adds a prime read, a `write_batch_with_read_ahead`
@@ -118,12 +112,12 @@ const WINDOW: usize = 6;
 /// is farther than WINDOW from the client read. The origin read classifies as
 /// TIMED because a nearby write helper contains the `timeout(` token; the
 /// structural guard below independently pins the actual deadline for BOTH reads.
-const EXPECTED_UNTIMED_SERVER: usize = 14;
+const EXPECTED_UNTIMED_SERVER: usize = 13;
 
 /// Untimed inbound-read sites in `src/client/runtime.rs` production code.
 ///
-/// Reflects: the three handshake reads (UDP-negotiation response read, the
-/// key-exchange-after-residuals loop, the server-identity reassembly loop), the
+/// Reflects: the two handshake reads (the key-exchange-after-residuals
+/// loop, the server-identity reassembly loop), the
 /// `client_upload_loop` reads of the *local* SOCKS app socket (loopback, not
 /// network-facing, but matched by the same `.read(` token) — the three reads of its
 /// saturated-gate read-ahead pipeline (prime + `write_batch_with_read_ahead`
@@ -142,14 +136,7 @@ const EXPECTED_UNTIMED_SERVER: usize = 14;
 /// +1: `client_mux_reader_loop`'s server read (in its helper `read_next_record`)
 /// now shares business activity with the writer; its priority sibling
 /// `client_relay_idle_watchdog` replaces the per-read timeout and excludes Cover.
-///
-/// +1: a single read observes the parked QUIC mux control socket. Its sibling
-/// `control_dropped` future races the read and ends the task when the last
-/// carrier handle drops. It uses the existing socket and occupies no substream.
-///
-/// +1: a single local app read races QUIC mux response readiness. The sibling
-/// response reader enforces the shared Open deadline inside the same try_join.
-const EXPECTED_UNTIMED_RUNTIME: usize = 12;
+const EXPECTED_UNTIMED_RUNTIME: usize = 9;
 
 /// One classified inbound-read call site.
 struct ReadSite {
@@ -332,40 +319,13 @@ fn combined_inbound_read_census_is_pinned() {
         server.iter().filter(|s| s.timed).count() + runtime.iter().filter(|s| s.timed).count();
     let untimed = total - timed;
 
-    // Total inbound-read call sites across both production files today: 29
-    // (server) + 15 (runtime) = 44. This catches a *removed* read site too,
-    // which would otherwise slip past the per-file untimed-only assertions.
-    // (+2 server vs the mux-over-QUIC baseline of 28: the speed QUIC-run request
-    // read and the speed QUIC-run TCP DONE read — both TIMED. +5 for the
-    // saturated-gate read-ahead pipeline: server_download_loop adds 3 (it keeps the
-    // serial cover-traffic read, then adds prime + saturated read-ahead + the
-    // non-saturated serial read), and client_upload_loop adds a net 2 (its serial
-    // no-cover read is replaced by prime + saturated read-ahead + non-saturated
-    // serial read) — all UNTIMED, all in their existing relay loops.)
-    // (+2 server vs the prior baseline of 35: the FIN-first teardown drain adds two
-    // reads — `graceful_fin_then_drain` and `graceful_fin_then_drain_stream` — each
-    // a `read()` bounded by `timeout_at(GRACEFUL_FIN_DRAIN_BUDGET)`, so both TIMED.)
-    // (+1 server vs 37: a nonempty mux tail reads under its existing absolute
-    // `timeout_at` deadline; the no-tail read still uses the shared idle watchdog.
-    // This adds one TIMED site without adding an untimed read.)
-    // (+1 runtime vs 38: the TCP mux upload producer now reads under the oldest
-    // tail's `timeout_at` deadline when a tail exists. Its empty-tail read retains
-    // the existing shared watchdog. Untimed baselines remain unchanged.)
-    // (+1 server vs 39: the old timed first-record collector read is replaced by
-    // client/origin select reads. Their shared absolute deadline is pinned by
-    // `first_record_inspection_deadline_is_pinned`, independent of WINDOW.)
-    // (+1 server vs 40: completing an already-started origin record before PQ
-    // cutover reads under the existing absolute pre-PQ deadline. The untimed
-    // baselines remain unchanged.)
-    // (+1 runtime vs 41: the lifetime-canceled QUIC mux control observer.)
-    // (+1 runtime vs 42: one bounded pre-response read from the local app.)
-    // (+1 server vs 43: the origin's flight up to its ServerHello is read as it
-    // arrives, under the handshake timeout that bounded its records before.)
-    const EXPECTED_TOTAL_SITES: usize = 44;
-    // Timed sites: 15 (server) + 3 (runtime) = 18. The three existing TCP mux
-    // reads moved from per-read timeouts to shared idle watchdogs, not new reads;
+    // Total inbound-read call sites across both production files. This catches a
+    // *removed* read site too, which would otherwise slip past the per-file
+    // untimed-only assertions.
+    const EXPECTED_TOTAL_SITES: usize = 31;
+    // Three mux reads moved from per-read timeouts to shared idle watchdogs;
     // `mux_structural_idle_bounds_are_pinned` guards their enclosing boundaries.
-    const EXPECTED_TIMED_SITES: usize = 18;
+    const EXPECTED_TIMED_SITES: usize = 9;
 
     assert_eq!(
         total, EXPECTED_TOTAL_SITES,

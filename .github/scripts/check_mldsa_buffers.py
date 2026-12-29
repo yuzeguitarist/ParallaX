@@ -10,8 +10,7 @@ from pathlib import Path
 import tempfile
 import tomllib
 
-from check_crypto_rules import replace_once, run
-from check_quic_key_phase import method
+from check_crypto_rules import method, replace_once, run
 
 ROOT = Path(__file__).resolve().parents[2]
 RULES = ROOT / ".github/semgrep/mldsa_buffers.yml"

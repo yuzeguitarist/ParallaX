@@ -798,15 +798,12 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 name = "parallax"
 version = "0.1.0"
 dependencies = [
- "aes 0.8.4",
  "aes-gcm",
  "anyhow",
  "aws-lc-rs",
  "base64",
  "bytes",
- "chacha20",
  "chacha20poly1305",
- "cipher 0.4.4",
  "clap",
  "fips205",
  "flate2",

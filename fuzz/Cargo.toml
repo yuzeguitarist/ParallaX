@@ -124,90 +124,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "h3_frame_decode"
-path = "fuzz_targets/h3_frame_decode.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "h3_settings_parse"
-path = "fuzz_targets/h3_settings_parse.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "h3_qpack_field_section"
-path = "fuzz_targets/h3_qpack_field_section.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "quic_frame_decode"
-path = "fuzz_targets/quic_frame_decode.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "quic_packet_header"
-path = "fuzz_targets/quic_packet_header.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "quic_transport_params"
-path = "fuzz_targets/quic_transport_params.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "quic_server_hello"
-path = "fuzz_targets/quic_server_hello.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "quic_encrypted_extensions"
-path = "fuzz_targets/quic_encrypted_extensions.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "quic_certificate"
-path = "fuzz_targets/quic_certificate.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "quic_certificate_verify"
-path = "fuzz_targets/quic_certificate_verify.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "quic_compressed_cert"
-path = "fuzz_targets/quic_compressed_cert.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "quic_marker_roundtrip"
-path = "fuzz_targets/quic_marker_roundtrip.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "source_limit_admission"
 path = "fuzz_targets/source_limit_admission.rs"
 test = false
@@ -220,4 +136,3 @@ path = "fuzz_targets/config_embedded_profile.rs"
 test = false
 doc = false
 bench = false
-

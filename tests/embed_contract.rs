@@ -7,7 +7,6 @@
 //!   * the relay works on a current-thread runtime with the constrained memory
 //!     profile, trusting the camouflage origin ONLY through the injected
 //!     verifier (no native root store, no `SSL_CERT_FILE`);
-//!   * the constrained client can relay concurrent streams over QUIC mux;
 //!   * a `LocalWriter` with a direct handle gets every byte once, counted;
 //!   * 64 concurrent streams keep their bytes apart;
 //!   * a rejecting verifier fails the relay;
@@ -22,7 +21,7 @@
 //! Loopback tests are `#[ignore]`d like the rest of the suite's socket tests:
 //!   cargo test --locked --test embed_contract -- --ignored --test-threads=1
 
-use std::io::{self, Cursor, ErrorKind};
+use std::io::{self, Cursor};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -35,7 +34,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use parallax::client::runtime::ClientRuntimeError;
 use parallax::config::{
     decode_base64_bytes, decode_base64_secret, Config, ConfigError, DataAeadPolicy, ServerConfig,
-    TrafficConfig, UdpConfig,
+    TrafficConfig,
 };
 use parallax::crypto::session::X25519KeyPair;
 use parallax::crypto::{identity, mldsa, pq::PqMode};
@@ -199,7 +198,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) {
 #[test]
 fn api_version_is_pinned() {
     assert_eq!(
-        API_VERSION, 13,
+        API_VERSION, 14,
         "bump EMBEDDING.md's changelog with this value"
     );
 }
@@ -822,14 +821,7 @@ async fn spawn_parallax_server(config: ServerConfig, psk: Zeroizing<Vec<u8>>) ->
                     max_concurrent_streams: 64,
                     ..TrafficConfig::default()
                 };
-                let _ = server::handle_connection(
-                    stream,
-                    &config,
-                    traffic,
-                    &UdpConfig::default(),
-                    &psk,
-                )
-                .await;
+                let _ = server::handle_connection(stream, &config, traffic, &psk).await;
             });
         }
     });
@@ -1133,219 +1125,6 @@ fn a_direct_writer_gets_every_byte_once_and_the_report_counts_them() {
             assert!(app.offers.load(Ordering::Relaxed) > 3);
             client.shutdown();
         }
-    });
-}
-
-#[test]
-#[ignore = "requires loopback TCP/UDP sockets and a shipped server binary"]
-fn constrained_client_relays_concurrent_streams_over_quic_mux() {
-    use parallax::client::runtime::ClientRuntimeError;
-    use std::process::{Child, Command, Stdio};
-
-    struct ServerChild(Child);
-
-    impl Drop for ServerChild {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    let server_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let pki = generate_pki();
-    let keys = ServerKeys::generate();
-    let (origin, echo) = server_runtime
-        .block_on(async { (spawn_origin(rustls_config(&pki)).await, spawn_echo().await) });
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("server.toml");
-    let replay_cache = toml::Value::String(
-        dir.path()
-            .join("parallax-replay.cache")
-            .to_str()
-            .unwrap()
-            .to_owned(),
-    );
-    write_private_file(
-        &config,
-        format!(
-            r#"mode = "server"
-[crypto]
-psk = "{}"
-[traffic]
-max_concurrent_streams = 4
-[udp]
-enabled = true
-probe_timeout_ms = 3000
-[server]
-listen = "127.0.0.1:0"
-fallback_addr = "{origin}"
-data_target = "{echo}"
-private_key = "{}"
-identity_secret_key = "{}"
-replay_cache_path = {replay_cache}
-authorized_sni = ["{SNI}"]
-"#,
-            keys.primary_psk.as_str(),
-            STANDARD.encode(keys.x25519.private),
-            STANDARD.encode(keys.identity_secret.as_slice()),
-        )
-        .as_bytes(),
-    );
-    let log = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-    // The full server entry point binds the QUIC carrier in a separate process.
-    // Its process-wide setup must stay out of the embedding host.
-    let mut server = ServerChild(
-        Command::new(env!("CARGO_BIN_EXE_plx"))
-            .args(["serve", "--config"])
-            .arg(config)
-            .env("XDG_RUNTIME_DIR", dir.path())
-            .env("RUST_LOG", "parallax::handshake::server=debug")
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.as_file().try_clone().unwrap()))
-            .stderr(Stdio::from(log.as_file().try_clone().unwrap()))
-            .spawn()
-            .unwrap(),
-    );
-    let read_log = || std::fs::read_to_string(log.path()).unwrap();
-    let verifier = Arc::new(TestCaVerifier {
-        ca_der: pki.ca_der,
-        calls: AtomicUsize::new(0),
-    });
-    client_runtime().block_on(async {
-        let server_addr = timeout(Duration::from_secs(10), async {
-            loop {
-                let logs = read_log();
-                if let Some(addr) = logs.lines().find_map(|line| {
-                    line.split_once("ParallaX server listening on ")
-                        .and_then(|(_, suffix)| suffix.split_whitespace().next())
-                }) {
-                    return addr.parse::<SocketAddr>().unwrap();
-                }
-                assert!(server.0.try_wait().unwrap().is_none(), "{logs}");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("loopback server did not start: {}", read_log()));
-        assert!(server_addr.ip().is_loopback());
-        let profile = profile_toml(&server_addr.to_string(), &keys, 4)
-            + "\n[udp]\nenabled = true\nprobe_timeout_ms = 3000\n";
-        let client = Client::start(
-            ClientProfile::from_toml_str(&profile).unwrap(),
-            ClientOptions::default()
-                .with_memory(MemoryProfile::Constrained)
-                .with_cert_verifier(verifier.clone()),
-        )
-        .unwrap();
-
-        // Cross the constrained QUIC stream window while a smaller stream is active.
-        let bulk = payload(2 * 1024 * 1024 + 37, 0x11);
-        let small = payload(32 * 1024 + 5, 0x52);
-        let (bulk_result, small_result) = tokio::join!(
-            echo_through(&client, bulk.clone()),
-            echo_through(&client, small.clone()),
-        );
-        for (sent, (echoed, report)) in [(bulk, bulk_result), (small, small_result)] {
-            assert_eq!(echoed, sent);
-            assert_eq!(report.bytes_up, sent.len() as u64);
-            assert_eq!(report.bytes_down, sent.len() as u64);
-        }
-        let logs = read_log();
-        assert!(
-            logs.contains("ParallaX mux-over-QUIC data mode started"),
-            "{logs}"
-        );
-        assert!(!logs.contains("ParallaX mux data mode started"), "{logs}");
-        assert!(verifier.calls.load(Ordering::Relaxed) >= 1);
-
-        let (mut app, relay_side) = tokio::io::duplex(128);
-        let (relay_read, relay_write) = tokio::io::split(relay_side);
-        let relay = tokio::spawn({
-            let client = client.clone();
-            async move {
-                client
-                    .relay_tcp(
-                        Target::Domain("echo.invalid".to_owned(), 7),
-                        relay_read,
-                        relay_write,
-                    )
-                    .await
-            }
-        });
-        app.write_all(b"open").await.unwrap();
-        let mut echoed = [0; 4];
-        timeout(Duration::from_secs(5), app.read_exact(&mut echoed))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&echoed, b"open");
-        let log_start = read_log().len();
-        relay.abort();
-        assert!(relay.await.unwrap_err().is_cancelled());
-        timeout(Duration::from_secs(5), async {
-            while !read_log()[log_start..].lines().any(|line| {
-                line.contains("mux-over-QUIC substream ended") && line.contains("reset")
-            }) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("canceling a live embedded QUIC relay must reset the server substream");
-
-        for seed in [0x5b, 0x5c] {
-            let (app, relay, writer_aborted) = start_backpressured_relay(&client).await;
-            let quic_started = "ParallaX mux-over-QUIC data mode started";
-            let carriers_before = read_log().matches(quic_started).count();
-            std::thread::scope(|scope| {
-                scope.spawn(|| client.network_changed()).join().unwrap();
-            });
-            let ended = timeout(Duration::from_secs(2), relay)
-                .await
-                .expect("a path change must wake the backpressured QUIC relay")
-                .unwrap();
-            assert!(
-                matches!(&ended, Err(EmbedError::Relay(ClientRuntimeError::Io(err)))
-                    if err.kind() == ErrorKind::ConnectionReset),
-                "{ended:?}"
-            );
-            assert_writer_aborted(writer_aborted).await;
-            drop(app);
-
-            let sent = payload(32 * 1024 + 5, seed);
-            let (echoed, report) = echo_through(&client, sent.clone()).await;
-            assert_eq!(echoed, sent);
-            assert_eq!(report.bytes_up, sent.len() as u64);
-            assert_eq!(report.bytes_down, sent.len() as u64);
-            let logs = read_log();
-            assert!(
-                logs.matches(quic_started).count() > carriers_before,
-                "new traffic must use a replacement QUIC carrier: {logs}"
-            );
-            assert!(!logs.contains("ParallaX mux data mode started"), "{logs}");
-        }
-
-        let (app, relay, writer_aborted) = start_backpressured_relay(&client).await;
-        let logs = read_log();
-        assert!(!logs.contains("ParallaX mux data mode started"), "{logs}");
-        server.0.kill().unwrap();
-        let result = timeout(Duration::from_secs(2), relay)
-            .await
-            .expect("parked TCP control closure must wake the backpressured QUIC relay")
-            .unwrap();
-        assert!(
-            matches!(&result, Err(EmbedError::Relay(ClientRuntimeError::Io(err)))
-                if err.kind() == ErrorKind::ConnectionReset),
-            "{result:?}"
-        );
-        assert_writer_aborted(writer_aborted).await;
-        drop(app);
-        client.shutdown();
-        assert_eq!(wait_for_no_alive_tasks().await, 0);
     });
 }
 

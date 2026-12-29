@@ -570,7 +570,7 @@ mod tests {
     use std::net::SocketAddr;
 
     use super::*;
-    use crate::config::{CryptoConfig, TrafficConfig, UdpConfig};
+    use crate::config::{CryptoConfig, TrafficConfig};
 
     /// A euid-owned state dir nested one level INSIDE a tempdir.
     ///
@@ -618,7 +618,6 @@ mod tests {
                 absolute_key: None,
             },
             traffic: TrafficConfig::default(),
-            udp: UdpConfig::default(),
             transport: Default::default(),
             client: Some(ClientConfig {
                 pq_mode: Default::default(),

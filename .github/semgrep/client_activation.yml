@@ -69,17 +69,14 @@ rules:
           let server_session_task = {
             let speculative_config = config.clone();
             let speculative_server_addr = server_addr.clone();
-            let speculative_udp = udp.clone();
-            let speculative_reachability = Arc::clone(&reachability);
             let speculative_psk = Arc::new(Zeroizing::new(psk.to_vec()));
             let speculative_server_public = *server_public;
             let speculative_server_identity_public = server_identity_public.clone();
             tokio::spawn(async move {
               establish_authenticated_data_session_with_resolver(
                 &speculative_server_addr, &speculative_config, traffic,
-                &speculative_udp, &speculative_reachability,
                 speculative_psk.as_slice(), &speculative_server_public,
-                speculative_server_identity_public, None, None,
+                speculative_server_identity_public, None,
               ).await
             })
           };

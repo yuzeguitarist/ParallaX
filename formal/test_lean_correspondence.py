@@ -93,7 +93,7 @@ class LeanSourceContractTests(unittest.TestCase):
                 "CipherSuite::Aes256Gcm => &CHACHA20_POLY1305,",
             ),
             ("client_runtime_exchange_checks", "data_session.check_data_cipher_suite(cipher_suite)?;", ""),
-            ("client_runtime_authentication_gate", ".await?;\n\n    // The QUIC connection", ".await.ok();\n\n    // The QUIC connection"),
+            ("client_runtime_authentication_gate", ".await?;\n\n    Ok((server, data_session))", ".await.ok();\n\n    Ok((server, data_session))"),
             ("absolute_verifiers", "Ok(slh::verify(slh_public_key, slh_signature, &message)?)", "Ok(())"),
         )
         for identifier, original, replacement in cases:

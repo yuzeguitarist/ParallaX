@@ -485,7 +485,7 @@ mod tests {
         assert_eq!(report.verdict, ProbeVerdict::Good);
     }
 
-    use crate::config::{ClientConfig, CryptoConfig, Mode, ServerConfig, TrafficConfig, UdpConfig};
+    use crate::config::{ClientConfig, CryptoConfig, Mode, ServerConfig, TrafficConfig};
     use crate::crypto::mldsa;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::path::PathBuf;
@@ -674,7 +674,6 @@ mod tests {
                 absolute_key: None,
             },
             traffic: TrafficConfig::default(),
-            udp: UdpConfig::default(),
             transport: Default::default(),
             client: Some(ClientConfig {
                 pq_mode: Default::default(),
@@ -698,7 +697,6 @@ mod tests {
                 absolute_key: None,
             },
             traffic: TrafficConfig::default(),
-            udp: UdpConfig::default(),
             transport: Default::default(),
             client: None,
             server: Some(ServerConfig {

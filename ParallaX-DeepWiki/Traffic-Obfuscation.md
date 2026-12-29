@@ -46,4 +46,4 @@ validation plan.
 
 Related pages: [Protocol Commands & Data Records](Protocol-Commands-&-Data-Records.md),
 [Protocol Benchmarks](Protocol-Benchmarks.md), and
-[GFW Simulator & QUIC Research](<GFW-Simulator-&-QUIC-Research.md>).
+[GFW Simulator](GFW-Simulator.md).

@@ -190,7 +190,7 @@ fn server_listener_check_keeps_tracing_off_stdout() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
-    assert_eq!(result.stdout, b"0.0.0.0:443 false\n");
+    assert_eq!(result.stdout, b"0.0.0.0:443\n");
     assert!(String::from_utf8_lossy(&result.stderr).contains("configured outbound target"));
     assert!(
         !result.stderr.contains(&0x1b),

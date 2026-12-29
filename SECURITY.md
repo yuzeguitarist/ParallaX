@@ -56,10 +56,6 @@ In scope:
 - The handshake, authentication, and replay protection (`src/handshake/`).
 - The cryptographic core — hand-rolled ML-DSA-87 (`src/crypto/mldsa`), the AEAD
   data plane, KEM integration, key handling, and any side channel.
-- The experimental UDP/QUIC fast plane (`src/transport/udp/`), even though it is
-  off by default (`[udp].enabled = false`): its masquerading-H3 QUIC ClientHello
-  and distinguishability, the exporter-bound probe-token authentication, and the
-  QUIC data-plane crypto are all in scope.
 - The GFW simulator's detection / distinguishing logic (`tests/gfw_sim/`): a flaw
   that makes ParallaX's censorship-resistance validation unsound — for example
   failing to flag traffic a real censor could — is treated as security-relevant.
@@ -100,7 +96,7 @@ and lets the secrets live outside the config.
 | `server.private_key` | **SECRET** (X25519 static private) | server impersonation, session decryption |
 | `server.identity_secret_key` | **SECRET** (ML-DSA-87 signing key) | forge the server identity signature |
 | `client.server_public_key`, `client.server_identity_public_key` | Public | none — verification material |
-| `listen` / `server_addr` / `fallback_addr` / `sni` / `authorized_sni` / `traffic.*` / `udp.*` / `replay_cache_*` / timeouts | Public parameters | none |
+| `listen` / `server_addr` / `fallback_addr` / `sni` / `authorized_sni` / `traffic.*` / `replay_cache_*` / timeouts | Public parameters | none |
 
 ### Keeping secrets out of the config file
 

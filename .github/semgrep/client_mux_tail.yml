@@ -62,7 +62,7 @@ rules:
     languages: [rust]
     severity: ERROR
     message: Preserve the caller's actual traffic policy; canonical gate text does not excuse pool shadows, traffic writes or mutable aliases beside it.
-    # The TCP/QUIC dispatcher is the relay shared by the SOCKS5 adapter and
+    # The dispatcher is the relay shared by the SOCKS5 adapter and
     # parallax::embed; the adapter itself is pinned whole by socks-boundary.
     patterns:
       - pattern-inside: 'async fn relay_mux_stream(...) { ... }'
@@ -98,7 +98,7 @@ rules:
   - id: parallax-client-mux-tail-tcp-boundary
     languages: [rust]
     severity: ERROR
-    message: The returning QUIC branch precedes the sole TCP mux producer call; Open registration remains ahead of upload, and a carrier found dead before Open is replaced at most once, with the bytes already read.
+    message: The mux producer is called once; Open registration remains ahead of upload, and a carrier found dead before Open is replaced at most once, with the bytes already read.
     # No ellipses up to the producer call: a retained canonical sequence must
     # not excuse another retry site, local read, send or early upload beside it.
     # The callsite rule pins the producer's arguments; the final ellipsis is
@@ -120,30 +120,13 @@ rules:
                   ConnectRequest { host: host.clone(), port, initial_payload }
                 }
               };
-              if let MuxCarrier::Quic { conn, session_keys, traffic, authority, accept_language, .. } = &mux.carrier {
-                if conn.is_closed() || conn.relay_failed() || mux_pool.signals.current_epoch() != mux.epoch {
-                  mux_pool.observe_relay_path_stall(conn, mux.epoch);
-                  drop(stream_permit);
-                  drop(mux);
-                  if !retried && !mux_pool.is_shut_down() {
-                    tracing::debug!(cid, "pooled QUIC mux carrier died before Open; retrying on a fresh session");
-                    connect_request = Some(req);
-                    retried = true;
-                    continue;
-                  }
-                  abort_local_writer(&mut local_write);
-                  return Err(io::Error::new(io::ErrorKind::BrokenPipe, "QUIC mux carrier closed before Open").into());
-                }
-                let _stream_permit = stream_permit;
-                return client_mux_quic_substream(local_read, local_write.take().expect("local_write present"), conn.clone(), session_keys, *traffic, req, authority, accept_language.as_deref(), cid, mux_pool, mux.epoch).await;
-              }
-              let MuxCarrier::Tcp { uplink, register_tx, .. } = &mux.carrier else { unreachable!("QUIC carrier handled above"); };
+              let MuxCarrier { uplink, register_tx, .. } = &mux.carrier;
               let connect_payload = req.encode()?;
               let open_slot = match uplink.control.reserve().await {
                 Ok(slot) => slot,
                 Err(err) => {
                   if !retried && !mux_pool.is_shut_down() {
-                    tracing::debug!(cid, "pooled TCP mux writer died before Open; retrying on a fresh session");
+                    tracing::debug!(cid, "pooled mux writer died before Open; retrying on a fresh session");
                     connect_request = Some(req);
                     retried = true;
                     continue;
@@ -157,7 +140,7 @@ rules:
                 Err(_) => {
                   drop(open_slot);
                   if !retried && !mux_pool.is_shut_down() {
-                    tracing::debug!(cid, "pooled TCP mux reader died before Open; retrying on a fresh session");
+                    tracing::debug!(cid, "pooled mux reader died before Open; retrying on a fresh session");
                     connect_request = Some(req);
                     retried = true;
                     continue;
@@ -170,7 +153,7 @@ rules:
                 drop(register_slot);
                 drop(open_slot);
                 if !retried && !mux_pool.is_shut_down() {
-                  tracing::debug!(cid, "pooled TCP mux carrier closed before Open; retrying on a fresh session");
+                  tracing::debug!(cid, "pooled mux carrier closed before Open; retrying on a fresh session");
                   connect_request = Some(req);
                   retried = true;
                   continue;
@@ -197,7 +180,7 @@ rules:
               open_slot.send(ClientUplinkControl::Open { frame: open_frame, data_rx });
               break (mux, stream_permit, stream_id, frame_tx, outcome_rx, cancel_tx, upload_abort_rx);
             };
-            let MuxCarrier::Tcp { uplink, register_tx, payload_pool } = &mux.carrier else { unreachable!("QUIC carrier returned above"); };
+            let MuxCarrier { uplink, register_tx, payload_pool } = &mux.carrier;
             let mut teardown = MuxStreamTeardown::armed(uplink.clone(), register_tx.clone(), stream_id, Some(cancel_tx), Some(stream_permit));
             let upload_reset_queued = AtomicBool::new(false);
             let upload = client_mux_upload_loop(...);

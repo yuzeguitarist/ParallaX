@@ -29,16 +29,8 @@ codec lives in `src/protocol/data.rs`.
 | `PX1D` | speed ack | client/server | Download sample done. |
 | `PX1U` | speed ack | client/server | Upload sample done. |
 | `PX1M` | `MuxFrame` | client/server | Multiplexed substream frame: stream id, a 1-byte frame kind (Open/Data/Fin/Reset/Cover), and payload length over one authenticated session. |
-| `PX1G` | `UdpRequest` | client to server | Opt-in request to negotiate the experimental UDP/QUIC fast plane (version byte). |
-| `PX1O` | `UdpOffer` | server to client | UDP fast-plane offer: `offer_id` (also the RFC 5705 exporter-binding context), UDP port, and parameters. |
-| `PX1P` | `UdpProbeAck` | client to server | Client reports the UDP probe outcome over the TCP control plane, echoing the `offer_id`. |
-| `PX1N` | `UdpDecline` | server to client | Fail-soft decline of a `UdpRequest`; the client proceeds on TCP only. |
-| `PX1Z` | fixed QUIC done markers | client/server | AEAD-sealed fixed payloads on the QUIC fast plane: `PX1Z-quic-relay-done` for clean relay teardown and `PX1Z-speed-quic-done` for the QUIC speed run. |
 
-`PX1M` carries the default multiplexing path (`max_concurrent_streams > 1`), and
-`PX1G`/`PX1O`/`PX1P`/`PX1N` drive the experimental, off-by-default UDP/QUIC fast
-plane negotiation over the TCP control plane. The `PX1Z...` done markers are
-fixed AEAD-sealed payloads, not standalone decoded `Command` variants.
+`PX1M` carries the default multiplexing path (`max_concurrent_streams > 1`).
 
 Command decoders validate magic, required lengths and fields, and nonzero
 target ports where applicable. The key-exchange decoder rejects unknown suite

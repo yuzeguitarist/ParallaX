@@ -33,7 +33,7 @@
 # Consumed by sourcing scripts (sync.sh/status.sh), hence the shellcheck waiver.
 # ---------------------------------------------------------------------------
 # shellcheck disable=SC2034
-ALL_TARGETS="tls_client_hello tls_server_hello tls_compressed_cert mux_frame server_decide_inbound client_hello_auth command_codecs http2_frame_header data_record_open replay_journal socks_connect_request udp_envelope udp_reorder replay_dedup mldsa_verify h3_frame_decode h3_settings_parse h3_qpack_field_section"
+ALL_TARGETS="tls_client_hello tls_server_hello tls_compressed_cert mux_frame server_decide_inbound client_hello_auth command_codecs http2_frame_header data_record_open replay_journal socks_connect_request replay_dedup mldsa_verify"
 
 # ---------------------------------------------------------------------------
 # Per-box plan. One row per target:
@@ -71,9 +71,6 @@ tls_server_hello 1024 4096 20
 client_hello_auth 1536 8192 25
 tls_compressed_cert 2048 4194304 25
 socks_connect_request 1024 8192 20
-h3_frame_decode 1024 8192 20
-h3_settings_parse 1024 4096 20
-h3_qpack_field_section 1024 8192 20
 ROWS
       ;;
     box-b)
@@ -83,8 +80,6 @@ data_record_open 2048 65536 25
 http2_frame_header 1536 65536 20
 command_codecs 1024 65536 20
 replay_journal 1024 65536 25
-udp_envelope 1024 65536 20
-udp_reorder 1024 65536 20
 replay_dedup 1024 65536 25
 mldsa_verify 2048 8192 25
 ROWS

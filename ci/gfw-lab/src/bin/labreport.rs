@@ -13,9 +13,6 @@ use gfw_lab::report::{ActiveProbeReport, GfwBoxReport, LabReport, ScenarioOutcom
 #[derive(Parser)]
 #[command(name = "labreport", about = "Assemble the ParallaX GFW-lab verdict")]
 struct Cli {
-    /// Transport under test (tcp | quic).
-    #[arg(long, default_value = "tcp")]
-    transport: String,
     /// Per-scenario ScenarioOutcome JSON files (repeatable).
     #[arg(long = "scenario")]
     scenarios: Vec<PathBuf>,
@@ -150,8 +147,7 @@ fn main() -> Result<()> {
     let pass = scenarios_ok && passive_ok && probe_ok && control_ok;
 
     let summary = format!(
-        "transport={} scenarios={}/{} passed ({skipped} skipped){} | passive: {} ParallaX flows, {} flagged, {} omitted, {} incomplete (across {} profile report(s)) | control: {} known-bad flows flagged (detector {}) | active probe: {} | verdict={}",
-        cli.transport,
+        "scenarios={}/{} passed ({skipped} skipped){} | passive: {} ParallaX flows, {} flagged, {} omitted, {} incomplete (across {} profile report(s)) | control: {} known-bad flows flagged (detector {}) | active probe: {} | verdict={}",
         scenarios.iter().filter(|s| s.ok).count() - skipped,
         ran,
         if failed_scenarios.is_empty() {
@@ -180,7 +176,6 @@ fn main() -> Result<()> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0),
-        transport: cli.transport.clone(),
         scenarios,
         active_probe: probe,
         passive,
@@ -218,10 +213,6 @@ mod tests {
             flagged_flows,
             omitted_data_flows,
             incomplete_observation_flows,
-            udp_datagrams_forwarded: 0,
-            udp_datagrams_dropped: 0,
-            udp_datagrams_reordered: 0,
-            udp_datagrams_duplicated: 0,
             flows: Vec::new(),
         }
     }

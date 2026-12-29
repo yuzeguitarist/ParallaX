@@ -20,7 +20,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use parallax::config::{DataAeadPolicy, ServerConfig, TrafficConfig, UdpConfig};
+use parallax::config::{DataAeadPolicy, ServerConfig, TrafficConfig};
 use parallax::crypto::{identity, pq::PqMode, session::X25519KeyPair};
 use parallax::embed::{
     Client, ClientOptions, ClientProfile, EmbedError, LocalWriter, MemoryProfile, RelayReport,
@@ -497,9 +497,7 @@ async fn spawn_parallax_server(config: ServerConfig) -> SocketAddr {
                     max_concurrent_streams: 4,
                     ..TrafficConfig::default()
                 };
-                let _ =
-                    server::handle_connection(stream, &config, traffic, &UdpConfig::default(), PSK)
-                        .await;
+                let _ = server::handle_connection(stream, &config, traffic, PSK).await;
             });
         }
     });

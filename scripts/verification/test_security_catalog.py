@@ -17,8 +17,8 @@ class CatalogControls(unittest.TestCase):
         cls.document = json.loads(catalog.CATALOG.read_text())
         cls.items = catalog.validate(cls.document)
 
-    def test_all_47_names_are_mapped_with_honest_modes(self):
-        self.assertEqual(len(self.items), 47)
+    def test_all_names_are_mapped_with_honest_modes(self):
+        self.assertEqual(len(self.items), 42)
         for item in self.items:
             self.assertTrue(item["tests"] or item["analyses"])
             self.assertTrue(item["limitations"])

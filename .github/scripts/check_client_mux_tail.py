@@ -65,7 +65,7 @@ def cardinality(semgrep, target, require_complete=False):
 def mutations(semgrep):
     source = (ROOT / "src/client/runtime.rs").read_text()
     producer = fragment(source, "async fn client_mux_upload_loop<")
-    # The TCP/QUIC dispatcher is the relay the SOCKS5 adapter shares with
+    # The dispatcher is the relay the SOCKS5 adapter shares with
     # parallax::embed; the adapter is pinned separately (socks-boundary).
     owner = fragment(source, "async fn relay_mux_stream<")
     socks_owner = fragment(source, "async fn handle_local_mux_connection_with_cid(")
@@ -89,7 +89,6 @@ def mutations(semgrep):
     add("jitter_gate_inverted", owner, "mux_pool.traffic.max_delay_ms == 0", "mux_pool.traffic.max_delay_ms != 0", "callsite")
     add("configured_delay_used_as_hold", owner, "CLIENT_TCP_MUX_TAIL_HOLD", "Duration::from_millis(mux_pool.traffic.max_delay_ms)", "callsite")
     add("jitter_gets_added_hold", owner, "Duration::ZERO", "CLIENT_TCP_MUX_TAIL_HOLD", "callsite")
-    add("quic_return_removed", owner, "return client_mux_quic_substream(", "let _ = client_mux_quic_substream(", "tcp-boundary")
     add("socks_validation_moved", socks_owner, "let request = accept_local_socks_connect(&mut local).await?;", "let request = unreachable!();", "socks-boundary")
     add("socks_adapter_zeroes_gate", socks_owner, "    let (local_read, local_write)", "    let mut mux_pool = mux_pool;\n    mux_pool.traffic.max_delay_ms = 0;\n    let (local_read, local_write)", "socks-boundary")
     add("socks_adapter_second_relay", socks_owner, "    .await\n}", "    .await?;\n    relay_mux_stream(String::new(), 0, local_read, local_write, &mux_pool, cid).await\n}", "socks-boundary")
@@ -138,7 +137,7 @@ def mutations(semgrep):
         )
     add("producer_before_open", owner, call, "", "tcp-boundary")
     variants["producer_before_open.rs"] = (
-        replace_once(variants["producer_before_open.rs"][0], "    // TCP path:", call + "    // TCP path:"),
+        replace_once(variants["producer_before_open.rs"][0], "        let MuxCarrier {\n            uplink,\n            register_tx,\n            ..", call + "        let MuxCarrier {\n            uplink,\n            register_tx,\n            .."),
         "parallax-client-mux-tail-tcp-boundary",
     )
     for name, extra in (
@@ -152,7 +151,6 @@ def mutations(semgrep):
     # already holds the application's first bytes. Every retry site repeats the
     # same statements, so scope each anchor to its own block.
     for site, anchor in (
-        ("quic_carrier", "if conn.is_closed()"),
         ("tcp_writer", "let open_slot = match uplink.control.reserve().await {"),
         ("tcp_reader", "let register_slot = match register_tx.reserve().await {"),
         ("tcp_carrier", "if uplink.is_closed()"),

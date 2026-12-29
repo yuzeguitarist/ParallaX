@@ -342,13 +342,6 @@ pub struct ReplayCache {
     encoded_entries: VecDeque<String>,
     nonces: HashSet<[u8; 8]>,
     transcripts: HashSet<[u8; 32]>,
-    /// Entries recorded in memory by [`Self::insert_new_outcome_deferred`] whose
-    /// durable journal write has not run yet; drained (oldest first) by
-    /// [`Self::persist_pending`] so the blocking fsync can run off the async
-    /// executor. Do not mix deferred and immediate inserts on one cache while
-    /// this queue is non-empty: the immediate path's append would journal its own
-    /// entry ahead of the still-queued ones.
-    pending_persist: VecDeque<ReplayEntry>,
     /// In-flight pre-PQ handshakes per authenticated nonce. A copy of a ClientHello
     /// counts under the original's nonce, whatever unauthenticated bytes
     /// (padding/GREASE/extensions) it changes.
@@ -363,31 +356,7 @@ pub struct ReplayCache {
     nonce_sources: HashMap<[u8; 8], IpAddr>,
     #[cfg(test)]
     prune_scanned_entries: usize,
-    #[cfg(test)]
-    pause_persist_once: Option<(
-        std::sync::mpsc::SyncSender<()>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
-    /// Number of upcoming [`Self::persist_pending`] calls that fail before
-    /// touching disk (tests only).
-    #[cfg(test)]
-    fail_persist_pending: usize,
 }
-
-/// Backoff between retries of a background journal persist that failed while
-/// no new admission was queued behind it. Without a retry, an entry whose
-/// persist failed would stay in memory only until the next admission, and a
-/// restart before then would admit its replay. The retries are bounded so a
-/// persistently failing disk does not pin a blocking thread forever.
-pub(crate) const BACKGROUND_PERSIST_RETRY_BACKOFF: [std::time::Duration; 4] = [
-    std::time::Duration::from_millis(100),
-    std::time::Duration::from_millis(500),
-    std::time::Duration::from_secs(2),
-    std::time::Duration::from_secs(5),
-];
-
-/// Bound the admissions waiting behind a QUIC replay journal worker.
-pub(crate) const MAX_PENDING_PERSISTS: usize = 16_384;
 
 /// Test-only fault injection for the header-commit phase of
 /// [`ReplayCache::persist_authenticated_entry`]: deterministically reproduces
@@ -427,27 +396,13 @@ impl ReplayCache {
             encoded_entries: VecDeque::with_capacity(capacity),
             nonces: HashSet::with_capacity(capacity),
             transcripts: HashSet::with_capacity(capacity),
-            pending_persist: VecDeque::new(),
             pending_nonces: HashMap::new(),
             uncommitted_nonces: HashSet::new(),
             source_commits: HashMap::new(),
             nonce_sources: HashMap::new(),
             #[cfg(test)]
             prune_scanned_entries: 0,
-            #[cfg(test)]
-            pause_persist_once: None,
-            #[cfg(test)]
-            fail_persist_pending: 0,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_pause_persist_once(
-        &mut self,
-        entered: std::sync::mpsc::SyncSender<()>,
-        resume: std::sync::mpsc::Receiver<()>,
-    ) {
-        self.pause_persist_once = Some((entered, resume));
     }
 
     #[cfg(test)]
@@ -461,35 +416,6 @@ impl ReplayCache {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .pause_sync_persist_once = Some((entered, resume));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_persists_for_test(&mut self, count: usize) {
-        self.fail_persist_pending = count;
-    }
-
-    /// Whether entries admitted with a deferred persist still wait for the journal.
-    pub(crate) fn has_pending_persist(&self) -> bool {
-        !self.pending_persist.is_empty()
-    }
-
-    /// Whether this cache writes entries to a durable backing file on disk.
-    pub(crate) fn is_persistent(&self) -> bool {
-        self.path.is_some()
-    }
-
-    /// Whether `nonce` is currently retained in the cache's live dedup set.
-    pub(crate) fn contains_nonce(&self, nonce: &[u8; 8]) -> bool {
-        self.nonces.contains(nonce)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_header_commit_before_write_for_test(&mut self) {
-        self.sync_io
-            .journal
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .fail_header_commit = Some(HeaderCommitFailure::BeforeWrite);
     }
 
     #[cfg(test)]
@@ -708,6 +634,9 @@ impl ReplayCache {
         }
     }
 
+    /// A single source may consume at most one quarter of the live replay
+    /// journal. Quotas expire with actual retained entries, including clock skew,
+    /// rather than a shorter wall-clock admission bucket.
     fn stage_insert_for_source(
         &mut self,
         entry: ReplayEntry,
@@ -806,12 +735,6 @@ impl ReplayCache {
             let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
             if guard.capacity == 0 {
                 return Ok(ReplayInsertOutcome::Inserted);
-            }
-            if !guard.pending_persist.is_empty() {
-                return match source {
-                    Some(src) => guard.insert_new_outcome_for_source(entry, now, src),
-                    None => guard.insert_new_outcome(entry, now),
-                };
             }
             let outcome = match source {
                 Some(src) => guard.stage_insert_for_source(entry.clone(), now, src),
@@ -1006,33 +929,6 @@ impl ReplayCache {
         Ok(())
     }
 
-    /// A single source may consume at most one quarter of the live replay
-    /// journal. Quotas expire with actual retained entries, including clock skew,
-    /// rather than a shorter wall-clock admission bucket.
-    pub(crate) fn insert_new_outcome_for_source(
-        &mut self,
-        entry: ReplayEntry,
-        now: u64,
-        source: IpAddr,
-    ) -> Result<ReplayInsertOutcome, ReplayCacheError> {
-        self.prune_expired(now);
-        if self.capacity > 0
-            && self
-                .source_commits
-                .get(&source)
-                .is_some_and(|count| *count >= (self.capacity / 4).max(1))
-        {
-            return Ok(ReplayInsertOutcome::CacheFull);
-        }
-        let nonce = entry.nonce;
-        let result = self.insert_new_outcome(entry, now)?;
-        if result == ReplayInsertOutcome::Inserted && self.capacity > 0 {
-            *self.source_commits.entry(source).or_default() += 1;
-            self.nonce_sources.insert(nonce, source);
-        }
-        Ok(result)
-    }
-
     /// Like [`insert_new`] but distinguishes WHY an entry was not inserted.
     ///
     /// The boolean [`insert_new`] collapses four very different conditions —
@@ -1052,17 +948,6 @@ impl ReplayCache {
             return Ok(ReplayInsertOutcome::Inserted);
         }
 
-        // A cache is driven by EITHER the immediate path (this method) OR the
-        // deferred path, never both — but flush any queued deferred entries first
-        // as defense-in-depth. `persist()` below appends only the newest entry,
-        // while a later `persist_pending()` may compact the whole journal; leaving
-        // queued entries here would let that compaction re-append lines already
-        // written, duplicating journal state after a restart. In practice
-        // `pending_persist` is always empty here, so this is a no-op.
-        if !self.pending_persist.is_empty() {
-            self.persist_pending()?;
-        }
-
         let nonce = entry.nonce;
         let transcript = entry.transcript_fingerprint;
         let outcome = self.stage_insert(entry, now);
@@ -1080,133 +965,6 @@ impl ReplayCache {
             return Err(err);
         }
         Ok(ReplayInsertOutcome::Inserted)
-    }
-
-    /// Like [`Self::insert_new_outcome`] but performs NO disk I/O: the entry is
-    /// recorded in memory (so it gates replays immediately, exactly like the
-    /// immediate variant) and queued for a later [`Self::persist_pending`], which
-    /// runs the blocking journal append + fsync. This lets async callers keep the
-    /// dedup decision synchronous under their lock while offloading the fsync to
-    /// a blocking thread (issue #24). Until `persist_pending` runs, the entry's
-    /// replay protection does not yet survive a restart.
-    pub fn insert_new_outcome_deferred(
-        &mut self,
-        entry: ReplayEntry,
-        now: u64,
-    ) -> ReplayInsertOutcome {
-        if self.capacity == 0 {
-            return ReplayInsertOutcome::Inserted;
-        }
-
-        let pending = entry.clone();
-        let outcome = self.stage_insert(entry, now);
-        if outcome == ReplayInsertOutcome::Inserted {
-            self.pending_persist.push_back(pending);
-        }
-        outcome
-    }
-
-    /// Construct a pure in-memory mirror of this cache's live retention state
-    /// (`path = None`). Used by non-blocking QUIC admission guards so the fast
-    /// in-memory gate stays resident while the disk-backed [`ReplayCache`] runs
-    /// its journal `fsync` on a blocking worker without holding the gate lock.
-    pub(crate) fn in_memory_mirror(&self) -> Self {
-        Self {
-            capacity: self.capacity,
-            window_secs: self.window_secs,
-            path: None,
-            mac_key: None,
-            sync_io: Arc::new(SyncReplayCoordinator::new(
-                None,
-                #[cfg(all(test, unix))]
-                None,
-            )),
-            order: self.order.clone(),
-            oldest_timestamp: self.oldest_timestamp,
-            encoded_entries: VecDeque::new(),
-            nonces: self.nonces.clone(),
-            transcripts: self.transcripts.clone(),
-            pending_persist: VecDeque::new(),
-            pending_nonces: HashMap::new(),
-            uncommitted_nonces: HashSet::new(),
-            source_commits: HashMap::new(),
-            nonce_sources: HashMap::new(),
-            #[cfg(test)]
-            prune_scanned_entries: 0,
-            #[cfg(test)]
-            pause_persist_once: None,
-            #[cfg(test)]
-            fail_persist_pending: 0,
-        }
-    }
-
-    /// Stage an entry into an in-memory mirror without queuing a deferred disk
-    /// write (`pending_persist` stays empty on mirrors that never touch disk).
-    pub(crate) fn insert_in_memory(&mut self, entry: ReplayEntry, now: u64) -> ReplayInsertOutcome {
-        if self.capacity == 0 {
-            return ReplayInsertOutcome::Inserted;
-        }
-        self.stage_insert(entry, now)
-    }
-
-    /// Advance expiration on the disk-backed cache to match the highest `now`
-    /// observed by its paired in-memory gate before replaying queued inserts.
-    pub(crate) fn prune_expired_at(&mut self, now: u64) {
-        self.prune_expired(now);
-    }
-
-    /// Durably persists every entry queued by [`Self::insert_new_outcome_deferred`],
-    /// oldest first. This is the blocking half of the deferred insert (journal
-    /// append + fsync, or a full compaction); run it off the async executor (e.g.
-    /// via `spawn_blocking`). On error the unpersisted remainder stays queued so a
-    /// later call retries; the in-memory record is NOT rolled back — the entry
-    /// keeps gating replays for this process's lifetime, only its restart
-    /// durability is pending.
-    pub fn persist_pending(&mut self) -> Result<(), ReplayCacheError> {
-        #[cfg(test)]
-        if let Some((entered, resume)) = self.pause_persist_once.take() {
-            let _ = entered.send(());
-            let _ = resume.recv();
-        }
-        #[cfg(test)]
-        if self.fail_persist_pending > 0 {
-            self.fail_persist_pending -= 1;
-            return Err(ReplayCacheError::Io(io::Error::other(
-                "injected persist failure",
-            )));
-        }
-        while let Some(entry) = self.pending_persist.front().cloned() {
-            // An entry pruned from memory while queued has already expired: a
-            // fresh load would prune its journal line immediately, and skipping
-            // it bounds the queue under a persistently failing disk.
-            if !self.nonces.contains(&entry.nonce) {
-                self.pending_persist.pop_front();
-                continue;
-            }
-            let Some(path) = self.path.clone() else {
-                // In-memory cache: nothing to persist.
-                self.pending_persist.clear();
-                return Ok(());
-            };
-            let compacted = match self.mac_key.clone() {
-                Some(mac_key) => self.persist_authenticated_entry(&path, &mac_key, Some(entry))?,
-                None => {
-                    // The plain journal is always rewritten whole from
-                    // `encoded_entries`, which already includes every queued entry.
-                    self.persist_plain(&path)?;
-                    true
-                }
-            };
-            if compacted {
-                // The write covered EVERY in-memory entry, including everything
-                // still queued; appending those again would duplicate journal
-                // lines.
-                self.pending_persist.clear();
-            } else {
-                self.pending_persist.pop_front();
-            }
-        }
-        Ok(())
     }
 
     /// Shared in-memory stage of the insert paths: prune, freshness check, dedup
@@ -1333,7 +1091,6 @@ impl ReplayCache {
             self.encoded_entries
                 .extend(self.order.iter().map(encode_plain_entry));
         }
-        self.pending_persist.retain(is_unexpired);
         self.uncommitted_nonces
             .retain(|nonce| self.nonces.contains(nonce));
         // The authenticated count/tail still describe the committed on-disk
@@ -1371,10 +1128,7 @@ impl ReplayCache {
 
     /// Appends `entry` to the committed journal, or compacts (rewriting the whole
     /// journal from the in-memory `order`) when appending is impossible or
-    /// uneconomical. Returns `true` when the write was a compaction: a compaction
-    /// persists EVERY in-memory entry — including any still queued in
-    /// `pending_persist` — so a caller draining that queue must stop rather than
-    /// re-append already-durable entries (duplicating journal lines).
+    /// uneconomical. Returns `true` when the write was a compaction.
     fn persist_authenticated_entry(
         &mut self,
         path: &Path,
@@ -2086,7 +1840,7 @@ mod proofs {
 mod tests {
     #[test]
     fn source_quota_preserves_other_sources_and_expires_with_entries() {
-        let mut cache = ReplayCache::new(8);
+        let cache = Mutex::new(ReplayCache::new(8));
         let source = "192.0.2.1".parse().unwrap();
         let other = "192.0.2.2".parse().unwrap();
         let entry = |n| ReplayEntry {
@@ -2096,22 +1850,16 @@ mod tests {
         };
         for n in 1..=2 {
             assert_eq!(
-                cache
-                    .insert_new_outcome_for_source(entry(n), 100, source)
-                    .unwrap(),
+                ReplayCache::commit_shared(&cache, entry(n), 100, Some(source)).unwrap(),
                 ReplayInsertOutcome::Inserted
             );
         }
         assert_eq!(
-            cache
-                .insert_new_outcome_for_source(entry(3), 100, source)
-                .unwrap(),
+            ReplayCache::commit_shared(&cache, entry(3), 100, Some(source)).unwrap(),
             ReplayInsertOutcome::CacheFull
         );
         assert_eq!(
-            cache
-                .insert_new_outcome_for_source(entry(4), 100, other)
-                .unwrap(),
+            ReplayCache::commit_shared(&cache, entry(4), 100, Some(other)).unwrap(),
             ReplayInsertOutcome::Inserted
         );
         let next = ReplayEntry {
@@ -2119,11 +1867,10 @@ mod tests {
             ..entry(5)
         };
         assert_eq!(
-            cache
-                .insert_new_outcome_for_source(next, 221, source)
-                .unwrap(),
+            ReplayCache::commit_shared(&cache, next, 221, Some(source)).unwrap(),
             ReplayInsertOutcome::Inserted
         );
+        let cache = cache.into_inner().unwrap();
         assert_eq!(cache.source_commits.len(), 1);
         assert_eq!(cache.nonce_sources.len(), 1);
     }
@@ -2249,54 +1996,6 @@ mod tests {
             let mut reloaded = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
             assert!(!reloaded.insert_new(first, now).unwrap());
             assert!(!reloaded.insert_new(second, now).unwrap());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn directory_sync_failure_preserves_deferred_queue_for_retry() {
-        for failure in [DirectorySyncFailure::Open, DirectorySyncFailure::Sync] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("deferred-directory-sync.cache");
-            let now = current_unix_timestamp().unwrap();
-            let key = b"directory-sync-test-key";
-            let entries = [1, 2].map(|id| ReplayEntry {
-                timestamp: now,
-                nonce: [id; 8],
-                transcript_fingerprint: [id; 32],
-            });
-            let mut cache = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
-            for entry in &entries {
-                assert_eq!(
-                    cache.insert_new_outcome_deferred(entry.clone(), now),
-                    ReplayInsertOutcome::Inserted
-                );
-            }
-            cache.set_fail_directory_sync(Some(failure));
-            assert!(matches!(
-                cache.persist_pending(),
-                Err(ReplayCacheError::Io(_))
-            ));
-            assert_eq!(cache.pending_persist.len(), 2);
-            assert!(cache.auth_journal_state().is_none());
-            assert_eq!(
-                cache.insert_new_outcome_deferred(entries[0].clone(), now),
-                ReplayInsertOutcome::Replayed
-            );
-
-            cache.persist_pending().unwrap();
-            assert!(cache.pending_persist.is_empty());
-            assert_eq!(
-                read_cache_file(&path, max_cache_file_bytes(8))
-                    .unwrap()
-                    .lines()
-                    .count(),
-                AUTH_JOURNAL_HEADER_SLOTS + 2
-            );
-            let mut reloaded = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
-            for entry in entries {
-                assert!(!reloaded.insert_new(entry, now).unwrap());
-            }
         }
     }
 
@@ -2744,11 +2443,13 @@ mod tests {
         }
         for _ in 0..64 {
             assert_eq!(
-                cache.insert_new_outcome_deferred(entry(0), 1_001),
+                cache.insert_new_outcome(entry(0), 1_001).unwrap(),
                 ReplayInsertOutcome::Replayed
             );
             assert_eq!(
-                cache.insert_new_outcome_deferred(entry(capacity as u64), 1_001),
+                cache
+                    .insert_new_outcome(entry(capacity as u64), 1_001)
+                    .unwrap(),
                 ReplayInsertOutcome::CacheFull
             );
         }
@@ -2983,42 +2684,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn out_of_order_pruning_removes_expired_pending_entry_before_nonce_reuse() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("replay-out-of-order-pending.cache");
-        let key = b"0123456789abcdef0123456789abcdef";
-        let now = current_unix_timestamp().unwrap();
-        let entry = |timestamp, id| ReplayEntry {
-            timestamp,
-            nonce: [id; 8],
-            transcript_fingerprint: [id; 32],
-        };
-        let mut cache = ReplayCache::load_or_create_authenticated(&path, 2, key).unwrap();
-        assert!(cache.insert_new(entry(now - 1, 1), now - 1).unwrap());
-        assert_eq!(
-            cache.insert_new_outcome_deferred(
-                entry(now - 1 - DEFAULT_REPLAY_WINDOW_SECS, 2),
-                now - 1
-            ),
-            ReplayInsertOutcome::Inserted
-        );
-        let next = entry(now, 2);
-        assert_eq!(
-            cache.insert_new_outcome_deferred(next.clone(), now),
-            ReplayInsertOutcome::Inserted
-        );
-        assert_eq!(cache.pending_persist, VecDeque::from([next.clone()]));
-        cache.persist_pending().unwrap();
-        assert_eq!(cache.auth_journal_state().unwrap().count, 2);
-        drop(cache);
-        let mut reloaded = ReplayCache::load_or_create_authenticated(&path, 2, key).unwrap();
-        assert_eq!(
-            reloaded.insert_new_outcome(next, now).unwrap(),
-            ReplayInsertOutcome::Replayed
-        );
     }
 
     #[test]
@@ -3941,152 +3606,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deferred_insert_gates_replays_in_memory_and_persists_on_drain() {
-        // Issue #24: the deferred insert must dedup immediately (in memory,
-        // without touching the disk), and a later persist_pending must make every
-        // queued entry durable, in insertion order.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("replay-deferred.cache");
-        let key = b"0123456789abcdef0123456789abcdef";
-        let now = current_unix_timestamp().unwrap();
-        let first = ReplayEntry {
-            timestamp: now,
-            nonce: [1; 8],
-            transcript_fingerprint: [2; 32],
-        };
-        let second = ReplayEntry {
-            timestamp: now,
-            nonce: [3; 8],
-            transcript_fingerprint: [4; 32],
-        };
-
-        let mut cache = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
-        assert_eq!(
-            cache.insert_new_outcome_deferred(first.clone(), now),
-            ReplayInsertOutcome::Inserted
-        );
-        assert_eq!(
-            cache.insert_new_outcome_deferred(first.clone(), now),
-            ReplayInsertOutcome::Replayed,
-            "replay gated by the in-memory record before any persist"
-        );
-        assert_eq!(
-            cache.insert_new_outcome_deferred(second.clone(), now),
-            ReplayInsertOutcome::Inserted
-        );
-        assert!(!path.exists(), "deferred insert must not perform disk I/O");
-
-        cache.persist_pending().unwrap();
-        drop(cache);
-
-        let mut loaded = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
-        assert!(!loaded.insert_new(first, now).unwrap(), "first persisted");
-        assert!(!loaded.insert_new(second, now).unwrap(), "second persisted");
-    }
-
-    #[test]
-    fn deferred_entries_append_to_a_committed_journal() {
-        // Exercise persist_pending's APPEND path (a committed count >= 1 journal,
-        // no compaction): each queued entry lands as its own journal line and the
-        // already-committed entry is neither duplicated nor lost.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("replay-deferred-append.cache");
-        let key = b"0123456789abcdef0123456789abcdef";
-        let now = current_unix_timestamp().unwrap();
-        let committed = ReplayEntry {
-            timestamp: now,
-            nonce: [1; 8],
-            transcript_fingerprint: [2; 32],
-        };
-        let queued_a = ReplayEntry {
-            timestamp: now,
-            nonce: [3; 8],
-            transcript_fingerprint: [4; 32],
-        };
-        let queued_b = ReplayEntry {
-            timestamp: now,
-            nonce: [5; 8],
-            transcript_fingerprint: [6; 32],
-        };
-
-        let mut cache = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
-        assert!(cache.insert_new(committed.clone(), now).unwrap());
-        assert_eq!(
-            cache.insert_new_outcome_deferred(queued_a.clone(), now),
-            ReplayInsertOutcome::Inserted
-        );
-        assert_eq!(
-            cache.insert_new_outcome_deferred(queued_b.clone(), now),
-            ReplayInsertOutcome::Inserted
-        );
-        cache.persist_pending().unwrap();
-        drop(cache);
-
-        let raw = fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            raw.lines().count(),
-            AUTH_JOURNAL_HEADER_SLOTS + 3,
-            "both header slots + one line per entry (no duplicates): {raw:?}"
-        );
-        let mut loaded = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
-        assert!(!loaded.insert_new(committed, now).unwrap());
-        assert!(!loaded.insert_new(queued_a, now).unwrap());
-        assert!(!loaded.insert_new(queued_b, now).unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn deferred_persist_failure_keeps_entry_queued_for_retry() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("replay-deferred-retry.cache");
-        let key = b"0123456789abcdef0123456789abcdef";
-        let now = current_unix_timestamp().unwrap();
-        let committed = ReplayEntry {
-            timestamp: now,
-            nonce: [1; 8],
-            transcript_fingerprint: [2; 32],
-        };
-        let queued = ReplayEntry {
-            timestamp: now,
-            nonce: [3; 8],
-            transcript_fingerprint: [4; 32],
-        };
-
-        let mut cache = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
-        assert!(cache.insert_new(committed, now).unwrap());
-
-        // Queue an entry, then block the journal so the drain fails.
-        assert_eq!(
-            cache.insert_new_outcome_deferred(queued.clone(), now),
-            ReplayInsertOutcome::Inserted
-        );
-        let committed_bytes = fs::read(&path).unwrap();
-        let blocked = JournalOpenBlocked::new(&path);
-        assert!(matches!(
-            cache.persist_pending(),
-            Err(ReplayCacheError::Io(err)) if err.kind() == io::ErrorKind::IsADirectory
-        ));
-        // Unlike the immediate path there is no rollback: the in-memory record
-        // still gates a replay while durability is pending.
-        assert_eq!(
-            cache.insert_new_outcome_deferred(queued.clone(), now),
-            ReplayInsertOutcome::Replayed
-        );
-
-        // Restore the journal: the retained queue drains on the next call and the
-        // entry becomes durable.
-        drop(blocked);
-        assert_eq!(fs::read(&path).unwrap(), committed_bytes);
-        cache.persist_pending().unwrap();
-        drop(cache);
-        let mut loaded = ReplayCache::load_or_create_authenticated(&path, 8, key).unwrap();
-        assert!(
-            !loaded.insert_new(queued, now).unwrap(),
-            "queued entry persisted by the retry"
-        );
-    }
-
     // --- Journal-parse helper coverage (decode_hex_exact / hex_value / parse_entry) ---
     //
     // These pure helpers run on the replay-cache LOAD path: `decode_hex_exact` fires on
@@ -4325,7 +3844,7 @@ mod tests {
         loop {
             let staged = {
                 let guard = cache.lock().unwrap();
-                guard.contains_nonce(&make(3).nonce) && guard.contains_nonce(&make(4).nonce)
+                guard.nonces.contains(&make(3).nonce) && guard.nonces.contains(&make(4).nonce)
             };
             if staged {
                 break;
@@ -4431,7 +3950,7 @@ mod tests {
         let e3 = make(3);
         let t2 = std::thread::spawn(move || ReplayCache::commit_shared(&c2, e3, now, Some(src_b)));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !cache.lock().unwrap().contains_nonce(&make(3).nonce) {
+        while !cache.lock().unwrap().nonces.contains(&make(3).nonce) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -4450,8 +3969,8 @@ mod tests {
         // Batch 1's entry & source quota were rolled back; Batch 2 remained committed.
         {
             let guard = cache.lock().unwrap();
-            assert!(!guard.contains_nonce(&make(2).nonce));
-            assert!(guard.contains_nonce(&make(3).nonce));
+            assert!(!guard.nonces.contains(&make(2).nonce));
+            assert!(guard.nonces.contains(&make(3).nonce));
             assert_eq!(guard.source_commits.get(&src_a).copied().unwrap_or(0), 0);
             assert_eq!(guard.source_commits.get(&src_b).copied().unwrap_or(0), 1);
             assert!(guard.uncommitted_nonces.is_empty());

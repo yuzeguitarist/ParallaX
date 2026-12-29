@@ -250,8 +250,6 @@ jobs:
             --test replay_dedup_oracle \
             --test safari_h2_parity_baseline \
             --test safari_h2_settings \
-            --test safari_h3_clienthello_0rtt_baseline \
-            --test safari_h3_clienthello_baseline \
             --test safari_parity_baseline \
             --test seccomp_late_install \
             --test security_fault_injection \

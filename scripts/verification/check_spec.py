@@ -9,7 +9,6 @@ import re
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMAND = "src/protocol/command.rs"
-TICKET = "src/tls/quic/ticket.rs"
 
 
 def registry_value(spec: str, name: str) -> str:
@@ -42,21 +41,17 @@ def check(spec: str, sources: dict[str, str]) -> int:
                 raise ValueError(f"SPEC disagrees with {name}: expected {expected}")
         checked += len(occurrences)
 
-    for name, path in (("MIN_SEALED_TICKET_LEN", TICKET),
-                       ("MAX_SEALED_TICKET_LEN", TICKET),
-                       ("SHAPED_RECORD_SIZE_JITTER", COMMAND)):
-        declaration = re.search(rf"\bconst {name}\b[^=\n]*=\s*(\d+)", sources[path])
-        values = re.findall(rf"\b{name}\s*=\s*(\d+)", spec)
-        if name == "SHAPED_RECORD_SIZE_JITTER":
-            registered = registry_value(spec, name)
-            if not registered.isdigit():
-                raise ValueError(f"malformed SPEC registry bound: {name}")
-            values.append(registered)
-        if declaration is None or not values:
-            raise ValueError(f"missing production or documented bound: {name}")
-        if any(int(value) != int(declaration[1]) for value in values):
-            raise ValueError(f"SPEC disagrees with {name}: expected {declaration[1]}")
-        checked += len(values)
+    name = "SHAPED_RECORD_SIZE_JITTER"
+    declaration = re.search(rf"\bconst {name}\b[^=\n]*=\s*(\d+)", sources[COMMAND])
+    registered = registry_value(spec, name)
+    if not registered.isdigit():
+        raise ValueError(f"malformed SPEC registry bound: {name}")
+    values = [*re.findall(rf"\b{name}\s*=\s*(\d+)", spec), registered]
+    if declaration is None:
+        raise ValueError(f"missing production bound: {name}")
+    if any(int(value) != int(declaration[1]) for value in values):
+        raise ValueError(f"SPEC disagrees with {name}: expected {declaration[1]}")
+    checked += len(values)
 
     magics = set(re.findall(r'\bconst\s+\w*MAGIC\b[^=\n]*=\s*b"(PX1[A-Z])"',
                             sources[COMMAND]))
@@ -73,7 +68,7 @@ def check(spec: str, sources: dict[str, str]) -> int:
 
 def main() -> None:
     count = check((ROOT / "SPEC.md").read_text(),
-                  {path: (ROOT / path).read_text() for path in (COMMAND, TICKET)})
+                  {COMMAND: (ROOT / COMMAND).read_text()})
     print(f"Protocol registry: {count} constant/encoding checks passed")
 
 

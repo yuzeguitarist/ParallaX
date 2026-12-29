@@ -13,9 +13,6 @@
 //!   Wu et al. USENIX Security 2023.
 //! - [`tls_fingerprint`]: JA3 / JA4 rule matching;
 //!   InterSecLab Geedge analysis 2025 and FoxIO JA4 spec.
-//! - [`quic_initial`]: QUIC Initial decryption + SNI extraction + USENIX'25
-//!   `sport > dport` / 60s dedup / overload pipeline + PETS'26 QUICstep;
-//!   Zohaib et al. USENIX Security 2025, gfw.report 2024–2026, and RFC 9001.
 //! - [`burst_statistics`]: chi-squared 3-gram + Mahalanobis bursts + CICFlow
 //!   open-world one-class model; Xue et al. NDSS 2022.
 //! - [`traffic_shaping`]: 20-feature statistical packet/record & traffic-shaping
@@ -34,8 +31,6 @@
 //! - [`cross_flow`]: cross-flow connection-topology correlation (one source ->
 //!   many destinations near-simultaneously); guards multipath/fleet designs
 //!   against fan-out tells the per-flow layers above are blind to.
-//! - [`quic_timing`]: QUIC send-behavior plausibility (inter-packet pacing CV);
-//!   guards future FEC / congestion-pacing changes against constant-rate tells.
 //! - [`active_prober`]: active-probing infrastructure;
 //!   Fifield 2015, Alice 2020, and Frolov 2020.
 //! - [`tcp_dual_mb`]: dual middlebox MB-RA + MB-R state machine;
@@ -50,8 +45,6 @@ pub mod dns_inject;
 pub mod fully_encrypted;
 pub mod http_host;
 pub mod maat_rules;
-pub mod quic_initial;
-pub mod quic_timing;
 pub mod regional_firewall;
 pub mod sni_filter;
 pub mod tcp_dual_mb;

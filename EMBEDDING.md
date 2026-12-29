@@ -14,7 +14,7 @@ This file is the contract between this crate and its embedders. The Apple client
 builds against it; `scripts/check-apple.sh` and `tests/embed_contract.rs` keep
 it true.
 
-## 1. API (version 13)
+## 1. API (version 14)
 
 ```rust
 use parallax::embed::{Client, ClientOptions, ClientProfile, MemoryProfile, Target};
@@ -45,14 +45,14 @@ let profile = ClientProfile::from_toml_str_with_absolute_key(&client_toml, &key_
 
 | Item | Contract |
 | --- | --- |
-| `API_VERSION: u32` | `13`. See §9. |
+| `API_VERSION: u32` | `14`. See §9. |
 | `ClientProfile::from_toml_str(&str)` | Parses a Standard or Fortress client profile. The regular PSK must be inline and decode to 32–4096 bytes. `file`/`env`/`sealed` references for it are rejected (`ConfigError::EmbeddedSecretReference`). `client.listen` may be omitted. `client.pq_mode` defaults to `standard` and accepts `fortress`. The aliases `legacy` and `frodo` map to those tiers. The server must use the same tier. Accessors are `server_addr()`, `sni()`, `max_concurrent_streams()`, `pq_mode()` (the tier, as `PqMode`), and `data_aead()` (the cipher pin, as `DataAeadPolicy`). `Debug` never renders secrets. |
 | `ClientProfile::from_toml_str_with_absolute_key(toml: &str, key_toml: &str)` | Parses an Absolute client profile (`absolute` or `high`) and the separately provisioned in-memory package produced by `plx import-absolute-key`. `toml` contains the inline 32-byte regular PSK and may omit `crypto.absolute_key` or keep the file-reference placeholder from `plx init`. `key_toml` contains the `entropy_source = "physical-trng"` declaration and the base64 `absolute_key` entry. The parser reads only the two supplied strings and performs no filesystem I/O. It rejects a package supplied for another tier, an unmarked package, and weak or identical inputs. The declaration records the operator's assertion about the source. |
 | `ClientOptions` | `memory: MemoryProfile` (§4) and `cert_verifier: Option<Arc<dyn ServerCertVerifier>>` (§5). Builders: `with_memory`, `with_cert_verifier`. `#[non_exhaustive]`. |
 | `warm_up()` | Optional. Does the cryptography library's one-time setup, about 20 ms of CPU time that the first session build would otherwise spend. Blocks; call it once per process on a thread that may block. |
 | `Client::start(profile, options)` | Synchronous, no I/O. Must run inside a Tokio runtime (`EmbedError::NoRuntime` otherwise); any flavor. Spawns one parked warm-keeper task. |
-| `Client::relay_tcp(target, read, write)` | Relays one stream until both directions end. Returns `RelayReport { bytes_up, bytes_down }`. On a TCP mux, losing the carrier before the stream's authenticated FIN, stalling mid-record for 25 s, or failing to shut down the local writer within the idle timeout returns a relay error. On stream reset with queued download bytes, a backpressured `LocalWriter` gets at most 2 s total drain grace before `LocalWriter::abort` (continuing the in-flight write without duplicating bytes); `network_changed()` still aborts immediately. Cancel-safe (§6). |
-| `Client::open_udp(target)` | Opens a datagram stream over an authenticated TCP mux, including with QUIC enabled (§7). |
+| `Client::relay_tcp(target, read, write)` | Relays one stream until both directions end. Returns `RelayReport { bytes_up, bytes_down }`. Losing the carrier before the stream's authenticated FIN, stalling mid-record for 25 s, or failing to shut down the local writer within the idle timeout returns a relay error. On stream reset with queued download bytes, a backpressured `LocalWriter` gets at most 2 s total drain grace before `LocalWriter::abort` (continuing the in-flight write without duplicating bytes); `network_changed()` still aborts immediately. Cancel-safe (§6). |
+| `Client::open_udp(target)` | Opens a datagram stream over an authenticated mux session (§7). |
 | `Client::network_changed()` | Retires every session built on the previous network (§6). Any thread. |
 | `Client::shutdown()` / `is_shut_down()` | Ends every task the client started; later calls fail with `EmbedError::Shutdown`. Any thread, idempotent. Dropping the last `Client` clone does the same. |
 | `LocalReader` | `AsyncRead + Send + Unpin + 'static` plus `drain_ready(&mut self, buf, filled) -> io::Result<usize>`: append bytes readable *now* without waiting. The default (no-op) is correct; implementing it lets a burst seal as one batch, as the CLI does for sockets. |
@@ -73,8 +73,6 @@ relay is a change to both.
 `client.data_aead` accepts `auto` (the default), `aes-256-gcm`, or
 `chacha20-poly1305`. An explicit choice requires the server to select that
 cipher for inner TCP data. Absolute accepts `auto` and `chacha20-poly1305`.
-An AES pin requires `udp.enabled = false` because experimental QUIC substreams
-use ChaCha20-Poly1305.
 
 ## 2. Runtime and threading
 
@@ -87,9 +85,9 @@ use ChaCha20-Poly1305.
   threads outside the runtime (an iOS path-monitor queue); they signal
   synchronously and finish their cleanup on the client's runtime.
 - The warm-keeper polls every 5 s during the 90 s following demand. New byte
-  streams activate this window. In a TCP-only profile, new datagram associations
-  activate it as well. Outside the window, the keeper parks. A slot release
-  can wake it for local pruning. Established sessions keep their own timers.
+  streams and datagram associations activate this window. Outside the window, the
+  keeper parks. A slot release can wake it for local pruning. Established sessions
+  keep their own timers.
 
 ## 3. What the embedding path never does
 
@@ -110,8 +108,8 @@ not perform them; `scripts/check-apple.sh` greps `src/embed.rs` and
 Process-wide state the client path still touches (shared, read-mostly, no effect
 outside this crate): a connection-id counter, the relay clock epoch, a 32-slot
 DNS lookup limiter, the TCP fd-budget cache derived from `getrlimit` (read, never
-written), the QUIC resumption ticket slot (QUIC plane only), and the per-record
-core-dump toggle, which `Client::start` fixes off so the CLI's
+written), and the per-record core-dump toggle, which `Client::start` fixes off so
+the CLI's
 `PARALLAX_HARDEN_TRANSIENT_PLAINTEXT` is never read. Session secrets are
 `mlock`ed best-effort where the platform allows it; failures are ignored. With
 no `cert_verifier`, the default root store honors `SSL_CERT_FILE`/`SSL_CERT_DIR`
@@ -120,8 +118,8 @@ exactly as the CLI does; pass a verifier to avoid that read.
 ## 4. Memory profiles
 
 `MemoryProfile::budget()` returns the record and relay buffer bounds as data.
-The numbers below use the default record size. QUIC transport buffers, socket
-buffers in the OS, and the host's own halves are accounted for separately.
+The numbers below use the default record size. Socket buffers in the OS and the
+host's own halves are accounted for separately.
 
 | Bound | `Standard` (CLI) | `Constrained` (iOS) |
 | --- | --- | --- |
@@ -154,12 +152,6 @@ link delivers one record in several bursts, and TCP carriers set
 impact) alongside the 25 s mid-record stall watchdog so silent carrier blackholes
 fail promptly instead of waiting for the idle timeout.
 
-With opt-in QUIC, both profiles start with a 2 MiB receive window per stream.
-`Constrained` keeps the 2 MiB receive window and send backlog limit. After
-authentication and a measured long RTT, `Standard` may raise the send backlog
-and receive window to 4 MiB on one eligible relay stream in each direction per
-connection. The transport's connection-wide byte limits still apply.
-
 ## 5. Certificate verification
 
 The camouflage TLS handshake validates the origin's certificate chain for the
@@ -176,8 +168,6 @@ generic-Unix path finds no certificate files in the sandbox), so an iOS embedder
 - It runs at the same point as the default check: on the Certificate message,
   before CertificateVerify or Finished are parsed.
 - With no verifier the path is unchanged, byte for byte.
-- The QUIC plane does not use it: its server certificate is camouflage and its
-  trust is the exporter-bound token (SPEC §14.1).
 
 ## 6. Lifecycle, cancellation, network changes
 
@@ -187,10 +177,9 @@ generic-Unix path finds no certificate files in the sandbox), so an iOS embedder
   still completes and joins the pool for the next caller (`acquire` is
   cancel-safe).
 - **Network change.** `network_changed()` moves the client to a new network
-  epoch: every session built earlier is retired at once (its TCP carrier tasks
-  are aborted, its QUIC connection closed), so streams on it fail promptly and
-  applications reconnect instead of waiting for a watchdog. The next build
-  re-resolves the server name, clears the UDP circuit breaker, and ignores a
+  epoch: every session built earlier is retired at once (its carrier tasks are
+  aborted), so streams on it fail promptly and applications reconnect instead of
+  waiting for a watchdog. The next build re-resolves the server name and ignores a
   failure backoff earned on the old network. A build that was in flight is
   abandoned. An abandoned DNS lookup leaves the refresh pending, and an answer
   from an earlier network cannot replace the current cache. Local application
@@ -206,10 +195,9 @@ generic-Unix path finds no certificate files in the sandbox), so an iOS embedder
 
 ## 7. UDP (`PX1A`)
 
-`open_udp` uses an authenticated TCP mux with an available slot or establishes
-one when needed (SPEC §6.7). The pool can carry datagrams over TCP while QUIC
-carries byte streams. Byte-stream activity drives QUIC negotiation. The client
-sends each association's `OPEN` request once.
+`open_udp` uses an authenticated mux session with an available slot or
+establishes one when needed (SPEC §6.7). The client sends each association's
+`OPEN` request once.
 
 Each datagram is one mux DATA frame. Both sides drop datagrams when their queue
 fills so a busy association cannot stall the session's byte streams.
@@ -217,7 +205,7 @@ fills so a busy association cannot stall the session's byte streams.
 queue. `DatagramTooLarge` means the datagram exceeded `max_datagram_len()`
 (16370 bytes with default padding).
 
-- `EmbedError::UdpUnsupported` means the TCP peer returned a `RESET` without an
+- `EmbedError::UdpUnsupported` means the peer returned a `RESET` without an
   association status on a live session or sent bytes that failed status
   decoding. The peer may predate `PX1A` or relay only to an operator-fixed
   `data_target`. Older peers can also reset while temporarily full. A later
@@ -273,6 +261,7 @@ mismatch. The Apple client does this at compile time.
 | 11 | Standard and Fortress profiles reject PSKs over 4096 decoded bytes. A TCP mux resets unfinished downloads on carrier EOF or idle timeout. A failed or stalled local shutdown on that path calls `LocalWriter::abort` and fails the relay. The mux wire format is unchanged. |
 | 12 | Migrated the Safari camouflage module and `ClientRuntimeError` variant to Safari 27 (`src/tls/safari27.rs`, `ClientRuntimeError::Safari27Tls(Safari27TlsError)`, `Version/27.3` HTTP/2 UA). Added pre-`OPEN` dead-session single retry on TCP/QUIC/`open_udp`, lossless post-AEAD TCP-mux reverse feedback under `tls_in_tls_shaping`, and bounded `CryptoPool` worker fan-out (`up to 4`). |
 | 13 | Raised default `traffic.max_concurrent_streams` from `4` to `16` with per-stream round-robin upload scheduling (keeping `Constrained` bounds unchanged at 4 KiB / 132 KiB / 257 KiB, and preserving an 8-slot upload burst queue for `PX1A` UDP associations). On TCP mux carriers, added 25 s mid-record stall detection, an aggregate 2 s `Reset` drain grace before calling `LocalWriter::abort` on backpressured writers without duplicating bytes (while `network_changed()` still aborts immediately), non-blocking post-error stream teardown, and post-connect 30 s TCP retransmit bounds (`TCP_RXT_CONNDROPTIME` on Apple, `TCP_USER_TIMEOUT` on Linux). |
+| 14 | Removed the opt-in QUIC carrier; TCP/TLS is the only transport. Client profiles no longer accept a `[udp]` section: one that has it fails to parse as an unknown field, so remove it before updating. `client.data_aead = "aes-256-gcm"` needs no other setting. `PX1A` UDP associations over the mux are unchanged. |
 
 ## 10. Known limits
 

@@ -14,7 +14,6 @@ profile before startup.
 | `[crypto]` | table | yes | Shared cryptographic material. |
 | `[traffic]` | table | no | Padding, timing, cover traffic, and stream-count settings. Defaults are speed-first. |
 | `[transport]` | table | no | TCP socket-buffer overrides for relay sockets. Off by default (kernel autotuning); see the `[transport]` section below. |
-| `[udp]` | table | no | Experimental UDP/QUIC fast plane. Off by default; see the `[udp]` section below. |
 | `[client]` | table | client mode | Local SOCKS and remote server settings. |
 | `[server]` | table | server mode | Listener, fallback, target, replay, and server secrets. |
 
@@ -90,8 +89,8 @@ prerequisite.
 | `server_public_key` | yes | Base64 X25519 server public key, exactly 32 bytes. |
 | `server_identity_public_key` | yes | Base64 ML-DSA-87 server identity public key. Absolute pins the concatenated ML-DSA-87 and SLH-DSA-SHA2-256f public keys. |
 | `pq_mode` | no | Standard by default. Fortress and Absolute require matching mode on the server. |
-| `data_aead` | no | Accept `auto` (default), `aes-256-gcm`, or `chacha20-poly1305` for post-rekey inner data records. A pin rejects a different server selection. An AES pin is incompatible with Absolute or `[udp].enabled = true`. |
-| `accept_language` | no | Optional ASCII, single-line H2/H3 camouflage `accept-language` header override. Defaults to Safari-like `en-US,en;q=0.9`. |
+| `data_aead` | no | Accept `auto` (default), `aes-256-gcm`, or `chacha20-poly1305` for post-rekey inner data records. A pin rejects a different server selection. An AES pin is incompatible with Absolute. |
+| `accept_language` | no | Optional ASCII, single-line H2 camouflage `accept-language` header override. Defaults to Safari-like `en-US,en;q=0.9`. |
 
 ## `[server]`
 
@@ -103,7 +102,7 @@ prerequisite.
 | `private_key` | yes | Base64 X25519 server secret key, exactly 32 bytes — or a secret reference (see *Secret sources*). |
 | `identity_secret_key` | yes | Base64 identity secret key or a secret reference. Absolute uses the concatenated ML-DSA-87 and SLH-DSA-SHA2-256f secret keys. |
 | `pq_mode` | no | Standard by default. Fortress and Absolute require matching mode on the client. |
-| `data_aead` | no | Select `auto` (default), `aes-256-gcm`, or `chacha20-poly1305` for post-rekey inner data records. `auto` selects a profile-permitted suite using CPU capabilities. An AES pin is incompatible with Absolute or `[udp].enabled = true`. |
+| `data_aead` | no | Select `auto` (default), `aes-256-gcm`, or `chacha20-poly1305` for post-rekey inner data records. `auto` selects a profile-permitted suite using CPU capabilities. An AES pin is incompatible with Absolute. |
 | `replay_cache_path` | no | Defaults to `/var/lib/parallax/parallax-replay.cache`; relative paths resolve relative to the config file. |
 | `authorized_sni` | yes | Non-empty SNI allowlist for authenticated ClientHellos. Matching is case-insensitive. |
 | `strict_tls13` | no | Defaults to `true`; fallback ServerHello must negotiate TLS 1.3 when enabled. |
@@ -116,40 +115,6 @@ prerequisite.
 | `fallback_idle_floor_ms` | no | Default `600000` (10 min; min enforced `5000`). Per-gap idle backstop for the camouflage relay; resets on every byte, so it only fires on a fully silent connection. |
 | `fallback_idle_jitter_ms` | no | Default `60000`. Upward jitter on the idle backstop. |
 | `tcp_congestion` | no | Optional Linux TCP congestion-control algorithm for relay sockets (e.g. `"bbr"`, `"cubic"`) to match the camouflage origin's CDN; unset keeps the kernel default, and an unavailable algorithm is logged and ignored. |
-
-## `[udp]`
-
-The experimental UDP/QUIC fast plane. It is **off by default**; with
-`enabled = false` the runtime is byte-identical to TCP-only, so this whole table
-can be omitted (generated configs do not include it). Enabling requires matched
-binaries on both ends. Only five knobs are LIVE today; the rest are parsed and
-validated for forward-compatibility but **not yet honored** (setting one logs a
-startup warning so an inert knob is not mistaken for an active one).
-
-| Field | Default | Status | Meaning |
-|---|---:|---|---|
-| `enabled` | `false` | LIVE | Turn the UDP/QUIC fast plane on (both ends). |
-| `probe_timeout_ms` | `1000` | LIVE | Floor for the client's full QUIC probe, including negotiation and HTTP/3 setup. The client clamps 6× the observed control-plane RTT between this floor and 1.75× the floor. The server budgets 2× its configured value for its QUIC negotiation. Must be ≥ 1 when enabled. |
-| `max_udp_payload_bytes` | unset (`2048`) | LIVE | Largest UDP datagram the QUIC carrier reads in one recv (and the origin-splice relay buffer ceiling). Unset keeps the conservative `2048` default (~1.6× the largest datagram ParallaX emits). Oversized datagrams are truncated-and-dropped (truncation fails AEAD), so this caps per-datagram memory. Must be in `1200..=65527` — the floor is the RFC 9000 §14.1 Initial minimum so a legal Initial is always receivable. |
-| `send_buffer_bytes` | unset | LIVE | Explicit `SO_SNDBUF` for the UDP carrier socket. `None`/`0` keeps kernel autotuning (byte-identical to today). Clamped by the OS maximum (`net.core.wmem_max` / `kern.ipc.maxsockbuf`), so raise that first; a clamp below autotuning is logged. Sized to the path BDP, it lifts the upload window on high-RTT links. **Wire-invisible** — a UDP socket has no advertised window. |
-| `recv_buffer_bytes` | unset | LIVE | Explicit `SO_RCVBUF` for the UDP carrier socket. `None`/`0` keeps autotuning. Same OS-max clamp caveat (`net.core.rmem_max` / `kern.ipc.maxsockbuf`). A larger recv buffer lets the single-threaded driver absorb inbound bursts without socket-layer drops; independent of `max_udp_payload_bytes`. **Wire-invisible.** |
-| `cc` | `"bbr"` | RESERVED | Congestion controller: `"bbr"` (safe default) or `"brutal"` (Hysteria-style, opt-in, detectable). Phase 3. |
-| `brutal_up_mbps` | `0` | RESERVED | Declared uplink Mbps for Brutal; `0` means unset. Required with `brutal_down_mbps` when `cc = "brutal"` unless `ignore_client_bandwidth` is set. |
-| `brutal_down_mbps` | `0` | RESERVED | Declared downlink Mbps for Brutal; `0` means unset. |
-| `ignore_client_bandwidth` | `false` | RESERVED | Let the server override the client-declared Brutal bandwidth. |
-| `fec_profile` | `"adaptive"` | RESERVED | Forward error correction: `"off"`, `"adaptive"` (loss×RTT-gated), or `"rs"` (Reed-Solomon). Phase 3. |
-| `port_hop` | `false` | RESERVED | UDP port hopping. Dropped Phase-2 camouflage (not planned); inert no-op kept only so existing configs still parse. |
-| `masque_front` | unset | RESERVED | SNI/host to front the masquerading HTTP/3 face on; unset keeps the TCP `sni`. Dropped Phase-2 camouflage (not planned); inert no-op. |
-| `ech` | `false` | RESERVED | Encrypted ClientHello for the QUIC face. Dropped Phase-2 camouflage (not planned); inert no-op. |
-
-Validation only runs when `enabled = true`: `probe_timeout_ms` must be non-zero,
-`max_udp_payload_bytes` (if set) must fall in `1200..=65527`, `cc = "brutal"`
-requires the two Brutal bandwidths (unless `ignore_client_bandwidth`), and
-`masque_front` (if set) must be non-empty. The
-QUIC client already emits a Safari-27 H3-shaped ClientHello by default, but the
-fast plane stays off by default and is not yet a production-ready operator mode,
-so enabling it is for throughput experimentation, not censorship-resistant
-production use.
 
 ## Generated server example
 

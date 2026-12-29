@@ -22,14 +22,14 @@ SUFFIXES = ("", ".0rtt", ".marker")
 # Exact payload snapshots include the protected seal staging and cleanup paths.
 # All option combinations must retain their reviewed emitted shell content.
 PAYLOAD_SHA256 = {
-    ("0", "0", "none"): "a19b46cef51956ae9152c96938395862258bf33626b4e70bb121bda63f8c688f",
-    ("0", "0", "polar-cloud"): "8951eda4aa8f4f8c2b1cdf6624eeb0947e6d1e77b56b1626a68dbc561db6d262",
-    ("0", "1", "none"): "636d30c1393f202f42643e55b7bc6d0d24a121b22283f7d6ca9cd1f380f8610a",
-    ("0", "1", "polar-cloud"): "aeb2e545a346e2c703bae6ea2f70a72c918693a2431f9c8deb899810f2311d1e",
-    ("1", "0", "none"): "331a053f45e42815ddbcd79f9740b9650c2f025533ad0dc3762f6d7de2dc1f0a",
-    ("1", "0", "polar-cloud"): "8add038080ddfb4c6c6ff456489280792cf52924bcb78acac14dbec2f1c808e2",
-    ("1", "1", "none"): "4bbfff223c7c639d4152aa9c30271dd2d89ddc5fa4722a5f5dcbf3c90b79c941",
-    ("1", "1", "polar-cloud"): "17d4d4ae4c45160c79c8819b9d044baa0a3d9064d6e8c7378f1c3b036fed8d9a",
+    ("0", "0", "none"): "c585576f889de10a10a45681c9900c9d17bcc61b09c589247ed54d14e52773ea",
+    ("0", "0", "polar-cloud"): "c7a7439686ae3a65ab76a6d5998f9ea015687f46776518813c8b4f53dde2f88c",
+    ("0", "1", "none"): "d1d89faa13647faf8db47b7b3463bcda9ba62226174089ea215df835e9ac5368",
+    ("0", "1", "polar-cloud"): "addeb631632e9eb200ef567fffa2512e3011a78facbf9388e0741863bd03f99a",
+    ("1", "0", "none"): "f6e12da796c2f30c43b2bb1127739bec49432c8cc4663c567adcb92c0e6a1e63",
+    ("1", "0", "polar-cloud"): "40f55bca6c41c3e189b10dae8c2d211bf2689acc6dd764154b182c738a333dcc",
+    ("1", "1", "none"): "87cf037c764ff389c377a7bb674a079a6fe627a334e1082ccdb5f8b8b88d15f9",
+    ("1", "1", "polar-cloud"): "941a3e5ef7c6ec7facba5a1d1da3da1e0240ca4815842c71cf43b9f976ed0225",
 }
 
 

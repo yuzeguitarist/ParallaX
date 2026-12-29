@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use parallax::config::{DataAeadPolicy, ServerConfig, TrafficConfig, UdpConfig};
+use parallax::config::{DataAeadPolicy, ServerConfig, TrafficConfig};
 use parallax::crypto::{identity, pq::PqMode, session::X25519KeyPair};
 use parallax::embed::{
     Client, ClientOptions, ClientProfile, MemoryProfile, ServerCertVerifier, Target,
@@ -597,14 +597,7 @@ impl EvalFixture {
                             max_concurrent_streams: server_max_streams,
                             ..TrafficConfig::default()
                         };
-                        let _ = server::handle_connection(
-                            stream,
-                            &config,
-                            traffic,
-                            &UdpConfig::default(),
-                            &psk,
-                        )
-                        .await;
+                        let _ = server::handle_connection(stream, &config, traffic, &psk).await;
                     });
                 }
             });

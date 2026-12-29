@@ -3,20 +3,10 @@
 //! This module is the single source of truth for the GREASE machinery and the
 //! structurally load-bearing ClientHello byte-builders (cipher list, supported
 //! groups, signature algorithms incl. Apple's duplicate `0x0805`, key_share
-//! container, supported versions). Two callers consume it:
-//!
-//! * the handwritten TCP camouflage path in [`super::safari27`], which assembles
-//!   a full ClientHello record from these extension bodies, and
-//! * the hand-written QUIC TLS engine in [`super::quic`], which assembles the
-//!   Safari-27 H3 ClientHello handshake message from the same GREASE rules and the
-//!   same exact `signature_algorithms` bytes.
-//!
-//! Keeping both paths on one builder guarantees the GREASE classes and the kept
-//! `0x0805` duplicate stay identical no matter which carrier emits the hello.
-//! These builders are rustls-free; the QUIC path is no longer routed through the
-//! vendored-rustls fork.
+//! container, supported versions). [`super::safari27`] assembles the ClientHello
+//! record from them.
 
-// --- Wire codepoints (RFC-fixed values, shared with the TCP path) ------------
+// --- Wire codepoints (RFC-fixed values) ---------------------------------------
 
 pub(crate) const TLS13: u16 = 0x0304;
 pub(crate) const TLS12: u16 = 0x0303;
@@ -39,9 +29,8 @@ pub(crate) const SIG_RSA_PSS_RSAE_SHA384: u16 = 0x0805;
 pub(crate) const SIG_RSA_PKCS1_SHA384: u16 = 0x0501;
 pub(crate) const SIG_RSA_PSS_RSAE_SHA512: u16 = 0x0806;
 pub(crate) const SIG_RSA_PKCS1_SHA512: u16 = 0x0601;
-/// Trailing ecdsa_sha1 in Apple's `signature_algorithms`. Confirmed present on
-/// BOTH the TCP and the QUIC/H3 1-RTT path (Safari emits all 10 schemes incl.
-/// this trailing 0x0201) — do NOT drop it.
+/// Trailing ecdsa_sha1 in Apple's `signature_algorithms`. Safari emits all 10
+/// schemes incl. this trailing 0x0201 — do NOT drop it.
 pub(crate) const SIG_ECDSA_SHA1: u16 = 0x0201;
 
 pub(crate) const MLKEM768_PUBLIC_KEY_LEN: usize = 1184;
@@ -149,9 +138,7 @@ impl GreaseSet {
     }
 }
 
-/// The 20-suite Safari-27 cipher list (GREASE-led). Identical for the TCP and H3
-/// paths: libquic's `quic_crypto_tls_setup` does NOT prune to pure-1.3 suites, so
-/// pruning would itself be a tell.
+/// The 20-suite Safari-27 cipher list (GREASE-led).
 pub(crate) fn safari_cipher_suites(grease: GreaseSet) -> [u16; 21] {
     [
         grease.cipher,
@@ -178,28 +165,6 @@ pub(crate) fn safari_cipher_suites(grease: GreaseSet) -> [u16; 21] {
     ]
 }
 
-/// Safari-27 QUIC ClientHello cipher list: GREASE + the 3 TLS 1.3 AEAD suites
-/// ONLY. QUIC pins TLS 1.3, so the cipher_suites prune to 1.3 — UNLIKE the
-/// TCP/H2 path's 21-suite (1.2+1.3) [`safari_cipher_suites`] list. Reusing TCP's
-/// full list over QUIC is an instant tell (confirmed 2026-06-22 against real
-/// Safari 27.4 H3 wire: the QUIC ClientHello carries exactly GREASE,1302,1303,1301).
-pub(crate) fn safari_quic_cipher_suites(grease: GreaseSet) -> [u16; 4] {
-    [
-        grease.cipher,
-        TLS_AES_256_GCM_SHA384,
-        TLS_CHACHA20_POLY1305_SHA256,
-        TLS_AES_128_GCM_SHA256,
-    ]
-}
-
-/// `supported_groups` extension body: GREASE-led, then X25519MLKEM768, x25519,
-/// secp256r1/384/521.
-pub(crate) fn supported_groups_extension(grease_group: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + 6 * 2);
-    write_supported_groups_extension(&mut out, grease_group);
-    out
-}
-
 pub(crate) fn write_supported_groups_extension(out: &mut Vec<u8>, grease_group: u16) {
     let groups = [
         grease_group,
@@ -210,15 +175,6 @@ pub(crate) fn write_supported_groups_extension(out: &mut Vec<u8>, grease_group: 
         GROUP_SECP521R1,
     ];
     push_u16_len_prefixed_u16s(out, &groups);
-}
-
-/// `signature_algorithms` extension body. KEEPS Apple's real duplicate `0x0805`
-/// (`rsa_pss_rsae_sha384` appears twice) and the trailing ecdsa_sha1 — both are
-/// intentional fidelity points, do NOT dedup.
-pub(crate) fn signature_algorithms_extension() -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + 10 * 2);
-    write_signature_algorithms_extension(&mut out);
-    out
 }
 
 pub(crate) fn write_signature_algorithms_extension(out: &mut Vec<u8>) {
@@ -235,45 +191,6 @@ pub(crate) fn write_signature_algorithms_extension(out: &mut Vec<u8>) {
         SIG_ECDSA_SHA1,
     ];
     push_u16_len_prefixed_u16s(out, &SCHEMES);
-}
-
-/// `key_share` extension body: GREASE entry (single throwaway byte) +
-/// X25519MLKEM768 hybrid (1216B) + x25519 (32B).
-///
-/// `mlkem768_public` MUST be [`MLKEM768_PUBLIC_KEY_LEN`] bytes; the caller checks.
-/// Prefer [`key_share_extension_distinct`] so the hybrid share's X25519 component
-/// and the standalone X25519 share carry independent keys, matching real Safari 27.
-pub(crate) fn key_share_extension(
-    grease_group: u16,
-    mlkem768_public: &[u8],
-    x25519_public: &[u8; 32],
-) -> Vec<u8> {
-    key_share_extension_distinct(grease_group, mlkem768_public, x25519_public, x25519_public)
-}
-
-/// `key_share` extension body with independent X25519 public keys for the
-/// X25519MLKEM768 hybrid share and the standalone X25519 share — matching real
-/// Safari 27 wire captures (`tests/fixtures/safari27_*_clienthello.bin`), where
-/// reusing the same 32-byte key in both shares is a 100%-TPR DPI signature.
-///
-/// `mlkem768_public` MUST be [`MLKEM768_PUBLIC_KEY_LEN`] bytes; the caller checks.
-pub(crate) fn key_share_extension_distinct(
-    grease_group: u16,
-    mlkem768_public: &[u8],
-    hybrid_x25519_public: &[u8; 32],
-    x25519_public: &[u8; 32],
-) -> Vec<u8> {
-    let hybrid_len = MLKEM768_PUBLIC_KEY_LEN + X25519_KEY_LEN;
-    let shares_len = (2 + 2 + 1) + (2 + 2 + hybrid_len) + (2 + 2 + X25519_KEY_LEN);
-    let mut out = Vec::with_capacity(2 + shares_len);
-    write_key_share_extension(
-        &mut out,
-        grease_group,
-        mlkem768_public,
-        hybrid_x25519_public,
-        x25519_public,
-    );
-    out
 }
 
 pub(crate) fn write_key_share_extension(
@@ -311,18 +228,6 @@ pub(crate) fn write_supported_versions_extension(out: &mut Vec<u8>, grease_versi
     out.extend_from_slice(&grease_version.to_be_bytes());
     out.extend_from_slice(&TLS13.to_be_bytes());
     out.extend_from_slice(&TLS12.to_be_bytes());
-}
-
-/// `supported_versions` body for the H3/QUIC path: GREASE-led, then **TLS 1.3
-/// only** (no TLS 1.2). QUIC pins min=max=TLS1.3, so Safari's QUIC ClientHello
-/// drops 0x0303 — unlike the TCP path's [`supported_versions_extension`], which
-/// still offers TLS 1.2.
-pub(crate) fn supported_versions_extension_h3(grease_version: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5);
-    out.push(4);
-    out.extend_from_slice(&grease_version.to_be_bytes());
-    out.extend_from_slice(&TLS13.to_be_bytes());
-    out
 }
 
 // --- Infallible byte helpers --------------------------------------------------
@@ -549,96 +454,13 @@ mod tests {
     }
 
     #[test]
-    fn signature_algorithms_keeps_the_0x0805_duplicate() {
-        let body = signature_algorithms_extension();
-        let list_len = read_u16(&body, 0) as usize;
-        assert_eq!(list_len + 2, body.len());
-        let schemes: Vec<u16> = body[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_be_bytes)
-            .collect();
-        let dups = schemes.iter().filter(|&&s| s == 0x0805).count();
-        assert_eq!(dups, 2, "0x0805 must appear exactly twice (Apple's table)");
-        assert_eq!(schemes[0], SIG_ECDSA_SECP256R1_SHA256);
-        assert_eq!(*schemes.last().unwrap(), SIG_ECDSA_SHA1);
-    }
-
-    #[test]
-    fn supported_groups_and_versions_are_grease_led() {
+    fn supported_versions_are_grease_led() {
         let g = grease();
-        let groups = supported_groups_extension(g.group);
-        // list-length prefix, then GREASE group first.
-        assert_eq!(read_u16(&groups, 0) as usize + 2, groups.len());
-        assert_eq!(read_u16(&groups, 2), g.group);
-        assert!(is_grease(read_u16(&groups, 2)));
-        assert_eq!(read_u16(&groups, 4), GROUP_X25519_MLKEM768);
-
         let versions = supported_versions_extension(g.version);
         assert_eq!(versions[0] as usize + 1, versions.len());
         assert_eq!(read_u16(&versions, 1), g.version);
         assert!(is_grease(read_u16(&versions, 1)));
         assert_eq!(read_u16(&versions, 3), TLS13);
         assert_eq!(read_u16(&versions, 5), TLS12);
-
-        // The H3/QUIC variant is GREASE + TLS 1.3 ONLY (no TLS 1.2).
-        let versions_h3 = supported_versions_extension_h3(g.version);
-        assert_eq!(versions_h3[0] as usize + 1, versions_h3.len());
-        assert_eq!(versions_h3.len(), 5, "GREASE + 0x0304 only");
-        assert_eq!(read_u16(&versions_h3, 1), g.version);
-        assert!(is_grease(read_u16(&versions_h3, 1)));
-        assert_eq!(read_u16(&versions_h3, 3), TLS13);
-        assert!(
-            !versions_h3
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .any(|&c| u16::from_be_bytes(c) == TLS12),
-            "QUIC supported_versions must NOT offer TLS 1.2"
-        );
-    }
-
-    #[test]
-    fn key_share_extension_distinct_places_independent_x25519_keys() {
-        let g = grease();
-        let mlkem = [0x11_u8; MLKEM768_PUBLIC_KEY_LEN];
-        let hybrid_x25519 = [0x22_u8; X25519_KEY_LEN];
-        let standalone_x25519 = [0x33_u8; X25519_KEY_LEN];
-        let body =
-            key_share_extension_distinct(g.group, &mlkem, &hybrid_x25519, &standalone_x25519);
-
-        assert_eq!(read_u16(&body, 0) as usize + 2, body.len());
-        // Entry 0: GREASE (2B group + 2B len + 1B zero)
-        assert_eq!(read_u16(&body, 2), g.group);
-        assert_eq!(read_u16(&body, 4), 1);
-        assert_eq!(body[6], 0);
-        // Entry 1: X25519MLKEM768 (1184B ML-KEM || 32B hybrid X25519)
-        let hybrid_off = 7;
-        assert_eq!(read_u16(&body, hybrid_off), GROUP_X25519_MLKEM768);
-        assert_eq!(
-            read_u16(&body, hybrid_off + 2) as usize,
-            MLKEM768_PUBLIC_KEY_LEN + X25519_KEY_LEN
-        );
-        let mlkem_start = hybrid_off + 4;
-        assert_eq!(
-            &body[mlkem_start..mlkem_start + MLKEM768_PUBLIC_KEY_LEN],
-            &mlkem
-        );
-        let hybrid_x_start = mlkem_start + MLKEM768_PUBLIC_KEY_LEN;
-        assert_eq!(
-            &body[hybrid_x_start..hybrid_x_start + X25519_KEY_LEN],
-            &hybrid_x25519
-        );
-        // Entry 2: standalone X25519 (32B independent key)
-        let standalone_off = hybrid_x_start + X25519_KEY_LEN;
-        assert_eq!(read_u16(&body, standalone_off), GROUP_X25519);
-        assert_eq!(read_u16(&body, standalone_off + 2) as usize, X25519_KEY_LEN);
-        assert_eq!(
-            &body[standalone_off + 4..standalone_off + 4 + X25519_KEY_LEN],
-            &standalone_x25519
-        );
-        assert_eq!(standalone_off + 4 + X25519_KEY_LEN, body.len());
     }
 }

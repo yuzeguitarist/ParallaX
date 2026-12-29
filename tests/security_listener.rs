@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use parallax::client::runtime::handle_local_connection;
-use parallax::config::{ClientConfig, TrafficConfig, UdpConfig};
+use parallax::config::{ClientConfig, TrafficConfig};
 use parallax::crypto::identity::{self, MlDsaKeyPair};
 use parallax::crypto::replay::{
     current_unix_timestamp, ReplayCache, ReplayEntry, ReplayInsertOutcome,
@@ -510,7 +510,6 @@ async fn local_client(
             stream,
             &config,
             TrafficConfig::default(),
-            &UdpConfig::default(),
             &*psk,
             &public,
             &identity_public,

@@ -21,8 +21,8 @@ FILE_SHA256 = {
     "polar.env": "55a779eab8b8cc8c1b41578d387fb7bfc76c20c0c899df7fe761a6a8db96c94d",
 }
 GUIDANCE_SHA256 = {
-    "none": "ddf7ffe22238036387dfa3985c27eec1d3596b4050e2c5672522e159a61ef16c",
-    "polar-cloud": "a5cd77080d74bcf5a5c5eb742b759a1a94aed25c7587599affcc8a3cff900bf0",
+    "none": "64445617049b37964505ed408c216ffdfc0f4ab0dc2a96b6d4563d8e407dfc1a",
+    "polar-cloud": "08234a9c764c7466c74fe1d1dbea3ef62c5e2374f9ddbd38ca0855ee34db2599",
 }
 VALUES = {
     "REMOTE_BIN": "/usr/local/bin/plx-$literal-quote'-slash\\",
@@ -84,7 +84,6 @@ class DeployShellCompatibilityTests(unittest.TestCase):
                 for _ in range(5):
                     output = run_bash(shell, [str(SCRIPT), "--help"])
                     self.assertTrue(output.startswith(b"ParallaX private VPS deployer.\n"))
-                    self.assertIn(b"--enable-quic", output)
                     self.assertTrue(output.endswith(b"https://ifconfig.me\n"))
 
     def test_generated_files_and_guidance_keep_reviewed_bytes(self):
@@ -122,9 +121,7 @@ sleep() { :; }
 systemctl() { printf '%s\\n' 42; }
 ss() {
   printf 'ss %s\\n' "$*" >> "$TRACE"
-  local owner=42
-  if [[ "$1" == '-Hlnup' ]]; then owner="$UDP_OWNER"; fi
-  printf 'users:(("plx",pid=%s,fd=5))\\n' "$owner"
+  printf 'users:(("plx",pid=%s,fd=5))\\n' "$TCP_OWNER"
 }
 env() {
   [[ "$1" == 'LC_ALL=C' ]] || return 92
@@ -137,43 +134,38 @@ ufw() {
     printf 'Status: active\\n'
     return 0
   fi
-  [[ "$3" != "$FAIL_PROTOCOL" ]]
+  [[ "$FAIL_UFW" != yes ]]
 }
-if configure_remote_listener parallax.service "$LISTENER" "$QUIC" sudo; then
+if configure_remote_listener parallax.service "$LISTENER" sudo; then
   printf 'success\\n'
 else
   printf 'failure\\n'
 fi
 ''').encode()
         for shell in SHELLS:
-            for name, listener, destination, family, quic, owner, fail, outcome, protocols in (
-                ("IPv6 QUIC", "[::1]:28443", "::1", "inet6", "true", "42", "", b"success", ["tcp", "udp"]),
-                ("IPv4-mapped QUIC", "[::ffff:127.0.0.1]:28443", "127.0.0.1", "inet6", "true", "42", "",
-                 b"success", ["tcp", "udp"]),
-                ("IPv4 TCP", "127.0.0.1:28443", "127.0.0.1", "inet", "false", "42", "", b"success", ["tcp"]),
-                ("IPv4 wildcard", "0.0.0.0:28443", "0.0.0.0/0", "inet", "true", "42", "",
-                 b"success", ["tcp", "udp"]),
-                ("IPv6 wildcard", "[::]:28443", "::/0", "inet6", "true", "42", "",
-                 b"success", ["tcp", "udp"]),
-                ("unrelated UDP", "127.0.0.1:28443", "127.0.0.1", "inet", "true", "142", "", b"failure", []),
-                ("UFW error", "127.0.0.1:28443", "127.0.0.1", "inet", "true", "42", "udp",
-                 b"failure", ["tcp", "udp"]),
+            for name, listener, destination, family, owner, fail, outcome, allowed in (
+                ("IPv6", "[::1]:28443", "::1", "inet6", "42", "", b"success", True),
+                ("IPv4-mapped", "[::ffff:127.0.0.1]:28443", "127.0.0.1", "inet6", "42", "", b"success", True),
+                ("IPv4", "127.0.0.1:28443", "127.0.0.1", "inet", "42", "", b"success", True),
+                ("IPv4 wildcard", "0.0.0.0:28443", "0.0.0.0/0", "inet", "42", "", b"success", True),
+                ("IPv6 wildcard", "[::]:28443", "::/0", "inet6", "42", "", b"success", True),
+                ("unrelated owner", "127.0.0.1:28443", "127.0.0.1", "inet", "142", "", b"failure", False),
+                ("UFW error", "127.0.0.1:28443", "127.0.0.1", "inet", "42", "yes", b"failure", True),
             ):
                 with self.subTest(shell=shell, case=name), tempfile.TemporaryDirectory() as folder:
                     trace = Path(folder) / "trace"
-                    env = {**os.environ, "TRACE": str(trace), "LISTENER": listener, "QUIC": quic,
-                           "UDP_OWNER": owner, "FAIL_PROTOCOL": fail}
+                    env = {**os.environ, "TRACE": str(trace), "LISTENER": listener,
+                           "TCP_OWNER": owner, "FAIL_UFW": fail}
                     output = run_bash(shell, ["-s"], script=program, env=env)
                     self.assertEqual(output.splitlines()[-1], outcome)
                     events = trace.read_text().splitlines()
-                    self.assertEqual([line for line in events if line.startswith("ufw allow")],
-                                     [f"ufw allow proto {proto} from any to {destination} port 28443 comment ParallaX"
-                                      for proto in protocols])
-                    if quic == "true" and owner == "42":
-                        self.assertEqual(events[:3], [f"ss -Hlntp -f {family} src = {listener}",
-                                                      f"ss -Hlnup -f {family} src = {listener}",
-                                                      "ufw status"])
-                    if name == "unrelated UDP":
+                    if allowed:
+                        self.assertEqual(events, [
+                            f"ss -Hlntp -f {family} src = {listener}",
+                            "ufw status",
+                            f"ufw allow proto tcp from any to {destination} port 28443 comment ParallaX",
+                        ])
+                    else:
                         self.assertTrue(all(line.startswith("ss ") for line in events))
 
     def test_existing_config_supplies_the_effective_listener(self):
@@ -190,7 +182,7 @@ SERVER_LISTEN=0.0.0.0:443
 DEST=example.invalid
 SERVICE_NAME=parallax
 build_host_tools_and_configs "$CONFIG_DIR" "$CONFIG_DIR/parallax.server.toml" "$CONFIG_DIR/parallax.client.toml"
-printf '%s %s\\n' "$DEPLOY_LISTENER" "$DEPLOY_QUIC"
+printf '%s\\n' "$DEPLOY_LISTENER"
 ''').encode()
         for shell in SHELLS:
             with self.subTest(shell=shell), tempfile.TemporaryDirectory() as folder:
@@ -199,14 +191,14 @@ printf '%s %s\\n' "$DEPLOY_LISTENER" "$DEPLOY_QUIC"
                 (root / "parallax.server.toml").write_text(existing)
                 (root / "parallax.client.toml").touch()
                 root.chmod(0o750)
-                env = {**os.environ, "CONFIG_DIR": folder, "LISTENER_INFO": "[::1]:28443 true"}
-                self.assertEqual(run_bash(shell, ["-s"], script=program, env=env), b"[::1]:28443 true\n")
+                env = {**os.environ, "CONFIG_DIR": folder, "LISTENER_INFO": "[::1]:28443"}
+                self.assertEqual(run_bash(shell, ["-s"], script=program, env=env), b"[::1]:28443\n")
                 self.assertEqual(root.stat().st_mode & 0o777, 0o700)
                 self.assertEqual((root / "parallax.server.toml").read_text(), existing)
-                env["LISTENER_INFO"] = "[::1]:0 true"
+                env["LISTENER_INFO"] = "[::1]:0"
                 with self.assertRaisesRegex(AssertionError, "fixed server listen port"):
                     run_bash(shell, ["-s"], script=program, env=env)
-                env["LISTENER_INFO"] = "[fe80::1%2]:28443 true"
+                env["LISTENER_INFO"] = "[fe80::1%2]:28443"
                 with self.assertRaisesRegex(AssertionError, "does not support scoped IPv6 listeners"):
                     run_bash(shell, ["-s"], script=program, env=env)
 
@@ -334,22 +326,17 @@ if (lock_local_config_directory "$legacy" 9) 2>"$ROOT/concurrent.stderr"; then e
                 capture = ["-c", 'exec "$BASH" "$@" 2>&1', "deploy-test"]
                 args = [str(scripts / SCRIPT.name), "root@example.invalid", "example.com", "--non-interactive", "--dry-run",
                         "--build-mode", "native", "--server-listen", "127.0.0.1:28443"]
-                output = run_bash(shell, [*capture, *args, "--enable-quic"], env=env)
+                output = run_bash(shell, [*capture, *args], env=env)
                 self.assertIn(b"--server-addr example.invalid:28443", output)
                 self.assertIn(b"configure_remote_listener", output)
-                preflight = output.index(b"QUIC listener verification requires systemd")
-                self.assertLess(output.index(b"trap cleanup_remote_tmp EXIT"), preflight)
-                self.assertLess(preflight, output.index(b"refuse_install_path()"))
-                self.assertLess(preflight, output.index(b"Configuring VPS socket-buffer maxima"))
-                self.assertLess(output.index(b"systemctl restart"), output.index(b"did not bind both TCP and UDP"))
+                self.assertLess(output.index(b"trap cleanup_remote_tmp EXIT"), output.index(b"refuse_install_path()"))
+                self.assertLess(output.index(b"systemctl restart"), output.index(b"did not bind TCP"))
                 self.assertIn(b"dry run finished without applying changes", output)
-                output = run_bash(shell, [*capture, *args], env=env)
-                self.assertNotIn(b"QUIC listener verification requires systemd", output)
                 output = run_bash(shell, [*capture, *args, "--reuse-config"], env=env)
                 self.assertIn(b"reused listener and firewall rules unresolved", output)
                 self.assertNotIn(b"configure_remote_listener", output)
                 with self.assertRaisesRegex(AssertionError, "does not support scoped IPv6 listeners"):
-                    run_bash(shell, [*args[:-1], "[fe80::1%2]:28443", "--enable-quic"], env=env)
+                    run_bash(shell, [*args[:-1], "[fe80::1%2]:28443"], env=env)
                 for name in filenames:
                     self.assertEqual((deployed / name).read_text(), name)
                 self.assertEqual(deployed.stat().st_mode & 0o777, 0o750)

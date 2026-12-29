@@ -1,26 +1,14 @@
 # Transport Layer
 
-> Navigation: [Index](README.md) | [TCP Transport](TCP-Camouflage-Transport.md) | [QUIC Fast Plane](QUIC-Fast-Plane.md) | [GFW Simulator & QUIC Research](<GFW-Simulator-&-QUIC-Research.md>)
+> Navigation: [Index](README.md) | [TCP Transport](TCP-Camouflage-Transport.md) | [GFW Simulator](GFW-Simulator.md)
 
-## Transport plane
+## Transport
 
-ParallaX's default, fingerprint-hardened transport is TCP:
+ParallaX's one, fingerprint-hardened transport is TCP:
 
 ```text
 TCP socket → TLS records → ParallaX encrypted data records
 ```
-
-There is no `--quic` CLI flag. An **experimental** UDP/QUIC fast plane is also
-wired into the client and server runtimes, but it is **off by default**: setting
-`[udp].enabled = true` on both ends (with matched binaries) activates a QUIC
-reliable-stream carrier for single-Connect relays, mux-over-QUIC substreams, and
-`plx speed`'s optional QUIC run. While disabled, every path stays byte-identical
-on TCP. When enabled, its QUIC client already emits a
-Safari-27 H3-shaped ClientHello by default, but it stays off by default and is
-not yet a production-ready operator mode, so it is for experimentation only. See
-the `[udp]`
-knobs in [Configuration Reference](Configuration-Reference.md) and the detector
-context in [GFW Simulator & QUIC Research](<GFW-Simulator-&-QUIC-Research.md>).
 
 ## Responsibilities
 
@@ -30,23 +18,18 @@ context in [GFW Simulator & QUIC Research](<GFW-Simulator-&-QUIC-Research.md>).
 | TLS record layer | `src/tls/record.rs` | Read/write exact TLS records and parse headers. |
 | Data record layer | `src/protocol/data.rs` | AEAD-sealed payloads inside TLS ApplicationData. |
 | Client/server relay | `src/client/runtime.rs`, `src/handshake/server.rs` | Bidirectional application relay. |
-| Transport leg abstraction | `src/transport/leg.rs` | Uniform reader/writer over either a TCP or a QUIC stream leg. |
-| UDP/QUIC fast plane (experimental, off by default) | `src/transport/udp/`, `src/tls/quic/` | Clean-room QUIC endpoint (`quic/` submodule), Happy-Eyeballs probe, 0-RTT resumption, BBR congestion control, mux-over-QUIC, origin splice, and exporter-bound auth. See [QUIC Fast Plane](QUIC-Fast-Plane.md). |
+| Transport leg abstraction | `src/transport/leg.rs` | Record reader/writer traits that hide how a leg buffers its records from the relay and mux loops. |
 
-## Why TCP is the default
+## Why one transport
 
 The product line favors one carefully shaped path over multiple half-maintained
-transports, so TCP/TLS is the default and the only fingerprint-hardened
-transport. The experimental UDP/QUIC fast plane exists for throughput
-experimentation; its QUIC client already emits a Safari-27 H3-shaped ClientHello
-by default, but it stays off by default and is not yet a production-ready
-operator mode. QUIC also remains important for the adversary model.
+transports.
 
 ## Validation
 
 - TCP relay behavior: regular and ignored Rust tests
 - TLS record behavior: unit tests in `src/tls/record.rs`
 - data record behavior: unit tests in `src/protocol/data.rs`
-- adversary behavior: [GFW Simulator & QUIC Research](<GFW-Simulator-&-QUIC-Research.md>)
+- adversary behavior: [GFW Simulator](GFW-Simulator.md)
 
 Related page: [TCP Camouflage Transport](TCP-Camouflage-Transport.md).

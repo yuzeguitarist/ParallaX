@@ -67,7 +67,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-use parallax::config::{ServerConfig, TrafficConfig, UdpConfig};
+use parallax::config::{ServerConfig, TrafficConfig};
 use parallax::crypto::identity;
 use parallax::crypto::session::X25519KeyPair;
 use parallax::handshake::server;
@@ -274,14 +274,8 @@ async fn spawn_live_parallax(
             tokio::spawn(async move {
                 // A fallback splice that the probe closes mid-stream surfaces as
                 // an Err; that is an expected teardown, not a test failure.
-                let _ = server::handle_connection(
-                    stream,
-                    &config,
-                    TrafficConfig::default(),
-                    &UdpConfig::default(),
-                    PSK,
-                )
-                .await;
+                let _ =
+                    server::handle_connection(stream, &config, TrafficConfig::default(), PSK).await;
             });
         }
     });

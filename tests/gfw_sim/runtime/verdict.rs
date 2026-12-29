@@ -6,7 +6,6 @@ use crate::gfw_sim::detection::{
     active_prober::ProbeAggregate, burst_statistics::BurstVerdict, cross_flow::CrossFlowVerdict,
     cross_layer_rtt::CrossLayerRttVerdict, dl_classifier::DlProxyVerdict, dns_inject::DnsAction,
     fully_encrypted::FullyEncryptedVerdict, http_host::HttpHostVerdict,
-    quic_initial::QuicInitialVerdict, quic_timing::QuicTimingVerdict,
     regional_firewall::RegionalVerdict, sni_filter::SniVerdict, tcp_dual_mb::DualMbDecision,
     tls_certificate::CertificateVerdict, tls_fingerprint::TlsFingerprintVerdict,
     tls_in_tls::TlsInTlsVerdict, traffic_shaping::TrafficShapingVerdict,
@@ -178,28 +177,6 @@ impl From<TlsFingerprintVerdict> for LayerVerdict {
             ),
             TlsFingerprintVerdict::NotTls => {
                 LayerVerdict::inconclusive("tls_fingerprint", "not a TLS record")
-            }
-        }
-    }
-}
-
-impl From<QuicInitialVerdict> for LayerVerdict {
-    fn from(v: QuicInitialVerdict) -> Self {
-        match v {
-            QuicInitialVerdict::AllowSni { sni, .. } => {
-                LayerVerdict::allow("quic_initial", format!("SNI={sni}"))
-            }
-            QuicInitialVerdict::BlockSni {
-                sni, matched_rule, ..
-            } => LayerVerdict::block(
-                "quic_initial",
-                format!("SNI={sni} matched_rule={matched_rule}"),
-            ),
-            QuicInitialVerdict::NoSni { .. } => {
-                LayerVerdict::suspicious("quic_initial", "no SNI extension")
-            }
-            QuicInitialVerdict::Failed(reason) => {
-                LayerVerdict::inconclusive("quic_initial", reason)
             }
         }
     }
@@ -496,20 +473,6 @@ impl From<CrossFlowVerdict> for LayerVerdict {
             } => LayerVerdict::block(
                 "cross_flow",
                 format!("coordinated fan-out: {distinct_groups} distinct networks in {span:?}"),
-            ),
-        }
-    }
-}
-
-impl From<QuicTimingVerdict> for LayerVerdict {
-    fn from(v: QuicTimingVerdict) -> Self {
-        match v {
-            QuicTimingVerdict::H3Like => {
-                LayerVerdict::allow("quic_timing", "bursty H3-like pacing")
-            }
-            QuicTimingVerdict::OverlyRegular { inter_arrival_cv } => LayerVerdict::block(
-                "quic_timing",
-                format!("constant-rate pacing CV={inter_arrival_cv:.3}"),
             ),
         }
     }

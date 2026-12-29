@@ -47,12 +47,12 @@ class NightlySelectTest(unittest.TestCase):
         self.assertEqual(seen, set(ALL_TARGETS), f"targets never fuzzed in the window: {missing}")
 
     def test_pr_precise_harness_outranks_core_fill(self):
-        files = ["fuzz/Cargo.toml", "fuzz/fuzz_targets/quic_marker_roundtrip.rs"]
+        files = ["fuzz/Cargo.toml", "fuzz/fuzz_targets/source_limit_admission.rs"]
         chosen, core_flag = sel.select_for_files(files, DATA)
-        self.assertIn("quic_marker_roundtrip", chosen)
+        self.assertIn("source_limit_admission", chosen)
         self.assertTrue(core_flag)
         pick = sel.order_and_cap(chosen, core_flag, DATA, 4)
-        self.assertEqual(pick[0], "quic_marker_roundtrip")
+        self.assertEqual(pick[0], "source_limit_admission")
         self.assertEqual(len(pick), 4)
 
     def test_pr_core_only_fallback_order_is_unchanged(self):
@@ -70,8 +70,8 @@ class NightlySelectTest(unittest.TestCase):
 
     def test_precise_small_diff_is_kept_and_filled(self):
         """A precise single-target diff still runs that target, padded up to cap."""
-        pick = sel.nightly_select({"quic_frame_decode"}, False, DATA, CAP, today_ord=7)
-        self.assertIn("quic_frame_decode", pick)
+        pick = sel.nightly_select({"http2_frame_header"}, False, DATA, CAP, today_ord=7)
+        self.assertIn("http2_frame_header", pick)
         self.assertEqual(len(pick), CAP)
         self.assertEqual(len(set(pick)), CAP)
 

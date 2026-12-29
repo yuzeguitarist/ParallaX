@@ -35,7 +35,6 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::gfw_sim::detection::burst_statistics::LengthObservation;
-use crate::gfw_sim::detection::quic_timing::QuicPacket;
 use crate::gfw_sim::detection::tcp_dual_mb::FlowKey;
 use crate::gfw_sim::injection::BlockingPolicy;
 use crate::gfw_sim::runtime::{
@@ -63,8 +62,6 @@ struct CaptureTrace {
     #[allow(dead_code)]
     #[serde(default)]
     handshake_rtt_ms: Option<f64>,
-    #[serde(default)]
-    udp_datagrams: Vec<CaptureRecord>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,15 +158,6 @@ fn replay(trace: &CaptureTrace) -> ScenarioReport {
     // camouflage origin RTT) rather than raw TCP SYN/SYN-ACK RTT. Do not feed it
     // into `RttObservations::from_transport_only` as a transport baseline.
     let rtt_observations = None;
-    let quic_packets: Vec<QuicPacket> = trace
-        .udp_datagrams
-        .iter()
-        .filter(|d| d.c2s)
-        .map(|d| QuicPacket {
-            size: d.len,
-            at: base + Duration::from_micros((d.t_ms * 1000.0) as u64),
-        })
-        .collect();
 
     let scenario = ScenarioInputs {
         label: "live-replay",
@@ -185,7 +173,6 @@ fn replay(trace: &CaptureTrace) -> ScenarioReport {
         server_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))),
         server_port: Some(443),
         rtt_observations,
-        quic_packets,
         // Disable constant-rate timing gate on synthetic trafficgen workloads
         // (api-poll / VoIP call intentionally emit fixed-cadence app frames),
         // while keeping constant-size, quantization, lockstep, JSD, TLS-in-TLS,

@@ -1,6 +1,6 @@
 # ParallaX threat model
 
-Assessment scope: the TCP product path, experimental QUIC/H3 path, host-side
+Assessment scope: the product path, host-side
 secrets and persistence, dependency/build system and release distribution.
 Read with [the assurance design](assurance-design.md), `SPEC.md`, and
 `SECURITY.md`. This is a project-specific engineering assessment, not a claim
@@ -30,7 +30,7 @@ that every threat is eliminated or that an external human audit has occurred.
 
 | Actor | Capabilities in scope | Principal failure to prevent |
 | --- | --- | --- |
-| Unauthenticated remote peer | Arbitrary TCP bytes, TLS prefixes, UDP datagrams, fragmentation, replay, close/reset, many connections | Unauthorized target access, distinguishable rejection, parser/resource exhaustion |
+| Unauthenticated remote peer | Arbitrary TCP bytes, TLS prefixes, fragmentation, replay, close/reset, many connections | Unauthorized target access, distinguishable rejection, parser/resource exhaustion |
 | Malicious authenticated client | Valid PSK and public server verification material; malformed commands, concurrent streams, backpressure, resets and slow consumption | SSRF/policy bypass, cross-stream leakage, unbounded resources, nonce or lifecycle confusion |
 | Malicious/on-path network | Observe, replay, delay, drop, reorder where the carrier permits, modify or inject traffic | Authentication bypass, replay, corrupted plaintext acceptance, stalled tasks or false liveness |
 | Malicious/compromised fallback origin | Controls carrier TLS responses and timing, tickets, certificate/message fragmentation and compression | Certificate/signature bypass, decompression/parse exhaustion, transcript confusion |
@@ -58,10 +58,9 @@ trust assumption.
 | Carrier → data/mux (`protocol/`, client/server runtimes) | Invalid frame IDs/kinds/lengths, truncated batches, tag/padding faults, reset/FIN races | Independent parser oracle, atomic failed-batch rollback and poisoning, native lifecycle/loopback tests |
 | Tasks → shared state (`source_limit.rs`, FD budget, crypto pool) | Over-admission, lost wakeups, double execution/release, result reorder, panic stranding peers | Actual-source Loom/Shuttle scenarios; ordinary pool tests; native stress and TSan |
 | Authenticated request → target (`handshake/server.rs`) | Forbidden address/private-network access, DNS/dial failure, slow target, fixed-target confusion | Outbound policy and explicit operator-configured data_target; cap/slow-stream tests; real-listener target-accept counters |
-| QUIC ingress/streams (`transport/udp/`, `tls/quic/`) | Marker replay, unauthorized 0-RTT side effects, malformed packet/transport parameters, lost wakeup, credit leak | Exporter-bound token, replay guards, packet fuzzing, deterministic netsim, read/write/accept wakeup tests, Linux offload sanitizer tests |
 | Runtime → durable replay (`crypto/replay.rs`) | Duplicate insertion, full cache, truncated/tampered journal, partial persistence, restart | HMAC journal/commit logic and existing failure injection; real server seeded replay, capacity and startup-corruption tests |
 | Files/host → secrets (`config.rs`, `secret_store.rs`, `runtime_guard.rs`) | Bad permissions/owner, symlink swap, copied bundle, corrupt seal, stale state directory | Owner/mode/no-follow checks, authenticated bundles, deploy interruption tests, normal hardening regression suite |
-| Rust ↔ native/syscall (`aws-lc`, `ring`, QUIC offload, TCP splice) | OOB/UAF, native race, FD leaks, malformed ancillary data, cancellation lifetime bugs | ASan/TSan/LSan with instrumented std/native compilation, C and Rust canaries, archive evidence, Linux FD lifetime workloads |
+| Rust ↔ native/syscall (`aws-lc`, `ring`, TCP splice) | OOB/UAF, native race, FD leaks, malformed ancillary data, cancellation lifetime bugs | ASan/TSan/LSan with instrumented std/native compilation, C and Rust canaries, archive evidence, Linux FD lifetime workloads |
 | Source/dependency → build | Malicious update, missing nested workspace, unaudited version, trust expansion | Locked graphs, frozen cargo-vet imports, explicit missing-audit inventory and zero-exemption gate, cargo-deny, OSV, secret and workflow scanners |
 | Build → signed release → consumer | Tag/ref mismatch, mutable artifacts, incomplete matrix, forged metadata, consumer accepts wrong identity | Separate read-only build and privileged jobs, per-target BOM/linkage/hashes, exact source checks, immutable artifact naming and consumer verification |
 
@@ -77,14 +76,8 @@ tests cover rejection and safe retry; they do not prove physical power-loss
 durability or the behavior of every filesystem/storage stack. Non-Unix platforms
 retain the previous best-effort directory-entry durability limitation.
 
-TCP authenticated admission uses the persistent cache before target use. The
-QUIC marker and 0-RTT ticket guards make their decision synchronously in memory
-and defer persistence to a blocking worker. A newly started carrier uses a fresh
-ticket encryption key coupled to its replay guard, so an earlier instance's
-tickets can only fall back to a full handshake. The marker must stay recognizable
-across restart. A crash before its durable write can still lose the newest
-marker decision. Thread scheduling models do not prove disk durability. The
-experimental UDP path stays disabled by default.
+TCP authenticated admission uses the persistent cache before target use. Thread
+scheduling models do not prove disk durability.
 
 ### Camouflage and external origins
 
@@ -139,8 +132,7 @@ assistance. Agree on owned infrastructure, methods, resource limits and private
 reporting before any external network assessment.
 
 Priority manual work: end-to-end auth/identity/transcript state transitions;
-malicious authenticated multiplexed peers; QUIC marker/0-RTT persistence and
-flow-control lifecycle; compressed certificates and alternate TLS paths;
+malicious authenticated multiplexed peers; compressed certificates and alternate TLS paths;
 low-false-positive traffic classification with fresh real-browser controls;
 native crypto/syscall code and secret residency; dependency source review;
 release identity/permission bypass attempts and consumer-verifier negatives.

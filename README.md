@@ -20,7 +20,7 @@ Single-binary Rust censorship-resistance proxy with Safari 27 TLS 1.3 camouflage
 <p>
   <a href="#build"><img alt="Rust 1.89+" src="https://img.shields.io/badge/Rust-1.89%2B-1f4a39?style=flat-square&labelColor=0f1413" /></a>
   <a href="#post-quantum-modes"><img alt="Post-Quantum" src="https://img.shields.io/badge/PQ-ML--KEM--1024%20%7C%20ML--DSA--87-1f4a39?style=flat-square&labelColor=0f1413" /></a>
-  <a href="./EMBEDDING.md"><img alt="Apple Embed API v13" src="https://img.shields.io/badge/Embed-iOS%20%2F%20macOS%20API%20v13-477a64?style=flat-square&labelColor=0f1413" /></a>
+  <a href="./EMBEDDING.md"><img alt="Apple Embed API v14" src="https://img.shields.io/badge/Embed-iOS%20%2F%20macOS%20API%20v14-477a64?style=flat-square&labelColor=0f1413" /></a>
   <a href="./LICENSE"><img alt="PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-5f6b65?style=flat-square&labelColor=0f1413" /></a>
   <a href="./AI_USAGE.md"><img alt="No AI or ML training" src="https://img.shields.io/badge/AI%20%2F%20ML%20Training-Prohibited-7f1d1d?style=flat-square&labelColor=0f1413" /></a>
 </p>
@@ -86,22 +86,18 @@ flowchart LR
 
 </details>
 
-> [!NOTE]
-> **Experimental UDP/QUIC fast plane (off by default).**
-> TCP/TLS is the production transport. Setting `[udp].enabled = true` on both ends (or running `plx init --enable-quic`) activates an opt-in masquerading HTTP/3 QUIC carrier for single-Connect relays, mux-over-QUIC substreams, and `plx speed`. It emits a Safari 27.2 H3-shaped `ClientHello` and authenticates with an exporter-bound probe token; its server certificate acts as camouflage rather than a trust anchor. Keep `[udp].enabled = false` for production censorship-resistant use.
-
 ---
 
 ## Core capabilities
 
 | Area | Design and current behavior | Primary code |
 |---|---|---|
-| **TLS 1.3 and H3 camouflage** | Clean-room handwritten Safari 27 TLS 1.3 and Safari 27.2 QUIC/H3 state machines with Safari cipher, group, and extension ordering, GREASE, ALPN, certificate verification, and HTTP/2 and HTTP/3 facades. Zero OpenSSL or production `rustls` dependency. | [`src/tls/`](./src/tls/)<br/>[`src/fingerprint/`](./src/fingerprint/) |
+| **TLS 1.3 and H2 camouflage** | Clean-room handwritten Safari 27 TLS 1.3 state machine with Safari cipher, group, and extension ordering, GREASE, ALPN, certificate verification, and an HTTP/2 facade. Zero OpenSSL or production `rustls` dependency. | [`src/tls/`](./src/tls/)<br/>[`src/fingerprint/`](./src/fingerprint/) |
 | **ClientHello authentication** | Embeds PSK and X25519 material in `ClientHello.random` and compatibility `SessionID`. A durable replay cache gates admission before any proxy response is sent. | [`src/crypto/auth.rs`](./src/crypto/auth.rs)<br/>[`src/crypto/replay.rs`](./src/crypto/replay.rs) |
 | **Probe-safe splicing** | Malformed records, unauthenticated handshakes, unauthorized SNIs, replays, and partial probe prefixes splice directly to `fallback_addr` instead of returning a proxy-shaped rejection. | [`src/handshake/server.rs`](./src/handshake/server.rs) |
 | **Post-quantum cryptography** | Transcript-bound X25519 + ML-KEM-1024 + PSK sandwich rekey and hand-rolled FIPS 204 ML-DSA-87 server identity proof (zeroized Keccak sponge, ACVP and AWS-LC differential verified). Optional FrodoKEM-1344-AES and SLH-DSA-SHA2-256f tiers. | [`src/crypto/pq.rs`](./src/crypto/pq.rs)<br/>[`src/crypto/mldsa/`](./src/crypto/mldsa/) |
 | **Multiplexed data plane** | Server-negotiated AES-256-GCM or ChaCha20-Poly1305 records inside TLS `ApplicationData` with 96-bit counter nonces, per-direction rekeying, multiplexed TCP streams, UDP datagram associations (`PX1A`), optional padding/timing/cover traffic, and a shared multi-core crypto pool. | [`src/crypto/session.rs`](./src/crypto/session.rs)<br/>[`src/protocol/data.rs`](./src/protocol/data.rs) |
-| **Apple and TUN embedding** | In-process library crate API (`parallax::embed`, API v13) for iOS/macOS packet tunnels and desktop TUN engines with `MemoryProfile::Constrained`, `DirectWriter`, `ServerCertVerifier`, and zero process-global side effects. | [`src/embed.rs`](./src/embed.rs)<br/>[`EMBEDDING.md`](./EMBEDDING.md) |
+| **Apple and TUN embedding** | In-process library crate API (`parallax::embed`, API v14) for iOS/macOS packet tunnels and desktop TUN engines with `MemoryProfile::Constrained`, `DirectWriter`, `ServerCertVerifier`, and zero process-global side effects. | [`src/embed.rs`](./src/embed.rs)<br/>[`EMBEDDING.md`](./EMBEDDING.md) |
 | **Host and secret hardening** | Separated `0600` sidecar secrets by default, host-bound `plx seal` encrypted bundles, `mlock`, `MADV_DONTDUMP`, `PT_DENY_ATTACH`, no-core-dump setup, Linux `seccomp-BPF` syscall denylist, and strict config ownership/mode checks. | [`src/secret_store.rs`](./src/secret_store.rs)<br/>[`src/process_hardening.rs`](./src/process_hardening.rs) |
 | **Binary-only deployment** | Local Linux build, binary-only VPS upload, hardened `systemd` service unit, automatic secret sealing, optional TCP BBR + `fq`, and optional Polar Signals / `parca-agent` profiling. | [`scripts/deploy-vps.sh`](./scripts/deploy-vps.sh)<br/>[`DEPLOYMENT.md`](./DEPLOYMENT.md) |
 
@@ -152,7 +148,7 @@ By default, `plx init` keeps secret bytes out of the main configs and writes fou
 - `parallax.server.toml` and `parallax.client.toml` (public parameters plus secret references)
 - `parallax.server.secrets.toml` and `parallax.client.secrets.toml` (git-ignored sidecars holding the 32-byte PSK, X25519 key pair, and ML-DSA-87 identity keys)
 
-Pass `--inline-secrets` to embed secrets directly, `--pq-mode fortress` or `--pq-mode absolute` to select a stronger post-quantum profile, or `--enable-quic` to opt into the experimental QUIC plane. Clients may reach every public target through a new server; `--allow-target <RULE>` (repeatable) limits them to the targets you name, and `--data-target <HOST:PORT>` sends every tunnel to one fixed target.
+Pass `--inline-secrets` to embed secrets directly, or `--pq-mode fortress` or `--pq-mode absolute` to select a stronger post-quantum profile. Clients may reach every public target through a new server; `--allow-target <RULE>` (repeatable) limits them to the targets you name, and `--data-target <HOST:PORT>` sends every tunnel to one fixed target.
 
 To bind server secrets to the VPS hardware at rest, seal the config under a host-local key (see [Secret handling and config threat model](./SECURITY.md#secret-handling--config-threat-model)):
 
@@ -174,7 +170,7 @@ Explicit one-command deploy:
 bash scripts/deploy-vps.sh root@YOUR_VPS_IP cloudflare.com
 ```
 
-The script builds the Linux `plx` binary locally, uploads only the binary, server config, and hardened `systemd` unit, validates execution and sealing on the VPS before switching the live service, and prints the local path to `parallax.client.toml`. See [`DEPLOYMENT.md`](./DEPLOYMENT.md) for `--reuse-config`, `--no-seal`, `--enable-quic`, firewall rules, and rollback details.
+The script builds the Linux `plx` binary locally, uploads only the binary, server config, and hardened `systemd` unit, validates execution and sealing on the VPS before switching the live service, and prints the local path to `parallax.client.toml`. See [`DEPLOYMENT.md`](./DEPLOYMENT.md) for `--reuse-config`, `--no-seal`, firewall rules, and rollback details.
 
 ### 4. Run the client
 
@@ -193,8 +189,8 @@ plx check [-c parallax.toml] [--require-secrets] [--server-listener]
     Validate config syntax, required sections, key lengths, traffic bounds,
     loopback-only client listen addresses, server SNI allowlist, and Unix
     secret-file permissions. Reports the configured crypto profile, data AEAD
-    policy, forwarding policy, and QUIC setting. With --require-secrets, unresolved references
-    exit nonzero. With --server-listener, prints only bind address and UDP flag.
+    policy, and forwarding policy. With --require-secrets, unresolved references
+    exit nonzero. With --server-listener, prints only the bind address.
 
 plx keygen
     Print a fresh X25519 key pair.
@@ -215,8 +211,7 @@ plx client [-c parallax.toml]
 
 plx speed [-c parallax.toml] [--json]
     Run a one-shot network speed evidence test against the configured server.
-    JSON output (parallax.speed.evidence.v2) includes TCP and, when enabled
-    and verified, QUIC runs.
+    JSON output uses schema parallax.speed.evidence.v3.
 
 plx netmatrix [-c parallax.toml] [--json]
     Run a reproducible controlled-network RTT and bandwidth speed matrix
@@ -235,7 +230,7 @@ plx probe [DEST] [-c parallax.toml]
 plx init <DEST> [--server-addr ...] [--server-listen ...]
                 [--client-listen ...] [--pq-mode standard|fortress|absolute]
                 [--data-target HOST:PORT | --allow-target RULE ...]
-                [-o DIR] [--inline-secrets] [--enable-quic]
+                [-o DIR] [--inline-secrets]
     Generate paired configs with fresh key material. Writes 0600 sidecar
     secret files by default. --allow-target limits the targets that clients may
     choose; without it, every public target is allowed.
@@ -385,7 +380,7 @@ For zero-downtime key or tier migration, bring up a second server endpoint with 
 
 ## Embedding
 
-`parallax::embed` (API v13) runs the same client handshake, multiplexer (`relay_mux_stream`), and wire framing inside an iOS or macOS `NEPacketTunnelProvider`, desktop TUN engine, or test harness, without the CLI's SOCKS5 listener, config files, signal handling, or process-global side effects.
+`parallax::embed` (API v14) runs the same client handshake, multiplexer (`relay_mux_stream`), and wire framing inside an iOS or macOS `NEPacketTunnelProvider`, desktop TUN engine, or test harness, without the CLI's SOCKS5 listener, config files, signal handling, or process-global side effects.
 
 ```rust
 use parallax::embed::{Client, ClientOptions, ClientProfile, MemoryProfile, Target};
@@ -418,13 +413,13 @@ ParallaX treats distinguishability, protocol state transitions, memory safety, a
 | Verification layer | Coverage | Entry point |
 |---|---|---|
 | **Rust test suite and loopback** | Unit/integration suites, Safari 27 parity fixtures, serial loopback relays, Apple embed contract | `cargo test --locked --no-fail-fast`<br/>[`scripts/check-apple.sh`](./scripts/check-apple.sh) |
-| **GFW simulator and traffic lab** | 2024-2026 censor detectors, 1D-CNN + GBDT distinguishers, JA4 census oracle, Safari 27.2 H3 baselines | `cargo test --locked --test gfw_simulator`<br/>[`ci/gfw-lab/`](./ci/gfw-lab/) |
-| **TLA+ state-machine models** | 16 exhaustive TLA+ specs (handshake, PQ rekey, identity chunks, mux, records, splice, replay, QUIC, 0-RTT, BBR) + Rust control-flow correspondence | `python3 formal/plx_formal.py check`<br/>[`formal/README.md`](./formal/README.md) |
+| **GFW simulator and traffic lab** | 2024-2026 censor detectors, 1D-CNN + GBDT distinguishers, JA4 census oracle | `cargo test --locked --test gfw_simulator`<br/>[`ci/gfw-lab/`](./ci/gfw-lab/) |
+| **TLA+ state-machine models** | 8 exhaustive TLA+ specs (handshake, PQ rekey, identity chunks, mux, records, admission, replay) + Rust control-flow correspondence | `python3 formal/plx_formal.py check`<br/>[`formal/README.md`](./formal/README.md) |
 | **Lean 4 proofs** | Machine-checked record and policy proofs (`Records.lean`, `Policy.lean`) with witness mutation tests | [`formal/lean/`](./formal/lean/) |
 | **ProVerif symbolic proofs** | Hybrid PQ rekey and server identity symbolic security queries and compromise models | [`verification/proverif/README.md`](./verification/proverif/README.md) |
 | **Kani bounded model checking** | Nonce injectivity, AEAD budgets, disjoint batch reservations, SHAKE cache wipe contracts | [`.github/workflows/kani.yml`](./.github/workflows/kani.yml) |
-| **Fuzzing, UB, concurrency, timing** | 28 libFuzzer targets, Miri, Loom/Shuttle concurrency models, ASan/TSan/LSan, `dudect` inbound-reject timing regression gate | [`fuzz/`](./fuzz/)<br/>[`docs/security/README.md`](./docs/security/README.md) |
-| **Protocol contract ledger** | 45 SPEC-mapped verification obligations checked across formal, binary E2E, property, and differential layers in PR CI | [`verification/PROTOCOL.md`](./verification/PROTOCOL.md) |
+| **Fuzzing, UB, concurrency, timing** | 16 libFuzzer targets, Miri, Loom/Shuttle concurrency models, ASan/TSan/LSan, `dudect` inbound-reject timing regression gate | [`fuzz/`](./fuzz/)<br/>[`docs/security/README.md`](./docs/security/README.md) |
+| **Protocol contract ledger** | SPEC-mapped verification obligations checked across formal, binary E2E, property, and differential layers in PR CI | [`verification/PROTOCOL.md`](./verification/PROTOCOL.md) |
 
 Run the standard local verification pipeline:
 
@@ -462,7 +457,7 @@ plx bench --json
 
 ### Network speed evidence (`plx speed` and `plx netmatrix`)
 
-`plx speed` connects to a live server, runs a fixed warmup plus three upload/download samples with authenticated byte-count confirmation, and emits a structured `parallax.speed.evidence.v2` report (`runs[]` contains TCP first, plus QUIC when `[udp].enabled = true` and the UDP probe verifies). A runtime guard prevents `plx client` and `plx speed` from contending against the same configured server.
+`plx speed` connects to a live server, runs a fixed warmup plus three upload/download samples with authenticated byte-count confirmation, and emits a structured `parallax.speed.evidence.v3` report (`warmup_download`, `warmup_upload`, `download`, and `upload` at the top level). A runtime guard prevents `plx client` and `plx speed` from contending against the same configured server.
 
 ```bash
 plx speed -c parallax.client.toml --json
@@ -478,12 +473,12 @@ plx netmatrix -c parallax.client.toml --json
 | Document | Scope |
 |---|---|
 | [`SPEC.md`](./SPEC.md) | Normative wire protocol, cryptographic schedule, framing, and recovery specification |
-| [`DEPLOYMENT.md`](./DEPLOYMENT.md) | Local-build VPS rollout, `systemd` hardening, secret sealing, QUIC firewalling, rollback |
-| [`EMBEDDING.md`](./EMBEDDING.md) | `parallax::embed` API v13 contract for iOS/macOS packet tunnels and TUN hosts |
+| [`DEPLOYMENT.md`](./DEPLOYMENT.md) | Local-build VPS rollout, `systemd` hardening, secret sealing, firewalling, rollback |
+| [`EMBEDDING.md`](./EMBEDDING.md) | `parallax::embed` API v14 contract for iOS/macOS packet tunnels and TUN hosts |
 | [`SECURITY.md`](./SECURITY.md) | Vulnerability disclosure scope, secret handling, and configuration threat model |
 | [`docs/security/threat-model.md`](./docs/security/threat-model.md) | Adversary model, distinguishability boundaries, and residual assumptions |
 | [`docs/security/crypto-readiness.md`](./docs/security/crypto-readiness.md) | Cryptographic inventory, cipher pinning, and staged migration guide |
-| [`verification/PROTOCOL.md`](./verification/PROTOCOL.md) | 45-obligation verification matrix, commands, replay seeds, and coverage limits |
+| [`verification/PROTOCOL.md`](./verification/PROTOCOL.md) | Verification matrix, commands, replay seeds, and coverage limits |
 | [`formal/README.md`](./formal/README.md) | TLA+ models, Lean 4 proofs, and Rust source correspondence rules |
 | [`ParallaX-DeepWiki/`](./ParallaX-DeepWiki/README.md) | Interlinked technical knowledge base mapped back to source files |
 | [`CONTRIBUTING.md`](./CONTRIBUTING.md) | Contribution workflow, verification gates, and coding conventions |
@@ -495,22 +490,22 @@ plx netmatrix -c parallax.client.toml --json
 src/
   cli.rs                  CLI commands and generated config templates
   config.rs               TOML schema, validation, permission checks
-  embed.rs                In-process Apple / TUN embedding API (v13)
+  embed.rs                In-process Apple / TUN embedding API (v14)
   secret_store.rs         Sidecar, env, and host-bound sealed secret resolution
   process_hardening.rs    mlock, MADV_DONTDUMP, PT_DENY_ATTACH, Linux seccomp-BPF
   client/                 SOCKS5 parser, local stream traits, mux relay runtime
   handshake/              Client/server handshake, transcript, per-source admission
   crypto/                 X25519, AEAD, crypto pool, ML-KEM, hand-rolled ML-DSA, FrodoKEM, SLH-DSA, replay cache
-  tls/                    Clean-room Safari 27 TLS 1.3 and QUIC TLS state machines
-  fingerprint/            Safari HTTP/2 and HTTP/3 facade helpers
+  tls/                    Clean-room Safari 27 TLS 1.3 state machine
+  fingerprint/            Safari HTTP/2 facade helpers
   protocol/               Binary control commands and encrypted data records
-  transport/              TCP transport plus experimental UDP/QUIC fast plane
+  transport/              TCP transport and record windows
   traffic.rs              Padding, timing, and cover-traffic shaping
   probe.rs / speed.rs / netmatrix.rs / bench.rs
 
-formal/                   16 TLA+ models, correspondence checker, and Lean 4 proofs
-verification/             45-contract ledger, ProVerif models, Loom/Shuttle concurrency, sanitizers
-fuzz/                     28 libFuzzer targets covering parsers, codecs, crypto, and admission
+formal/                   8 TLA+ models, correspondence checker, and Lean 4 proofs
+verification/             Contract ledger, ProVerif models, Loom/Shuttle concurrency, sanitizers
+fuzz/                     16 libFuzzer targets covering parsers, codecs, crypto, and admission
 tests/                    Integration tests, GFW simulator, JA4 oracle, ACVP & differential tests
 ci/gfw-lab/               End-to-end GFW lab harness
 scripts/                  deploy-vps.sh, uninstall-vps.sh, check-apple.sh, traffic_lab, wiki_sync, brand
@@ -523,8 +518,8 @@ ParallaX-DeepWiki/        Interlinked English technical knowledge base
 |---|---|
 | Source file to documentation owner | [Documentation Metadata and Search Graph](./ParallaX-DeepWiki/Documentation-Metadata-Search-Graph.md) |
 | Operator rollout (`plx init`, `deploy-vps`, `systemd`, BBR) | [Getting Started and CLI Reference](./ParallaX-DeepWiki/Getting-Started-&-CLI-Reference.md), [Deployment](./ParallaX-DeepWiki/Deployment.md) |
-| Product boundary (TCP/TLS default vs experimental QUIC) | [ParallaX Overview](./ParallaX-DeepWiki/ParallaX-Overview.md), [Transport Layer](./ParallaX-DeepWiki/Transport-Layer.md) |
-| Validation evidence (`plx speed`, `plx bench`, `gfw_simulator`) | [Probing and Benchmarking](<./ParallaX-DeepWiki/Probing-&-Benchmarking.md>), [GFW Simulator and QUIC Research](<./ParallaX-DeepWiki/GFW-Simulator-&-QUIC-Research.md>) |
+| Product boundary (TCP/TLS transport) | [ParallaX Overview](./ParallaX-DeepWiki/ParallaX-Overview.md), [Transport Layer](./ParallaX-DeepWiki/Transport-Layer.md) |
+| Validation evidence (`plx speed`, `plx bench`, `gfw_simulator`) | [Probing and Benchmarking](<./ParallaX-DeepWiki/Probing-&-Benchmarking.md>), [GFW Simulator](./ParallaX-DeepWiki/GFW-Simulator.md) |
 
 </details>
 

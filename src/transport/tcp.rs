@@ -640,10 +640,10 @@ pub fn is_transient_accept_error(err: &io::Error) -> bool {
     }
 }
 
-pub fn relay_connection_limit(udp_enabled: bool) -> io::Result<usize> {
+pub fn relay_connection_limit() -> io::Result<usize> {
     configure_relay_fd_budget(
         nofile_soft_limit()?,
-        client_fds_per_relay(udp_enabled),
+        FDS_PER_RELAY_CONNECTION,
         RESERVED_PROCESS_FDS,
     )
     .ok_or_else(|| {
@@ -657,20 +657,18 @@ pub fn relay_connection_limit(udp_enabled: bool) -> io::Result<usize> {
 /// The server's session limit and the size of its fallback pool. `session_heap` is
 /// what one session may hold outside its queues.
 pub(crate) fn server_relay_limits(
-    udp_enabled: bool,
     max_streams: usize,
     session_heap: usize,
 ) -> io::Result<(usize, usize)> {
     let nofile = nofile_soft_limit()?;
     let heap_budget = relay_heap_budget();
-    let heap_limit =
-        server_relay_heap_limit(udp_enabled, session_heap, heap_budget).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "one session exceeds the relay heap budget; lower max_concurrent_streams",
-            )
-        })?;
-    let session_fds = server_fds_per_relay(udp_enabled, max_streams);
+    let heap_limit = server_relay_heap_limit(session_heap, heap_budget).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "one session exceeds the relay heap budget; lower max_concurrent_streams",
+        )
+    })?;
+    let session_fds = server_fds_per_relay(max_streams);
     let pool = fallback_pool_size(nofile, heap_budget, session_fds, heap_limit);
     let reserved = reserved_server_fds(pool);
     let fd_limit = configure_relay_fd_budget(nofile, session_fds, reserved).ok_or_else(|| {
@@ -710,12 +708,9 @@ fn reserved_server_fds(fallback_pool: usize) -> usize {
 }
 
 /// The sessions whose own buffers fit the half of the relay heap that
-/// [`queue_heap_budget`] leaves them. QUIC additionally retains at most 16 MiB
-/// receive and 16 MiB send data per connection, under the transport's aggregate limits.
-fn server_relay_heap_limit(udp_enabled: bool, session_heap: usize, budget: usize) -> Option<usize> {
-    const MIB: usize = 1024 * 1024;
-    let per_session = session_heap + if udp_enabled { 32 * MIB } else { 0 };
-    let limit = budget / 2 / per_session;
+/// [`queue_heap_budget`] leaves them.
+fn server_relay_heap_limit(session_heap: usize, budget: usize) -> Option<usize> {
+    let limit = budget / 2 / session_heap;
     (limit > 0).then_some(limit)
 }
 
@@ -823,38 +818,30 @@ fn physical_memory_bytes() -> Option<usize> {
 #[cfg(test)]
 fn server_relay_connection_limit_from_nofile(
     nofile_soft_limit: usize,
-    udp_enabled: bool,
     max_streams: usize,
 ) -> Option<usize> {
     relay_fd_budget_from_nofile(
         nofile_soft_limit,
-        server_fds_per_relay(udp_enabled, max_streams),
+        server_fds_per_relay(max_streams),
         reserved_server_fds(MIN_FALLBACK_POOL),
     )
     .map(|budget| budget.relay_limit)
 }
 
-pub fn relay_connection_limit_from_nofile(
-    nofile_soft_limit: usize,
-    udp_enabled: bool,
-) -> Option<usize> {
+pub fn relay_connection_limit_from_nofile(nofile_soft_limit: usize) -> Option<usize> {
     relay_fd_budget_from_nofile(
         nofile_soft_limit,
-        client_fds_per_relay(udp_enabled),
+        FDS_PER_RELAY_CONNECTION,
         RESERVED_PROCESS_FDS,
     )
     .map(|budget| budget.relay_limit)
 }
 
-fn client_fds_per_relay(udp_enabled: bool) -> usize {
-    FDS_PER_RELAY_CONNECTION + usize::from(udp_enabled)
-}
-
-fn server_fds_per_relay(udp_enabled: bool, max_streams: usize) -> usize {
+fn server_fds_per_relay(max_streams: usize) -> usize {
     // One incoming control socket, every live target socket, and a speculative
     // origin socket draining concurrently with an authenticated session.
     // Non-mux handshakes/fallbacks need one origin socket even if mux is disabled.
-    2 + max_streams.max(1) + usize::from(udp_enabled)
+    2 + max_streams.max(1)
 }
 
 fn connect_fd_budget() -> io::Result<&'static ExtraFdBudget> {
@@ -866,12 +853,6 @@ fn connect_fd_budget() -> io::Result<&'static ExtraFdBudget> {
         relay_fd_budget_from_nofile(nofile, FDS_PER_RELAY_CONNECTION, RESERVED_PROCESS_FDS)
             .map_or(0, |budget| budget.extra_fds);
     Ok(EXTRA_FD_BUDGET.get_or_init(|| ExtraFdBudget::new(extra_fds)))
-}
-
-pub(crate) fn try_reserve_extra_fds(
-    count: usize,
-) -> io::Result<Option<ExtraFdReservation<'static>>> {
-    Ok(connect_fd_budget()?.try_reserve(count))
 }
 
 struct RelayFdBudget {
@@ -1743,11 +1724,9 @@ mod tests {
     #[test]
     fn heap_admission_rejects_an_oversized_session_and_leaves_half_to_the_queues() {
         const MIB: usize = 1024 * 1024;
-        assert_eq!(server_relay_heap_limit(false, 5 * MIB, 9 * MIB), None);
-        assert_eq!(server_relay_heap_limit(false, 5 * MIB, 10 * MIB), Some(1));
-        assert_eq!(server_relay_heap_limit(false, 5 * MIB, 40 * MIB), Some(4));
-        assert_eq!(server_relay_heap_limit(true, 5 * MIB, 73 * MIB), None);
-        assert_eq!(server_relay_heap_limit(true, 5 * MIB, 74 * MIB), Some(1));
+        assert_eq!(server_relay_heap_limit(5 * MIB, 9 * MIB), None);
+        assert_eq!(server_relay_heap_limit(5 * MIB, 10 * MIB), Some(1));
+        assert_eq!(server_relay_heap_limit(5 * MIB, 40 * MIB), Some(4));
         assert!(relay_heap_budget() <= 1024 * MIB);
         assert!(queue_heap_budget() <= relay_heap_budget() / 2);
     }
@@ -1812,33 +1791,20 @@ mod tests {
 
     #[test]
     fn relay_connection_limit_reserves_process_fds() {
-        assert_eq!(relay_connection_limit_from_nofile(64, false), None);
-        assert_eq!(relay_connection_limit_from_nofile(66, false), Some(1));
-        assert_eq!(relay_connection_limit_from_nofile(256, false), Some(72));
-        // With the UDP fast plane on, each relay also retains a QUIC endpoint fd,
-        // so the per-connection budget is 3 and the limit drops accordingly.
-        assert_eq!(relay_connection_limit_from_nofile(256, true), Some(48));
+        assert_eq!(relay_connection_limit_from_nofile(64), None);
+        assert_eq!(relay_connection_limit_from_nofile(66), Some(1));
+        assert_eq!(relay_connection_limit_from_nofile(256), Some(72));
     }
 
     #[test]
     fn server_connection_limit_reserves_cap_shed_pairs_and_waiting_socket() {
         let reserved = RESERVED_PROCESS_FDS + MIN_FALLBACK_POOL * 2 + 1;
+        assert_eq!(server_relay_connection_limit_from_nofile(reserved, 1), None);
         assert_eq!(
-            server_relay_connection_limit_from_nofile(reserved, false, 1),
-            None
-        );
-        assert_eq!(
-            server_relay_connection_limit_from_nofile(reserved + 3, false, 1),
+            server_relay_connection_limit_from_nofile(reserved + 3, 1),
             Some(1)
         );
-        assert_eq!(
-            server_relay_connection_limit_from_nofile(256, false, 1),
-            Some(16)
-        );
-        assert_eq!(
-            server_relay_connection_limit_from_nofile(256, true, 1),
-            Some(12)
-        );
+        assert_eq!(server_relay_connection_limit_from_nofile(256, 1), Some(16));
     }
 
     #[cfg(target_os = "linux")]
@@ -1875,8 +1841,8 @@ mod tests {
         const MIB: usize = 1024 * 1024;
         // The pool, and the sessions with the smallest pool and with this one.
         let limits = |nofile, heap_budget, streams| {
-            let session_fds = server_fds_per_relay(false, streams);
-            let heap_limit = server_relay_heap_limit(false, 5 * MIB, heap_budget).unwrap();
+            let session_fds = server_fds_per_relay(streams);
+            let heap_limit = server_relay_heap_limit(5 * MIB, heap_budget).unwrap();
             let pool = fallback_pool_size(nofile, heap_budget, session_fds, heap_limit);
             let [least, own] = [MIN_FALLBACK_POOL, pool].map(|pool| {
                 relay_fd_budget_from_nofile(nofile, session_fds, reserved_server_fds(pool))
@@ -1908,62 +1874,55 @@ mod tests {
     fn server_fd_budget_reserves_all_mux_targets_at_saturation() {
         let reserved = reserved_server_fds(MIN_FALLBACK_POOL);
         for max_streams in [1, 4, 255, 256] {
-            for udp_enabled in [false, true] {
-                let fds_per_relay = server_fds_per_relay(udp_enabled, max_streams);
-                assert_eq!(
-                    server_relay_connection_limit_from_nofile(
-                        reserved + fds_per_relay - 1,
-                        udp_enabled,
-                        max_streams,
-                    ),
-                    None,
-                );
-                for nofile in [reserved + fds_per_relay, 1024, 4096, 65_536] {
-                    let budget = relay_fd_budget_from_nofile(nofile, fds_per_relay, reserved)
-                        .expect("enough fds for one fully populated mux carrier");
-                    assert!(
-                        reserved + budget.relay_limit * fds_per_relay + budget.extra_fds <= nofile
-                    );
-                    assert!(budget.relay_limit > 0);
-                }
-                let minimum =
-                    relay_fd_budget_from_nofile(reserved + fds_per_relay, fds_per_relay, reserved)
-                        .unwrap();
-                assert_eq!(minimum.relay_limit, 1);
-                assert_eq!(minimum.extra_fds, 0);
+            let fds_per_relay = server_fds_per_relay(max_streams);
+            assert_eq!(
+                server_relay_connection_limit_from_nofile(
+                    reserved + fds_per_relay - 1,
+                    max_streams,
+                ),
+                None,
+            );
+            for nofile in [reserved + fds_per_relay, 1024, 4096, 65_536] {
+                let budget = relay_fd_budget_from_nofile(nofile, fds_per_relay, reserved)
+                    .expect("enough fds for one fully populated mux carrier");
+                assert!(reserved + budget.relay_limit * fds_per_relay + budget.extra_fds <= nofile);
+                assert!(budget.relay_limit > 0);
             }
+            let minimum =
+                relay_fd_budget_from_nofile(reserved + fds_per_relay, fds_per_relay, reserved)
+                    .unwrap();
+            assert_eq!(minimum.relay_limit, 1);
+            assert_eq!(minimum.extra_fds, 0);
         }
     }
 
     #[test]
     fn relay_fd_budget_covers_relays_cap_shed_racers_and_splice() {
         for reserved in [RESERVED_PROCESS_FDS, reserved_server_fds(MIN_FALLBACK_POOL)] {
-            for udp_enabled in [false, true] {
-                let fds_per_relay = if udp_enabled { 3 } else { 2 };
-                for nofile in [66, 67, 195, 196, 256, 1024, 4096, 65_536, usize::MAX] {
-                    let Some(budget) = relay_fd_budget_from_nofile(nofile, fds_per_relay, reserved)
-                    else {
-                        assert!(nofile < reserved + fds_per_relay);
-                        continue;
-                    };
-                    let relay_fds = budget.relay_limit * fds_per_relay;
-                    assert!(reserved + relay_fds + budget.extra_fds <= nofile);
-                    for splice_relays in 0..=MAX_CONCURRENT_KERNEL_SPLICE_RELAYS {
-                        let splice_fds = splice_relays * RESERVED_FDS_PER_KERNEL_SPLICE;
-                        if splice_fds > budget.extra_fds {
-                            break;
-                        }
-                        let racers = (budget.extra_fds - splice_fds)
-                            .min(MAX_INFLIGHT_EXTRA_CONNECT_ATTEMPTS);
-                        assert!(reserved + relay_fds + splice_fds + racers <= nofile);
+            let fds_per_relay = FDS_PER_RELAY_CONNECTION;
+            for nofile in [66, 67, 195, 196, 256, 1024, 4096, 65_536, usize::MAX] {
+                let Some(budget) = relay_fd_budget_from_nofile(nofile, fds_per_relay, reserved)
+                else {
+                    assert!(nofile < reserved + fds_per_relay);
+                    continue;
+                };
+                let relay_fds = budget.relay_limit * fds_per_relay;
+                assert!(reserved + relay_fds + budget.extra_fds <= nofile);
+                for splice_relays in 0..=MAX_CONCURRENT_KERNEL_SPLICE_RELAYS {
+                    let splice_fds = splice_relays * RESERVED_FDS_PER_KERNEL_SPLICE;
+                    if splice_fds > budget.extra_fds {
+                        break;
                     }
+                    let racers =
+                        (budget.extra_fds - splice_fds).min(MAX_INFLIGHT_EXTRA_CONNECT_ATTEMPTS);
+                    assert!(reserved + relay_fds + splice_fds + racers <= nofile);
                 }
-                let minimum =
-                    relay_fd_budget_from_nofile(reserved + fds_per_relay, fds_per_relay, reserved)
-                        .unwrap();
-                assert_eq!(minimum.relay_limit, 1);
-                assert_eq!(minimum.extra_fds, 0);
             }
+            let minimum =
+                relay_fd_budget_from_nofile(reserved + fds_per_relay, fds_per_relay, reserved)
+                    .unwrap();
+            assert_eq!(minimum.relay_limit, 1);
+            assert_eq!(minimum.extra_fds, 0);
         }
     }
 
@@ -2016,17 +1975,15 @@ mod tests {
                 .unwrap()
                 .extra_fds;
             for reserved in [RESERVED_PROCESS_FDS, reserved_server_fds(MIN_FALLBACK_POOL)] {
-                for udp_enabled in [false, true] {
-                    let fds_per_relay = client_fds_per_relay(udp_enabled);
-                    let limit = relay_limit_with_extra_fds(nofile, fds_per_relay, reserved, shared)
-                        .unwrap();
-                    let relay_fds = limit * fds_per_relay;
-                    assert!(reserved + relay_fds + shared <= nofile);
-                    let server_fds = server_fds_per_relay(udp_enabled, 4);
-                    let server_limit =
-                        relay_limit_with_extra_fds(nofile, server_fds, reserved, shared).unwrap();
-                    assert!(reserved + server_limit * server_fds + shared <= nofile);
-                }
+                let fds_per_relay = FDS_PER_RELAY_CONNECTION;
+                let limit =
+                    relay_limit_with_extra_fds(nofile, fds_per_relay, reserved, shared).unwrap();
+                let relay_fds = limit * fds_per_relay;
+                assert!(reserved + relay_fds + shared <= nofile);
+                let server_fds = server_fds_per_relay(4);
+                let server_limit =
+                    relay_limit_with_extra_fds(nofile, server_fds, reserved, shared).unwrap();
+                assert!(reserved + server_limit * server_fds + shared <= nofile);
             }
         }
     }
@@ -2159,7 +2116,7 @@ mod tests {
     #[test]
     fn relay_connection_limit_is_capped() {
         assert_eq!(
-            relay_connection_limit_from_nofile(usize::MAX, false),
+            relay_connection_limit_from_nofile(usize::MAX),
             Some(MAX_RELAY_CONNECTION_LIMIT)
         );
     }
@@ -2403,7 +2360,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn test_kernel_splice_slot() -> KernelSpliceSlot {
-        server_relay_limits(false, 1, 1024 * 1024).unwrap();
+        server_relay_limits(1, 1024 * 1024).unwrap();
         try_enter_kernel_splice_relay().expect("test fd budget has splice headroom")
     }
 

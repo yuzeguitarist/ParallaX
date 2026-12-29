@@ -17,8 +17,6 @@ from run_miri import SLOW_GROUPS, partition
 WORKFLOW = Path(__file__).parents[1] / "workflows" / "miri.yml"
 RUNNER = Path(__file__).with_name("run_miri.py")
 FILTERS = (
-    "transport::udp::quic::varint::",
-    "transport::udp::quic::frame::",
     "traffic::",
     "protocol::command::",
 )
@@ -125,17 +123,16 @@ class MiriWorkflowTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
 
     def test_miri_failures_propagate(self):
+        slow = [FILTERS[0] + name for group in SLOW_GROUPS[FILTERS[0]] for name in group]
         name = f"{FILTERS[0]}tests::example"
-        result, calls = self.run_workflow(FILTERS[0], [name], RUN_FAIL_TEST=name)
+        result, calls = self.run_workflow(FILTERS[0], [*slow, name], RUN_FAIL_TEST=name)
         self.assertEqual(result.returncode, 43)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 2 + len(SLOW_GROUPS[FILTERS[0]]))
 
     def test_path_triggers_cover_current_modules(self):
         workflow = WORKFLOW.read_text()
         self.assertNotIn("reorder", workflow)
         for path in (
-            "src/transport/udp/quic/varint.rs",
-            "src/transport/udp/quic/frame.rs",
             "src/traffic.rs",
             "src/protocol/command.rs",
             ".github/scripts/run_miri.py",

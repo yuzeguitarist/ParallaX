@@ -1,8 +1,7 @@
 name: ci-netem-bdp-bench
 
-# Compare TCP and QUIC through the same kernel packet shaper and a local TLS
-# origin. Require both carriers to complete. Publish the throughput separately
-# for analysis because shared CI runners have noisy performance.
+# Measure throughput through a kernel packet shaper and a local TLS origin.
+# Require the run to complete. Publish the throughput separately for analysis because shared CI runners have noisy performance.
 
 on:
   workflow_dispatch:
@@ -24,7 +23,6 @@ on:
       - 'src/client/**'
       - 'src/handshake/**'
       - 'src/protocol/**'
-      - 'src/tls/quic/**'
       - 'src/speed.rs'
       - 'src/cli.rs'
       - 'Cargo.toml'

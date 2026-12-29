@@ -46,7 +46,6 @@ impl Config {
     // ok: parallax-mux-profile-server-mode
     fn validate_structure(&self) -> Result<(), Error> {
         self.traffic.validate()?;
-        self.udp.validate()?;
         if self.traffic.tcp_mux_record_profile != TcpMuxRecordProfile::Off && self.mode != Mode::Server {
             return Err(ConfigError::InvalidTcpMuxRecordProfile("server only"));
         }

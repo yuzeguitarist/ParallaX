@@ -42,8 +42,6 @@ diff. Delete sections that do not apply.
       below).
 - [ ] It does **not** introduce a new externally observable branch (distinct
       close code, response shape, or timing fork) on any failure/fallback path.
-- [ ] The default TCP path stays byte-identical (the UDP/QUIC plane stays off by
-      default).
 
 <!-- If you touched camouflage/crypto, explain why it stays indistinguishable: -->
 

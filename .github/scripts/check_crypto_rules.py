@@ -48,6 +48,54 @@ def replace_once(source, old, new):
     return source.replace(old, new, 1)
 
 
+def method(source, name):
+    """Retain the complete shipping method, including any nested blocks.
+
+    Skip comments/string contents while balancing braces. Methods are never
+    rewritten to simplified pseudocode before mutation.
+    """
+    signature = source.index(f"fn {name}(")
+    start = source.rfind("\n", 0, signature) + 1
+    pos = source.index("{", start)
+    depth = 0
+    comment_depth = 0
+    quoted = False
+    while pos < len(source):
+        if comment_depth:
+            if source.startswith("/*", pos):
+                comment_depth += 1
+                pos += 2
+            elif source.startswith("*/", pos):
+                comment_depth -= 1
+                pos += 2
+            else:
+                pos += 1
+            continue
+        if quoted:
+            if source[pos] == "\\":
+                pos += 2
+                continue
+            if source[pos] == '"':
+                quoted = False
+        elif source.startswith("//", pos):
+            pos = source.index("\n", pos)
+            continue
+        elif source.startswith("/*", pos):
+            comment_depth = 1
+            pos += 2
+            continue
+        elif source[pos] == '"':
+            quoted = True
+        elif source[pos] == "{":
+            depth += 1
+        elif source[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:pos + 1]
+        pos += 1
+    raise RuntimeError(f"Unbalanced production method: {name}")
+
+
 def check_mutations(semgrep):
     data = (ROOT / "src/protocol/data.rs").read_text()
     signing = (ROOT / "src/crypto/mldsa/mod.rs").read_text()

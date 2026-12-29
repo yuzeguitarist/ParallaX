@@ -30,7 +30,7 @@ for cand in \
   if [ -r "$cand" ]; then . "$cand"; break; fi
 done
 if ! declare -p ALL_TARGETS >/dev/null 2>&1; then
-  ALL_TARGETS="tls_client_hello tls_server_hello tls_compressed_cert mux_frame server_decide_inbound client_hello_auth command_codecs http2_frame_header data_record_open replay_journal socks_connect_request udp_envelope udp_reorder replay_dedup"
+  ALL_TARGETS="tls_client_hello tls_server_hello tls_compressed_cert mux_frame server_decide_inbound client_hello_auth command_codecs http2_frame_header data_record_open replay_journal socks_connect_request replay_dedup"
 fi
 
 [ -d "$SRC" ] || { echo "crash-scan: source tree $SRC missing"; exit 0; }

@@ -43,7 +43,6 @@ Options:
   --no-install-build-tools     Do not install missing local build helpers; fail with instructions instead.
   --enable-bbr                 Configure VPS tcp_bbr + fq during deploy. Default.
   --no-enable-bbr              Skip remote BBR/fq sysctl configuration.
-  --enable-quic                Enable QUIC in both newly generated configs. Default off.
   --seal                       Require sealing on the VPS before activating the
                                server config. Default.
   --no-seal                    Skip sealing; the server config keeps inline plaintext
@@ -882,16 +881,12 @@ build_host_tools_and_configs() {
     # self-contained server config to the VPS (kept 0600, never committed).
     # The deploy runs `plx seal` before remote activation (unless --no-seal).
     # Interactive `plx init` defaults to split/referenced secret files.
-    local init_options=(--inline-secrets)
-    if [[ "$ENABLE_QUIC" == "1" ]]; then
-      init_options+=(--enable-quic)
-    fi
     run cargo run --locked --quiet --bin plx -- init "$DEST" \
       --server-addr "$SERVER_ADDR" \
       --server-listen "$SERVER_LISTEN" \
       --client-listen "$CLIENT_LISTEN" \
       --output "$deploy_dir" \
-      "${init_options[@]}"
+      --inline-secrets
   fi
 
   normalize_server_replay_cache_path "$server_cfg"
@@ -906,22 +901,14 @@ build_host_tools_and_configs() {
   run cargo run --locked --quiet --bin plx -- check -c "$client_cfg"
 
   if [[ "$DRY_RUN" == "0" ]]; then
-    local listener_info unexpected
-    listener_info="$(cargo run --locked --quiet --bin plx -- check --server-listener -c "$server_cfg")" \
+    DEPLOY_LISTENER="$(cargo run --locked --quiet --bin plx -- check --server-listener -c "$server_cfg")" \
       || die "failed to read the validated server socket from $server_cfg"
-    IFS=' ' read -r DEPLOY_LISTENER DEPLOY_QUIC unexpected <<< "$listener_info"
-    [[ "$listener_info" != *$'\n'* && -z "$unexpected" && \
-      ( "$DEPLOY_QUIC" == "true" || "$DEPLOY_QUIC" == "false" ) ]] || \
-      die "plx check returned invalid server listener information"
     validate_deploy_listener "$DEPLOY_LISTENER"
   elif [[ "$REUSE_CONFIG" == "1" ]]; then
     DEPLOY_LISTENER=""
     warn "dry run leaves the reused listener and firewall rules unresolved until plx check runs"
   else
     DEPLOY_LISTENER="$SERVER_LISTEN"
-    if [[ "$ENABLE_QUIC" == "1" ]]; then
-      DEPLOY_QUIC="true"
-    fi
   fi
 
   deploy_info_log "probing camouflage target before deploy"
@@ -1327,9 +1314,9 @@ cleanup_on_exit() {
 # Embedded in the remote script after systemd restarts the service. Additional
 # arguments form the command prefix, which is empty for a root SSH session.
 configure_remote_listener() {
-  local unit=$1 listener=$2 quic=$3
-  shift 3
-  local port=${listener##*:} destination=${listener%:*} family=inet pid tcp udp attempt status
+  local unit=$1 listener=$2
+  shift 2
+  local port=${listener##*:} destination=${listener%:*} family=inet pid tcp attempt status
   if [[ "$destination" == \[*\] ]]; then
     destination=${destination#\[}
     destination=${destination%\]}
@@ -1349,10 +1336,7 @@ configure_remote_listener() {
       pid="$("$@" systemctl show -p MainPID --value "$unit")" || return
       if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
         tcp="$("$@" ss -Hlntp -f "$family" "src = $listener")" || return
-        if [[ "$quic" == "true" ]]; then
-          udp="$("$@" ss -Hlnup -f "$family" "src = $listener")" || return
-        fi
-        if [[ "$tcp" == *"pid=$pid,"* && ( "$quic" != "true" || "$udp" == *"pid=$pid,"* ) && \
+        if [[ "$tcp" == *"pid=$pid,"* && \
           "$("$@" systemctl show -p MainPID --value "$unit")" == "$pid" ]]; then
           break
         fi
@@ -1360,23 +1344,16 @@ configure_remote_listener() {
       sleep 0.25
     done
     if (( attempt == 40 )); then
-      if [[ "$quic" == "true" ]]; then
-        printf '%s did not bind both TCP and UDP at %s. Check its journal.\n' "$unit" "$listener" >&2
-      else
-        printf '%s did not bind TCP at %s. Check its journal.\n' "$unit" "$listener" >&2
-      fi
+      printf '%s did not bind TCP at %s. Check its journal.\n' "$unit" "$listener" >&2
       return 1
     fi
-    printf 'Verified listener(s) at %s owned by %s (PID %s).\n' "$listener" "$unit" "$pid"
+    printf 'Verified the listener at %s owned by %s (PID %s).\n' "$listener" "$unit" "$pid"
   fi
 
   if command -v ufw >/dev/null 2>&1; then
     status="$("$@" env LC_ALL=C ufw status)" || return
     if grep -Fqx 'Status: active' <<< "$status"; then
       "$@" ufw allow proto tcp from any to "$destination" port "$port" comment ParallaX || return
-      if [[ "$quic" == "true" ]]; then
-        "$@" ufw allow proto udp from any to "$destination" port "$port" comment ParallaX || return
-      fi
     fi
   fi
 }
@@ -1738,17 +1715,11 @@ fi"
     warn "sealing disabled (--no-seal): the server config keeps INLINE PLAINTEXT secrets at $REMOTE_CONFIG (kept 0600, owned by the parallax user). To seal, re-run the deploy without --no-seal."
   fi
 
-  local remote_script listener_preflight="" listener_setup=""
+  local remote_script listener_setup=""
   if [[ -n "$DEPLOY_LISTENER" ]]; then
-    if [[ "$DEPLOY_QUIC" == "true" ]]; then
-      listener_preflight="if ! command -v systemctl >/dev/null 2>&1 || ! command -v ss >/dev/null 2>&1; then
-  printf 'QUIC listener verification requires systemd and ss (iproute2) on the VPS.\n' >&2
-  exit 1
-fi"
-    fi
-    printf -v listener_setup '%s\nconfigure_remote_listener %s %s %s %s' \
+    printf -v listener_setup '%s\nconfigure_remote_listener %s %s %s' \
       "$(declare -f configure_remote_listener)" "$q_service" \
-      "$(shell_quote "$DEPLOY_LISTENER")" "$(shell_quote "$DEPLOY_QUIC")" "$sudo_prefix"
+      "$(shell_quote "$DEPLOY_LISTENER")" "$sudo_prefix"
   fi
   local profile_path_checks="" bbr_path_checks=""
   if profiling_enabled; then
@@ -1792,7 +1763,6 @@ trap cleanup_remote_tmp EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-$listener_preflight
 refuse_install_path() {
   printf 'Unsafe deployment path %s: %s\n' \"\$1\" \"\$2\" >&2
   exit 1
@@ -2073,9 +2043,7 @@ CARGO_PROFILE_SET="0"
 DOCKER_IMAGE="${PARALLAX_DOCKER_IMAGE:-rust:1-bookworm}"
 INSTALL_BUILD_TOOLS="yes"
 ENABLE_BBR="1"
-ENABLE_QUIC="0"
 DEPLOY_LISTENER="$SERVER_LISTEN"
-DEPLOY_QUIC="false"
 SEAL_SECRETS="1"
 PROFILE_MODE="none"
 PROFILE_DEPLOY_FAILED="0"
@@ -2119,7 +2087,6 @@ while [[ $# -gt 0 ]]; do
     --no-install-build-tools) INSTALL_BUILD_TOOLS="no"; shift ;;
     --enable-bbr) ENABLE_BBR="1"; shift ;;
     --no-enable-bbr) ENABLE_BBR="0"; shift ;;
-    --enable-quic) ENABLE_QUIC="1"; shift ;;
     --seal) SEAL_SECRETS="1"; shift ;;
     --no-seal) SEAL_SECRETS="0"; shift ;;
     --profile-mode) PROFILE_MODE=${2:-}; shift 2 ;;
@@ -2169,9 +2136,6 @@ interactive_configure
 
 [[ -n "$SSH_TARGET" ]] || die "missing SSH target — run scripts/deploy-vps.sh with no arguments for prompts, or pass --host / a positional SSH target"
 [[ -n "$DEST" ]] || die "missing camouflage DEST — run scripts/deploy-vps.sh with no arguments for prompts, or pass --dest / a second positional domain"
-if [[ "$REUSE_CONFIG" == "1" && "$ENABLE_QUIC" == "1" ]]; then
-  die "--enable-quic applies to fresh configs. For --reuse-config, edit the existing pair's [udp].enabled setting."
-fi
 [[ -n "$SERVER_ADDR" ]] || SERVER_ADDR="$(infer_server_addr "$SSH_TARGET" "${SERVER_LISTEN##*:}")"
 if profiling_enabled && [[ "$CARGO_PROFILE_SET" == "0" ]]; then
   CARGO_PROFILE="profiling"

@@ -15,13 +15,13 @@ use crate::{
     protocol::command::{
         SpeedTestAck, SpeedTestAckError, SpeedTestAckKind, SpeedTestRequest, SpeedTestRequestError,
     },
-    protocol::data::{relay_read_buffer_len, SPEED_QUIC_DONE_MARKER},
+    protocol::data::relay_read_buffer_len,
     runtime_guard::client_config_fingerprint,
     transport::leg::{LegReader, LegWriter, TcpLegReader, TcpLegWriter},
     PROTOCOL_NAME, PROTOCOL_VERSION,
 };
 
-const REPORT_SCHEMA: &str = "parallax.speed.evidence.v2";
+const REPORT_SCHEMA: &str = "parallax.speed.evidence.v3";
 const DEFAULT_WARMUP_BYTES: u64 = 1024 * 1024;
 const DEFAULT_SAMPLE_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_SAMPLE_COUNT: u16 = 3;
@@ -160,33 +160,9 @@ pub struct DirectionReport {
     pub summary: DirectionSummary,
 }
 
-/// Which transport plane a [`TransportRun`] measured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transport {
-    /// The TCP plane (always measured).
-    Tcp,
-    /// The UDP/QUIC fast plane (measured only when `udp.enabled` AND the UDP probe
-    /// Verified, so the same single-Connect QUIC bidi the relay would use carries
-    /// the speed transfer).
-    Quic,
-}
-
-impl Transport {
-    fn label(self) -> &'static str {
-        match self {
-            Transport::Tcp => "tcp",
-            Transport::Quic => "quic",
-        }
-    }
-}
-
-/// One full speed measurement over a single transport plane: the warmup phases
-/// plus the per-direction sample sets. `parallax speed` measures TCP always, and
-/// QUIC additionally when the fast plane is available, so both planes can be
-/// compared fairly (same single-stream, same plan).
+/// One full speed measurement: the warmup phases plus the per-direction sample sets.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TransportRun {
-    pub transport: Transport,
+pub struct SpeedRun {
     pub warmup_download: PhaseMeasurement,
     pub warmup_upload: PhaseMeasurement,
     pub download: DirectionReport,
@@ -207,27 +183,10 @@ pub struct SpeedReport {
     pub max_payload_chunk_len: usize,
     pub plan: SpeedPlan,
     pub handshake: PhaseMeasurement,
-    /// One entry per measured transport: TCP first, then QUIC when the fast plane
-    /// was exercised. Never empty (TCP is always measured).
-    pub runs: Vec<TransportRun>,
+    pub run: SpeedRun,
 }
 
 impl SpeedReport {
-    /// The primary (TCP) transport run. Reports built by [`run`] always measure
-    /// TCP first, so this is `Some` with the TCP run in that case; the QUIC run,
-    /// when measured, is the second entry in [`Self::runs`]. Returns `None` only
-    /// for an externally-built report with empty `runs` (the fields are public),
-    /// instead of panicking. Callers that want a single headline figure (e.g.
-    /// the netmatrix benchmark) use this.
-    pub fn primary_run(&self) -> Option<&TransportRun> {
-        self.runs.first()
-    }
-
-    /// The run for a specific transport, if it was measured.
-    pub fn run(&self, transport: Transport) -> Option<&TransportRun> {
-        self.runs.iter().find(|r| r.transport == transport)
-    }
-
     pub fn to_text(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "ParallaX speed evidence report");
@@ -262,18 +221,10 @@ impl SpeedReport {
             self.max_payload_chunk_len
         );
         let _ = writeln!(out, "handshake_ms: {:.3}", millis(self.handshake.elapsed));
-        for run in &self.runs {
-            let t = run.transport.label();
-            let _ = writeln!(out, "[transport={t}]");
-            write_phase(
-                &mut out,
-                &format!("{t}.warmup_download"),
-                run.warmup_download,
-            );
-            write_phase(&mut out, &format!("{t}.warmup_upload"), run.warmup_upload);
-            write_direction(&mut out, &format!("{t}.download"), &run.download);
-            write_direction(&mut out, &format!("{t}.upload"), &run.upload);
-        }
+        write_phase(&mut out, "warmup_download", self.run.warmup_download);
+        write_phase(&mut out, "warmup_upload", self.run.warmup_upload);
+        write_direction(&mut out, "download", &self.run.download);
+        write_direction(&mut out, "upload", &self.run.upload);
         out
     }
 
@@ -316,39 +267,19 @@ impl SpeedReport {
         );
         write_json_plan(&mut out, 1, "plan", self.plan, true);
         write_json_phase(&mut out, 1, "handshake", self.handshake, true);
-        write_json_runs(&mut out, 1, "runs", &self.runs, false);
+        write_json_phase(
+            &mut out,
+            1,
+            "warmup_download",
+            self.run.warmup_download,
+            true,
+        );
+        write_json_phase(&mut out, 1, "warmup_upload", self.run.warmup_upload, true);
+        write_json_direction(&mut out, 1, "download", &self.run.download, true);
+        write_json_direction(&mut out, 1, "upload", &self.run.upload, false);
         let _ = writeln!(out, "}}");
         out
     }
-}
-
-fn write_json_runs(
-    out: &mut String,
-    indent: usize,
-    key: &str,
-    runs: &[TransportRun],
-    trailing_comma: bool,
-) {
-    let pad = "  ".repeat(indent);
-    let _ = writeln!(out, "{pad}\"{key}\": [");
-    for (idx, run) in runs.iter().enumerate() {
-        let _ = writeln!(out, "{}{{", "  ".repeat(indent + 1));
-        write_json_str(out, indent + 2, "transport", run.transport.label(), true);
-        write_json_phase(
-            out,
-            indent + 2,
-            "warmup_download",
-            run.warmup_download,
-            true,
-        );
-        write_json_phase(out, indent + 2, "warmup_upload", run.warmup_upload, true);
-        write_json_direction(out, indent + 2, "download", &run.download, true);
-        write_json_direction(out, indent + 2, "upload", &run.upload, false);
-        let _ = write!(out, "{}}}", "  ".repeat(indent + 1));
-        write_json_comma_newline(out, idx + 1 < runs.len());
-    }
-    let _ = write!(out, "{pad}]");
-    write_json_comma_newline(out, trailing_comma);
 }
 
 pub async fn run(config: Config) -> Result<SpeedReport, SpeedError> {
@@ -362,20 +293,10 @@ pub(crate) async fn run_with_plan(
     if config.mode != Mode::Client {
         return Err(SpeedError::WrongMode);
     }
-    // The UDP-negotiation parameters live on `config.udp` and are threaded into the
-    // data-session seam so `parallax speed` runs the SAME UDP probe/offer negotiation
-    // as `client` when enabled. When the probe Verifies,
-    // `establish_authenticated_data_session` hands back a `quic_carrier` so the QUIC
-    // fast plane is measured as a SECOND transport run (alongside TCP, for a fair
-    // comparison); with udp off / the probe not Verified it is `None` and the report
-    // stays TCP-only.
     let client = config.client.clone().ok_or(SpeedError::MissingClient)?;
     let psk = config.effective_psk()?;
     let Config {
-        traffic,
-        udp,
-        crypto,
-        ..
+        traffic, crypto, ..
     } = config;
     drop(crypto);
     crate::process_hardening::protect_secret_bytes("runtime.crypto.psk", psk.as_slice());
@@ -387,10 +308,9 @@ pub(crate) async fn run_with_plan(
 
     let generated_unix_ms = unix_millis()?;
     let handshake_start = Instant::now();
-    let (server, mut data_session, quic_carrier) = runtime::establish_authenticated_data_session(
+    let (server, mut data_session) = runtime::establish_authenticated_data_session(
         &client,
         traffic,
-        &udp,
         psk.as_slice(),
         &server_public,
         &server_identity_public,
@@ -404,65 +324,14 @@ pub(crate) async fn run_with_plan(
 
     let request = plan.request();
 
-    // Always measure TCP first, over the authenticated TCP connection. Split it so
-    // the same `LegReader`/`LegWriter` seam drives both planes. The halves are held
-    // alive past the QUIC run below (the server keeps the TCP control connection up
-    // for the whole session), so closing TCP cannot race the QUIC measurement.
-    let mut runs = Vec::with_capacity(2);
     let (read_half, write_half) = server.into_split();
-    let mut tcp_writer = TcpLegWriter(write_half);
-    let mut tcp_reader = TcpLegReader::buffered(read_half);
-    runs.push(
-        measure_run(
-            Transport::Tcp,
-            &mut tcp_writer,
-            &mut tcp_reader,
-            &mut data_session,
-            request,
-        )
-        .await?,
-    );
-
-    // Then measure QUIC, when the probe Verified and handed us the fast-plane bidi.
-    // Same single-stream, same plan — a fair side-by-side comparison. With udp off
-    // or the probe not Verified, `quic_carrier` is `None` and the report is TCP-only.
-    if let Some(carrier) = quic_carrier {
-        // The QUIC run uses an INDEPENDENT codec derived from the bidi's stream id
-        // (the mux-over-QUIC mechanism), NOT the shared `data_session` codec: the
-        // two transports' record/ack streams are not byte-symmetric, so a shared
-        // monotonic AEAD sequence would desync. A fresh per-stream session gives the
-        // QUIC run its own sequence, matched on both ends by the same stream id.
-        let stream_id = carrier.stream_id();
-        let quic_keys =
-            crate::crypto::session::expand_substream_keys(data_session.session_keys(), stream_id)
-                .map_err(|err| SpeedError::Io(io::Error::other(err.to_string())))?;
-        let mut quic_session = ClientDataSession::new(quic_keys, traffic)?;
-        let (mut quic_writer, mut quic_reader, keep_alive) = carrier.into_legs();
-        let quic_run = measure_run(
-            Transport::Quic,
-            &mut quic_writer,
-            &mut quic_reader,
-            &mut quic_session,
-            request,
-        )
-        .await;
-        // Race-free teardown over the RELIABLE TCP control connection (still held):
-        // having received the QUIC final ack (the run completed), send a DONE marker
-        // over TCP. The server reads it before closing the QUIC connection, so the
-        // close cannot truncate a buffered ack. Only after the DONE is sent do we
-        // release the QUIC carrier. The DONE continues the TCP-run's AEAD sequence.
-        if quic_run.is_ok() {
-            quic_writer.0.finish();
-            let done = data_session.seal_payload_band_shaped(SPEED_QUIC_DONE_MARKER, &mut OsRng)?;
-            tcp_writer.write_records(&done).await?;
-        }
-        let _ = quic_reader;
-        keep_alive.close();
-        runs.push(quic_run?);
-    }
-    // The TCP control connection stays open through the QUIC run; drop it now.
-    drop(tcp_reader);
-    drop(tcp_writer);
+    let run = measure_run(
+        &mut TcpLegWriter(write_half),
+        &mut TcpLegReader::buffered(read_half),
+        &mut data_session,
+        request,
+    )
+    .await?;
 
     Ok(SpeedReport {
         schema: REPORT_SCHEMA,
@@ -477,29 +346,24 @@ pub(crate) async fn run_with_plan(
         max_payload_chunk_len,
         plan,
         handshake,
-        runs,
+        run,
     })
 }
 
-/// Run the full speed protocol over one transport's legs: send the request as the
-/// first record, then warmup + sample sets in both directions. The `data_session`
-/// passed in is per-transport: the TCP run uses the session's own codecs, while the
-/// QUIC run uses a FRESH `quic_session` the caller derives via `expand_substream_keys`
-/// (the two transports' record/ack streams are not byte-symmetric, so a shared AEAD
-/// sequence would desync — each plane needs its own).
+/// Run the full speed protocol: send the request as the first record, then warmup +
+/// sample sets in both directions.
 async fn measure_run<W, R>(
-    transport: Transport,
     writer: &mut W,
     reader: &mut R,
     data_session: &mut ClientDataSession,
     request: SpeedTestRequest,
-) -> Result<TransportRun, SpeedError>
+) -> Result<SpeedRun, SpeedError>
 where
     W: LegWriter,
     R: LegReader,
 {
-    // The request opens each transport's measurement: the server reads it as the
-    // first record on this leg and runs its mirror speed protocol. C6: snap this
+    // The server reads the request as the first record and runs its mirror speed
+    // protocol. C6: snap this
     // PX1T onto a browser-magnitude CONNECT size band (reusing C3 shaping) so it is
     // not a tiny fixed-size control record on the wire.
     let request_record = data_session.seal_payload_band_shaped(&request.encode()?, &mut OsRng)?;
@@ -550,8 +414,7 @@ where
         });
     }
 
-    Ok(TransportRun {
-        transport,
+    Ok(SpeedRun {
         warmup_download,
         warmup_upload,
         download: DirectionReport::new(download_samples),
@@ -1070,7 +933,7 @@ fn json_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ClientConfig, CryptoConfig, ServerConfig, TrafficConfig, UdpConfig};
+    use crate::config::{ClientConfig, CryptoConfig, ServerConfig, TrafficConfig};
     use crate::crypto::mldsa;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::net::SocketAddr;
@@ -1117,27 +980,13 @@ mod tests {
             max_payload_chunk_len: 16_366,
             plan: SpeedPlan::default(),
             handshake: measurement(0, 50),
-            runs: vec![TransportRun {
-                transport: Transport::Tcp,
+            run: SpeedRun {
                 warmup_download: measurement(1024 * 1024, 100),
                 warmup_upload: measurement(1024 * 1024, 120),
                 download: DirectionReport::new(samples.clone()),
                 upload: DirectionReport::new(samples),
-            }],
+            },
         }
-    }
-
-    #[test]
-    fn primary_run_returns_first_run_or_none_when_empty() {
-        let full = report();
-        let run = full.primary_run().expect("fixture report has a TCP run");
-        assert_eq!(run.transport, Transport::Tcp);
-
-        // The fields are public, so an externally-built report can carry an
-        // empty `runs`; primary_run must return None instead of panicking.
-        let mut empty = report();
-        empty.runs.clear();
-        assert!(empty.primary_run().is_none());
     }
 
     #[test]
@@ -1161,24 +1010,23 @@ mod tests {
         let text = report().to_text();
 
         assert!(text.contains("ParallaX speed evidence report"));
-        assert!(text.contains("schema: parallax.speed.evidence.v2"));
+        assert!(text.contains("schema: parallax.speed.evidence.v3"));
         assert!(text.contains("config_fingerprint: abc123"));
-        assert!(text.contains("[transport=tcp]"));
-        assert!(text.contains("tcp.download_summary: samples=3"));
-        assert!(text.contains("tcp.upload_summary: samples=3"));
+        assert!(text.contains("download_summary: samples=3"));
+        assert!(text.contains("upload_summary: samples=3"));
     }
 
     #[test]
     fn speed_report_formats_evidence_json() {
         let json = report().to_json();
 
-        assert!(json.contains("\"schema\": \"parallax.speed.evidence.v2\""));
+        assert!(json.contains("\"schema\": \"parallax.speed.evidence.v3\""));
         assert!(json.contains("\"generated_unix_ms\": 1762000000000"));
         assert!(json.contains("\"config_fingerprint\": \"abc123\""));
         assert!(json.contains("\"median_mbps\": 40.000000"));
         assert!(json.contains("\"max_payload_chunk_len\": 16366"));
-        assert!(json.contains("\"transport\": \"tcp\""));
-        assert!(json.contains("\"runs\": ["));
+        assert!(json.contains("\"warmup_download\": {"));
+        assert!(json.contains("\"upload\": {"));
     }
 
     #[test]
@@ -1204,8 +1052,8 @@ mod tests {
         // emitter a non-finite summary value. The report must still be valid
         // JSON (non-finite floats become `null`).
         let mut report = report();
-        report.runs[0].download.summary.median_mbps = f64::NAN;
-        report.runs[0].upload.summary.max_mbps = f64::INFINITY;
+        report.run.download.summary.median_mbps = f64::NAN;
+        report.run.upload.summary.max_mbps = f64::INFINITY;
         let json = report.to_json();
         assert!(json.contains("\"median_mbps\": null"));
         assert!(json.contains("\"max_mbps\": null"));
@@ -1252,7 +1100,6 @@ mod tests {
                 absolute_key: None,
             },
             traffic: TrafficConfig::default(),
-            udp: UdpConfig::default(),
             transport: Default::default(),
             client: None,
             server: Some(ServerConfig {
@@ -1291,7 +1138,6 @@ mod tests {
                 absolute_key: None,
             },
             traffic: TrafficConfig::default(),
-            udp: UdpConfig::default(),
             transport: Default::default(),
             client: None,
             server: None,

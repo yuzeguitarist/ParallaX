@@ -22,7 +22,7 @@ CHOICES = {"scope": {"full", "scoped"}, "core": {"full", "targets", "none"},
 FULL = {**dict.fromkeys(FLAGS, "true"), **dict.fromkeys(CHOICES, "full"),
         "targets": "[]", "semgrep_source_paths": "[]"}
 TARGET = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
-KANI_SHARDS = ("crypto-buffers", "core", "quic-conn", "quic-params")
+KANI_SHARDS = ("crypto-buffers", "core")
 
 
 def pending_shards(reused):

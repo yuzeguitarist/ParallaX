@@ -104,8 +104,7 @@ pub fn jitter_iat(trace: &Trace, amount: f64, seed: u64) -> Trace {
 /// proxy that flushes on a fixed timer looks. Lengths and directions are
 /// untouched; only the uplink timestamps become perfectly regular.
 ///
-/// This is the passive "beacon" tell the production QUIC idle-PING jitter in
-/// `src/transport/udp/quic/conn.rs` exists to defeat: a fixed uplink period
+/// This is the passive "beacon" tell: a fixed uplink period
 /// collapses the IAT marginal to a point mass, which a real browser's broadly
 /// spread cadence never does. Note it is a *variance/marginal* tell, caught by
 /// KS — a perfectly constant series has no serial autocorrelation for Ljung-Box

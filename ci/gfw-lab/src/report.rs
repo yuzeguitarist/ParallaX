@@ -130,11 +130,6 @@ pub struct GfwBoxReport {
     /// shared sample budget (making passive shaping checks incomplete).
     #[serde(default)]
     pub incomplete_observation_flows: usize,
-    /// Aggregate impairment counters (UDP path).
-    pub udp_datagrams_forwarded: u64,
-    pub udp_datagrams_dropped: u64,
-    pub udp_datagrams_reordered: u64,
-    pub udp_datagrams_duplicated: u64,
 }
 
 impl GfwBoxReport {
@@ -146,7 +141,6 @@ impl GfwBoxReport {
 pub struct LabReport {
     pub schema: String,
     pub generated_unix_ms: u128,
-    pub transport: String,
     pub scenarios: Vec<ScenarioOutcome>,
     pub active_probe: Option<ActiveProbeReport>,
     pub passive: Option<GfwBoxReport>,
@@ -193,9 +187,6 @@ pub struct CaptureTrace {
     /// a userspace TCP proxy, this is NOT a raw TCP SYN/SYN-ACK RTT measurement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handshake_rtt_ms: Option<f64>,
-    /// Optional UDP/QUIC datagram capture for QUIC timing/shaping replay.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub udp_datagrams: Vec<CaptureRecord>,
 }
 
 /// The capture file a gfw-box writes for a whole measurement window.

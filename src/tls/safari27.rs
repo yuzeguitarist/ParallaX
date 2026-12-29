@@ -2821,9 +2821,8 @@ fn process_server_handshake_messages(
                     ));
                 }
                 let expected = keys.server_finished_verify_data(transcript)?;
-                // Constant-time compare: matches the QUIC TLS paths
-                // (handshake.rs / server.rs verify the Finished MAC via `ct_eq`)
-                // and avoids a per-byte timing distinguisher on the verify_data.
+                // Constant-time compare: no per-byte timing distinguisher on the
+                // verify_data.
                 if !bool::from(body.ct_eq(&expected)) {
                     return Err(Safari27TlsError::protocol(
                         TLS_ALERT_DESC_DECRYPT_ERROR,
@@ -2894,9 +2893,8 @@ fn parse_certificate_request(body: &[u8]) -> Result<(), Safari27TlsError> {
 
 /// Parse the server's EncryptedExtensions.
 ///
-/// As strict as the QUIC client's equivalent, and for the same reason: silently
-/// accepting a message a real client rejects is an active-probe distinguisher, and
-/// this is the plane that carries most traffic. Strictness costs no interop —
+/// Strict because silently accepting a message a real client rejects is an
+/// active-probe distinguisher. Strictness costs no interop —
 /// anything rejected here (trailing bytes, a duplicate extension, an unsolicited
 /// extension, an unoffered ALPN) would equally fail against Safari, Chrome and
 /// Firefox, so no reachable origin can depend on it.
@@ -3105,13 +3103,6 @@ fn parse_compressed_certificate_body(body: &[u8]) -> Result<Vec<Vec<u8>>, Safari
     }
     decompressed.truncate(uncompressed_len);
     parse_certificate_body(&decompressed)
-}
-
-#[cfg(test)]
-pub(crate) fn compressed_certificate_alert_for_test(body: &[u8]) -> Option<u8> {
-    parse_compressed_certificate_body(body)
-        .err()
-        .and_then(|error| fatal_alert_description(&error))
 }
 
 fn verify_certificate_verify(
@@ -6314,6 +6305,85 @@ mod tests {
         let sha384 = TlsCipherSuite::Aes256GcmSha384.digest(b"");
         assert_eq!(sha384.len(), 48);
         assert_eq!(sha384[0], 0x38);
+    }
+
+    #[test]
+    fn hmac_matches_rfc4231() {
+        // RFC 4231 §4.2 and §4.7: https://www.rfc-editor.org/rfc/rfc4231.html
+        for suite in [
+            TlsCipherSuite::Aes128GcmSha256,
+            TlsCipherSuite::Chacha20Poly1305Sha256,
+        ] {
+            assert_eq!(
+                hex::encode(suite.hmac(&[0x0b; 20], b"Hi There").unwrap()),
+                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+            );
+            assert_eq!(
+                hex::encode(
+                    suite
+                        .hmac(
+                            &[0xaa; 131],
+                            b"Test Using Larger Than Block-Size Key - Hash Key First"
+                        )
+                        .unwrap()
+                ),
+                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+            );
+        }
+        assert_eq!(
+            hex::encode(
+                TlsCipherSuite::Aes256GcmSha384
+                    .hmac(&[0x0b; 20], b"Hi There")
+                    .unwrap()
+            ),
+            "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59c\
+             faea9ea9076ede7f4af152e8b2fa9cb6"
+        );
+    }
+
+    #[test]
+    fn hkdf_extract_matches_rfc5869() {
+        // RFC 5869 Appendix A.1 to A.3: https://www.rfc-editor.org/rfc/rfc5869.html#appendix-A
+        let cases = [
+            (
+                (0..13).collect::<Vec<u8>>(),
+                vec![0x0b; 22],
+                "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+            ),
+            (
+                (0x60..=0xaf).collect(),
+                (0..=0x4f).collect(),
+                "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+            ),
+            (
+                vec![],
+                vec![0x0b; 22],
+                "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+            ),
+        ];
+        for suite in [
+            TlsCipherSuite::Aes128GcmSha256,
+            TlsCipherSuite::Chacha20Poly1305Sha256,
+        ] {
+            for (salt, ikm, expected) in &cases {
+                assert_eq!(&hex::encode(suite.hkdf_extract(salt, ikm)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn derive_secret_matches_rfc8448() {
+        // RFC 8448 §3: the early secret and the "derived" secret after it.
+        let suite = TlsCipherSuite::Aes128GcmSha256;
+        let early = suite.hkdf_extract(&[0; 32], &[0; 32]);
+        assert_eq!(
+            hex::encode(&early),
+            "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"
+        );
+        assert_eq!(
+            hex::encode(suite.derive_secret(&early, "derived", &[]).unwrap()),
+            "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba"
+        );
     }
 
     #[test]

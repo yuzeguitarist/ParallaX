@@ -41,7 +41,6 @@ rules:
       - pattern-not: |
           fn validate_structure(...) {
             self.traffic.validate()?;
-            self.udp.validate()?;
             if self.traffic.tcp_mux_record_profile != TcpMuxRecordProfile::Off && self.mode != Mode::Server {
               return Err(ConfigError::InvalidTcpMuxRecordProfile(...));
             }

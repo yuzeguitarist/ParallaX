@@ -36,17 +36,12 @@
 - [ClientHello Builder](<ClientHello-Builder-&-Browser-Profiles>)
 - [Safari Backend](Stateful-Safari-TLS-Camouflage-Backend)
 - [HTTP/2 Fingerprinting](HTTP-2-Fingerprinting)
-- [HTTP/3 Fingerprint Facade](HTTP-3-Fingerprint-Facade)
 - [Traffic Obfuscation](Traffic-Obfuscation)
 - [Padding & Timing](<Padding-&-Timing-Profiles>)
 - [Cover Traffic](Cover-Traffic)
 - [TCP Transport](TCP-Camouflage-Transport)
 
-**QUIC Fast Plane**
-- [QUIC Fast Plane](QUIC-Fast-Plane)
-- [QUIC Origin Splice & Active Probing](<QUIC-Origin-Splice-&-Active-Probing-Resistance>)
-
 **Validation & Research**
 - [Probing & Benchmarking](<Probing-&-Benchmarking>)
 - [Protocol Benchmarks](Protocol-Benchmarks)
-- [GFW Simulator & QUIC](<GFW-Simulator-&-QUIC-Research>)
+- [GFW Simulator](GFW-Simulator)

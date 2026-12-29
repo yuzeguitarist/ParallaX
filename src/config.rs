@@ -83,8 +83,6 @@ pub enum ConfigError {
     UnexpectedAbsoluteKey,
     #[error("Absolute mode requires ChaCha20-Poly1305 for inner TCP data")]
     AbsoluteDataAead,
-    #[error("set udp.enabled = false when data_aead = \"aes-256-gcm\" because experimental QUIC substreams use ChaCha20-Poly1305")]
-    AesDataAeadWithQuic,
     #[error("crypto.absolute_key must be a separate {{ file = \"...\" }} reference")]
     AbsoluteKeyFileRequired,
     #[error("the Absolute key package must contain entropy_source = \"physical-trng\" and an absolute_key entry")]
@@ -149,17 +147,6 @@ pub enum ConfigError {
     InvalidMaxConcurrentStreams,
     #[error("traffic.tcp_mux_record_profile: {0}")]
     InvalidTcpMuxRecordProfile(&'static str),
-    #[error("udp.probe_timeout_ms must be at least 1")]
-    InvalidUdpProbeTimeout,
-    #[error(
-        "udp.cc = \"brutal\" requires udp.brutal_up_mbps and udp.brutal_down_mbps > 0 \
-         unless udp.ignore_client_bandwidth is set"
-    )]
-    UdpBrutalMissingBandwidth,
-    #[error("udp.max_udp_payload_bytes must be at least {MIN_UDP_PAYLOAD_BYTES} (the RFC 9000 §14.1 Initial minimum)")]
-    UdpMaxPayloadTooSmall,
-    #[error("udp.max_udp_payload_bytes must be at most {MAX_UDP_PAYLOAD_BYTES} (the maximum UDP datagram payload)")]
-    UdpMaxPayloadTooLarge,
     #[error(
         "client.listen must bind to a loopback address because SOCKS5 has no authentication: {0}"
     )]
@@ -242,8 +229,6 @@ pub struct Config {
     pub crypto: CryptoConfig,
     #[serde(default)]
     pub traffic: TrafficConfig,
-    #[serde(default)]
-    pub udp: UdpConfig,
     #[serde(default)]
     pub transport: TransportConfig,
     pub client: Option<ClientConfig>,
@@ -648,13 +633,6 @@ impl DataAeadPolicy {
         }
         Ok(())
     }
-
-    pub(crate) fn validate_transport(self, udp_enabled: bool) -> Result<(), ConfigError> {
-        if self == Self::Aes256Gcm && udp_enabled {
-            return Err(ConfigError::AesDataAeadWithQuic);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -671,16 +649,12 @@ pub struct ClientConfig {
     /// Accepted inner TCP data cipher. `auto` allows every cipher in the PQ mode.
     #[serde(default)]
     pub data_aead: DataAeadPolicy,
-    /// Optional `accept-language` header value advertised in the camouflage H2/H3
+    /// Optional `accept-language` header value advertised in the camouflage H2
     /// request. Defaults (when unset) to the Safari en-US string
     /// [`crate::fingerprint::http2::SAFARI27_ACCEPT_LANGUAGE`]. Operators in a
     /// region whose real Safari population is dominated by another locale can set
     /// their plausible value here so the fleet is not a single fixed `en-US`
-    /// cross-connection invariant. The H2 business request (always-on TCP plane)
-    /// and the H3 business substreams both use this value, so they never diverge.
-    /// (The QUIC *establishment probe* request keeps the default en-US — it is
-    /// shared with the standalone `plx probe` origin check, which mimics a generic
-    /// fresh Safari; the QUIC fast plane is experimental / off by default.)
+    /// cross-connection invariant.
     #[serde(default)]
     pub accept_language: Option<String>,
 }
@@ -1181,7 +1155,7 @@ pub struct ServerConfig {
 }
 
 /// Explicit experiment for the outer TCP mux data phase. It never selects a
-/// profile from a SOCKS target and does not shape QUIC or setup records.
+/// profile from a SOCKS target and does not shape setup records.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TcpMuxRecordProfile {
@@ -1276,217 +1250,6 @@ pub struct TransportConfig {
     /// on the client to keep full browser parity.
     #[serde(default)]
     pub tcp_recv_buffer_bytes: Option<u32>,
-}
-
-/// User-space congestion controller for the UDP fast plane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UdpCongestionControl {
-    /// BBRv3-style controller: blends in with ordinary traffic; the safe default.
-    #[default]
-    Bbr,
-    /// Hysteria-style brute-force rate controller; opt-in only (detectable, unfair).
-    Brutal,
-}
-
-/// Forward-error-correction profile for the unreliable datagram fast path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UdpFecProfile {
-    /// No FEC.
-    Off,
-    /// Sliding-window FEC, gated on measured loss x RTT.
-    #[default]
-    Adaptive,
-    /// Reed-Solomon block codes for a bulk / high-loss profile.
-    Rs,
-}
-
-/// UDP fast-plane configuration. **Experimental, disabled by default**: with
-/// `enabled = false` the runtime behaves exactly like today's TCP-only transport
-/// (byte-identical). All knobs have safe defaults so an operator never has to
-/// choose TCP vs UDP.
-///
-/// LIVE knobs in this version (QUIC reliable-stream fast plane for relay/mux/speed
-/// paths): `enabled`, `probe_timeout_ms`,
-/// `max_udp_payload_bytes`, and the wire-invisible carrier-socket buffer knobs
-/// `send_buffer_bytes` / `recv_buffer_bytes`. Enabling requires matched binaries
-/// on both ends.
-///
-/// RESERVED knobs (parsed + validated for forward-compatibility but NOT
-/// honored): `cc` / `brutal_*` / `ignore_client_bandwidth` (congestion control —
-/// Phase 3, deferred), `fec_profile` (FEC — Phase 3, deferred), `port_hop` /
-/// `masque_front` / `ech` (camouflage — dropped, not planned; kept as inert
-/// no-ops only so existing configs still parse). Setting one today is a no-op;
-/// the runtime logs a warning at startup so it is not mistaken for active.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UdpConfig {
-    /// LIVE. Turn the experimental UDP/QUIC fast plane on (default off).
-    #[serde(default)]
-    pub enabled: bool,
-    /// RESERVED (congestion control, Phase 3) — not yet honored.
-    #[serde(default)]
-    pub cc: UdpCongestionControl,
-    /// RESERVED. Declared uplink bandwidth (Mbps) for Brutal; 0 means unset.
-    #[serde(default)]
-    pub brutal_up_mbps: u32,
-    /// RESERVED. Declared downlink bandwidth (Mbps) for Brutal; 0 means unset.
-    #[serde(default)]
-    pub brutal_down_mbps: u32,
-    /// RESERVED. Let the server override the client-declared Brutal bandwidth.
-    #[serde(default)]
-    pub ignore_client_bandwidth: bool,
-    /// RESERVED (forward error correction, Phase 3) — not yet honored.
-    #[serde(default)]
-    pub fec_profile: UdpFecProfile,
-    /// LIVE. Happy-Eyeballs UDP probe timeout before committing to TCP-only.
-    #[serde(default = "default_udp_probe_timeout_ms")]
-    pub probe_timeout_ms: u16,
-    /// LIVE on servers. Maximum UDP payload the server QUIC carrier parses
-    /// locally. The default is 2048 bytes. The origin relay can forward larger
-    /// datagrams without parsing them. The minimum is the 1200-byte Initial size
-    /// from RFC 9000 §14.1. Clients use the default parse limit.
-    #[serde(default)]
-    pub max_udp_payload_bytes: Option<u32>,
-    /// LIVE. Explicit SO_SNDBUF for the UDP carrier socket, in bytes. `None`/`0`
-    /// keeps kernel autotuning (the safe default; byte-identical to today). Setting
-    /// it DISABLES send-buffer autotuning for the socket and is clamped by the OS
-    /// maximum (`net.core.wmem_max` on Linux, `kern.ipc.maxsockbuf` on macOS), so
-    /// only raise it once that maximum has been raised — otherwise the kernel may
-    /// clamp BELOW what autotuning would have reached (a logged warning surfaces
-    /// such a clamp). Sized to the path bandwidth-delay product, this lifts the
-    /// upload window on high-RTT links where autotuning under-provisions it.
-    /// COVERTNESS: unlike TCP, a UDP socket has no advertised receive window or
-    /// window scale, so SO_SNDBUF/SO_RCVBUF are entirely wire-invisible here.
-    #[serde(default)]
-    pub send_buffer_bytes: Option<u32>,
-    /// LIVE. Explicit SO_RCVBUF for the UDP carrier socket, in bytes. `None`/`0`
-    /// keeps kernel autotuning. Same clamp/maximum caveat as `send_buffer_bytes`
-    /// (`net.core.rmem_max` / `kern.ipc.maxsockbuf`). A larger kernel recv buffer
-    /// lets the single-threaded driver absorb inbound bursts without socket-layer
-    /// drops while it is busy; it is independent of `max_udp_payload_bytes` (the
-    /// per-datagram read ceiling). Wire-invisible (see `send_buffer_bytes`).
-    #[serde(default)]
-    pub recv_buffer_bytes: Option<u32>,
-    /// RESERVED (UDP port hopping — dropped Phase 2 camouflage, not planned).
-    /// Inert no-op kept only so existing configs still parse.
-    #[serde(default)]
-    pub port_hop: bool,
-    /// RESERVED (dropped Phase 2 camouflage, not planned). SNI/host to front the
-    /// masquerading HTTP/3 face on; `None` keeps the TCP `sni`. Inert no-op.
-    #[serde(default)]
-    pub masque_front: Option<String>,
-    /// RESERVED (Encrypted ClientHello — dropped Phase 2 camouflage, not planned).
-    /// Inert no-op kept only so existing configs still parse.
-    #[serde(default)]
-    pub ech: bool,
-}
-
-impl Default for UdpConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            cc: UdpCongestionControl::Bbr,
-            brutal_up_mbps: 0,
-            brutal_down_mbps: 0,
-            ignore_client_bandwidth: false,
-            fec_profile: UdpFecProfile::Adaptive,
-            probe_timeout_ms: default_udp_probe_timeout_ms(),
-            max_udp_payload_bytes: None,
-            send_buffer_bytes: None,
-            recv_buffer_bytes: None,
-            port_hop: false,
-            masque_front: None,
-            ech: false,
-        }
-    }
-}
-
-/// Maximum UDP payload accepted by the client QUIC parser and by the server
-/// QUIC parser when `udp.max_udp_payload_bytes` is unset.
-pub const DEFAULT_MAX_UDP_PAYLOAD_BYTES: u32 = 2048;
-
-/// Lower bound for `udp.max_udp_payload_bytes`: the RFC 9000 §14.1 minimum Initial
-/// datagram size. A cap below this could not receive a legal client Initial.
-pub const MIN_UDP_PAYLOAD_BYTES: u32 = 1200;
-
-/// Upper bound for `udp.max_udp_payload_bytes`: the largest a single UDP datagram
-/// payload can be (65535 - 8-byte UDP header). The recv buffer is sized from this
-/// value, so a ceiling bounds the per-endpoint allocation — an operator typo cannot
-/// request a multi-GB buffer.
-pub const MAX_UDP_PAYLOAD_BYTES: u32 = 65_527;
-
-impl UdpConfig {
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        // RESERVED/LIVE knobs only take effect when the plane is on; with
-        // `enabled = false` the runtime is byte-identical to TCP-only (see struct
-        // docs) and the startup reserved-knob warning is likewise gated on
-        // `enabled`, so skip validation entirely when off — a pre-staged but inert
-        // knob must not block startup.
-        if !self.enabled {
-            return Ok(());
-        }
-        if self.probe_timeout_ms == 0 {
-            return Err(ConfigError::InvalidUdpProbeTimeout);
-        }
-        if let Some(cap) = self.max_udp_payload_bytes {
-            if cap < MIN_UDP_PAYLOAD_BYTES {
-                return Err(ConfigError::UdpMaxPayloadTooSmall);
-            }
-            if cap > MAX_UDP_PAYLOAD_BYTES {
-                return Err(ConfigError::UdpMaxPayloadTooLarge);
-            }
-        }
-        if self.cc == UdpCongestionControl::Brutal
-            && !self.ignore_client_bandwidth
-            && (self.brutal_up_mbps == 0 || self.brutal_down_mbps == 0)
-        {
-            return Err(ConfigError::UdpBrutalMissingBandwidth);
-        }
-        if let Some(front) = &self.masque_front {
-            require_non_empty("udp.masque_front", front)?;
-        }
-        Ok(())
-    }
-
-    /// The server's effective per-datagram QUIC parse limit, resolving
-    /// `max_udp_payload_bytes` to its default when unset. Always
-    /// `>= MIN_UDP_PAYLOAD_BYTES` (enforced by [`Self::validate`]).
-    pub fn effective_max_udp_payload(&self) -> usize {
-        self.max_udp_payload_bytes
-            .unwrap_or(DEFAULT_MAX_UDP_PAYLOAD_BYTES) as usize
-    }
-
-    /// Names of RESERVED knobs (see the struct docs) that an operator has set away
-    /// from their default but which this version does NOT yet honor. The runtime
-    /// logs these at startup so a no-op setting is not mistaken for an active one.
-    pub fn reserved_knobs_in_use(&self) -> Vec<&'static str> {
-        let d = Self::default();
-        let mut set = Vec::new();
-        if self.cc != d.cc {
-            set.push("cc");
-        }
-        if self.brutal_up_mbps != d.brutal_up_mbps || self.brutal_down_mbps != d.brutal_down_mbps {
-            set.push("brutal_up_mbps/brutal_down_mbps");
-        }
-        if self.ignore_client_bandwidth != d.ignore_client_bandwidth {
-            set.push("ignore_client_bandwidth");
-        }
-        if self.fec_profile != d.fec_profile {
-            set.push("fec_profile");
-        }
-        if self.port_hop != d.port_hop {
-            set.push("port_hop");
-        }
-        if self.masque_front != d.masque_front {
-            set.push("masque_front");
-        }
-        if self.ech != d.ech {
-            set.push("ech");
-        }
-        set
-    }
 }
 
 /// Convert a TOML parse error into a sanitized `ConfigError` exposing ONLY the
@@ -1877,18 +1640,16 @@ impl Config {
     }
 
     fn validate_data_aead(&self, policy: DataAeadPolicy, mode: PqMode) -> Result<(), ConfigError> {
-        policy.validate_for(mode)?;
-        policy.validate_transport(self.udp.enabled)
+        policy.validate_for(mode)
     }
 
     /// Validate everything that does NOT require the resolved secret bytes:
-    /// traffic/udp parameters, addresses, public keys, and mode invariants.
+    /// traffic parameters, addresses, public keys, and mode invariants.
     /// `plx check` runs only this layer when the host key/sidecar is unavailable,
     /// so a sealed config can still be structurally validated on a machine that
     /// lacks the key.
     pub fn validate_structure(&self) -> Result<(), ConfigError> {
         self.traffic.validate()?;
-        self.udp.validate()?;
         if self.traffic.tcp_mux_record_profile != TcpMuxRecordProfile::Off
             && self.mode != Mode::Server
         {
@@ -2759,15 +2520,6 @@ const fn default_max_concurrent_streams() -> u8 {
     16
 }
 
-const fn default_udp_probe_timeout_ms() -> u16 {
-    // Floor for the UDP-probe budget. The effective budget is RTT-aware
-    // (`udp_probe_budget` = max(this, 6 × observed control-plane RTT), PAR-11), so on
-    // a fast path it stays near this value and on a high-RTT path it grows with the
-    // path. The floor is set above a single transcontinental RTT (~300ms) with margin,
-    // so even before the RTT sample is applied the probe is not starved mid-handshake.
-    1000
-}
-
 fn default_replay_cache_path() -> PathBuf {
     PathBuf::from(DEFAULT_REPLAY_CACHE_PATH)
 }
@@ -2948,17 +2700,8 @@ authorized_sni = ["example.com"]
                     &header,
                     &format!("{header}\ndata_aead = \"{}\"", policy.as_str()),
                 );
-                let mut config = toml::from_str::<Config>(&with_policy).unwrap();
+                let config = toml::from_str::<Config>(&with_policy).unwrap();
                 config.validate().unwrap();
-                config.udp.enabled = true;
-                if policy == DataAeadPolicy::Aes256Gcm {
-                    assert!(matches!(
-                        config.validate_structure(),
-                        Err(ConfigError::AesDataAeadWithQuic)
-                    ));
-                } else {
-                    config.validate().unwrap();
-                }
             }
         }
     }
@@ -3069,7 +2812,7 @@ authorized_sni = ["example.com"]
     }
 
     #[test]
-    fn tcp_mux_record_profile_requires_server_mode_but_allows_udp_coexistence() {
+    fn tcp_mux_record_profile_requires_server_mode() {
         let identity_secret_key = STANDARD.encode(vec![0; mldsa::secret_key_bytes()]);
         let raw = format!(
             r#"
@@ -3078,8 +2821,6 @@ mode = "server"
 psk = "{KEY}"
 [traffic]
 tcp_mux_record_profile = "cloudflare_dynamic"
-[udp]
-enabled = true
 [server]
 listen = "127.0.0.1:8443"
 fallback_addr = "example.com:443"
@@ -3095,347 +2836,6 @@ authorized_sni = ["example.com"]
             config.validate_structure(),
             Err(ConfigError::InvalidTcpMuxRecordProfile(_))
         ));
-    }
-
-    #[test]
-    fn udp_defaults_are_disabled_and_safe() {
-        let udp = UdpConfig::default();
-        assert!(!udp.enabled);
-        assert_eq!(udp.cc, UdpCongestionControl::Bbr);
-        assert_eq!(udp.fec_profile, UdpFecProfile::Adaptive);
-        assert_eq!(udp.probe_timeout_ms, 1000);
-        assert_eq!(udp.brutal_up_mbps, 0);
-        assert_eq!(udp.brutal_down_mbps, 0);
-        assert!(!udp.ignore_client_bandwidth);
-        assert!(udp.send_buffer_bytes.is_none());
-        assert!(udp.recv_buffer_bytes.is_none());
-        assert!(!udp.port_hop);
-        assert!(udp.masque_front.is_none());
-        assert!(!udp.ech);
-        udp.validate().unwrap();
-    }
-
-    #[test]
-    fn config_without_udp_section_defaults_to_disabled() {
-        let identity = STANDARD.encode(vec![0_u8; mldsa::public_key_bytes()]);
-        let raw = format!(
-            r#"
-mode = "client"
-
-[crypto]
-psk = "{STRONG_PSK}"
-
-[client]
-listen = "127.0.0.1:1080"
-server_addr = "example.com:443"
-sni = "example.com"
-server_public_key = "{KEY}"
-server_identity_public_key = "{identity}"
-"#
-        );
-        let cfg = toml::from_str::<Config>(&raw).unwrap();
-        cfg.validate().unwrap();
-        assert!(!cfg.udp.enabled);
-        assert_eq!(cfg.udp, UdpConfig::default());
-    }
-
-    #[test]
-    fn udp_section_parses_overrides() {
-        let identity = STANDARD.encode(vec![0_u8; mldsa::public_key_bytes()]);
-        let raw = format!(
-            r#"
-mode = "client"
-
-[crypto]
-psk = "{STRONG_PSK}"
-
-[client]
-listen = "127.0.0.1:1080"
-server_addr = "example.com:443"
-sni = "example.com"
-server_public_key = "{KEY}"
-server_identity_public_key = "{identity}"
-
-[udp]
-enabled = true
-cc = "brutal"
-brutal_up_mbps = 50
-brutal_down_mbps = 200
-fec_profile = "rs"
-probe_timeout_ms = 250
-max_udp_payload_bytes = 4096
-port_hop = true
-masque_front = "cdn.example.com"
-ech = true
-"#
-        );
-        let cfg = toml::from_str::<Config>(&raw).unwrap();
-        cfg.validate().unwrap();
-        assert!(cfg.udp.enabled);
-        assert_eq!(cfg.udp.cc, UdpCongestionControl::Brutal);
-        assert_eq!(cfg.udp.brutal_up_mbps, 50);
-        assert_eq!(cfg.udp.brutal_down_mbps, 200);
-        assert_eq!(cfg.udp.fec_profile, UdpFecProfile::Rs);
-        assert_eq!(cfg.udp.probe_timeout_ms, 250);
-        assert_eq!(cfg.udp.max_udp_payload_bytes, Some(4096));
-        assert_eq!(cfg.udp.effective_max_udp_payload(), 4096);
-        assert!(cfg.udp.port_hop);
-        assert_eq!(cfg.udp.masque_front.as_deref(), Some("cdn.example.com"));
-        assert!(cfg.udp.ech);
-    }
-
-    #[test]
-    fn udp_max_payload_defaults_and_validates() {
-        // Unset => the conservative built-in default.
-        let d = UdpConfig::default();
-        assert_eq!(d.max_udp_payload_bytes, None);
-        assert_eq!(
-            d.effective_max_udp_payload(),
-            DEFAULT_MAX_UDP_PAYLOAD_BYTES as usize
-        );
-
-        // At / above the §14.1 floor is accepted.
-        let ok = UdpConfig {
-            enabled: true,
-            max_udp_payload_bytes: Some(MIN_UDP_PAYLOAD_BYTES),
-            ..UdpConfig::default()
-        };
-        ok.validate().unwrap();
-        assert_eq!(
-            ok.effective_max_udp_payload(),
-            MIN_UDP_PAYLOAD_BYTES as usize
-        );
-
-        // Below the floor (a cap that could not receive a legal Initial) is rejected.
-        let too_small = UdpConfig {
-            enabled: true,
-            max_udp_payload_bytes: Some(MIN_UDP_PAYLOAD_BYTES - 1),
-            ..UdpConfig::default()
-        };
-        assert!(matches!(
-            too_small.validate().unwrap_err(),
-            ConfigError::UdpMaxPayloadTooSmall
-        ));
-
-        // At the ceiling is accepted; above it (an operator typo that would size a
-        // multi-GB recv buffer) is rejected.
-        let at_max = UdpConfig {
-            enabled: true,
-            max_udp_payload_bytes: Some(MAX_UDP_PAYLOAD_BYTES),
-            ..UdpConfig::default()
-        };
-        at_max.validate().unwrap();
-        let too_large = UdpConfig {
-            enabled: true,
-            max_udp_payload_bytes: Some(MAX_UDP_PAYLOAD_BYTES + 1),
-            ..UdpConfig::default()
-        };
-        assert!(matches!(
-            too_large.validate().unwrap_err(),
-            ConfigError::UdpMaxPayloadTooLarge
-        ));
-    }
-
-    #[test]
-    fn rejects_zero_udp_probe_timeout() {
-        let udp = UdpConfig {
-            enabled: true,
-            probe_timeout_ms: 0,
-            ..UdpConfig::default()
-        };
-        assert!(matches!(
-            udp.validate().unwrap_err(),
-            ConfigError::InvalidUdpProbeTimeout
-        ));
-    }
-
-    #[test]
-    fn rejects_brutal_without_declared_bandwidth() {
-        let udp = UdpConfig {
-            enabled: true,
-            cc: UdpCongestionControl::Brutal,
-            ..UdpConfig::default()
-        };
-        assert!(matches!(
-            udp.validate().unwrap_err(),
-            ConfigError::UdpBrutalMissingBandwidth
-        ));
-    }
-
-    #[test]
-    fn accepts_brutal_with_declared_bandwidth() {
-        let udp = UdpConfig {
-            enabled: true,
-            cc: UdpCongestionControl::Brutal,
-            brutal_up_mbps: 50,
-            brutal_down_mbps: 200,
-            ..UdpConfig::default()
-        };
-        udp.validate().unwrap();
-    }
-
-    #[test]
-    fn accepts_brutal_when_ignoring_client_bandwidth() {
-        let udp = UdpConfig {
-            enabled: true,
-            cc: UdpCongestionControl::Brutal,
-            ignore_client_bandwidth: true,
-            ..UdpConfig::default()
-        };
-        udp.validate().unwrap();
-    }
-
-    #[test]
-    fn rejects_brutal_with_partial_bandwidth() {
-        let up_only = UdpConfig {
-            enabled: true,
-            cc: UdpCongestionControl::Brutal,
-            brutal_up_mbps: 50,
-            brutal_down_mbps: 0,
-            ..UdpConfig::default()
-        };
-        assert!(matches!(
-            up_only.validate().unwrap_err(),
-            ConfigError::UdpBrutalMissingBandwidth
-        ));
-        let down_only = UdpConfig {
-            enabled: true,
-            cc: UdpCongestionControl::Brutal,
-            brutal_up_mbps: 0,
-            brutal_down_mbps: 200,
-            ..UdpConfig::default()
-        };
-        assert!(matches!(
-            down_only.validate().unwrap_err(),
-            ConfigError::UdpBrutalMissingBandwidth
-        ));
-    }
-
-    #[test]
-    fn rejects_empty_masque_front() {
-        let udp = UdpConfig {
-            enabled: true,
-            masque_front: Some("  ".to_owned()),
-            ..UdpConfig::default()
-        };
-        assert!(matches!(
-            udp.validate().unwrap_err(),
-            ConfigError::InvalidSocket { .. }
-        ));
-    }
-
-    #[test]
-    fn reserved_knobs_in_use_flags_only_non_default_reserved_fields() {
-        // Default + the two LIVE knobs flipped => nothing reserved is in use.
-        let live = UdpConfig {
-            enabled: true,
-            probe_timeout_ms: 250,
-            ..UdpConfig::default()
-        };
-        assert!(live.reserved_knobs_in_use().is_empty());
-
-        // A reserved knob set away from default IS flagged.
-        let reserved = UdpConfig {
-            enabled: true,
-            port_hop: true,
-            fec_profile: UdpFecProfile::Rs,
-            masque_front: Some("cdn.example.com".to_owned()),
-            ..UdpConfig::default()
-        };
-        let flagged = reserved.reserved_knobs_in_use();
-        assert!(flagged.contains(&"port_hop"));
-        assert!(flagged.contains(&"fec_profile"));
-        assert!(flagged.contains(&"masque_front"));
-        // LIVE knobs never appear.
-        assert!(!flagged
-            .iter()
-            .any(|k| k.contains("probe") || k.contains("enabled")));
-    }
-
-    #[test]
-    fn udp_partial_section_uses_field_defaults() {
-        let identity = STANDARD.encode(vec![0_u8; mldsa::public_key_bytes()]);
-        let raw = format!(
-            r#"
-mode = "client"
-
-[crypto]
-psk = "{STRONG_PSK}"
-
-[client]
-listen = "127.0.0.1:1080"
-server_addr = "example.com:443"
-sni = "example.com"
-server_public_key = "{KEY}"
-server_identity_public_key = "{identity}"
-
-[udp]
-enabled = true
-"#
-        );
-        let cfg = toml::from_str::<Config>(&raw).unwrap();
-        cfg.validate().unwrap();
-        assert_eq!(
-            cfg.udp,
-            UdpConfig {
-                enabled: true,
-                ..UdpConfig::default()
-            }
-        );
-    }
-
-    #[test]
-    fn udp_enum_wire_spellings_round_trip() {
-        let identity = STANDARD.encode(vec![0_u8; mldsa::public_key_bytes()]);
-        let raw = format!(
-            r#"
-mode = "client"
-
-[crypto]
-psk = "{STRONG_PSK}"
-
-[client]
-listen = "127.0.0.1:1080"
-server_addr = "example.com:443"
-sni = "example.com"
-server_public_key = "{KEY}"
-server_identity_public_key = "{identity}"
-
-[udp]
-cc = "bbr"
-fec_profile = "off"
-"#
-        );
-        let cfg = toml::from_str::<Config>(&raw).unwrap();
-        cfg.validate().unwrap();
-        assert_eq!(cfg.udp.cc, UdpCongestionControl::Bbr);
-        assert_eq!(cfg.udp.fec_profile, UdpFecProfile::Off);
-    }
-
-    #[test]
-    fn server_mode_accepts_udp_section() {
-        let identity_secret_key = STANDARD.encode(vec![0_u8; mldsa::secret_key_bytes()]);
-        let raw = format!(
-            r#"
-mode = "server"
-
-[crypto]
-psk = "{STRONG_PSK}"
-
-[server]
-listen = "127.0.0.1:8443"
-fallback_addr = "example.com:443"
-private_key = "{KEY}"
-identity_secret_key = "{identity_secret_key}"
-authorized_sni = ["example.com"]
-
-[udp]
-enabled = true
-"#
-        );
-        let cfg = toml::from_str::<Config>(&raw).unwrap();
-        cfg.validate().unwrap();
-        assert!(cfg.udp.enabled);
     }
 
     #[test]
@@ -4597,34 +3997,6 @@ max_padd = 1500
             err.to_string().contains("max_padd"),
             "error should name the unknown traffic key, got: {err}"
         );
-    }
-
-    #[test]
-    fn udp_validate_skips_reserved_checks_when_disabled() {
-        // Every individual rule deliberately violated, but the plane is OFF: the
-        // disabled guard short-circuits all checks, matching the documented
-        // "byte-identical to TCP-only" contract.
-        let disabled = UdpConfig {
-            enabled: false,
-            cc: UdpCongestionControl::Brutal,
-            brutal_up_mbps: 0,
-            brutal_down_mbps: 0,
-            probe_timeout_ms: 0,
-            masque_front: Some("  ".to_owned()),
-            ..UdpConfig::default()
-        };
-        disabled.validate().unwrap();
-
-        // The same struct with the plane ON is rejected by the first check, proving
-        // the guard does not mask validation when UDP is live.
-        let enabled = UdpConfig {
-            enabled: true,
-            ..disabled
-        };
-        assert!(matches!(
-            enabled.validate().unwrap_err(),
-            ConfigError::InvalidUdpProbeTimeout
-        ));
     }
 
     #[test]

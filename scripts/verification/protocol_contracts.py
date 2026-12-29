@@ -17,16 +17,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 LEDGER = ROOT / "verification/protocol_contracts.json"
 REQUIRED_IDS = frozenset("""
-socks-addresses initial-payload tls-trust tls-server-hello
-tls-retry carrier-auth degenerate-x25519 replay-gates tls-drain tls-finished
-pq-rekey identity-binding identity-reassembly command-connect command-key-exchange
-command-chunks command-mux command-udp records-aead records-nonce-budget
-records-batch-failure records-padding mux-lifecycle mux-isolation egress-policy
-quic-packet quic-packet-crypto quic-frame quic-replay quic-recovery
-quic-flow-control quic-key-update-close http2-carrier http3-framing http3-settings
-qpack-fields udp-exporter udp-probe zero-rtt camouflage-splice
-quic-finished-authentication quic-psk-admission quic-compressed-certificate
-http3-stream-framing quic-relay-done
+socks-addresses initial-payload tls-trust tls-server-hello tls-retry carrier-auth
+degenerate-x25519 replay-gates tls-drain tls-finished pq-rekey identity-binding
+identity-reassembly command-connect command-key-exchange command-chunks command-mux
+command-speed records-aead records-nonce-budget records-batch-failure
+records-padding mux-lifecycle mux-isolation egress-policy http2-carrier
+camouflage-splice
 """.split())
 
 
