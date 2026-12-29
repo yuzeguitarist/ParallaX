@@ -234,7 +234,7 @@ def mutations(semgrep, canonical):
         edit(name, "register", old, new, "receipt-register-scope")
     for name, old, new in (
         ("ordinary_early_claim", "        let permit =", "        claim_mux_publication(&self.first_publication);\n        let permit ="),
-        ("ordinary_dropped_after_receipt", "        permit.send(MuxFrame {", "        if self.first_publication.load(Ordering::Acquire) { return Ok(()); }\n        permit.send(MuxFrame {"),
+        ("ordinary_dropped_after_receipt", "        permit.send(Charged::new(frame, charge));", "        if self.first_publication.load(Ordering::Acquire) { return Ok(()); }\n        permit.send(Charged::new(frame, charge));"),
         ("ordinary_yields_after_claim", "        // Ordinary frames", "        tokio::task::yield_now().await;\n        // Ordinary frames"),
         ("ordinary_fin_not_confirmation", "MuxFrameKind::Data | MuxFrameKind::Fin | MuxFrameKind::Reset", "MuxFrameKind::Data | MuxFrameKind::Reset"),
     ):
@@ -243,7 +243,7 @@ def mutations(semgrep, canonical):
         ("fallback_early_claim", "        let permit =", "        claim_mux_publication(&self.first_publication);\n        let permit ="),
         ("fallback_always_sends", "if claim_mux_publication(&self.first_publication)", "if true"),
         ("fallback_yields_after_claim", "            permit.send", "            tokio::task::yield_now().await;\n            permit.send"),
-        ("fallback_canonical_extra_frame", "        Ok(())", "        let _ = self.frames.try_send(MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Data, payload: Vec::new() });\n        Ok(())"),
+        ("fallback_canonical_extra_frame", "        Ok(())", "        let _ = self.frames.try_send(Charged::new(MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Data, payload: Vec::new() }, None));\n        Ok(())"),
     ):
         edit(name, "send_receipt_if_unanswered", old, new, "receipt-fallback-scope")
     paired = methods["send_data_and_fin"]

@@ -14,7 +14,7 @@ const MUX_CARRIER_WATCHDOG: MuxCarrierWatchdog = MuxCarrierWatchdog {
 #[derive(Clone)]
 struct ServerMuxStreamTx {
     stream_id: u32,
-    frames: mpsc::Sender<MuxFrame>,
+    frames: mpsc::Sender<Charged<MuxFrame>>,
     wake: Arc<Notify>,
     first_publication: Arc<AtomicBool>,
     receipt_deadline: Instant,
@@ -44,6 +44,10 @@ impl ServerMuxDownlink {
 
 impl ServerMuxStreamTx {
     async fn send(&self, kind: MuxFrameKind, payload: Vec<u8>) -> Result<(), HandshakeServerError> {
+        let charge = match payload.is_empty() {
+            true => None,
+            false => Some(charge().await),
+        };
         let permit = self
             .frames
             .reserve()
@@ -56,11 +60,12 @@ impl ServerMuxStreamTx {
             claim_mux_publication(&self.first_publication);
         }
         // Ordinary frames are NEVER suppressed by the receipt claim result.
-        permit.send(MuxFrame {
+        let frame = MuxFrame {
             stream_id: self.stream_id,
             kind,
             payload,
-        });
+        };
+        permit.send(Charged::new(frame, charge));
         self.wake.notify_one();
         Ok(())
     }
@@ -75,11 +80,12 @@ impl ServerMuxStreamTx {
             .await
             .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
         if claim_mux_publication(&self.first_publication) {
-            permit.send(MuxFrame {
+            let receipt = MuxFrame {
                 stream_id: self.stream_id,
                 kind: MuxFrameKind::Data,
                 payload: Vec::new(),
-            });
+            };
+            permit.send(Charged::new(receipt, None));
             self.wake.notify_one();
         }
         Ok(())
@@ -92,6 +98,7 @@ impl ServerMuxStreamTx {
     /// queue capacity is 1.
     async fn send_data_and_fin(&self, payload: Vec<u8>) -> Result<(), HandshakeServerError> {
         if self.frames.max_capacity() >= 2 {
+            let charge = charge().await;
             let mut permits = self
                 .frames
                 .reserve_many(2)
@@ -99,18 +106,20 @@ impl ServerMuxStreamTx {
                 .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
             claim_mux_publication(&self.first_publication);
             if let Some(data_permit) = permits.next() {
-                data_permit.send(MuxFrame {
+                let data = MuxFrame {
                     stream_id: self.stream_id,
                     kind: MuxFrameKind::Data,
                     payload,
-                });
+                };
+                data_permit.send(Charged::new(data, Some(charge)));
             }
             if let Some(fin_permit) = permits.next() {
-                fin_permit.send(MuxFrame {
+                let fin = MuxFrame {
                     stream_id: self.stream_id,
                     kind: MuxFrameKind::Fin,
                     payload: Vec::new(),
-                });
+                };
+                fin_permit.send(Charged::new(fin, None));
             }
             self.wake.notify_one();
             return Ok(());
@@ -125,18 +134,20 @@ impl ServerMuxStreamTx {
     }
 
     /// Queues one datagram as a Data frame without waiting. `false` when the
-    /// stream's queue is full (or gone): a datagram stream drops instead of
-    /// back-pressuring, and the payload buffer is only taken once a slot is held.
+    /// stream's queue is full (or gone) or the queue heap is: a datagram stream drops
+    /// instead of back-pressuring, and the payload buffer is only taken once a slot
+    /// is held.
     fn try_send_datagram(&self, datagram: &[u8], payload_pool: &MuxPayloadPool) -> bool {
-        let Ok(permit) = self.frames.try_reserve() else {
+        let (Ok(permit), Some(charge)) = (self.frames.try_reserve(), try_charge()) else {
             return false;
         };
         claim_mux_publication(&self.first_publication);
-        permit.send(MuxFrame {
+        let frame = MuxFrame {
             stream_id: self.stream_id,
             kind: MuxFrameKind::Data,
             payload: payload_pool.take_filled(datagram),
-        });
+        };
+        permit.send(Charged::new(frame, Some(charge)));
         self.wake.notify_one();
         true
     }
@@ -175,7 +186,7 @@ async fn with_mux_open_receipt(downlink: &ServerMuxStreamTx, upstream: impl Futu
 async fn server_mux_upstream_task(
     stream_id: u32,
     mut connect_payload: WipeOnDrop,
-    upload_rx: mpsc::Receiver<WipeOnDrop>,
+    upload_rx: mpsc::Receiver<Charged<WipeOnDrop>>,
     downlink: ServerMuxStreamTx,
     ctx: ServerMuxStreamContext,
     payload_pool: MuxPayloadPool,
@@ -315,7 +326,7 @@ mod tests {
         timing: TimingProfile,
     ) -> (
         TcpStream,
-        mpsc::Receiver<MuxFrame>,
+        mpsc::Receiver<Charged<MuxFrame>>,
         tokio::task::JoinHandle<Result<(), HandshakeServerError>>,
         RelayActivity,
     ) {
@@ -399,10 +410,7 @@ mod tests {
         send_mux_target_full_first_reply(&mut peer, &mut frames, &activity, 128).await;
 
         for reply in [[0x41; 80], [0x42; 80]] {
-            upload_tx
-                .send(WipeOnDrop::new(b"GET".to_vec()))
-                .await
-                .unwrap();
+            upload_tx.send(queued_upload(b"GET")).await.unwrap();
             let mut request = [0; 3];
             peer.read_exact(&mut request).await.unwrap();
             tokio::time::pause();

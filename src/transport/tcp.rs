@@ -654,18 +654,20 @@ pub fn relay_connection_limit(udp_enabled: bool) -> io::Result<usize> {
     })
 }
 
-/// The server's session limit and the size of its fallback pool.
+/// The server's session limit and the size of its fallback pool. `session_heap` is
+/// what one session may hold outside its queues.
 pub(crate) fn server_relay_limits(
     udp_enabled: bool,
     max_streams: usize,
+    session_heap: usize,
 ) -> io::Result<(usize, usize)> {
     let nofile = nofile_soft_limit()?;
     let heap_budget = relay_heap_budget();
     let heap_limit =
-        server_relay_heap_limit(udp_enabled, max_streams, heap_budget).ok_or_else(|| {
+        server_relay_heap_limit(udp_enabled, session_heap, heap_budget).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "server stream limit exceeds the relay heap budget; lower max_concurrent_streams",
+                "one session exceeds the relay heap budget; lower max_concurrent_streams",
             )
         })?;
     let session_fds = server_fds_per_relay(udp_enabled, max_streams);
@@ -707,17 +709,19 @@ fn reserved_server_fds(fallback_pool: usize) -> usize {
     RESERVED_PROCESS_FDS + fallback_pool * FDS_PER_RELAY_CONNECTION + 1
 }
 
-/// Bound the aggregate worst-case relay queues as well as socket descriptors.
-/// 32 MiB covers the 1024-record downlink, TLS readers and crypto batches; each
-/// stream reserves another MiB for its 32-record upload queue and live buffers.
-/// QUIC additionally retains at most 16 MiB receive and 16 MiB send data per
-/// connection, under the transport's aggregate limits.
-fn server_relay_heap_limit(udp_enabled: bool, max_streams: usize, budget: usize) -> Option<usize> {
+/// The sessions whose own buffers fit the half of the relay heap that
+/// [`queue_heap_budget`] leaves them. QUIC additionally retains at most 16 MiB
+/// receive and 16 MiB send data per connection, under the transport's aggregate limits.
+fn server_relay_heap_limit(udp_enabled: bool, session_heap: usize, budget: usize) -> Option<usize> {
     const MIB: usize = 1024 * 1024;
-    let streams = max_streams.clamp(1, 256);
-    let per_session = 32 * MIB + streams * MIB + if udp_enabled { 32 * MIB } else { 0 };
-    let limit = budget / per_session;
+    let per_session = session_heap + if udp_enabled { 32 * MIB } else { 0 };
+    let limit = budget / 2 / per_session;
     (limit > 0).then_some(limit)
+}
+
+/// The half of the relay heap that all sessions share for queued payloads.
+pub(crate) fn queue_heap_budget() -> usize {
+    relay_heap_budget() / 2
 }
 
 fn relay_heap_budget() -> usize {
@@ -1737,13 +1741,15 @@ mod tests {
     }
 
     #[test]
-    fn heap_admission_rejects_an_oversized_session_and_accounts_mux_queues() {
+    fn heap_admission_rejects_an_oversized_session_and_leaves_half_to_the_queues() {
         const MIB: usize = 1024 * 1024;
-        assert_eq!(server_relay_heap_limit(false, 1, 32 * MIB), None);
-        assert_eq!(server_relay_heap_limit(false, 1, 66 * MIB), Some(2));
-        assert_eq!(server_relay_heap_limit(false, 4, 66 * MIB), Some(1));
-        assert_eq!(server_relay_heap_limit(true, 1, 66 * MIB), Some(1));
+        assert_eq!(server_relay_heap_limit(false, 5 * MIB, 9 * MIB), None);
+        assert_eq!(server_relay_heap_limit(false, 5 * MIB, 10 * MIB), Some(1));
+        assert_eq!(server_relay_heap_limit(false, 5 * MIB, 40 * MIB), Some(4));
+        assert_eq!(server_relay_heap_limit(true, 5 * MIB, 73 * MIB), None);
+        assert_eq!(server_relay_heap_limit(true, 5 * MIB, 74 * MIB), Some(1));
         assert!(relay_heap_budget() <= 1024 * MIB);
+        assert!(queue_heap_budget() <= relay_heap_budget() / 2);
     }
     use super::*;
     use std::{cell::Cell, rc::Rc, time::Duration};
@@ -1870,7 +1876,7 @@ mod tests {
         // The pool, and the sessions with the smallest pool and with this one.
         let limits = |nofile, heap_budget, streams| {
             let session_fds = server_fds_per_relay(false, streams);
-            let heap_limit = server_relay_heap_limit(false, streams, heap_budget).unwrap();
+            let heap_limit = server_relay_heap_limit(false, 5 * MIB, heap_budget).unwrap();
             let pool = fallback_pool_size(nofile, heap_budget, session_fds, heap_limit);
             let [least, own] = [MIN_FALLBACK_POOL, pool].map(|pool| {
                 relay_fd_budget_from_nofile(nofile, session_fds, reserved_server_fds(pool))
@@ -1879,10 +1885,10 @@ mod tests {
             (pool, least, own)
         };
         for (nofile, heap_budget, streams, pool, sessions) in [
-            (1_048_576, 1024 * MIB, 4, 512, 28), // 2 GiB host or larger
-            (1_048_576, 256 * MIB, 4, 512, 7),   // 512 MiB host
-            (1_048_576, 128 * MIB, 4, 256, 3),   // 256 MiB host
-            (1024, 1024 * MIB, 4, 368, 28),
+            (1_048_576, 1024 * MIB, 4, 512, 102), // 2 GiB host or larger
+            (1_048_576, 256 * MIB, 4, 512, 25),   // 512 MiB host
+            (1_048_576, 128 * MIB, 4, 256, 12),   // 256 MiB host
+            (1024, 1024 * MIB, 4, 72, 102),
             (1250, 1024 * MIB, 255, 79, 3),
             (300, 1024 * MIB, 4, 66, 13), // the descriptors already limit the sessions
         ] {
@@ -2397,7 +2403,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn test_kernel_splice_slot() -> KernelSpliceSlot {
-        server_relay_limits(false, 1).unwrap();
+        server_relay_limits(false, 1, 1024 * 1024).unwrap();
         try_enter_kernel_splice_relay().expect("test fd budget has splice headroom")
     }
 

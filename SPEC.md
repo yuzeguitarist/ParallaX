@@ -2259,10 +2259,12 @@ SHOULD apply an equivalent policy:
   cannot rotate `/64`s to evade the cap.
 - A global connection limit as the real backstop. The effective per-source cap
   is also bounded by a quarter of the global limit, but never below
-  `min(16, ¾ × global limit)`, so the only user of a small server (a 1 GiB VPS
-  has a global limit near 10) can still build the several mux sessions a phone
-  needs at once, while one source never holds more than three quarters of the
-  pool.
+  `min(16, ¾ × global limit)`, so the only user of a small server can still build
+  the several mux sessions a phone needs at once, while one source never holds
+  more than three quarters of the pool. The global limit covers what a session
+  holds outside its stream queues (a 1 GiB VPS admits about 45). Queued payloads
+  are charged to one budget for the whole process as they are queued; while it is
+  used up, their senders wait as they do behind a full queue.
 - A connection counts against its source only until its first data-mode record
   opens under the session keys; from then on it is bounded by the global limit
   alone. Fallback splices, replayed hellos, and authenticated handshakes that

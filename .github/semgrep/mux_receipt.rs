@@ -9,9 +9,11 @@ fn claim_mux_publication(first_publication: &AtomicBool) -> bool { true }
 impl ServerMuxStreamTx {
     // ok: parallax-mux-receipt-normal-publication
     async fn send() {
+        let charge = match payload.is_empty() { true => None, false => Some(charge().await) };
         let permit = self.frames.reserve().await.map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
         if matches!(kind, MuxFrameKind::Data | MuxFrameKind::Fin | MuxFrameKind::Reset) { claim_mux_publication(&self.first_publication); }
-        permit.send(MuxFrame { stream_id: self.stream_id, kind, payload });
+        let frame = MuxFrame { stream_id: self.stream_id, kind, payload };
+        permit.send(Charged::new(frame, charge));
         self.wake.notify_one();
         Ok(())
     }
@@ -22,7 +24,8 @@ impl ServerMuxStreamTx {
         if self.first_publication.load(Ordering::Acquire) { return Ok(()); }
         let permit = self.frames.reserve().await.map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
         if claim_mux_publication(&self.first_publication) {
-            permit.send(MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Data, payload: Vec::new() });
+            let receipt = MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Data, payload: Vec::new() };
+            permit.send(Charged::new(receipt, None));
             self.wake.notify_one();
         }
         Ok(())
@@ -32,13 +35,16 @@ impl ServerMuxStreamTx {
     // ok: parallax-mux-receipt-paired-publication
     async fn send_data_and_fin() {
         if self.frames.max_capacity() >= 2 {
+            let charge = charge().await;
             let mut permits = self.frames.reserve_many(2).await.map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
             claim_mux_publication(&self.first_publication);
             if let Some(data_permit) = permits.next() {
-                data_permit.send(MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Data, payload });
+                let data = MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Data, payload };
+                data_permit.send(Charged::new(data, Some(charge)));
             }
             if let Some(fin_permit) = permits.next() {
-                fin_permit.send(MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Fin, payload: Vec::new() });
+                let fin = MuxFrame { stream_id: self.stream_id, kind: MuxFrameKind::Fin, payload: Vec::new() };
+                fin_permit.send(Charged::new(fin, None));
             }
             self.wake.notify_one();
             return Ok(());
