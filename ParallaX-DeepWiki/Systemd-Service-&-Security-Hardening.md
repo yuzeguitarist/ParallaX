@@ -100,7 +100,7 @@ ssh root@HOST 'journalctl -u parallax -n 80 --no-pager'
 ```
 
 Set `RUST_LOG=parallax::process_hardening=info` to see which in-process controls
-were installed or skipped. Use `RUST_LOG=parallax=info` for handshake diagnostics.
+were installed or skipped. Use `RUST_LOG=parallax=debug` for handshake diagnostics.
 
 Related pages: [Replay Protection](Replay-Protection.md) and
 [VPS Deployment Script](VPS-Deployment-Script.md).

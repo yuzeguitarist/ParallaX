@@ -186,11 +186,16 @@ fn server_listener_check_keeps_tracing_off_stdout() {
         .args(["check", "--server-listener", "-c"])
         .arg(config)
         .env("RUST_LOG", "warn")
+        .env_remove("NO_COLOR")
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     assert_eq!(result.stdout, b"0.0.0.0:443 false\n");
     assert!(String::from_utf8_lossy(&result.stderr).contains("configured outbound target"));
+    assert!(
+        !result.stderr.contains(&0x1b),
+        "a log that no terminal shows must stay plain text"
+    );
 }
 
 #[test]

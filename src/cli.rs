@@ -1,7 +1,7 @@
 use std::{
     fmt::Write as _,
     fs,
-    io::Write,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{filter::LevelFilter, EnvFilter};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -190,23 +190,25 @@ enum Command {
 
 pub async fn run() -> anyhow::Result<()> {
     let command = Cli::parse().command;
-    let tracing = tracing_subscriber::fmt().with_env_filter(EnvFilter::from_default_env());
-    if matches!(
-        command,
-        Command::Speed { json: true, .. }
-            | Command::NetMatrix { json: true, .. }
-            | Command::Benchmark { json: true, .. }
-            | Command::Check {
-                server_listener: true,
-                ..
-            }
-    ) {
-        tracing.with_writer(std::io::stderr).init();
-    } else {
-        tracing.init();
-    }
+    // Stdout belongs to what a command prints, so the log goes to stderr. Without
+    // RUST_LOG it shows each session opening and closing (`info`).
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::builder()
+                .with_default_directive(LevelFilter::INFO.into())
+                .from_env_lossy(),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(colour_the_log())
+        .init();
 
     handle_command(command).await
+}
+
+/// Colour codes are for a person at a terminal: in a journal or a file they are
+/// noise. `NO_COLOR` turns them off there too (https://no-color.org).
+fn colour_the_log() -> bool {
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
 async fn handle_command(command: Command) -> anyhow::Result<()> {

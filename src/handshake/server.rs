@@ -89,8 +89,8 @@ use crate::{
     },
     transport::{
         leg::{
-            write_batch_with_read_ahead, H3DataFrameLegReader, H3DataFrameLegWriter, LegReader,
-            LegWriter, TcpLegReader, TcpLegWriter,
+            log_mux_session_end, write_batch_with_read_ahead, H3DataFrameLegReader,
+            H3DataFrameLegWriter, LegReader, LegWriter, MuxSessionEnd, TcpLegReader, TcpLegWriter,
         },
         tcp::{
             connect_tuned_tcp_any, connect_tuned_tcp_host, has_unsent_data, is_fd_exhaustion_error,
@@ -1418,7 +1418,7 @@ async fn handle_connection_inner(
     mut source_slot: Option<SourcePermit>,
 ) -> Result<(), HandshakeServerError> {
     tune_tcp_stream(&client)?;
-    tracing::info!(
+    tracing::debug!(
         cid,
         task_name = "server-connection",
         "accepted outer connection"
@@ -1432,7 +1432,7 @@ async fn handle_connection_inner(
     let first_record = match read {
         FirstClientRead::Record(record) => record,
         FirstClientRead::FallbackPrefix(prefix) => {
-            tracing::info!(
+            tracing::debug!(
                 cid,
                 prefix_len = prefix.len(),
                 predialed = predialed_origin.is_some(),
@@ -1451,7 +1451,7 @@ async fn handle_connection_inner(
     };
     match decide_connection_inbound(&first_record, psk, &config.authorized_sni, server_private)? {
         ConnectionDecision::Fallback(reason) => {
-            tracing::info!(cid, ?reason, "falling back to camouflage origin");
+            tracing::debug!(cid, ?reason, "falling back to camouflage origin");
             relay_admitted_fallback(
                 client,
                 &config.fallback_addr,
@@ -1546,7 +1546,7 @@ async fn handle_connection_inner(
                     .await;
                 }
             };
-            tracing::info!(
+            tracing::debug!(
                 cid,
                 sni = %handshake.client_hello.sni,
                 tls13 = handshake.server_hello.tls13_selected,
@@ -3441,7 +3441,7 @@ async fn run_authenticated_data_mode(
     // until the full rekey frame is recovered.
     let mut pq_rekey_reassembler = FramedReassembler::default();
 
-    tracing::info!(
+    tracing::debug!(
         cid,
         sni = %handshake.client_hello.sni,
         "authenticated pre-data mode started; waiting for client PQ rekey"
@@ -3686,7 +3686,7 @@ async fn run_authenticated_data_mode(
                         );
                         write_all_with_handshake_timeout(&mut client_write, &key_exchange_record)
                             .await?;
-                        tracing::info!(
+                        tracing::debug!(
                             cid,
                             client_camouflage_records_before_pq,
                             client_camouflage_bytes_before_pq,
@@ -3815,7 +3815,7 @@ async fn run_authenticated_data_mode(
                                     return Err(err.into());
                                 }
                             };
-                        tracing::info!(
+                        tracing::debug!(
                             cid,
                             client_camouflage_records_before_pq,
                             fallback_bytes_before_pq,
@@ -4346,7 +4346,7 @@ async fn run_authenticated_data_mode(
                         if client_camouflage_records_before_pq == 1
                             || client_camouflage_records_before_pq == 8
                         {
-                            tracing::info!(
+                            tracing::debug!(
                                 cid,
                                 client_camouflage_records_before_pq,
                                 client_camouflage_bytes_before_pq,
@@ -4488,7 +4488,7 @@ async fn run_authenticated_data_mode(
                 let before = fallback_bytes_before_pq;
                 fallback_bytes_before_pq += n;
                 if before == 0 {
-                    tracing::info!(
+                    tracing::debug!(
                         cid,
                         direction = "fallback->client",
                         task_name = "server-camouflage-writer",
@@ -6900,6 +6900,7 @@ async fn run_authenticated_mux_data_mode(
     record_profile: TcpMuxRecordProfile,
 ) -> Result<(), HandshakeServerError> {
     tracing::info!(cid = context.cid, "ParallaX mux data mode started");
+    let opened = Instant::now();
     let (downlink, scheduler) = server_mux_downlink_with_feedback(
         context.max_streams,
         server_seal.tls_in_tls_shaping_enabled(),
@@ -6930,14 +6931,15 @@ async fn run_authenticated_mux_data_mode(
             activity,
             record_profile,
         );
-        tokio::try_join!(reader, writer).map(|((), ())| ())
+        tokio::try_join!(reader, writer).map(|(end, ())| end)
     };
+    log_mux_session_end(context.cid, opened.elapsed(), &result);
     if result.is_err() {
         // Post-handshake MITM bit-flip, corrupted mux frame, or stalled-client
         // shed: FIN-first bounded drain so queued client RX never emits TCP RST.
         graceful_close_client_halves(client_reader.0, client_writer.0).await;
     }
-    result
+    result.map(|_| ())
 }
 
 /// Whether the TCP first record is the mux-over-QUIC mode signal: exactly one
@@ -7402,7 +7404,7 @@ async fn server_mux_client_reader_loop<R>(
     context: ServerMuxContext<'_>,
     payload_pool: MuxPayloadPool,
     activity: RelayActivity,
-) -> Result<(), HandshakeServerError>
+) -> Result<MuxSessionEnd, HandshakeServerError>
 where
     R: LegReader,
 {
@@ -7458,12 +7460,8 @@ where
             None => tokio::select! {
                 result = client_records.read_record_into(&mut client_record) => result,
                 _ = relay_idle_watchdog(activity.clone(), context.idle_timeout) => {
-                    tracing::debug!(
-                        cid = context.cid,
-                        "mux client idle backstop reached; tearing down session"
-                    );
                     streams.teardown().await;
-                    return Ok(());
+                    return Ok(MuxSessionEnd::Idle);
                 },
             },
         };
@@ -7471,7 +7469,7 @@ where
             Ok(()) => {}
             Err(err) if client_records.is_clean_close(&err) => {
                 streams.teardown().await;
-                return Ok(());
+                return Ok(MuxSessionEnd::PeerClosed);
             }
             Err(err) => {
                 streams.teardown().await;
@@ -10399,11 +10397,11 @@ fn log_outer_write(
     plaintext_len: usize,
     record: &[u8],
 ) {
-    if !tracing::enabled!(tracing::Level::DEBUG) {
+    if !tracing::enabled!(tracing::Level::TRACE) {
         return;
     }
     if let Ok(header) = crate::tls::record::parse_header(record) {
-        tracing::debug!(
+        tracing::trace!(
             cid,
             direction,
             task_name,

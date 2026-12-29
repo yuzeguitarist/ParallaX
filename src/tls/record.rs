@@ -280,11 +280,11 @@ where
 }
 
 pub fn log_record_read(cid: u64, direction: &'static str, task_name: &'static str, record: &[u8]) {
-    if !tracing::enabled!(tracing::Level::DEBUG) {
+    if !tracing::enabled!(tracing::Level::TRACE) {
         return;
     }
     if let Ok(header) = parse_header(record) {
-        tracing::debug!(
+        tracing::trace!(
             cid,
             direction,
             task_name,

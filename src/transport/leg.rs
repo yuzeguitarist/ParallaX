@@ -3,18 +3,47 @@
 //! never see whether the underlying transport is TCP or (later) a UDP/QUIC leg.
 
 use std::{
+    fmt,
     future::Future,
     io,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use tokio::{io::AsyncWriteExt, net::tcp::OwnedWriteHalf, sync::Notify};
 
 use super::window::{RecordWindow, WindowLegReader, WindowSource};
 use crate::tls::record::{parse_header, BufferedTlsRecordReader, TlsRecordReader};
+
+/// Why a mux session over record legs ended in good order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MuxSessionEnd {
+    /// No stream moved data for the idle backstop.
+    Idle,
+    /// The peer closed the connection at a record boundary.
+    PeerClosed,
+    /// Nothing holds the session any more, so no stream is left to send for.
+    Released,
+    /// The network the session was opened on is gone.
+    NetworkChanged,
+}
+
+/// The one log line a mux session leaves when it ends: `info` in good order,
+/// `warn` when it broke under its streams.
+pub(crate) fn log_mux_session_end<E: fmt::Display>(
+    cid: u64,
+    lifetime: Duration,
+    outcome: &Result<MuxSessionEnd, E>,
+) {
+    let lifetime_ms = lifetime.as_millis() as u64;
+    match outcome {
+        Ok(cause) => tracing::info!(cid, lifetime_ms, ?cause, "session closed"),
+        Err(error) => tracing::warn!(cid, lifetime_ms, %error, "session broken"),
+    }
+}
 
 /// A source of in-order AEAD records. Each read yields exactly one record.
 pub(crate) trait LegReader: Send {

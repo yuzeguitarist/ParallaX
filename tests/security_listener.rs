@@ -273,7 +273,7 @@ impl ChildServer {
         let child = Command::new(env!("CARGO_BIN_EXE_parallax"))
             .args(["serve", "-c"])
             .arg(&files.config)
-            .env("RUST_LOG", "info")
+            .env("RUST_LOG", "info,parallax::handshake::server=debug")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.as_file().try_clone().unwrap()))

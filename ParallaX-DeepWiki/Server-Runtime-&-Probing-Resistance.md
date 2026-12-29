@@ -141,9 +141,11 @@ change one shared FIFO let a bulk stream delay every other stream's response by
 
 ## Operational logs
 
-The runtime emits structured `tracing` breadcrumbs for handshake and relay
-milestones. Set `RUST_LOG=parallax=info` or a more targeted filter in the
-systemd environment when debugging intermittent handshake transitions.
+The log goes to stderr. `warn` reports a session that broke or could not open,
+`info` each session opening and closing with its cause and lifetime, `debug` the
+steps of single connections and handshakes, and `trace` every record. Set
+`RUST_LOG=parallax=debug` or a more targeted filter in the systemd environment
+when debugging intermittent handshake transitions.
 
 Related pages: [Protocol Commands & Data Records](Protocol-Commands-&-Data-Records.md),
 [Session Key Derivation & AEAD Transport](Session-Key-Derivation-&-AEAD-Transport.md),

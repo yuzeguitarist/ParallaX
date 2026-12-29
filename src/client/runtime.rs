@@ -54,9 +54,9 @@ use crate::{
     traffic::{BulkFeedbackCadence, CoverTrafficProfile},
     transport::{
         leg::{
-            write_batch_with_read_ahead, H3DataFrameLegReader, H3DataFrameLegWriter, LegReader,
-            LegWriter, PartialRecordWatch, SessionLegReader, TcpLegReader, TcpLegWriter,
-            TrackedLegReader,
+            log_mux_session_end, write_batch_with_read_ahead, H3DataFrameLegReader,
+            H3DataFrameLegWriter, LegReader, LegWriter, MuxSessionEnd, PartialRecordWatch,
+            SessionLegReader, TcpLegReader, TcpLegWriter, TrackedLegReader,
         },
         tcp::{
             connect_tuned_tcp_any, is_fd_exhaustion_error, is_transient_accept_error,
@@ -2226,18 +2226,13 @@ impl ClientMuxPool {
                         // re-checks existing sessions first, so a slot another build
                         // just freed is still preferred over another handshake.
                         build_attempts += 1;
+                        tracing::warn!(attempt = build_attempts, error = %err, "session failed to open");
                         if build_attempts >= MUX_ACQUIRE_MAX_BUILD_ATTEMPTS
                             || !retryable_mux_build_error(&err)
                         {
                             // Surfaces unless some session has a free slot by now.
                             build_error = Some(err);
-                            continue;
                         }
-                        tracing::debug!(
-                            attempt = build_attempts,
-                            error = %err,
-                            "client mux session establishment failed; retrying"
-                        );
                         continue;
                     }
                 }
@@ -2679,11 +2674,7 @@ impl ClientMuxPool {
                         if failures >= MUX_WARM_KEEPER_MAX_REBUILD_FAILURES {
                             dormant_after = Some(act);
                         }
-                        tracing::debug!(
-                            error = %err,
-                            failures,
-                            "client mux warm refill failed; backing off"
-                        );
+                        tracing::warn!(failures, error = %err, "standby session failed to open");
                     }
                 }
             }
@@ -2702,6 +2693,7 @@ impl ClientMuxPool {
         mode: MuxBuildMode,
         recovery_claim: Option<UdpProbeAttempt>,
     ) -> Result<ClientMuxHandle, ClientRuntimeError> {
+        let started = Instant::now();
         let mut build_path = MuxBuildPath {
             signals: &self.signals,
             birth,
@@ -2878,21 +2870,29 @@ impl ClientMuxPool {
         let (reader_abort, writer_abort) = (reader.abort_handle(), writer.abort_handle());
         let mut epoch = self.signals.epoch.subscribe();
         let signals = Arc::clone(&self.signals);
+        let opened = Instant::now();
+        tracing::info!(
+            cid = session_cid,
+            connect_ms = opened.duration_since(started).as_millis() as u64,
+            "session open"
+        );
         tokio::spawn(async move {
-            tokio::select! {
-                () = supervise_client_mux_session(reader, writer, session_cid) => {
+            let outcome = tokio::select! {
+                outcome = supervise_client_mux_session(reader, writer) => {
                     // Wake parked acquisitions and the keeper immediately so
                     // dead handles (and their recycled payload pools) are reaped
                     // without waiting for the next demand or 5s poll.
                     signals.pool_changed.notify_waiters();
                     signals.keeper_wake.notify_one();
+                    outcome
                 }
                 () = epoch_left(&mut epoch, birth) => {
-                    tracing::debug!(cid = session_cid, "client mux session retired by its network epoch");
                     reader_abort.abort();
                     writer_abort.abort();
+                    Ok(MuxSessionEnd::NetworkChanged)
                 }
-            }
+            };
+            log_mux_session_end(session_cid, opened.elapsed(), &outcome);
         });
 
         Ok(ClientMuxHandle {
@@ -2919,25 +2919,20 @@ impl ClientMuxPool {
 /// which dropping the reader's stream map delivers) or ran out of frame senders,
 /// which means no substream is left for the reader to serve.
 async fn supervise_client_mux_session(
-    mut reader: tokio::task::JoinHandle<Result<(), ClientRuntimeError>>,
+    mut reader: tokio::task::JoinHandle<Result<MuxSessionEnd, ClientRuntimeError>>,
     mut writer: tokio::task::JoinHandle<Result<(), ClientRuntimeError>>,
-    cid: u64,
-) {
-    let (side, outcome) = tokio::select! {
+) -> Result<MuxSessionEnd, ClientRuntimeError> {
+    let outcome = tokio::select! {
         outcome = &mut reader => {
             writer.abort();
-            ("reader", outcome)
+            outcome
         }
         outcome = &mut writer => {
             reader.abort();
-            ("writer", outcome)
+            outcome.map(|written| written.map(|()| MuxSessionEnd::Released))
         }
     };
-    match outcome {
-        Ok(Ok(())) => tracing::debug!(cid, side, "client mux session ended"),
-        Ok(Err(err)) => tracing::debug!(cid, side, error = %err, "client mux session stopped"),
-        Err(err) => tracing::debug!(cid, side, error = %err, "client mux session task failed"),
-    }
+    outcome.unwrap_or_else(|task| Err(io::Error::other(task).into()))
 }
 
 async fn accept_local_socks_connect(
@@ -5028,7 +5023,7 @@ where
         {
             Ok(true) => {
                 if skipped > 0 {
-                    tracing::warn!(
+                    tracing::debug!(
                         skipped,
                         skipped_bytes,
                         budget_bytes = MAX_RESIDUAL_CAMOUFLAGE_BYTES_BEFORE_KEY_EXCHANGE,
@@ -5045,12 +5040,10 @@ where
                 if skipped_bytes < MAX_RESIDUAL_CAMOUFLAGE_BYTES_BEFORE_KEY_EXCHANGE {
                     skipped += 1;
                     skipped_bytes += record.len();
-                    // Loud-on-purpose: hitting this path at all means the
-                    // camouflage host is racing ahead of the ParallaX server's
-                    // key-exchange record. We still tolerate it up to the
-                    // budget, but operators need to see it without bumping the
-                    // global log level to trace.
-                    tracing::warn!(
+                    // The camouflage host is racing ahead of the ParallaX server's
+                    // key-exchange record. Tolerated up to the budget, so it is a
+                    // step of this handshake; past the budget is the error below.
+                    tracing::debug!(
                         skipped,
                         skipped_bytes,
                         budget_bytes = MAX_RESIDUAL_CAMOUFLAGE_BYTES_BEFORE_KEY_EXCHANGE,
@@ -6624,7 +6617,7 @@ async fn client_mux_reader_loop<R>(
     health: Arc<MuxCarrierHealth>,
     watchdog: MuxCarrierWatchdog,
     limits: ClientRelayLimits,
-) -> Result<(), ClientRuntimeError>
+) -> Result<MuxSessionEnd, ClientRuntimeError>
 where
     R: LegReader,
 {
@@ -6661,7 +6654,6 @@ where
                 // Poll idle first so a continuously readable cover-only carrier
                 // cannot starve the business-traffic backstop.
                 _ = &mut idle_backstop => {
-                    tracing::debug!(cid, "client mux idle backstop reached; tearing down session");
                     // Streams that finished cleanly already received an
                     // authenticated MuxFrameKind::Fin and left `local_writes`.
                     // Any remaining stream is incomplete and must reset.
@@ -6670,7 +6662,7 @@ where
                         &mut half_closed_uploads,
                         DownloadOutcome::Reset,
                     );
-                    return Ok(());
+                    return Ok(MuxSessionEnd::Idle);
                 },
                 registration = register_rx.recv(), if register_open => {
                     match registration {
@@ -6702,7 +6694,6 @@ where
                 ) => {
                     match watchdog.verdict(&unanswered_opens, partial_record.since(), &health) {
                         CarrierVerdict::Dead => {
-                            tracing::debug!(cid, "client mux carrier unresponsive; resetting its streams");
                             shutdown_client_download_streams(
                                 &mut local_writes,
                                 &mut half_closed_uploads,
@@ -6716,7 +6707,7 @@ where
                         }
                         CarrierVerdict::Suspect => {
                             if !health.is_suspect() {
-                                tracing::debug!(cid, "client mux carrier silent; steering new streams away");
+                                tracing::warn!(cid, "session silent; new streams avoid it");
                                 health.mark_suspect();
                             }
                         }
@@ -6737,7 +6728,7 @@ where
                     &mut half_closed_uploads,
                     DownloadOutcome::Reset,
                 );
-                return Ok(());
+                return Ok(MuxSessionEnd::PeerClosed);
             }
             Err(err) => {
                 shutdown_client_download_streams(
@@ -7719,11 +7710,11 @@ fn log_outer_write(
     plaintext_len: usize,
     record: &[u8],
 ) {
-    if !tracing::enabled!(tracing::Level::DEBUG) {
+    if !tracing::enabled!(tracing::Level::TRACE) {
         return;
     }
     if let Ok(header) = crate::tls::record::parse_header(record) {
-        tracing::debug!(
+        tracing::trace!(
             cid,
             direction,
             task_name,
@@ -10672,8 +10663,8 @@ mod tests {
         .await
         .expect("mux reader must return within the wall budget once the backstop fires");
         assert!(
-            matches!(loop_result, Ok(())),
-            "mux reader must return Ok after the idle backstop, got {loop_result:?}",
+            matches!(loop_result, Ok(MuxSessionEnd::Idle)),
+            "mux reader must report the idle backstop, got {loop_result:?}",
         );
 
         // F-024: an unfinished download must NOT receive a clean Fin on idle
@@ -11306,7 +11297,7 @@ mod tests {
         .unwrap();
         writer.abort();
         assert!(
-            matches!(loop_result, Ok(())),
+            matches!(loop_result, Ok(MuxSessionEnd::Idle)),
             "a carrier with fresh proof of life must reach the idle backstop, got {loop_result:?}",
         );
     }
@@ -11362,7 +11353,7 @@ mod tests {
     /// sender happens to go away.
     #[tokio::test]
     async fn mux_session_supervisor_stops_the_writer_when_the_reader_ends_cleanly() {
-        let reader = tokio::spawn(async { Ok::<(), ClientRuntimeError>(()) });
+        let reader = tokio::spawn(async { Ok(MuxSessionEnd::Idle) });
         let (writer_dropped_tx, writer_dropped_rx) = oneshot::channel::<()>();
         let writer = tokio::spawn(async move {
             // Dropped with this future when the task is aborted.
@@ -11370,12 +11361,16 @@ mod tests {
             std::future::pending::<Result<(), ClientRuntimeError>>().await
         });
 
-        tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             Duration::from_secs(5),
-            supervise_client_mux_session(reader, writer, 1),
+            supervise_client_mux_session(reader, writer),
         )
         .await
         .expect("the supervisor returns once the reader has ended");
+        assert!(
+            matches!(outcome, Ok(MuxSessionEnd::Idle)),
+            "the supervisor must report why the session ended, got {outcome:?}"
+        );
         assert!(
             tokio::time::timeout(Duration::from_secs(5), writer_dropped_rx)
                 .await
