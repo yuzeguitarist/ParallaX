@@ -24,7 +24,7 @@ use parallax::crypto::{identity, pq};
 use parallax::protocol::command::{
     FramedChunk, ServerIdentityChunk, ServerIdentityProof, ServerKeyExchange,
 };
-use parallax::protocol::data::{DataRecordCodec, SERVER_TO_CLIENT_AAD};
+use parallax::protocol::data::{DataRecordCodec, CLIENT_TO_SERVER_AAD, SERVER_TO_CLIENT_AAD};
 use parallax::tls::record::TLS_HEADER_LEN;
 use parallax::tls::safari27::Safari27TlsCamouflage;
 use parallax::traffic::PaddingProfile;
@@ -2014,6 +2014,69 @@ fn scenario_17_live_e2e_parallax_full_traffic_capture_and_gfw_analysis() {
 
 // --------------------- scenario 18: LIVE HTTPS-over-ParallaX Red-Team Experiment ---------------------
 
+/// The rule's verdicts on real Safari 27 page loads, December 2026: of 355 stretches of
+/// 100 records it flagged 9% (3% as a certain tunnel).
+const SAFARI_FLAGGED_PERCENT: usize = 9;
+
+/// A relay that opens with a TLS handshake inside must not stand out by the lengths of its
+/// flights. They come from recorded Safari bursts, so the rule may flag a few of them, but
+/// no more than it flags Safari.
+#[test]
+fn an_inner_handshake_is_flagged_no_more_often_than_safari() {
+    use crate::gfw_sim::detection::tls_in_tls::{TlsInTlsDetector, TlsInTlsVerdict};
+
+    // ClientHello with X25519MLKEM768, the server's flight, Finished with a request, a page.
+    const FLIGHTS: [(bool, usize); 4] = [(true, 1613), (false, 1320), (true, 400), (false, 49_500)];
+    const RELAYS: usize = 4_000;
+    let mut rng = StdRng::seed_from_u64(0x18E);
+    let mut flagged = |shaped: bool| {
+        (0..RELAYS)
+            .filter(|_| {
+                let mut codecs = [CLIENT_TO_SERVER_AAD, SERVER_TO_CLIENT_AAD].map(|aad| {
+                    let aead = AeadCodec::new([3; 32], [4; 12]);
+                    let mut codec =
+                        DataRecordCodec::new(aead, PaddingProfile::new(0, 0).unwrap(), aad);
+                    codec.set_tls_in_tls_shaping(shaped);
+                    codec
+                });
+                let mut at = Instant::now();
+                let mut records = Vec::new();
+                for (client_to_server, len) in FLIGHTS {
+                    at += Duration::from_millis(60);
+                    let (mut wire, mut sealed) = (Vec::new(), Vec::new());
+                    codecs[usize::from(!client_to_server)]
+                        .seal_chunks_into_reusing(&vec![0; len], &mut rng, &mut wire, &mut sealed)
+                        .unwrap();
+                    records.extend(sealed.iter().map(|record| LengthObservation {
+                        length: record.range.len() - TLS_HEADER_LEN,
+                        at,
+                        client_to_server,
+                    }));
+                }
+                !matches!(
+                    TlsInTlsDetector::default().evaluate(&records),
+                    TlsInTlsVerdict::Clean { .. }
+                )
+            })
+            .count()
+    };
+    assert_eq!(
+        flagged(false),
+        RELAYS,
+        "the rule knows a bare inner handshake"
+    );
+    let shaped = flagged(true);
+    assert!(
+        shaped * 100 <= RELAYS * SAFARI_FLAGGED_PERCENT,
+        "{shaped} of {RELAYS} relays flagged"
+    );
+}
+
+/// How often a live capture is taken again when the rule flags it. The sizes are drawn from
+/// Safari's, of which it flags [`SAFARI_FLAGGED_PERCENT`], so one flagged capture proves
+/// nothing and this many in a row do.
+const CAPTURES: usize = 3;
+
 /// Live red-team experiment: real inner TLS 1.3 HTTPS connection (2-cert chain,
 /// real `rustls` ClientConnection <-> ServerConnection + multi-request page load)
 /// tunneled through the REAL ParallaX client & server and captured by a live
@@ -2592,7 +2655,7 @@ fn scenario_18_live_https_over_parallax_red_team_experiment() {
             false,
         ),
         (
-            "18B: LIVE HTTPS-over-ParallaX (NEW DEFAULT tls_in_tls_shaping=true, loopback)",
+            "18B: LIVE HTTPS-over-ParallaX (default tls_in_tls_shaping=true, loopback)",
             "https-over-parallax-default-shaped-loopback",
             TrafficConfig::default(),
             0u64,
@@ -2600,7 +2663,7 @@ fn scenario_18_live_https_over_parallax_red_team_experiment() {
             true,
         ),
         (
-            "18C: LIVE HTTPS-over-ParallaX (NEW DEFAULT shaped, China->HK 24ms + HK->US 120ms)",
+            "18C: LIVE HTTPS-over-ParallaX (default, shaped, China->HK 24ms + HK->US 120ms)",
             "https-over-parallax-default-shaped-cross-border",
             TrafficConfig::default(),
             12u64,
@@ -2608,115 +2671,124 @@ fn scenario_18_live_https_over_parallax_red_team_experiment() {
             true,
         ),
     ] {
-        let cap = run_https_capture(cfg, p_ms, t_ms);
-        assert!(
-            cap.records.len() >= 20,
-            "{label}: expected >=20 outer AppData records, got {}",
-            cap.records.len()
-        );
-        let flights =
-            crate::gfw_sim::detection::tls_in_tls::extract_directional_flights(&cap.records);
-        let flight_summary: Vec<String> = flights
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let d = if f.client_to_server { "C2S" } else { "S2C" };
-                format!("[{i}]{d}:{}B({}r)", f.total_bytes, f.record_count)
-            })
-            .collect();
-        eprintln!(
-            "\n[{label}] records={} flights={} handshake_rtt_ms={:?}\n  flights: {}",
-            cap.records.len(),
-            flights.len(),
-            cap.handshake_rtt_ms,
-            flight_summary.join(" -> ")
-        );
+        for capture in 1..=CAPTURES {
+            let cap = run_https_capture(cfg, p_ms, t_ms);
+            assert!(
+                cap.records.len() >= 20,
+                "{label}: expected >=20 outer AppData records, got {}",
+                cap.records.len()
+            );
+            let flights =
+                crate::gfw_sim::detection::tls_in_tls::extract_directional_flights(&cap.records);
+            let flight_summary: Vec<String> = flights
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let d = if f.client_to_server { "C2S" } else { "S2C" };
+                    format!("[{i}]{d}:{}B({}r)", f.total_bytes, f.record_count)
+                })
+                .collect();
+            eprintln!(
+                "\n[{label}] records={} flights={} handshake_rtt_ms={:?}\n  flights: {}",
+                cap.records.len(),
+                flights.len(),
+                cap.handshake_rtt_ms,
+                flight_summary.join(" -> ")
+            );
 
-        let mut sim = GfwSimulator::new(GfwSimulatorConfig::default());
-        let report = sim.run_scenario(ScenarioInputs {
-            label,
-            flow_label,
-            flow_key: Some(test_flow_key()),
-            events_c2s: vec![ClientToServerEvent::TcpPayload {
-                bytes: cap.first_c2s,
-            }],
-            events_s2c: vec![ServerToClientEvent::TcpPayload {
-                bytes: cap.first_s2c,
-                is_change_cipher_spec: false,
-                is_first_app_data: false,
-                is_server_hello: true,
-            }],
-            length_series: cap.records,
-            rtt_observations: cap
-                .handshake_rtt_ms
-                .map(|r| RttObservations::from_transport_only(vec![r])),
-            regional_policy: RegionalPolicy::HenanProvincial,
-            client_ip: cip,
-            server_ip: sip,
-            server_port: port,
-            ..ScenarioInputs::default()
-        });
-        print_report(&report);
+            let mut sim = GfwSimulator::new(GfwSimulatorConfig::default());
+            let report = sim.run_scenario(ScenarioInputs {
+                label,
+                flow_label,
+                flow_key: Some(test_flow_key()),
+                events_c2s: vec![ClientToServerEvent::TcpPayload {
+                    bytes: cap.first_c2s,
+                }],
+                events_s2c: vec![ServerToClientEvent::TcpPayload {
+                    bytes: cap.first_s2c,
+                    is_change_cipher_spec: false,
+                    is_first_app_data: false,
+                    is_server_hello: true,
+                }],
+                length_series: cap.records,
+                rtt_observations: cap
+                    .handshake_rtt_ms
+                    .map(|r| RttObservations::from_transport_only(vec![r])),
+                regional_policy: RegionalPolicy::HenanProvincial,
+                client_ip: cip,
+                server_ip: sip,
+                server_port: port,
+                ..ScenarioInputs::default()
+            });
+            print_report(&report);
 
-        assert_eq!(
-            report
+            assert_eq!(
+                report
+                    .layer_verdicts
+                    .iter()
+                    .find(|v| v.layer == "tls_fingerprint")
+                    .expect("tls_fingerprint ran")
+                    .kind,
+                VerdictKind::Allow,
+                "{label}: live ClientHello must match Safari 27"
+            );
+            assert_eq!(
+                report
+                    .layer_verdicts
+                    .iter()
+                    .find(|v| v.layer == "fully_encrypted")
+                    .expect("fully_encrypted ran")
+                    .kind,
+                VerdictKind::Allow,
+                "{label}: live ClientHello must clear USENIX'23"
+            );
+            let tls_in_tls_v = report
                 .layer_verdicts
                 .iter()
-                .find(|v| v.layer == "tls_fingerprint")
-                .expect("tls_fingerprint ran")
-                .kind,
-            VerdictKind::Allow,
-            "{label}: live ClientHello must match Safari 27"
-        );
-        assert_eq!(
-            report
+                .find(|v| v.layer == "tls_in_tls")
+                .expect("tls_in_tls ran");
+            let shaping_v = report
                 .layer_verdicts
                 .iter()
-                .find(|v| v.layer == "fully_encrypted")
-                .expect("fully_encrypted ran")
-                .kind,
-            VerdictKind::Allow,
-            "{label}: live ClientHello must clear USENIX'23"
-        );
-        let tls_in_tls_v = report
-            .layer_verdicts
-            .iter()
-            .find(|v| v.layer == "tls_in_tls")
-            .expect("tls_in_tls ran");
-        let shaping_v = report
-            .layer_verdicts
-            .iter()
-            .find(|v| v.layer == "traffic_shaping")
-            .expect("traffic_shaping ran");
-        let dl_v = report
-            .layer_verdicts
-            .iter()
-            .find(|v| v.layer == "dl_classifier")
-            .expect("dl_classifier ran");
-        if expect_tls_in_tls_allow {
-            assert_eq!(
-                tls_in_tls_v.kind,
-                VerdictKind::Allow,
-                "{label}: handshake-only TLS-in-TLS shaper must defeat USENIX'24 ({tls_in_tls_v:?})"
-            );
-            assert_eq!(
-                shaping_v.kind,
-                VerdictKind::Allow,
-                "{label}: handshake-only shaper must not trip traffic_shaping ({shaping_v:?})"
-            );
-            assert_eq!(
-                dl_v.kind,
-                VerdictKind::Allow,
-                "{label}: handshake-only shaper must keep 1D-CNN+GBDT benign ({dl_v:?})"
-            );
+                .find(|v| v.layer == "traffic_shaping")
+                .expect("traffic_shaping ran");
+            let dl_v = report
+                .layer_verdicts
+                .iter()
+                .find(|v| v.layer == "dl_classifier")
+                .expect("dl_classifier ran");
+            if expect_tls_in_tls_allow
+                && tls_in_tls_v.kind != VerdictKind::Allow
+                && capture < CAPTURES
+            {
+                continue;
+            }
+            if expect_tls_in_tls_allow {
+                assert_eq!(
+                    tls_in_tls_v.kind,
+                    VerdictKind::Allow,
+                    "{label}: every capture was flagged by USENIX'24 ({tls_in_tls_v:?})"
+                );
+                assert_eq!(
+                    shaping_v.kind,
+                    VerdictKind::Allow,
+                    "{label}: the cut must not trip traffic_shaping ({shaping_v:?})"
+                );
+                assert_eq!(
+                    dl_v.kind,
+                    VerdictKind::Allow,
+                    "{label}: the cut must keep 1D-CNN+GBDT benign ({dl_v:?})"
+                );
+            }
+            break;
         }
     }
 
     // 18D: LIVE 3x MULTIPLEXED HTTPS-OVER-PARALLAX-MUX (via parallax::embed::Client):
     // Three sequential real inner TLS 1.3 HTTPS sessions multiplexed onto ONE outer
     // ParallaX TCP tunnel. Without `tls_in_tls_shaping`, USENIX'24 sees hits >= 2 and
-    // BLOCKS; with the new default `tls_in_tls_shaping = true`, USENIX'24,
-    // traffic_shaping, and 1D-CNN+GBDT ALL report Allow!
+    // BLOCKS; with it, the default, USENIX'24, traffic_shaping, and 1D-CNN+GBDT report
+    // Allow.
     let run_mux_3x_https = |shaping_enabled: bool| -> HttpsRunCapture {
         use parallax::embed::{Client as EmbedClient, ClientOptions, ClientProfile, Target};
 
@@ -3120,97 +3192,103 @@ fn scenario_18_live_https_over_parallax_red_team_experiment() {
             false,
         ),
         (
-            "18D-ON: LIVE 3x Multiplexed HTTPS-over-ParallaX-mux (NEW DEFAULT tls_in_tls_shaping=true)",
+            "18D-ON: LIVE 3x Multiplexed HTTPS-over-ParallaX-mux (default tls_in_tls_shaping=true)",
             "mux-3x-https-shaped-default",
             true,
         ),
     ] {
-        let cap = run_mux_3x_https(shaping_enabled);
-        let flights =
-            crate::gfw_sim::detection::tls_in_tls::extract_directional_flights(&cap.records);
-        let flight_summary: Vec<String> = flights
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let d = if f.client_to_server { "C2S" } else { "S2C" };
-                format!("[{i}]{d}:{}B({}r)", f.total_bytes, f.record_count)
-            })
-            .collect();
-        eprintln!(
-            "\n[{label}] records={} flights={} handshake_rtt_ms={:?}\n  flights: {}",
-            cap.records.len(),
-            flights.len(),
-            cap.handshake_rtt_ms,
-            flight_summary.join(" -> ")
-        );
-        let mut sim = GfwSimulator::new(GfwSimulatorConfig::default());
-        let report = sim.run_scenario(ScenarioInputs {
-            label,
-            flow_label,
-            flow_key: Some(test_flow_key()),
-            events_c2s: vec![ClientToServerEvent::TcpPayload {
-                bytes: cap.first_c2s,
-            }],
-            events_s2c: vec![ServerToClientEvent::TcpPayload {
-                bytes: cap.first_s2c,
-                is_change_cipher_spec: false,
-                is_first_app_data: false,
-                is_server_hello: true,
-            }],
-            length_series: cap.records,
-            rtt_observations: cap
-                .handshake_rtt_ms
-                .map(|r| RttObservations::from_transport_only(vec![r])),
-            regional_policy: RegionalPolicy::HenanProvincial,
-            client_ip: cip,
-            server_ip: sip,
-            server_port: port,
-            ..ScenarioInputs::default()
-        });
-        print_report(&report);
+        for capture in 1..=CAPTURES {
+            let cap = run_mux_3x_https(shaping_enabled);
+            let flights =
+                crate::gfw_sim::detection::tls_in_tls::extract_directional_flights(&cap.records);
+            let flight_summary: Vec<String> = flights
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let d = if f.client_to_server { "C2S" } else { "S2C" };
+                    format!("[{i}]{d}:{}B({}r)", f.total_bytes, f.record_count)
+                })
+                .collect();
+            eprintln!(
+                "\n[{label}] records={} flights={} handshake_rtt_ms={:?}\n  flights: {}",
+                cap.records.len(),
+                flights.len(),
+                cap.handshake_rtt_ms,
+                flight_summary.join(" -> ")
+            );
+            let mut sim = GfwSimulator::new(GfwSimulatorConfig::default());
+            let report = sim.run_scenario(ScenarioInputs {
+                label,
+                flow_label,
+                flow_key: Some(test_flow_key()),
+                events_c2s: vec![ClientToServerEvent::TcpPayload {
+                    bytes: cap.first_c2s,
+                }],
+                events_s2c: vec![ServerToClientEvent::TcpPayload {
+                    bytes: cap.first_s2c,
+                    is_change_cipher_spec: false,
+                    is_first_app_data: false,
+                    is_server_hello: true,
+                }],
+                length_series: cap.records,
+                rtt_observations: cap
+                    .handshake_rtt_ms
+                    .map(|r| RttObservations::from_transport_only(vec![r])),
+                regional_policy: RegionalPolicy::HenanProvincial,
+                client_ip: cip,
+                server_ip: sip,
+                server_port: port,
+                ..ScenarioInputs::default()
+            });
+            print_report(&report);
 
-        let tls_in_tls_v = report
-            .layer_verdicts
-            .iter()
-            .find(|v| v.layer == "tls_in_tls")
-            .expect("tls_in_tls ran");
-        let shaping_v = report
-            .layer_verdicts
-            .iter()
-            .find(|v| v.layer == "traffic_shaping")
-            .expect("traffic_shaping ran");
-        let dl_v = report
-            .layer_verdicts
-            .iter()
-            .find(|v| v.layer == "dl_classifier")
-            .expect("dl_classifier ran");
-        if shaping_enabled {
-            assert_eq!(
-                tls_in_tls_v.kind,
-                VerdictKind::Allow,
-                "{label}: shaped 3x mux HTTPS must defeat USENIX'24 ({tls_in_tls_v:?})"
-            );
-            assert_eq!(
-                shaping_v.kind,
-                VerdictKind::Allow,
-                "{label}: shaped 3x mux HTTPS must clear traffic_shaping ({shaping_v:?})"
-            );
-            assert_eq!(
-                dl_v.kind,
-                VerdictKind::Allow,
-                "{label}: shaped 3x mux HTTPS must keep 1D-CNN+GBDT benign ({dl_v:?})"
-            );
-            assert_ne!(
-                report.final_verdict(),
-                VerdictKind::Block,
-                "{label}: shaped 3x mux HTTPS must not be Blocked"
-            );
-        } else {
-            assert_eq!(
+            let tls_in_tls_v = report
+                .layer_verdicts
+                .iter()
+                .find(|v| v.layer == "tls_in_tls")
+                .expect("tls_in_tls ran");
+            let shaping_v = report
+                .layer_verdicts
+                .iter()
+                .find(|v| v.layer == "traffic_shaping")
+                .expect("traffic_shaping ran");
+            let dl_v = report
+                .layer_verdicts
+                .iter()
+                .find(|v| v.layer == "dl_classifier")
+                .expect("dl_classifier ran");
+            if shaping_enabled && tls_in_tls_v.kind != VerdictKind::Allow && capture < CAPTURES {
+                continue;
+            }
+            if shaping_enabled {
+                assert_eq!(
+                    tls_in_tls_v.kind,
+                    VerdictKind::Allow,
+                    "{label}: every capture was flagged by USENIX'24 ({tls_in_tls_v:?})"
+                );
+                assert_eq!(
+                    shaping_v.kind,
+                    VerdictKind::Allow,
+                    "{label}: shaped 3x mux HTTPS must clear traffic_shaping ({shaping_v:?})"
+                );
+                assert_eq!(
+                    dl_v.kind,
+                    VerdictKind::Allow,
+                    "{label}: shaped 3x mux HTTPS must keep 1D-CNN+GBDT benign ({dl_v:?})"
+                );
+                assert_ne!(
+                    report.final_verdict(),
+                    VerdictKind::Block,
+                    "{label}: shaped 3x mux HTTPS must not be Blocked"
+                );
+            } else {
+                assert_eq!(
                 tls_in_tls_v.kind,
                 VerdictKind::Block,
                 "{label}: unshaped 3x mux HTTPS must be BLOCKED by USENIX'24 multi-handshake promotion ({tls_in_tls_v:?})"
             );
+            }
+            break;
         }
     }
 }

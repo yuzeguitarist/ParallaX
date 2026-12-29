@@ -11,7 +11,7 @@ impl ServerMuxStreamTx {
     async fn send() {
         let charge = match payload.is_empty() { true => None, false => Some(charge().await) };
         let permit = self.frames.reserve().await.map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
-        if matches!(kind, MuxFrameKind::Data | MuxFrameKind::Fin | MuxFrameKind::Reset) { claim_mux_publication(&self.first_publication); }
+        if matches!(kind, MuxFrameKind::Data | MuxFrameKind::Datagram | MuxFrameKind::Fin | MuxFrameKind::Reset) { claim_mux_publication(&self.first_publication); }
         let frame = MuxFrame { stream_id: self.stream_id, kind, payload };
         permit.send(Charged::new(frame, charge));
         self.wake.notify_one();

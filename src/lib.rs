@@ -1,4 +1,5 @@
 pub mod bench;
+mod bursts;
 pub mod cli;
 pub mod client;
 pub(crate) mod concurrency;

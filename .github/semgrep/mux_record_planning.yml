@@ -100,9 +100,9 @@ rules:
     severity: ERROR
     message: Use the bounded generic split rule; a short final pair is balanced without producer-length constants.
     patterns:
-      - pattern: 'fn mux_record_data_piece_len(...) { ... }'
+      - pattern: 'fn even_piece(...) { ... }'
       - pattern-not: |
-          fn mux_record_data_piece_len(remaining: usize, capacity: usize) -> usize {
+          fn even_piece(remaining: usize, capacity: usize) -> usize {
             if remaining <= capacity { remaining }
             else if remaining - capacity <= capacity / 2 { remaining.div_ceil(2) }
             else { capacity }
@@ -134,30 +134,6 @@ rules:
             if tls_len > crate::protocol::data::OUTER_TLS_RECORD_LIMIT { return None; }
             Some((pad, tls_len.checked_add(TLS_HEADER_LEN)?))
           }
-  - id: parallax-mux-record-padded-wire-window
-    languages: [rust]
-    severity: ERROR
-    message: CF windows must conservatively check the next maximum padded TLS record against 64KiB before consuming its frames; Off retains the existing window.
-    patterns:
-      - pattern: 'fn plan_ready_mux_records(...) { ... }'
-      - pattern-not: |
-          fn plan_ready_mux_records(...) {
-            scratch.plaintext_buf.clear();
-            scratch.record_lens.clear();
-            scratch.exact_pad_lens.clear();
-            let mut window_wire_bytes = 0usize;
-            let header_len = MuxFrame::encoded_len(0)?;
-            while cursor.frame < frames.len() && scratch.record_lens.len() < SERVER_MUX_FRAME_BATCH_LIMIT {
-              let limit = budget.plaintext_limit(codec_max);
-              if budget.profile == TcpMuxRecordProfile::CloudflareDynamic {
-                let (_, maximum_wire_len) = mux_record_padding_plan(budget.profile, true, 1, limit).ok_or_else(|| mux_record_capacity_error(limit))?;
-                let next_wire_bound = window_wire_bytes.checked_add(maximum_wire_len).ok_or_else(|| mux_record_capacity_error(usize::MAX))?;
-                if next_wire_bound > SERVER_MUX_FAIR_BATCH_BYTES { break; }
-              }
-              ...
-            }
-            Ok(())
-          }
   - id: parallax-mux-record-run-barriers
     languages: [rust]
     severity: ERROR
@@ -177,144 +153,173 @@ rules:
             }
             Ok((end, bytes))
           }
-  - id: parallax-mux-record-output-window
+  - id: parallax-mux-record-planner
     languages: [rust]
     severity: ERROR
-    message: Bound the number of planned output records independently of the number of input frames.
+    message: Bound the planned records by count and the CF window by its padded wire length; every record commits one length, one pad and one count.
+    # Whole reviewed function, without ellipses: a retained canonical sequence cannot
+    # excuse another append, record, count or allocation beside it.
     patterns:
       - pattern: 'fn plan_ready_mux_records(...) { ... }'
       - pattern-not: |
           fn plan_ready_mux_records(...) {
-            ...
-            while cursor.frame < frames.len() && scratch.record_lens.len() < SERVER_MUX_FRAME_BATCH_LIMIT { ... }
-            ...
+              scratch.plaintext_buf.clear();
+              scratch.record_lens.clear();
+              scratch.pad_lens.clear();
+              let mut window_wire_bytes = 0usize;
+              while (cursor.frame < frames.len() || !scratch.burst.is_empty())
+                  && scratch.record_lens.len() < SERVER_MUX_FRAME_BATCH_LIMIT
+              {
+                  if let Some(size) = mux_records::next_size(&mut scratch.burst, frames, *cursor, codec_max)?
+                  {
+                      let len = mux_records::fill_record(
+                          &mut scratch.plaintext_buf,
+                          frames,
+                          cursor,
+                          size,
+                          codec_max,
+                          usize::min,
+                      )?;
+                      scratch.record_lens.push(len);
+                      scratch.pad_lens.push(size.saturating_sub(len));
+                      continue;
+                  }
+                  let limit = budget.plaintext_limit(codec_max);
+                  if budget.profile == TcpMuxRecordProfile::CloudflareDynamic {
+                      let (_, maximum_wire_len) = mux_record_padding_plan(budget.profile, true, 1, limit)
+                          .ok_or_else(|| mux_record_capacity_error(limit))?;
+                      let next_wire_bound = window_wire_bytes
+                          .checked_add(maximum_wire_len)
+                          .ok_or_else(|| mux_record_capacity_error(usize::MAX))?;
+                      if next_wire_bound > SERVER_MUX_FAIR_BATCH_BYTES {
+                          break;
+                      }
+                  }
+                  let first = *cursor;
+                  let len = mux_records::fill_record(
+                      &mut scratch.plaintext_buf,
+                      frames,
+                      cursor,
+                      limit,
+                      limit,
+                      even_piece,
+                  )?;
+                  if len == 0 {
+                      return Err(mux_record_capacity_error(mux_records::frames_len(
+                          frames, *cursor,
+                      )?));
+                  }
+                  let has_positive_data =
+                      mux_records::data_before(frames, *cursor) > mux_records::data_before(frames, first);
+                  let (pad, wire_len) =
+                      mux_record_padding_plan(budget.profile, has_positive_data, len, limit)
+                          .ok_or_else(|| mux_record_capacity_error(len))?;
+                  if budget.profile == TcpMuxRecordProfile::CloudflareDynamic {
+                      window_wire_bytes = window_wire_bytes
+                          .checked_add(wire_len)
+                          .filter(|&bytes| bytes <= SERVER_MUX_FAIR_BATCH_BYTES)
+                          .ok_or_else(|| mux_record_capacity_error(usize::MAX))?;
+                  }
+                  scratch.pad_lens.push(pad);
+                  scratch.record_lens.push(len);
+                  budget.records_sent = budget.records_sent.saturating_add(1);
+              }
+              Ok(())
           }
-  - id: parallax-mux-record-planner-effects
+  - id: parallax-mux-record-fill
     languages: [rust]
     severity: ERROR
-    message: Encoding and record-count effects must be in their exact validated statement sequences; a later correct sequence does not excuse an extra append.
+    message: Only Data is cut or joined; every other frame is encoded whole and once, and a frame that does not fit starts the next record.
+    # Whole reviewed function, without ellipses: a retained canonical sequence cannot
+    # excuse another append, record, count or allocation beside it.
     patterns:
-      - pattern-inside: 'fn plan_ready_mux_records(...) { ... }'
-      - pattern-either:
-          - pattern: 'encode_mux_data_piece(...)'
-          - pattern: '$FRAME.encode_into(&mut scratch.plaintext_buf)'
-          - pattern: 'MuxFrame::encode_borrowed_into($SID, $KIND, $PAYLOAD, &mut scratch.plaintext_buf)'
-          - pattern: 'scratch.plaintext_buf.extend_from_slice(...)'
-          - pattern: 'scratch.plaintext_buf.extend(...)'
-          - pattern: 'scratch.plaintext_buf.push(...)'
-          - pattern: 'scratch.plaintext_buf.append(...)'
-          - pattern: 'scratch.record_lens.push(...)'
-          - pattern: 'scratch.record_lens.append(...)'
-          - pattern: 'scratch.record_lens.extend(...)'
-          - pattern: 'scratch.record_lens.extend_from_slice(...)'
-          - pattern: 'scratch.record_lens.resize(...)'
-          - pattern: 'scratch.record_lens.insert(...)'
-          - pattern: 'scratch.exact_pad_lens.push(...)'
-          - pattern: 'scratch.exact_pad_lens.append(...)'
-          - pattern: 'scratch.exact_pad_lens.extend(...)'
-          - pattern: 'scratch.exact_pad_lens.extend_from_slice(...)'
-          - pattern: 'scratch.exact_pad_lens.resize(...)'
-          - pattern: 'scratch.exact_pad_lens.insert(...)'
-          - pattern: 'window_wire_bytes = ...'
-          - pattern: 'window_wire_bytes += ...'
-          - pattern: 'has_positive_data = ...'
-          - pattern: 'budget.records_sent = ...'
-          - pattern: 'budget.records_sent += ...'
-          - pattern: 'budget.records_sent -= ...'
-          - pattern: 'budget.last_write = ...'
-          - pattern: 'budget.profile = ...'
-      # Exact ranges, never a containing block with surrounding ellipses.
-      - pattern-not-inside: |
-          let take = mux_record_data_piece_len(run_bytes, room - header_len);
-          encode_mux_data_piece(&mut scratch.plaintext_buf, frames, cursor, take)?;
-          if take < run_bytes { break; }
-      - pattern-not-inside: |
-          let frame_len = MuxFrame::encoded_len(frame.payload.len())?;
-          if frame_len > limit { return Err(mux_record_capacity_error(frame_len)); }
-          if frame_len > room { break; }
-          frame.encode_into(&mut scratch.plaintext_buf)?;
-          cursor.frame += 1;
-      - pattern-not-inside: |
-          if room <= header_len {
-            if used == 0 { return Err(mux_record_capacity_error(header_len + 1)); }
-            break;
+      - pattern: 'fn fill_record(...) { ... }'
+      - pattern-not: |
+          fn fill_record(...) {
+              let header_len = MuxFrame::encoded_len(0)?;
+              let start = out.len();
+              while let Some(frame) = frames.get(cursor.frame) {
+                  let used = out.len() - start;
+                  let room = size.saturating_sub(used);
+                  if frame.kind == MuxFrameKind::Data {
+                      let (run_end, run_bytes) = ready_mux_data_run(frames, *cursor)?;
+                      if run_bytes > 0 {
+                          if room <= header_len {
+                              break;
+                          }
+                          let take = piece(run_bytes, room - header_len);
+                          encode_mux_data_piece(out, frames, cursor, take)?;
+                          if take < run_bytes {
+                              break;
+                          }
+                          *cursor = MuxFrameCursor {
+                              frame: run_end,
+                              offset: 0,
+                          };
+                          continue;
+                      }
+                  }
+                  let frame_len = MuxFrame::encoded_len(frame.payload.len())?;
+                  if frame_len > room && (used > 0 || frame_len > max || size < header_len) {
+                      break;
+                  }
+                  frame.encode_into(out)?;
+                  cursor.frame += 1;
+              }
+              Ok(out.len() - start)
           }
-          has_positive_data = true;
-          let take = mux_record_data_piece_len(run_bytes, room - header_len);
-      - pattern-not-inside: |
-          let len = scratch.plaintext_buf.len() - record_start;
-          if len == 0 || len > limit { return Err(mux_record_capacity_error(len)); }
-          let (pad, wire_len) = mux_record_padding_plan(budget.profile, has_positive_data, len, limit).ok_or_else(|| mux_record_capacity_error(len))?;
-          if budget.profile == TcpMuxRecordProfile::CloudflareDynamic {
-            window_wire_bytes = window_wire_bytes.checked_add(wire_len).filter(|&bytes| bytes <= SERVER_MUX_FAIR_BATCH_BYTES).ok_or_else(|| mux_record_capacity_error(usize::MAX))?;
-            scratch.exact_pad_lens.push(pad);
-          }
-          scratch.record_lens.push(len);
-          budget.records_sent = budget.records_sent.saturating_add(1);
   - id: parallax-mux-record-exact-sealer-branch
     languages: [rust]
     severity: ERROR
-    message: Only CF uses the checked serial exact-padding batch; Off keeps the original parallel/serial calls, with the per-record pad vector.
+    message: Only CF uses the checked serial exact-padding batch and only a cut write the extra-padded one; full records keep the parallel/serial calls.
     patterns:
       - pattern-inside: 'async fn write_server_mux_frames_planned(...) { ... }'
       - pattern-either:
           - pattern: 'codec.seal_records_into_exact_padded(...)'
+          - pattern: 'codec.seal_records_into_extra_padded(...)'
           - pattern: 'codec.seal_records_into_parallel(...)'
           - pattern: 'codec.seal_records_into(...)'
       - pattern-not-inside: |
           if planned_budget.profile == TcpMuxRecordProfile::CloudflareDynamic {
-            codec.seal_records_into_exact_padded(&scratch.plaintext_buf, &scratch.record_lens, &scratch.exact_pad_lens, rng, &mut scratch.records_buf)?;
+            codec.seal_records_into_exact_padded(&scratch.plaintext_buf, &scratch.record_lens, &scratch.pad_lens, rng, &mut scratch.records_buf)?;
+          } else if shaped {
+            codec.seal_records_into_extra_padded(&scratch.plaintext_buf, &scratch.record_lens, &scratch.pad_lens, rng, &mut scratch.records_buf)?;
           } else if codec.should_parallelize_seal(scratch.record_lens.len(), scratch.plaintext_buf.len()) {
             codec.seal_records_into_parallel(parallel::global(), &scratch.plaintext_buf, &scratch.record_lens, rng, &mut scratch.records_buf)?;
           } else {
             codec.seal_records_into(&scratch.plaintext_buf, &scratch.record_lens, rng, &mut scratch.records_buf)?;
           }
-  - id: parallax-mux-record-encoder-prefix
+  - id: parallax-mux-record-encoder
     languages: [rust]
     severity: ERROR
-    message: Encode only an empty mux header and copy the exact bounded payload prefix; reject additional encoding or copies beside a correct sequence.
+    message: A data piece has one empty mux header and copies the exact bounded payload prefixes from the borrowed frames.
+    # Whole reviewed function, without ellipses: a retained canonical sequence cannot
+    # excuse another append, record, count or allocation beside it.
     patterns:
-      - pattern-inside: 'fn encode_mux_data_piece(...) { ... }'
-      - pattern-either:
-          - pattern: 'out.extend_from_slice(...)'
-          - pattern: 'out.extend(...)'
-          - pattern: 'out.push(...)'
-          - pattern: 'out.append(...)'
-          - pattern: 'cursor.advance(...)'
-          - pattern: 'MuxFrame::encode_borrowed_into($SID, $KIND, $PAYLOAD, out)'
-      - pattern-not-inside: |
-          let payload_len = u32::try_from(remaining).map_err(|_| MuxFrameError::PayloadTooLong)?;
-          MuxFrame::encode_borrowed_into(stream_id, MuxFrameKind::Data, &[], out)?;
-          let header_end = out.len();
-      - pattern-not-inside: |
-          let available = frame.payload.len() - cursor.offset;
-          let take = remaining.min(available);
-          out.extend_from_slice(&frame.payload[cursor.offset..cursor.offset + take]);
-          remaining -= take;
-          cursor.advance(frame.payload.len(), take);
-  - id: parallax-mux-record-one-header-per-piece
-    languages: [rust]
-    severity: ERROR
-    message: A data piece has one mux header encoding site, even when a complete canonical header sequence is copied.
-    # Same-statement-list ratchet. The checker's separate AST observations
-    # enforce cardinality across branches, loops and closures as well.
-    patterns:
-      - pattern-inside: 'fn encode_mux_data_piece(...) { ... }'
-      - pattern: |
-          MuxFrame::encode_borrowed_into($SID1, $KIND1, $PAYLOAD1, out)?;
-          ...
-          MuxFrame::encode_borrowed_into($SID2, $KIND2, $PAYLOAD2, out)?;
-  - id: parallax-mux-record-one-control-encode
-    languages: [rust]
-    severity: ERROR
-    message: The planner has one control/empty-Data encoding site; copying its complete validated sequence would duplicate a frame and skip the next input.
-    # Cross-scope duplicates are checked by the observation/cardinality pass.
-    patterns:
-      - pattern-inside: 'fn plan_ready_mux_records(...) { ... }'
-      - pattern: |
-          $FIRST.encode_into(&mut scratch.plaintext_buf)?;
-          ...
-          $SECOND.encode_into(&mut scratch.plaintext_buf)?;
+      - pattern: 'fn encode_mux_data_piece(...) { ... }'
+      - pattern-not: |
+          fn encode_mux_data_piece(...) {
+              let stream_id = frames[cursor.frame].stream_id;
+              let payload_len = u32::try_from(remaining).map_err(|_| MuxFrameError::PayloadTooLong)?;
+              MuxFrame::encode_borrowed_into(stream_id, MuxFrameKind::Data, &[], out)?;
+              let header_end = out.len();
+              while remaining > 0 {
+                  let frame = frames
+                      .get(cursor.frame)
+                      .ok_or(MuxFrameError::InvalidPayloadLength)?;
+                  if frame.kind != MuxFrameKind::Data || frame.stream_id != stream_id {
+                      return Err(MuxFrameError::InvalidPayloadLength);
+                  }
+                  let available = frame.payload.len() - cursor.offset;
+                  let take = remaining.min(available);
+                  out.extend_from_slice(&frame.payload[cursor.offset..cursor.offset + take]);
+                  remaining -= take;
+                  cursor.advance(frame.payload.len(), take);
+              }
+              out[header_end - 4..header_end].copy_from_slice(&payload_len.to_be_bytes());
+              crate::process_hardening::exclude_transient_from_core_dump("mux_frame.payload", out.as_slice());
+              Ok(())
+          }
   - id: parallax-mux-record-successful-write-commit
     languages: [rust]
     severity: ERROR
@@ -350,16 +355,18 @@ rules:
       - pattern: 'write_server_mux_frames_planned(...)'
       - pattern-not-inside: |
           let waited = write_server_mux_frames_planned(client_write, &mut server_seal, &mut batch, &mut rng, &mut seal_scratch, RelayWriteLog::new(cid, "server->client", "server-mux-writer"), &payload_pool, &mut record_budget, (write_stall, Some(&activity))).await?;
+      # One cover frame, which is no relay activity.
+      - pattern-not-inside: |
+          write_server_mux_frames_planned(client_write, &mut server_seal, &mut batch, &mut rng, &mut seal_scratch, RelayWriteLog::new(cid, "server->client", "server-mux-cover-writer"), &payload_pool, &mut record_budget, (write_stall, None)).await?;
   - id: parallax-mux-record-writer-loop-timeout-boundary
     languages: [rust]
     severity: ERROR
-    message: The production loop may time out its single cover write, but never wrap an async block containing the progressing batch call.
+    message: The production loop may time out its single feedback write, but never wrap the progressing batch call, which bounds each write itself.
     patterns:
       - pattern-inside: 'async fn server_mux_writer_loop(...) { ... }'
       - pattern-either:
           - pattern: 'timeout(...)'
           - pattern: 'timeout_at(...)'
-      - pattern-not: 'timeout(write_stall, write_server_mux_frame(...))'
       # One empty-plaintext record per call; it never carries queued frames.
       - pattern-not: 'timeout(write_stall, write_server_mux_bulk_feedback(client_write, &mut server_seal, &mut rng, &mut seal_scratch, cid))'
   - id: parallax-mux-record-write-stall-binding
@@ -400,17 +407,3 @@ rules:
           $WRITER.write_records(...).await?;
           ...
           $WRITER.write_records(...).await?;
-  - id: parallax-mux-record-no-piece-allocation
-    languages: [rust]
-    severity: ERROR
-    message: Keep original owned frame payloads and borrowed offsets; do not allocate a Vec per planned piece.
-    patterns:
-      - pattern-inside: 'fn $FUNC(...) { ... }'
-      - metavariable-regex:
-          metavariable: $FUNC
-          regex: '^(ready_mux_data_run|encode_mux_data_piece|plan_ready_mux_records)$'
-      - pattern-either:
-          - pattern: '$DATA.to_vec()'
-          - pattern: 'Vec::new()'
-          - pattern: 'Vec::with_capacity(...)'
-          - pattern: 'Vec::from(...)'

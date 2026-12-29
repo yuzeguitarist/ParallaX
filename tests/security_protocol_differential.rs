@@ -236,7 +236,7 @@ fn connect_acceptance_fields_and_encoding_match_the_spec_oracle() {
 fn kind_byte(kind: MuxFrameKind) -> u8 {
     match kind {
         MuxFrameKind::Open => 1,
-        MuxFrameKind::Data => 2,
+        MuxFrameKind::Data | MuxFrameKind::Datagram => 2,
         MuxFrameKind::Fin => 3,
         MuxFrameKind::Reset => 4,
         MuxFrameKind::Cover => 5,

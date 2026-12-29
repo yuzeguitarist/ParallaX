@@ -172,8 +172,13 @@ def mutations(semgrep):
     add("retry_bound_reset_per_attempt", replace_once(owner, "    let mut retried = false;\n", ""),
         "= loop {\n", "= loop {\n        let mut retried = false;\n", "tcp-boundary")
     add("retry_reads_local_bytes_again", owner, "match connect_request.take() {", "match None::<ConnectRequest> {", "tcp-boundary")
+    add("first_bytes_sent_twice", owner, "initial_payload: Vec::new(),", "initial_payload: req.initial_payload.clone(),", "tcp-boundary")
+    first_bytes = fragment(owner, "if !req.initial_payload.is_empty() {")
+    add("first_bytes_never_sent", owner, first_bytes, "", "tcp-boundary")
+    add("retry_without_first_bytes", owner, "        let connect_payload = ConnectRequest {",
+        "        let first = std::mem::take(&mut req.initial_payload);\n        let connect_payload = ConnectRequest {", "tcp-boundary")
     open_sent = "        " + fragment(owner, "open_slot.send(ClientUplinkControl::Open {") + ");\n"
-    add("retry_after_open_sent", replace_once(owner, "        drop(req);\n", ""), open_sent, open_sent
+    add("retry_after_open_sent", owner, open_sent, open_sent
         + "        if uplink.is_closed() && !retried {\n            connect_request = Some(req);\n"
         "            retried = true;\n            continue;\n        }\n", "tcp-boundary")
     add("upload_started_before_open_sent", replace_once(owner, call, ""), open_sent, call + open_sent, "tcp-boundary")

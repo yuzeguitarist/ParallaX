@@ -25,6 +25,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | --- | --- | --- |
 | `src/bench.rs` | not-exhaustive | benchmark timings and generated payloads |
 | `src/bin/plx.rs` | not-exhaustive | process entrypoint |
+| `src/bursts.rs` | not-exhaustive | random choice among recorded record lengths; tests check that every write fits its records within the padding budget |
 | `src/cli.rs` | not-exhaustive | argv parsing and filesystem paths |
 | `src/client/initial_payload.rs` | not-exhaustive | first-record bytes and socket deadlines |
 | `src/client/local.rs` | not-exhaustive | application-side stream adapters over sockets and embedder byte streams |
@@ -60,7 +61,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/handshake/client.rs` | not-exhaustive | ParallaXSession rekey order only; records and crypto calls do the rest |
 | `src/handshake/mod.rs` | not-exhaustive | module wiring |
 | `src/handshake/queue_heap.rs` | not-exhaustive | one process-wide semaphore charge per queued mux payload; heap size, waiting order, and OS memory are not proved |
-| `src/handshake/server.rs` | bounded-elsewhere | Kani checks mux receipt claims, bounded tail append and record-planning arithmetic. ParallaXSession and ParallaXInbound cover control slices. ParallaXMux covers two TCP streams under capacity one/two, half-close, asynchronous cancellation, local setup failure, and sibling isolation; sockets, scheduler liveness, and arbitrary stream counts are not proved |
+| `src/handshake/server.rs` | bounded-elsewhere | Kani checks mux receipt claims, bounded tail append and the server record budget. ParallaXSession and ParallaXInbound cover control slices. ParallaXMux covers two TCP streams under capacity one/two, half-close, asynchronous cancellation, local setup failure, and sibling isolation; sockets, scheduler liveness, and arbitrary stream counts are not proved |
 | `src/handshake/source_limit.rs` | not-exhaustive | ParallaXSources covers bounded permit admission/release, per-source caps, and the IPv6 /48 aggregate ceiling; timed eviction, arbitrary IP maps, and OS scheduling are not proved |
 | `src/handshake/transcript.rs` | not-exhaustive | transcript hash bytes |
 | `src/lib.rs` | not-exhaustive | crate root |
@@ -71,6 +72,7 @@ A new `src/**/*.rs` file fails `check` until it is added here.
 | `src/protocol/command.rs` | not-exhaustive | command codecs over unbounded records. ParallaXFragments covers all partitions of 1..3-byte PX1F payloads, two frames, and abstract reject classes; arbitrary bytes and PX1I caller reassembly are not proved |
 | `src/protocol/data.rs` | bounded-elsewhere | Kani checks record capacity, nonce-budget reservation, and poisoned-state rejection. ParallaXRecords covers parallel seal reservation, failure poison, and publication control; AEAD bodies and arbitrary record batches are not proved |
 | `src/protocol/mod.rs` | not-exhaustive | module wiring |
+| `src/protocol/mux_records.rs` | bounded-elsewhere | Kani checks that a frame cursor consumes exactly what it takes and that Data pieces stay positive and bounded. Whole batches are covered by a randomized round-trip test, not a proof |
 | `src/runtime_guard.rs` | not-exhaustive | OS user, group, and process role |
 | `src/secret_store.rs` | not-exhaustive | sealed secret files and the OS keystore |
 | `src/speed.rs` | not-exhaustive | timed byte transfer |

@@ -37,7 +37,9 @@ RUST_INPUTS = {
     "check_mldsa_buffers.py": {"src/crypto/mldsa/fips202.rs", "src/crypto/mldsa/polyvec.rs"},
     "check_mux_coalescing.py": {"src/handshake/server.rs"},
     # ENCODER_SCOPES contains observation labels, all evaluated on server.rs.
-    "check_mux_record_planning.py": {"src/bench.rs", "src/config.rs", "src/handshake/server.rs"},
+    "check_mux_record_planning.py": {
+        "src/bench.rs", "src/config.rs", "src/handshake/server.rs", "src/protocol/mux_records.rs",
+    },
     "check_mux_receipts.py": {"src/client/runtime.rs", "src/handshake/server.rs", "src/protocol/command.rs"},
     "check_replay_persistence.py": {"src/crypto/replay.rs"},
     "check_tls_drain.py": {"src/tls/safari27.rs"},

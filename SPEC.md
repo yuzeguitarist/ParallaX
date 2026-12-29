@@ -1543,10 +1543,28 @@ target sizes drawn from fixed bands:
   padded up to a `CONNECT_RECORD_SIZE_BANDS` target, so a tiny fixed-size control
   record does not stand out as a non-browser tell. Same random-band selection as
   CONNECT.
-- **Steady-state data.** Records are filled toward `MAX_TLS_RECORD_PAYLOAD`
-  (16384 plaintext) to mirror Safari's bulk-transfer record packing (one app
-  write → one record → one TCP segment in steady state; no `1/n−1` split, no
-  coalescing across records).
+- **Relay writes** (`traffic.tls_in_tls_shaping`, default on). One record per
+  write would show the lengths of the TLS records inside the tunnel. So the
+  reference cuts each relay write the way Safari (client) or the servers it
+  talked to (server) cut a burst of about the same length: it picks a recorded
+  burst at random from `src/bursts`, and the burst's longest record takes the
+  difference in length. Padding rides the §11.1 trailer; a record may be all
+  padding, but not a session's first one, which selects its mode (§9). A `MUX`
+  frame never spans two records, so `DATA` is split at record ends. The status
+  and the datagrams of a `PX1A` association are never split or joined, and
+  neither is any other frame. A write costs at most
+  `32 + len/32` bytes of padding, except when a stream opens: until a stream has
+  written 14 600 bytes in one direction (the initial TCP window of RFC 6928),
+  its writes may grow to any recorded burst that still fits in that window.
+  This hides the flights of a TLS handshake inside the tunnel and adds no round
+  trip. A write longer than every recording is bulk.
+- **Bulk data.** Records are filled toward `MAX_TLS_RECORD_PAYLOAD`
+  (16384 plaintext) to mirror Safari's bulk-transfer record packing (no
+  `1/n−1` split, no coalescing across records).
+- **Replies during a bulk download.** With `tls_in_tls_shaping` on, the receiver
+  of a mux carrier sends an empty padded record from time to time, as an HTTP/2
+  receiver sends `WINDOW_UPDATE`: the client one of 30 bytes for every 496 KiB
+  received (Safari 27.2), the server one of 26–108 bytes for every 64–256 KiB.
 
 CONNECT/control centers describe the TLS record payload length, already
 including the 18-byte data-record overhead; the outer TLS header adds 5 bytes.
@@ -1918,7 +1936,10 @@ capture a brief slice of the application's first bytes (a fixed **2 ms** window,
 `INITIAL_PAYLOAD_CAPTURE_TIMEOUT = Duration::from_millis(2)`, no jitter) to
 attach as the `initial_payload` 0-RTT data so the first request reaches the
 origin without an extra round trip. If no bytes arrive within the window the
-`CONNECT` is sent with an empty payload.
+`CONNECT` is sent with an empty payload. On a mux carrier the reference sends
+these bytes as the stream's first `DATA` frame right behind `OPEN` instead. That
+costs no round trip either, and `DATA` can be cut into records (§11.2) where
+`OPEN` cannot.
 
 ---
 

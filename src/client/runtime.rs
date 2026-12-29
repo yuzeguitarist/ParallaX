@@ -29,6 +29,7 @@ use tokio::{
 
 use crate::protocol::command::MUX_CARRIER_SUSPECT_AFTER;
 use crate::{
+    bursts::INITIAL_WINDOW,
     client::initial_payload,
     client::local::{DirectWriter, LocalReader, LocalWriter},
     client::socks::{self, SocksError},
@@ -45,6 +46,7 @@ use crate::{
     protocol::data::{
         max_plaintext_len, relay_read_buffer_len, DataRecordCodec, DataRecordError, SealedRecord,
     },
+    protocol::mux_records::{self, even_piece, MuxFrameCursor},
     tls::{
         record::{log_record_read, TlsRecordError, TlsRecordReader},
         safari27::{Safari27TlsCamouflage, Safari27TlsError, ServerCertVerifier},
@@ -1078,6 +1080,7 @@ impl ClientMuxUplink {
                 wake: WakeOnDrop(Arc::clone(&self.wake)),
             },
             ClientMuxStreamRx {
+                opening: INITIAL_WINDOW,
                 frames: rx,
                 _slot: slot,
             },
@@ -1090,6 +1093,8 @@ impl ClientMuxUplink {
 /// that frame, so the Open of the stream that comes next must not leave before it.
 struct ClientMuxStreamRx {
     frames: mpsc::Receiver<MuxFrame>,
+    /// What the stream has left of its [`INITIAL_WINDOW`].
+    opening: usize,
     _slot: Option<Arc<MuxStreamPermit>>,
 }
 
@@ -1302,6 +1307,11 @@ impl ClientMuxScheduler {
             }
         }
         None
+    }
+
+    fn openings(&mut self) -> impl Iterator<Item = (u32, &mut usize)> {
+        let queues = self.queues.iter_mut();
+        queues.map(|(stream_id, queue)| (*stream_id, &mut queue.opening))
     }
 
     fn is_finished(&self) -> bool {
@@ -2371,7 +2381,7 @@ where
         // whole connection: it bounds each session to `max_concurrent_streams`
         // substreams WITHOUT capping the client's total concurrent connections.
         let (mux, stream_permit) = mux_pool.acquire().await?;
-        let req = match connect_request.take() {
+        let mut req = match connect_request.take() {
             Some(existing) => existing,
             None => {
                 let initial_payload_cap =
@@ -2393,7 +2403,14 @@ where
             register_tx,
             ..
         } = &mux.carrier;
-        let connect_payload = req.encode()?;
+        // The application's first bytes follow in a Data frame of their own, which the
+        // writer can cut into records of any size. `Open` cannot be cut.
+        let connect_payload = ConnectRequest {
+            host: req.host.clone(),
+            port: req.port,
+            initial_payload: Vec::new(),
+        }
+        .encode()?;
 
         // Wait for BOTH writer and reader queue capacity before consuming
         // `local_write` or queuing `Open`: if a pooled session died before
@@ -2457,9 +2474,6 @@ where
             .into());
         }
 
-        // The application's first bytes are in `connect_payload` now; do not
-        // hold a second copy for as long as the stream lives.
-        drop(req);
         let stream_id = next_mux_stream_id(&mux.next_stream_id);
         let open_frame = MuxFrame {
             stream_id,
@@ -2468,6 +2482,16 @@ where
         };
         let stream_permit = Arc::new(stream_permit);
         let (frame_tx, data_rx) = uplink.new_byte_stream_channel(Some(Arc::clone(&stream_permit)));
+        if !req.initial_payload.is_empty() {
+            frame_tx
+                .try_reserve()
+                .expect("a new queue has room")
+                .send(MuxFrame {
+                    stream_id,
+                    kind: MuxFrameKind::Data,
+                    payload: std::mem::take(&mut req.initial_payload),
+                });
+        }
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (upload_abort_tx, upload_abort_rx) = oneshot::channel();
@@ -2979,7 +3003,7 @@ impl ClientUdpAssociation {
             Ok(permit) => {
                 permit.send(MuxFrame {
                     stream_id: self.stream_id,
-                    kind: MuxFrameKind::Data,
+                    kind: MuxFrameKind::Datagram,
                     payload: self.payload_pool.take_filled(datagram),
                 });
                 Ok(true)
@@ -3126,8 +3150,6 @@ async fn handle_local_connection_with_cid(
     let (initial_payload, (mut server, mut data_session)) =
         tokio::try_join!(initial_payload_fut, server_session_fut)?;
     session_abort.0 = None;
-    let initial_inner_tls_ch =
-        crate::traffic::TlsInTlsShaper::looks_like_tls_client_hello(&initial_payload);
     let connect_request = ConnectRequest {
         host: request.host,
         port: request.port,
@@ -3157,7 +3179,6 @@ async fn handle_local_connection_with_cid(
         chunk_size,
         cover: CoverTrafficProfile::from_config(traffic),
         tls_in_tls_shaping: traffic.tls_in_tls_shaping,
-        initial_inner_tls_ch,
         cid,
     }
     .run()
@@ -3749,7 +3770,6 @@ struct ClientRelay {
     chunk_size: usize,
     cover: CoverTrafficProfile,
     tls_in_tls_shaping: bool,
-    initial_inner_tls_ch: bool,
     cid: u64,
 }
 
@@ -3764,7 +3784,6 @@ impl ClientRelay {
             chunk_size,
             cover,
             tls_in_tls_shaping,
-            initial_inner_tls_ch,
             cid,
         } = self;
         let mut local_write = Some(local_write);
@@ -3775,9 +3794,6 @@ impl ClientRelay {
         let local_buf = vec![0_u8; aligned_buf_len];
         let (mut seal_to_server, open_from_server) = data_session.into_data_codecs();
         seal_to_server.set_tls_in_tls_shaping(tls_in_tls_shaping);
-        if initial_inner_tls_ch {
-            seal_to_server.note_initial_inner_tls_client_hello();
-        }
 
         // Shared idle backstop for the relay (main's DoS hardening). Without it a
         // server that goes silent (e.g. an on-path adversary holding the single
@@ -4750,7 +4766,7 @@ where
     let mut batch_plaintext = Vec::new();
     let mut deferred_read_error: Option<io::Error> = None;
     let mut feedback_rng = StdRng::from_entropy();
-    let mut bulk_feedback = BulkFeedbackCadence::new(&mut feedback_rng);
+    let mut bulk_feedback = BulkFeedbackCadence::new(true, &mut feedback_rng);
     let mut local_writes: HashMap<u32, ClientDownloadStream> = HashMap::new();
     let mut half_closed_uploads: HashMap<u32, oneshot::Sender<()>> = HashMap::new();
     let mut unanswered_opens: HashMap<u32, u64> = HashMap::new();
@@ -5056,7 +5072,7 @@ async fn dispatch_client_mux_frame(
 ) {
     use tokio::sync::mpsc::error::TrySendError;
     match frame.kind {
-        MuxFrameKind::Data => {
+        MuxFrameKind::Data | MuxFrameKind::Datagram => {
             if !frame.payload.is_empty() {
                 if let Some(stream) = local_writes.get_mut(&frame.stream_id) {
                     let mut payload = frame.payload;
@@ -5228,7 +5244,7 @@ where
             if timer.is_elapsed() {
                 health.clear_bulk_feedback();
                 let _ = bounded_client_mux_write(
-                    write_client_mux_frame(
+                    write_client_mux_frames_batched(
                         &mut server_write,
                         &mut seal_to_server,
                         MuxFrame {
@@ -5236,11 +5252,17 @@ where
                             kind: MuxFrameKind::Cover,
                             payload: Vec::new(),
                         },
+                        ClientMuxBatchState {
+                            scheduler: &mut scheduler,
+                            limits,
+                            // Nothing joins it: a cover write is no relay activity.
+                            max_bytes: 0,
+                            opens_session: !sent_first_frame,
+                        },
                         &mut rng,
                         &mut seal_scratch,
-                        cid,
-                        "client-mux-cover-writer",
-                        limits.parallel_aead,
+                        RelayWriteLog::new(cid, "client->server", "client-mux-cover-writer"),
+                        &payload_pool,
                     ),
                     stall,
                     &health,
@@ -5275,6 +5297,7 @@ where
                     scheduler: &mut scheduler,
                     limits,
                     max_bytes,
+                    opens_session: !sent_first_frame,
                 },
                 &mut rng,
                 &mut seal_scratch,
@@ -5431,38 +5454,12 @@ impl Drop for WriteInFlight<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn write_client_mux_frame<W, R>(
-    writer: &mut W,
-    codec: &mut DataRecordCodec,
-    frame: MuxFrame,
-    rng: &mut R,
-    scratch: &mut RelaySealScratch,
-    cid: u64,
-    task_name: &'static str,
-    parallel_aead: bool,
-) -> Result<(), ClientRuntimeError>
-where
-    W: LegWriter,
-    R: rand::Rng + rand::RngCore + rand::CryptoRng + ?Sized,
-{
-    let frame_payload = frame.encode()?;
-    write_client_data_records_chunked(
-        writer,
-        codec,
-        &frame_payload,
-        rng,
-        scratch,
-        RelayWriteLog::new(cid, "client->server", task_name),
-        parallel_aead,
-    )
-    .await
-}
-
 struct ClientMuxBatchState<'a> {
     scheduler: &'a mut ClientMuxScheduler,
     limits: ClientRelayLimits,
     max_bytes: usize,
+    /// Nothing has been written yet.
+    opens_session: bool,
 }
 
 /// Encodes and seals `first_frame` plus any immediately available frames from
@@ -5483,91 +5480,99 @@ where
     R: rand::Rng + rand::RngCore + rand::CryptoRng + ?Sized,
 {
     let max_plaintext_len = codec.max_plaintext_len();
-    if max_plaintext_len == 0 {
-        return Err(ClientRuntimeError::TlsRecord(
-            crate::tls::record::TlsRecordError::PayloadTooLarge(0),
-        ));
-    }
-
-    if !batch.limits.parallel_aead {
-        return encode_and_seal_client_mux_frames(
-            codec,
-            first_frame,
-            batch,
-            max_plaintext_len,
-            rng,
-            scratch,
-            payload_pool,
-        );
-    }
-
-    // Phase A: drain frames into frame-aligned plaintext records, tracking
-    // each record's length so the record boundaries are fixed before sealing.
-    scratch.plaintext_buf.clear();
-    scratch.record_lens.clear();
+    let RelaySealScratch {
+        records_buf,
+        plaintext_buf,
+        record_lens,
+        frames,
+        burst,
+        ..
+    } = scratch;
     let mut payload_bytes = first_frame.payload.len();
-    let mut record_plaintext_len = encode_client_mux_frame(
-        &mut scratch.plaintext_buf,
-        first_frame,
-        max_plaintext_len,
-        payload_pool,
-    )?;
-
-    let mut drained = 0;
-    while drained < batch.limits.frame_batch_limit && payload_bytes < batch.max_bytes {
+    frames.push(first_frame);
+    while frames.len() <= batch.limits.frame_batch_limit && payload_bytes < batch.max_bytes {
         let Some(frame) = batch.scheduler.next_frame() else {
             break;
         };
-        let frame_payload_len = frame.payload.len();
-        let frame_len = MuxFrame::encoded_len(frame_payload_len)?;
-        if record_plaintext_len + frame_len > max_plaintext_len {
-            scratch.record_lens.push(record_plaintext_len);
-            record_plaintext_len = 0;
-        }
-        record_plaintext_len += encode_client_mux_frame(
-            &mut scratch.plaintext_buf,
-            frame,
-            max_plaintext_len,
-            payload_pool,
-        )?;
-        payload_bytes += frame_payload_len;
-        drained += 1;
+        payload_bytes += frame.payload.len();
+        frames.push(frame);
     }
-    scratch.record_lens.push(record_plaintext_len);
 
-    // Phase B: seal every record with unchanged boundaries and sequence
-    // order; only the bulk path pays the crypto-pool dispatch cost.
-    scratch.records_buf.clear();
-    if batch.limits.parallel_seal(
-        codec,
-        scratch.record_lens.len(),
-        scratch.plaintext_buf.len(),
-    ) {
+    let mut cursor = MuxFrameCursor::default();
+    let batch_len = mux_records::frames_len(frames, cursor)?;
+    mux_records::cut_batch(codec, frames, batch.scheduler.openings(), rng, burst)?;
+    if batch.opens_session {
+        // The server takes the session's mode from its first record, so that one holds a
+        // frame. `burst` has the first size last.
+        let header_len = MuxFrame::encoded_len(0)?;
+        while burst.last().is_some_and(|&size| size < header_len) {
+            burst.pop();
+        }
+    }
+    // Only a bulk batch, whose records are full, pays the crypto-pool dispatch.
+    let parallel = burst.is_empty()
+        && batch.limits.parallel_seal(
+            codec,
+            batch_len.div_ceil(max_plaintext_len.max(1)),
+            batch_len,
+        );
+    records_buf.clear();
+    plaintext_buf.clear();
+    record_lens.clear();
+    while cursor.frame < frames.len() || !burst.is_empty() {
+        let size = mux_records::next_size(burst, frames, cursor, max_plaintext_len)?;
+        let out = if parallel {
+            &mut *plaintext_buf
+        } else {
+            &mut *records_buf
+        };
+        let record = (!parallel).then(|| codec.begin_record(out));
+        let len = match size {
+            Some(size) => mux_records::fill_record(
+                out,
+                frames,
+                &mut cursor,
+                size,
+                max_plaintext_len,
+                usize::min,
+            )?,
+            None => {
+                let max = max_plaintext_len;
+                mux_records::fill_record(out, frames, &mut cursor, max, max, even_piece)?
+            }
+        };
+        if len == 0 && size.is_none() {
+            let left = mux_records::frames_len(frames, cursor)?;
+            return Err(ClientRuntimeError::TlsRecord(
+                crate::tls::record::TlsRecordError::PayloadTooLarge(left),
+            ));
+        }
+        if let Some(record) = record {
+            let pad = size.map_or(0, |size| size.saturating_sub(len));
+            codec
+                .finish_record_extra_padded(record, pad, rng, out)
+                .map_err(ClientHandshakeError::from)?;
+        }
+        record_lens.push(len);
+    }
+    if parallel {
         codec
             .seal_records_into_parallel(
                 parallel::global(),
-                &scratch.plaintext_buf,
-                &scratch.record_lens,
+                plaintext_buf,
+                record_lens,
                 rng,
-                &mut scratch.records_buf,
+                records_buf,
             )
             .map_err(ClientHandshakeError::from)?;
-    } else {
-        codec
-            .seal_records_into(
-                &scratch.plaintext_buf,
-                &scratch.record_lens,
-                rng,
-                &mut scratch.records_buf,
-            )
-            .map_err(ClientHandshakeError::from)?;
+    }
+    for frame in frames.drain(..) {
+        payload_pool.put(frame.payload);
     }
     Ok(())
 }
 
-/// Encodes, seals, and writes one batch of client mux frames (used by tests to
-/// verify record framing directly without the writer loop).
-#[cfg(test)]
+/// Encodes, seals, and writes one batch of client mux frames.
 #[allow(clippy::too_many_arguments)]
 async fn write_client_mux_frames_batched<W, R>(
     writer: &mut W,
@@ -5587,57 +5592,6 @@ where
     log_outer_write_batch(log, &scratch.record_lens, &scratch.records_buf);
     writer.write_records(scratch.records_buf.as_slice()).await?;
     scratch.records_buf.clear();
-    Ok(())
-}
-
-/// The batch step of [`seal_client_mux_frames_batched`] for a profile that never
-/// uses the crypto pool. Frames are encoded into the outgoing records and sealed
-/// there, so no plaintext batch is staged first. Frames, record boundaries, and
-/// record order are the same.
-#[allow(clippy::too_many_arguments)]
-fn encode_and_seal_client_mux_frames<R>(
-    codec: &mut DataRecordCodec,
-    first_frame: MuxFrame,
-    batch: ClientMuxBatchState<'_>,
-    max_plaintext_len: usize,
-    rng: &mut R,
-    scratch: &mut RelaySealScratch,
-    payload_pool: &MuxPayloadPool,
-) -> Result<(), ClientRuntimeError>
-where
-    R: rand::Rng + rand::RngCore + rand::CryptoRng + ?Sized,
-{
-    let records = &mut scratch.records_buf;
-    records.clear();
-    scratch.record_lens.clear();
-    let mut record = codec.begin_record(records);
-    let mut payload_bytes = first_frame.payload.len();
-    let mut record_plaintext_len =
-        encode_client_mux_frame(records, first_frame, max_plaintext_len, payload_pool)?;
-    let mut drained = 0;
-    while drained < batch.limits.frame_batch_limit && payload_bytes < batch.max_bytes {
-        let Some(frame) = batch.scheduler.next_frame() else {
-            break;
-        };
-        let frame_payload_len = frame.payload.len();
-        let frame_len = MuxFrame::encoded_len(frame_payload_len)?;
-        if record_plaintext_len + frame_len > max_plaintext_len {
-            codec
-                .finish_record(record, rng, records)
-                .map_err(ClientHandshakeError::from)?;
-            scratch.record_lens.push(record_plaintext_len);
-            record = codec.begin_record(records);
-            record_plaintext_len = 0;
-        }
-        record_plaintext_len +=
-            encode_client_mux_frame(records, frame, max_plaintext_len, payload_pool)?;
-        payload_bytes += frame_payload_len;
-        drained += 1;
-    }
-    codec
-        .finish_record(record, rng, records)
-        .map_err(ClientHandshakeError::from)?;
-    scratch.record_lens.push(record_plaintext_len);
     Ok(())
 }
 
@@ -5661,23 +5615,6 @@ fn log_outer_write_batch(log: RelayWriteLog, record_lens: &[usize], records_buf:
         );
         offset += header.total_len;
     }
-}
-
-fn encode_client_mux_frame(
-    out: &mut Vec<u8>,
-    frame: MuxFrame,
-    max_plaintext_len: usize,
-    payload_pool: &MuxPayloadPool,
-) -> Result<usize, ClientRuntimeError> {
-    let frame_len = MuxFrame::encoded_len(frame.payload.len())?;
-    if frame_len > max_plaintext_len {
-        return Err(ClientRuntimeError::TlsRecord(
-            crate::tls::record::TlsRecordError::PayloadTooLarge(frame_len),
-        ));
-    }
-    frame.encode_into(out)?;
-    payload_pool.put(frame.payload);
-    Ok(frame_len)
 }
 
 async fn send_mux_frame(
@@ -5794,6 +5731,10 @@ struct RelaySealScratch {
     /// boundaries.
     plaintext_buf: Vec<u8>,
     record_lens: Vec<usize>,
+    /// The batch being written.
+    frames: Vec<MuxFrame>,
+    /// Sizes of the records still to fill, last one first.
+    burst: Vec<usize>,
 }
 
 impl RelaySealScratch {
@@ -5803,6 +5744,8 @@ impl RelaySealScratch {
             records: Vec::new(),
             plaintext_buf: Vec::with_capacity(capacity),
             record_lens: Vec::new(),
+            frames: Vec::new(),
+            burst: Vec::new(),
         }
     }
 }
@@ -8172,6 +8115,7 @@ mod tests {
                         scheduler: &mut scheduler,
                         limits,
                         max_bytes: usize::MAX,
+                        opens_session: true,
                     },
                     &mut rng,
                     &mut scratch,
@@ -8195,18 +8139,22 @@ mod tests {
         }
         assert!(outputs[0].len() > 4);
         assert!(outputs[0] == outputs[1]);
-        let mut seen = 0;
+        let mut received = vec![Vec::new(); lens.len()];
         for (_, plaintext) in &outputs[1] {
             let mut frames = plaintext.as_slice();
             while !frames.is_empty() {
                 let (frame, used) = MuxFrame::decode_ref_prefix(frames).unwrap();
-                assert_eq!(frame.payload.len(), lens[seen]);
-                seen += 1;
-                assert_eq!(frame.stream_id as usize, seen);
+                received[frame.stream_id as usize - 1].extend_from_slice(frame.payload);
                 frames = &frames[used..];
             }
         }
-        assert_eq!(seen, lens.len());
+        for (i, len) in lens.into_iter().enumerate() {
+            assert!(
+                received[i] == vec![i as u8; len],
+                "stream {} changed",
+                i + 1
+            );
+        }
     }
 
     /// H-2: the SHARED per-session mux reader must tear down on an idle backstop, so
@@ -9828,6 +9776,24 @@ mod tests {
                 .expect("association open");
             assert_eq!(&buf[..len], datagram, "datagram boundaries survive the mux");
         }
+        // Datagrams that wait in the same queue must not be cut or joined there. Some
+        // may be dropped, as on any UDP path.
+        for round in 0..20 {
+            for len in 1..=16 {
+                let _ = association.send(&vec![round; len * 70]);
+            }
+            while let Ok(received) =
+                timeout(Duration::from_millis(100), association.recv(&mut buf)).await
+            {
+                let len = received.expect("association open");
+                assert!(
+                    len % 70 == 0 && len <= 16 * 70,
+                    "{len} bytes were never sent"
+                );
+                assert!(buf[..len].iter().all(|&byte| byte == round));
+            }
+        }
+        let (inbound, outbound) = association.dropped();
         let max = association.max_datagram_len();
         assert_eq!(
             association.send(&vec![0_u8; max + 1]),
@@ -9838,7 +9804,7 @@ mod tests {
             Ok(false),
             "empty datagrams are not framed"
         );
-        assert_eq!(association.dropped(), (0, 2));
+        assert_eq!(association.dropped(), (inbound, outbound + 2));
         association.close().await;
 
         pool.shutdown().await;
@@ -11325,7 +11291,12 @@ mod tests {
         let decoded = ConnectRequest::decode(&open.payload).unwrap();
         assert_eq!(decoded.host, "target.invalid");
         assert_eq!(decoded.port, 443);
-        assert_eq!(decoded.initial_payload, b"first-flight-bytes");
+        let first = timeout(Duration::from_secs(2), live_frames.recv_next())
+            .await
+            .expect("retry must send the bytes it already read")
+            .unwrap();
+        assert_eq!(first.kind, MuxFrameKind::Data);
+        assert_eq!(first.payload, b"first-flight-bytes");
         assert!(
             dead_frames.try_recv_next().is_none(),
             "dead pooled carrier must receive zero frames"
@@ -11787,6 +11758,9 @@ mod tests {
         };
         let open = frames.recv_next().await.unwrap();
         assert_eq!(open.kind, MuxFrameKind::Open);
+        let request = frames.recv_next().await.unwrap();
+        assert_eq!(request.kind, MuxFrameKind::Data);
+        assert_eq!(request.payload, b"req");
         // Upload reaches EOF and sends Fin right as download completes with Fin
         // and carrier closes simultaneously.
         let fin = frames.recv_next().await.unwrap();
@@ -12044,6 +12018,7 @@ mod tests {
                 scheduler: &mut scheduler,
                 limits: ClientRelayLimits::STANDARD,
                 max_bytes: usize::MAX,
+                opens_session: true,
             },
             &mut rng,
             &mut scratch,
@@ -12528,6 +12503,101 @@ mod tests {
         server_task.abort();
     }
 
+    /// The server takes the session's mode from its first record (SPEC §9), so that one
+    /// must carry the `Open` whatever the cut.
+    #[test]
+    fn a_shaped_session_starts_with_its_open() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut scratch = RelaySealScratch::default();
+        let pool = MuxPayloadPool::new(16 * 1024, 4);
+        for _ in 0..20_000 {
+            let codec = || {
+                DataRecordCodec::new(
+                    crate::crypto::session::AeadCodec::new([0x11; 32], [0x22; 12]),
+                    crate::traffic::PaddingProfile::new(0, 0).unwrap(),
+                    crate::protocol::data::CLIENT_TO_SERVER_AAD,
+                )
+            };
+            let mut seal = codec();
+            seal.set_tls_in_tls_shaping(true);
+            let (_uplink, mut scheduler) = client_mux_uplink(8, 8);
+            let open = MuxFrame {
+                stream_id: 1,
+                kind: MuxFrameKind::Open,
+                payload: vec![7; rng.gen_range(9..300)],
+            };
+            let batch = ClientMuxBatchState {
+                scheduler: &mut scheduler,
+                limits: ClientRelayLimits::CONSTRAINED,
+                max_bytes: usize::MAX,
+                opens_session: true,
+            };
+            seal_client_mux_frames_batched(&mut seal, open, batch, &mut rng, &mut scratch, &pool)
+                .unwrap();
+            let wire = scratch.records_buf.as_slice();
+            let len = crate::tls::record::parse_header(wire).unwrap().total_len;
+            let first = codec().open(&wire[..len]).unwrap();
+            let (frame, _) = MuxFrame::decode_ref_prefix(&first).expect("a frame");
+            assert_eq!(frame.kind, MuxFrameKind::Open);
+        }
+    }
+
+    /// Cover frames travel among shaped records, so they too must arrive in one piece.
+    #[tokio::test(start_paused = true)]
+    async fn client_cover_frames_arrive_whole() {
+        struct ChannelWriter(mpsc::Sender<Vec<u8>>);
+        impl LegWriter for ChannelWriter {
+            async fn write_records(&mut self, bytes: &[u8]) -> io::Result<()> {
+                self.0.send(bytes.to_vec()).await.map_err(io::Error::other)
+            }
+            async fn shutdown(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let codec = || {
+            DataRecordCodec::new(
+                crate::crypto::session::AeadCodec::new([0x11; 32], [0x22; 12]),
+                crate::traffic::PaddingProfile::new(0, 64).unwrap(),
+                crate::protocol::data::CLIENT_TO_SERVER_AAD,
+            )
+        };
+        let mut seal = codec();
+        seal.set_tls_in_tls_shaping(true);
+        let mut open = codec();
+        let cover = CoverTrafficProfile::from_config(TrafficConfig {
+            cover_min_interval_ms: 50,
+            cover_max_interval_ms: 60,
+            ..TrafficConfig::default()
+        });
+        let (written_tx, mut written) = mpsc::channel(1);
+        let (_uplink, scheduler) = client_mux_uplink(8, 8);
+        let writer = tokio::spawn(client_mux_writer_loop(
+            ChannelWriter(written_tx),
+            seal,
+            scheduler,
+            cover,
+            999,
+            MuxPayloadPool::new(16 * 1024, 4),
+            Arc::new(MuxCarrierHealth::with_bulk_feedback(true)),
+            Duration::from_secs(5),
+            ClientRelayLimits::STANDARD,
+        ));
+        for _ in 0..2_000 {
+            let records = written.recv().await.expect("the writer runs");
+            let mut rest = records.as_slice();
+            let mut frames = Vec::new();
+            while !rest.is_empty() {
+                let len = crate::tls::record::parse_header(rest).unwrap().total_len;
+                let plain = open.open(&rest[..len]).unwrap();
+                frames.extend(MuxFrame::decode_all(&plain).expect("whole frames"));
+                rest = &rest[len..];
+            }
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].kind, MuxFrameKind::Cover);
+        }
+        writer.abort();
+    }
+
     #[tokio::test]
     async fn client_mux_bulk_feedback_is_post_open_safari_sized_and_never_bumps_activity() {
         struct DuplexLegWriter(tokio::io::DuplexStream);
@@ -12603,9 +12673,13 @@ mod tests {
         let first_pt = server_open.open(&first_rec).unwrap();
         let (first_frame, _) = MuxFrame::decode_ref_prefix(&first_pt).unwrap();
         assert_eq!(first_frame.kind, MuxFrameKind::Open);
+        // The cut may have put more records behind the `Open`, all of them padding.
+        while let Ok(more) = timeout(Duration::from_millis(50), reader.read_record()).await {
+            assert!(server_open.open(&more.unwrap()).unwrap().is_empty());
+        }
 
         // 3) Freeze activity clock far in the past, trigger feedback, and verify:
-        //    (a) emitted record is exact Safari C2S H2 control size ({30,44,47,53,98}),
+        //    (a) emitted record has the size of Safari's `WINDOW_UPDATE`,
         //    (b) decrypts cleanly to empty plaintext (&[]), and
         //    (c) relay_activity is NOT bumped!
         health.relay_activity.store(1234, Ordering::SeqCst);
@@ -12615,10 +12689,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let fb_payload_len = fb_rec.len() - crate::tls::record::TLS_HEADER_LEN;
-        assert!(
-            [30, 44].contains(&fb_payload_len),
-            "unexpected C2S feedback payload len {fb_payload_len}"
-        );
+        assert_eq!(fb_payload_len, 30);
         let fb_pt = server_open.open(&fb_rec).unwrap();
         assert!(
             fb_pt.is_empty(),

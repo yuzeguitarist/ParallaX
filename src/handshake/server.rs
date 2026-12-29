@@ -33,6 +33,7 @@ use super::transcript::{hrr_transcript_hash, transcript_hash};
 use crate::protocol::command::MUX_CARRIER_SUSPECT_AFTER;
 
 use crate::{
+    bursts::INITIAL_WINDOW,
     config::{
         decode_base64_secret, decode_key32_secret, AllowedTarget, Config, ConfigError,
         DataAeadPolicy, Mode, Nat64Prefix, SecretSource, ServerConfig, TcpMuxRecordProfile,
@@ -69,6 +70,7 @@ use crate::{
             max_plaintext_len, relay_read_buffer_len, DataRecordCodec, DataRecordError,
             SealedRecord, CLIENT_TO_SERVER_AAD, SERVER_TO_CLIENT_AAD,
         },
+        mux_records::{self, even_piece, MuxFrameCursor},
     },
     tls::{
         client_hello::parse_client_hello,
@@ -4808,6 +4810,8 @@ enum QueuedDownlinkControl {
 /// admission guard until the queue is drained/closed, purged, or dropped.
 struct RegisteredMuxQueue {
     rx: mpsc::Receiver<Charged<MuxFrame>>,
+    /// What the substream has left of its [`INITIAL_WINDOW`].
+    opening: usize,
     _retained: Option<RetainedQueueGuard>,
 }
 
@@ -4965,7 +4969,7 @@ impl ServerMuxStreamTx {
             .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
         if matches!(
             kind,
-            MuxFrameKind::Data | MuxFrameKind::Fin | MuxFrameKind::Reset
+            MuxFrameKind::Data | MuxFrameKind::Datagram | MuxFrameKind::Fin | MuxFrameKind::Reset
         ) {
             claim_mux_publication(&self.first_publication);
         }
@@ -5054,7 +5058,7 @@ impl ServerMuxStreamTx {
         claim_mux_publication(&self.first_publication);
         let frame = MuxFrame {
             stream_id: self.stream_id,
-            kind: MuxFrameKind::Data,
+            kind: MuxFrameKind::Datagram,
             payload: payload_pool.take_filled(datagram),
         };
         permit.send(Charged::new(frame, Some(charge)));
@@ -5122,6 +5126,7 @@ impl ServerMuxScheduler {
                     stream_id,
                     RegisteredMuxQueue {
                         rx,
+                        opening: INITIAL_WINDOW,
                         _retained: Some(guard),
                     },
                 );
@@ -5145,6 +5150,7 @@ impl ServerMuxScheduler {
                     stream_id,
                     RegisteredMuxQueue {
                         rx,
+                        opening: INITIAL_WINDOW,
                         _retained: None,
                     },
                 );
@@ -5224,6 +5230,11 @@ impl ServerMuxScheduler {
             self.queues.push_back((stream_id, queue));
         }
         None
+    }
+
+    fn openings(&mut self) -> impl Iterator<Item = (u32, &mut usize)> {
+        let queues = self.queues.iter_mut();
+        queues.map(|(stream_id, queue)| (*stream_id, &mut queue.opening))
     }
 
     /// The reader is gone and everything it and the substreams queued is written.
@@ -5713,7 +5724,7 @@ where
 {
     let mut streams = ServerMuxStreams::new();
     let mut feedback_rng = StdRng::from_entropy();
-    let mut bulk_feedback = BulkFeedbackCadence::new(&mut feedback_rng);
+    let mut bulk_feedback = BulkFeedbackCadence::new(false, &mut feedback_rng);
     for mut frame in first_frames {
         if frame.kind != MuxFrameKind::Cover {
             bump_relay_activity(&activity);
@@ -5920,7 +5931,7 @@ async fn process_server_mux_frame(
                     downlink
                         .send_control(DownlinkControl::Frame(MuxFrame {
                             stream_id: frame.stream_id,
-                            kind: MuxFrameKind::Data,
+                            kind: MuxFrameKind::Datagram,
                             payload: UdpAssociateStatus::Refused.encode().to_vec(),
                         }))
                         .await?;
@@ -6004,7 +6015,7 @@ async fn process_server_mux_frame(
             streams.uploads.insert(stream_id, upload_tx);
             streams.tasks.insert(stream_id, handle);
         }
-        MuxFrameKind::Data => {
+        MuxFrameKind::Data | MuxFrameKind::Datagram => {
             if !frame.payload.is_empty() {
                 use tokio::sync::mpsc::error::TrySendError;
                 // Route to the substream's upload channel with a NON-BLOCKING
@@ -6288,7 +6299,7 @@ async fn server_mux_udp_task(
                 tracing::debug!(cid = ctx.cid, stream_id, "UDP associate target refused");
                 let _ = downlink
                     .send(
-                        MuxFrameKind::Data,
+                        MuxFrameKind::Datagram,
                         UdpAssociateStatus::Refused.encode().to_vec(),
                     )
                     .await;
@@ -6298,7 +6309,7 @@ async fn server_mux_udp_task(
         };
         if downlink
             .send(
-                MuxFrameKind::Data,
+                MuxFrameKind::Datagram,
                 UdpAssociateStatus::Accepted.encode().to_vec(),
             )
             .await
@@ -6677,27 +6688,30 @@ where
 
     loop {
         if cover.is_enabled() && cover_sleep.is_elapsed() {
-            match timeout(
-                write_stall,
-                write_server_mux_frame(
-                    client_write,
-                    &mut server_seal,
-                    MuxFrame {
-                        stream_id: 0,
-                        kind: MuxFrameKind::Cover,
-                        payload: Vec::new(),
-                    },
-                    &mut rng,
-                    &mut seal_scratch,
-                    cid,
-                    "server-mux-cover-writer",
-                ),
+            batch.push(MuxFrame {
+                stream_id: 0,
+                kind: MuxFrameKind::Cover,
+                payload: Vec::new(),
+            });
+            mux_records::cut_batch(
+                &server_seal,
+                &batch,
+                downlink.openings(),
+                &mut rng,
+                &mut seal_scratch.burst,
+            )?;
+            write_server_mux_frames_planned(
+                client_write,
+                &mut server_seal,
+                &mut batch,
+                &mut rng,
+                &mut seal_scratch,
+                RelayWriteLog::new(cid, "server->client", "server-mux-cover-writer"),
+                &payload_pool,
+                &mut record_budget,
+                (write_stall, None),
             )
-            .await
-            {
-                Ok(res) => res?,
-                Err(_) => return Err(shed_mux_writer_on_stalled_client(cid)),
-            }
+            .await?;
             cover_sleep
                 .as_mut()
                 .reset(Instant::now() + cover.sample_interval(&mut rng));
@@ -6746,6 +6760,15 @@ where
         }
 
         downlink.clear_bulk_feedback();
+        if record_profile == TcpMuxRecordProfile::Off {
+            mux_records::cut_batch(
+                &server_seal,
+                &batch,
+                downlink.openings(),
+                &mut rng,
+                &mut seal_scratch.burst,
+            )?;
+        }
         let waited = write_server_mux_frames_planned(
             client_write,
             &mut server_seal,
@@ -6774,31 +6797,6 @@ fn shed_mux_writer_on_stalled_client(cid: u64) -> HandshakeServerError {
         "server mux client-write idle backstop elapsed; shedding session"
     );
     HandshakeServerError::Timeout
-}
-
-async fn write_server_mux_frame<W, R>(
-    writer: &mut W,
-    codec: &mut DataRecordCodec,
-    frame: MuxFrame,
-    rng: &mut R,
-    scratch: &mut RelaySealScratch,
-    cid: u64,
-    task_name: &'static str,
-) -> Result<(), HandshakeServerError>
-where
-    W: LegWriter,
-    R: Rng + rand::RngCore + ?Sized,
-{
-    let frame_payload = frame.encode()?;
-    write_server_data_records_chunked(
-        writer,
-        codec,
-        &frame_payload,
-        rng,
-        scratch,
-        RelayWriteLog::new(cid, "server->client", task_name),
-    )
-    .await
 }
 
 /// Emits one decode-transparent empty-plaintext outer TLS record sized to an
@@ -6878,34 +6876,6 @@ impl MuxRecordBudget {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct MuxFrameCursor {
-    frame: usize,
-    offset: usize,
-}
-
-impl MuxFrameCursor {
-    fn advance(&mut self, payload_len: usize, take: usize) {
-        self.offset += take;
-        if self.offset == payload_len {
-            self.frame += 1;
-            self.offset = 0;
-        }
-    }
-}
-
-/// A generic capacity rule: split an at-most-half-full final tail evenly over
-/// the final two pieces. No producer/packet length or handshake bucket is used.
-fn mux_record_data_piece_len(remaining: usize, capacity: usize) -> usize {
-    if remaining <= capacity {
-        remaining
-    } else if remaining - capacity <= capacity / 2 {
-        remaining.div_ceil(2)
-    } else {
-        capacity
-    }
-}
-
 /// Exact padding is confined to the explicit profile's records containing real
 /// Data. Off still uses its normal codec padding; control-only records are not
 /// inflated. Return both the suffix length and checked TLS wire length.
@@ -6931,59 +6901,6 @@ fn mux_record_padding_plan(
         return None;
     }
     Some((pad, tls_len.checked_add(TLS_HEADER_LEN)?))
-}
-
-fn ready_mux_data_run(
-    frames: &[MuxFrame],
-    cursor: MuxFrameCursor,
-) -> Result<(usize, usize), MuxFrameError> {
-    let stream_id = frames[cursor.frame].stream_id;
-    let mut end = cursor.frame;
-    let mut bytes = 0usize;
-    while let Some(frame) = frames.get(end) {
-        if frame.kind != MuxFrameKind::Data || frame.stream_id != stream_id {
-            break;
-        }
-        let offset = if end == cursor.frame {
-            cursor.offset
-        } else {
-            0
-        };
-        bytes = bytes
-            .checked_add(frame.payload.len() - offset)
-            .ok_or(MuxFrameError::PayloadTooLong)?;
-        end += 1;
-    }
-    Ok((end, bytes))
-}
-
-fn encode_mux_data_piece(
-    out: &mut Vec<u8>,
-    frames: &[MuxFrame],
-    cursor: &mut MuxFrameCursor,
-    mut remaining: usize,
-) -> Result<(), MuxFrameError> {
-    let stream_id = frames[cursor.frame].stream_id;
-    let payload_len = u32::try_from(remaining).map_err(|_| MuxFrameError::PayloadTooLong)?;
-    MuxFrame::encode_borrowed_into(stream_id, MuxFrameKind::Data, &[], out)?;
-    let header_end = out.len();
-    while remaining > 0 {
-        let frame = frames
-            .get(cursor.frame)
-            .ok_or(MuxFrameError::InvalidPayloadLength)?;
-        if frame.kind != MuxFrameKind::Data || frame.stream_id != stream_id {
-            return Err(MuxFrameError::InvalidPayloadLength);
-        }
-        let available = frame.payload.len() - cursor.offset;
-        let take = remaining.min(available);
-        out.extend_from_slice(&frame.payload[cursor.offset..cursor.offset + take]);
-        remaining -= take;
-        cursor.advance(frame.payload.len(), take);
-    }
-    // The final four bytes of the validated mux header carry its payload length.
-    out[header_end - 4..header_end].copy_from_slice(&payload_len.to_be_bytes());
-    crate::process_hardening::exclude_transient_from_core_dump("mux_frame.payload", out.as_slice());
-    Ok(())
 }
 
 fn mux_record_capacity_error(len: usize) -> HandshakeServerError {
@@ -7027,40 +6944,6 @@ mod mux_record_proofs {
         }
     }
 
-    // Actual production arithmetic/state transitions. These do not model Tokio,
-    // AEAD, OS writes or the complete encoder; wire-order tests cover encoding.
-    #[kani::proof]
-    fn data_piece_is_bounded_positive_and_balances_the_final_pair() {
-        let remaining: usize = kani::any();
-        let capacity: usize = kani::any();
-        kani::assume(remaining > 0 && capacity > 0);
-        let take = mux_record_data_piece_len(remaining, capacity);
-        assert!(take > 0 && take <= remaining && take <= capacity);
-        if remaining > capacity && remaining - capacity <= capacity / 2 {
-            assert!(take.abs_diff(remaining - take) <= 1);
-        }
-    }
-
-    #[kani::proof]
-    fn cursor_consumes_exactly_the_selected_prefix_without_skipping_frames() {
-        let frame: usize = kani::any();
-        let offset: usize = kani::any();
-        let payload_len: usize = kani::any();
-        let remaining: usize = kani::any();
-        kani::assume(frame < usize::MAX && offset <= payload_len && remaining > 0);
-        let take = remaining.min(payload_len - offset);
-        let mut cursor = MuxFrameCursor { frame, offset };
-        cursor.advance(payload_len, take);
-        if offset + take == payload_len {
-            assert_eq!(cursor.frame, frame + 1);
-            assert_eq!(cursor.offset, 0);
-        } else {
-            assert_eq!(cursor.frame, frame);
-            assert_eq!(cursor.offset, offset + take);
-            assert!(cursor.offset > offset && cursor.offset < payload_len);
-        }
-    }
-
     #[kani::proof]
     fn profile_plaintext_budget_stays_inside_codec_and_outer_record_limits() {
         let profile = if kani::any() {
@@ -7088,6 +6971,8 @@ mod mux_record_proofs {
 /// Consume only the scheduler's already-ready batch. Original payloads remain
 /// owned by `frames`; the cursor borrows slices, never allocates a Vec per piece.
 /// At most 64 complete plaintext records are staged before a seal/write.
+/// `scratch.burst` holds the record sizes [`mux_records::cut_batch`] chose for this
+/// batch; where it is empty records are filled up to the budget.
 fn plan_ready_mux_records(
     frames: &[MuxFrame],
     cursor: &mut MuxFrameCursor,
@@ -7097,10 +6982,25 @@ fn plan_ready_mux_records(
 ) -> Result<(), HandshakeServerError> {
     scratch.plaintext_buf.clear();
     scratch.record_lens.clear();
-    scratch.exact_pad_lens.clear();
+    scratch.pad_lens.clear();
     let mut window_wire_bytes = 0usize;
-    let header_len = MuxFrame::encoded_len(0)?;
-    while cursor.frame < frames.len() && scratch.record_lens.len() < SERVER_MUX_FRAME_BATCH_LIMIT {
+    while (cursor.frame < frames.len() || !scratch.burst.is_empty())
+        && scratch.record_lens.len() < SERVER_MUX_FRAME_BATCH_LIMIT
+    {
+        if let Some(size) = mux_records::next_size(&mut scratch.burst, frames, *cursor, codec_max)?
+        {
+            let len = mux_records::fill_record(
+                &mut scratch.plaintext_buf,
+                frames,
+                cursor,
+                size,
+                codec_max,
+                usize::min,
+            )?;
+            scratch.record_lens.push(len);
+            scratch.pad_lens.push(size.saturating_sub(len));
+            continue;
+        }
         let limit = budget.plaintext_limit(codec_max);
         if budget.profile == TcpMuxRecordProfile::CloudflareDynamic {
             // Conservative experiment policy: even fast links use <=64KiB
@@ -7115,47 +7015,22 @@ fn plan_ready_mux_records(
                 break;
             }
         }
-        let record_start = scratch.plaintext_buf.len();
-        let mut has_positive_data = false;
-        while cursor.frame < frames.len() {
-            let used = scratch.plaintext_buf.len() - record_start;
-            let room = limit - used;
-            let frame = &frames[cursor.frame];
-            if frame.kind == MuxFrameKind::Data {
-                let (run_end, run_bytes) = ready_mux_data_run(frames, *cursor)?;
-                if run_bytes > 0 {
-                    if room <= header_len {
-                        if used == 0 {
-                            return Err(mux_record_capacity_error(header_len + 1));
-                        }
-                        break;
-                    }
-                    has_positive_data = true;
-                    let take = mux_record_data_piece_len(run_bytes, room - header_len);
-                    encode_mux_data_piece(&mut scratch.plaintext_buf, frames, cursor, take)?;
-                    if take < run_bytes {
-                        break;
-                    }
-                    // Empty Data ACKs adjacent to real data share that Data frame.
-                    cursor.frame = run_end;
-                    cursor.offset = 0;
-                    continue;
-                }
-            }
-            let frame_len = MuxFrame::encoded_len(frame.payload.len())?;
-            if frame_len > limit {
-                return Err(mux_record_capacity_error(frame_len));
-            }
-            if frame_len > room {
-                break;
-            }
-            frame.encode_into(&mut scratch.plaintext_buf)?;
-            cursor.frame += 1;
+        let first = *cursor;
+        let len = mux_records::fill_record(
+            &mut scratch.plaintext_buf,
+            frames,
+            cursor,
+            limit,
+            limit,
+            even_piece,
+        )?;
+        if len == 0 {
+            return Err(mux_record_capacity_error(mux_records::frames_len(
+                frames, *cursor,
+            )?));
         }
-        let len = scratch.plaintext_buf.len() - record_start;
-        if len == 0 || len > limit {
-            return Err(mux_record_capacity_error(len));
-        }
+        let has_positive_data =
+            mux_records::data_before(frames, *cursor) > mux_records::data_before(frames, first);
         let (pad, wire_len) =
             mux_record_padding_plan(budget.profile, has_positive_data, len, limit)
                 .ok_or_else(|| mux_record_capacity_error(len))?;
@@ -7164,8 +7039,8 @@ fn plan_ready_mux_records(
                 .checked_add(wire_len)
                 .filter(|&bytes| bytes <= SERVER_MUX_FAIR_BATCH_BYTES)
                 .ok_or_else(|| mux_record_capacity_error(usize::MAX))?;
-            scratch.exact_pad_lens.push(pad);
         }
+        scratch.pad_lens.push(pad);
         scratch.record_lens.push(len);
         budget.records_sent = budget.records_sent.saturating_add(1);
     }
@@ -7188,6 +7063,7 @@ where
     R: Rng + rand::RngCore + ?Sized,
 {
     let mut budget = MuxRecordBudget::new(TcpMuxRecordProfile::Off);
+    mux_records::cut_batch(codec, frames, std::iter::empty(), rng, &mut scratch.burst)?;
     write_server_mux_frames_planned(
         writer,
         codec,
@@ -7202,6 +7078,8 @@ where
     .await
 }
 
+/// Writes `frames` as `scratch.burst` was cut by [`mux_records::cut_batch`], or in full
+/// records where it is empty.
 #[allow(clippy::too_many_arguments)]
 async fn write_server_mux_frames_planned<W, R>(
     writer: &mut W,
@@ -7231,7 +7109,8 @@ where
 
     let mut cursor = MuxFrameCursor::default();
     let mut waited = Duration::ZERO;
-    while cursor.frame < frames.len() {
+    while cursor.frame < frames.len() || !scratch.burst.is_empty() {
+        let shaped = !scratch.burst.is_empty();
         let mut planned_budget = budget.for_write(Instant::now());
         plan_ready_mux_records(
             frames,
@@ -7245,7 +7124,15 @@ where
             codec.seal_records_into_exact_padded(
                 &scratch.plaintext_buf,
                 &scratch.record_lens,
-                &scratch.exact_pad_lens,
+                &scratch.pad_lens,
+                rng,
+                &mut scratch.records_buf,
+            )?;
+        } else if shaped {
+            codec.seal_records_into_extra_padded(
+                &scratch.plaintext_buf,
+                &scratch.record_lens,
+                &scratch.pad_lens,
                 rng,
                 &mut scratch.records_buf,
             )?;
@@ -8400,8 +8287,10 @@ pub(crate) struct RelaySealScratch {
     /// boundaries.
     plaintext_buf: Vec<u8>,
     record_lens: Vec<usize>,
-    /// Allocates only when the explicit CF experiment records its pad plan.
-    exact_pad_lens: Vec<usize>,
+    /// Padding of each record, beside what the codec's profile adds.
+    pad_lens: Vec<usize>,
+    /// Sizes of the records still to fill, see `plan_ready_mux_records`.
+    burst: Vec<usize>,
 }
 
 impl RelaySealScratch {
@@ -8411,7 +8300,8 @@ impl RelaySealScratch {
             records: Vec::new(),
             plaintext_buf: Vec::with_capacity(capacity),
             record_lens: Vec::new(),
-            exact_pad_lens: Vec::new(),
+            pad_lens: Vec::new(),
+            burst: Vec::new(),
         }
     }
 }
@@ -8978,7 +8868,7 @@ mod tests {
             let (decoded, lengths) = decode_mux_record_writes(&writer.writes, &mut opener);
             assert_eq!(decoded, controls);
             assert_eq!(lengths, vec![3 * MuxFrame::encoded_len(0).unwrap() + 18]);
-            assert_eq!(scratch.exact_pad_lens, vec![0]);
+            assert_eq!(scratch.pad_lens, vec![0]);
         }
     }
 
@@ -9197,8 +9087,7 @@ mod tests {
             max_plaintext_len(0),
         )
         .unwrap();
-        assert!(scratch.exact_pad_lens.is_empty());
-        assert_eq!(scratch.exact_pad_lens.capacity(), 0);
+        assert!(scratch.pad_lens.iter().all(|&pad| pad == 0));
         assert!(crate::protocol::data::should_parallelize_aead(
             scratch.record_lens.len(),
             scratch.plaintext_buf.len()
@@ -12321,7 +12210,7 @@ mod tests {
             MuxPayloadPool::with_capacity(16_370),
         ));
         let status = next_frame(&mut frames).await;
-        assert_eq!(status.kind, MuxFrameKind::Data);
+        assert_eq!(status.kind, MuxFrameKind::Datagram);
         assert_eq!(
             UdpAssociateStatus::decode(&status.payload),
             Ok(UdpAssociateStatus::Accepted)
@@ -12329,7 +12218,7 @@ mod tests {
         for datagram in [&b"one"[..], &[0xAB; 1200][..], &b"three"[..]] {
             upload_tx.send(queued_upload(datagram)).await.unwrap();
             let echoed = next_frame(&mut frames).await;
-            assert_eq!(echoed.kind, MuxFrameKind::Data);
+            assert_eq!(echoed.kind, MuxFrameKind::Datagram);
             assert_eq!(echoed.payload, datagram, "one DATA frame per datagram");
         }
         drop(upload_tx);
@@ -13062,7 +12951,7 @@ mod tests {
         assert!(streams.tasks.is_empty());
         let frames = drain_downlink(&mut scheduler);
         assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].kind, MuxFrameKind::Data);
+        assert_eq!(frames[0].kind, MuxFrameKind::Datagram);
         assert_eq!(frames[0].stream_id, 1);
         assert_eq!(
             UdpAssociateStatus::decode(&frames[0].payload),
@@ -15784,8 +15673,11 @@ mod tests {
             .unwrap();
         client.write_all(&connect_record).await.unwrap();
 
-        let response_record = read_record(client).await.unwrap();
-        let response = data_session.open_server_record(&response_record).unwrap();
+        let mut response = Vec::new();
+        while response.len() < b"pong".len() {
+            let record = read_record(client).await.unwrap();
+            response.extend(data_session.open_server_record(&record).unwrap());
+        }
         assert_eq!(response, b"pong");
     }
 
@@ -15799,13 +15691,17 @@ mod tests {
         client_seal.seal_eof_into(rng, &mut eof_record).unwrap();
         client.write_all(&eof_record).await.unwrap();
         client.shutdown().await.unwrap();
-        let mut server_eof = read_record(&mut client).await.unwrap();
-        assert_eq!(
-            server_open
-                .open_in_place_payload_range_or_eof(&mut server_eof)
-                .unwrap(),
-            crate::protocol::data::OpenedRecord::Eof
-        );
+        // A response may end in records that hold padding only.
+        loop {
+            let mut record = read_record(&mut client).await.unwrap();
+            match server_open
+                .open_in_place_payload_range_or_eof(&mut record)
+                .unwrap()
+            {
+                crate::protocol::data::OpenedRecord::Eof => break,
+                crate::protocol::data::OpenedRecord::Data(range) => assert!(range.is_empty()),
+            }
+        }
     }
 
     #[test]
@@ -16850,6 +16746,65 @@ mod tests {
              got {result:?}",
         );
         drop((stream, downlink));
+    }
+
+    /// Cover frames travel among shaped records, so they too must arrive in one piece.
+    #[tokio::test(start_paused = true)]
+    async fn server_cover_frames_arrive_whole() {
+        struct ChannelWriter(mpsc::Sender<Vec<u8>>);
+        impl LegWriter for ChannelWriter {
+            async fn write_records(&mut self, bytes: &[u8]) -> io::Result<()> {
+                self.0.send(bytes.to_vec()).await.map_err(io::Error::other)
+            }
+            async fn shutdown(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let codec = || {
+            DataRecordCodec::new(
+                crate::crypto::session::AeadCodec::new([0x11; 32], [0x22; 12]),
+                crate::traffic::PaddingProfile::new(0, 64).unwrap(),
+                SERVER_TO_CLIENT_AAD,
+            )
+        };
+        let mut seal = codec();
+        seal.set_tls_in_tls_shaping(true);
+        let mut open = codec();
+        let cover = CoverTrafficProfile::from_config(TrafficConfig {
+            cover_min_interval_ms: 50,
+            cover_max_interval_ms: 60,
+            ..TrafficConfig::default()
+        });
+        let (written_tx, mut written) = mpsc::channel(1);
+        let (_downlink, scheduler) = server_mux_downlink_with_feedback(4, true);
+        let writer = tokio::spawn(async move {
+            server_mux_writer_loop(
+                &mut ChannelWriter(written_tx),
+                seal,
+                scheduler,
+                cover,
+                9,
+                MuxPayloadPool::with_capacity(16),
+                Duration::from_secs(600),
+                Arc::new(AtomicU64::new(relay_now_millis())),
+                TcpMuxRecordProfile::Off,
+            )
+            .await
+        });
+        for _ in 0..2_000 {
+            let records = written.recv().await.expect("the writer runs");
+            let mut rest = records.as_slice();
+            let mut frames = Vec::new();
+            while !rest.is_empty() {
+                let len = crate::tls::record::parse_header(rest).unwrap().total_len;
+                let plain = open.open(&rest[..len]).unwrap();
+                frames.extend(MuxFrame::decode_all(&plain).expect("whole frames"));
+                rest = &rest[len..];
+            }
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].kind, MuxFrameKind::Cover);
+        }
+        writer.abort();
     }
 
     #[tokio::test]
@@ -19183,7 +19138,7 @@ mod tests {
         )
         .await;
         let status = next_frame(&mut frames).await;
-        assert_eq!(status.kind, MuxFrameKind::Data);
+        assert_eq!(status.kind, MuxFrameKind::Datagram);
         assert_eq!(
             UdpAssociateStatus::decode(&status.payload).unwrap(),
             UdpAssociateStatus::Refused
@@ -19207,7 +19162,7 @@ mod tests {
         )
         .await;
         let accepted = next_frame(&mut frames2).await;
-        assert_eq!(accepted.kind, MuxFrameKind::Data);
+        assert_eq!(accepted.kind, MuxFrameKind::Datagram);
         assert_eq!(
             UdpAssociateStatus::decode(&accepted.payload).unwrap(),
             UdpAssociateStatus::Accepted

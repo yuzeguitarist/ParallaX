@@ -18,7 +18,8 @@ WIPE_CONTRACTS = [
 SHARDS = {
     "crypto-buffers": ((WIPE_SOURCE, "src/crypto/replay.rs"), 9),
     "core": (("src/crypto/session.rs", "src/client/runtime.rs", "src/handshake/server.rs",
-              "src/traffic.rs", "src/protocol/data.rs", "src/tls/safari27.rs"), 22),
+              "src/traffic.rs", "src/protocol/data.rs", "src/protocol/mux_records.rs",
+              "src/tls/safari27.rs"), 22),
 }
 SHAKE_WINDOW_PROOFS = {
     "crypto::mldsa::fips202::buffer_proofs::cached_prefix_window_136",

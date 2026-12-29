@@ -98,7 +98,7 @@ rules:
   - id: parallax-client-mux-tail-tcp-boundary
     languages: [rust]
     severity: ERROR
-    message: The mux producer is called once; Open registration remains ahead of upload, and a carrier found dead before Open is replaced at most once, with the bytes already read.
+    message: The mux producer is called once; Open registration remains ahead of upload, and a carrier found dead before Open is replaced at most once, with the bytes already read, which then go once, as the stream's first Data frame.
     # No ellipses up to the producer call: a retained canonical sequence must
     # not excuse another retry site, local read, send or early upload beside it.
     # The callsite rule pins the producer's arguments; the final ellipsis is
@@ -112,7 +112,7 @@ rules:
             let mut retried = false;
             let (mux, stream_permit, stream_id, frame_tx, outcome_rx, cancel_tx, upload_abort_rx) = loop {
               let (mux, stream_permit) = mux_pool.acquire().await?;
-              let req = match connect_request.take() {
+              let mut req = match connect_request.take() {
                 Some(existing) => existing,
                 None => {
                   let initial_payload_cap = MuxFrame::max_open_initial_payload_len(&host, mux.chunk_size);
@@ -121,7 +121,7 @@ rules:
                 }
               };
               let MuxCarrier { uplink, register_tx, .. } = &mux.carrier;
-              let connect_payload = req.encode()?;
+              let connect_payload = ConnectRequest { host: req.host.clone(), port: req.port, initial_payload: Vec::new() }.encode()?;
               let open_slot = match uplink.control.reserve().await {
                 Ok(slot) => slot,
                 Err(err) => {
@@ -161,11 +161,13 @@ rules:
                 abort_local_writer(&mut local_write);
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client mux carrier closed before Open").into());
               }
-              drop(req);
               let stream_id = next_mux_stream_id(&mux.next_stream_id);
               let open_frame = MuxFrame { stream_id, kind: MuxFrameKind::Open, payload: connect_payload };
               let stream_permit = Arc::new(stream_permit);
               let (frame_tx, data_rx) = uplink.new_byte_stream_channel(Some(Arc::clone(&stream_permit)));
+              if !req.initial_payload.is_empty() {
+                frame_tx.try_reserve().expect("a new queue has room").send(MuxFrame { stream_id, kind: MuxFrameKind::Data, payload: std::mem::take(&mut req.initial_payload) });
+              }
               let (outcome_tx, outcome_rx) = oneshot::channel();
               let (cancel_tx, cancel_rx) = oneshot::channel();
               let (upload_abort_tx, upload_abort_rx) = oneshot::channel();

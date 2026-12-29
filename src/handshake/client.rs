@@ -120,12 +120,11 @@ pub fn data_codecs(
     traffic: TrafficConfig,
 ) -> Result<(DataRecordCodec, DataRecordCodec), ClientHandshakeError> {
     let padding = PaddingProfile::from_config(traffic)?;
-    let mut seal_to_server = DataRecordCodec::new(
+    let seal_to_server = DataRecordCodec::new(
         AeadCodec::new(keys.client_key, keys.client_nonce),
         padding,
         CLIENT_TO_SERVER_AAD,
     );
-    seal_to_server.set_connect_tls_in_tls_shaping(traffic.tls_in_tls_shaping);
     let open_from_server = DataRecordCodec::new(
         AeadCodec::new(keys.server_key, keys.server_nonce),
         padding,
@@ -346,17 +345,8 @@ impl ClientDataSession {
             .seal_to_server
             .max_plaintext_len()
             .saturating_sub(payload.len());
-        let shaping_pad = if self.seal_to_server.connect_tls_in_tls_shaping()
-            && crate::traffic::TlsInTlsShaper::looks_like_tls_client_hello(&request.initial_payload)
-        {
-            crate::traffic::TlsInTlsShaper::client_hello_shaping_pad(
-                payload.len(),
-                max_extra_pad,
-                rng,
-            )
-        } else {
-            ConnectRequest::shaping_extra_pad_for_len(payload.len(), max_extra_pad, rng)
-        };
+        let shaping_pad =
+            ConnectRequest::shaping_extra_pad_for_len(payload.len(), max_extra_pad, rng);
         let mut out = Vec::with_capacity(
             crate::tls::record::TLS_HEADER_LEN
                 + payload.len()
@@ -1002,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_record_with_inner_tls_client_hello_shapes_above_usenix24_pq_band() {
+    fn connect_record_carries_an_inner_client_hello_unchanged() {
         let keys = SessionKeys {
             client_key: [9_u8; 32],
             server_key: [8_u8; 32],
@@ -1035,11 +1025,14 @@ mod tests {
                 .build_connect_record_with_auth_eof(request.clone(), &mut rng)
                 .unwrap();
             let header = crate::tls::record::parse_header(&record).unwrap();
-            assert!(
-                (2_500..=5_700).contains(&header.payload_len),
-                "0-RTT CONNECT inner ClientHello ({ch_len} B) must shape above USENIX'24 PQ band; got {}",
-                header.payload_len
-            );
+            if ch_len == 517 {
+                assert!(crate::protocol::command::connect_record_size_is_shaped(
+                    header.payload_len
+                ));
+            } else {
+                // A PQ ClientHello is longer than every band and passes through.
+                assert_eq!(header.payload_len, request.encoded_len() + 1 + 18);
+            }
 
             let (mut open_from_client, _) = data_codecs(&keys, traffic).unwrap();
             let payload = open_from_client.open(&record).unwrap();
@@ -1048,25 +1041,6 @@ mod tests {
             assert_eq!(decoded.host, request.host);
             assert_eq!(decoded.port, request.port);
             assert_eq!(decoded.initial_payload, request.initial_payload.as_slice());
-
-            // When tls_in_tls_shaping is explicitly disabled, fall back to plain C3 band shaping.
-            let disabled = TrafficConfig {
-                tls_in_tls_shaping: false,
-                ..TrafficConfig::default()
-            };
-            let mut session_off = ClientDataSession::new(keys.clone(), disabled).unwrap();
-            let record_off = session_off
-                .build_connect_record_with_auth_eof(request.clone(), &mut rng)
-                .unwrap();
-            let header_off = crate::tls::record::parse_header(&record_off).unwrap();
-            if ch_len == 517 {
-                assert!(crate::protocol::command::connect_record_size_is_shaped(
-                    header_off.payload_len
-                ));
-            } else {
-                // Unshaped PQ ClientHello > 1353 passes through at raw wire length.
-                assert_eq!(header_off.payload_len, request.encoded_len() + 1 + 18);
-            }
         }
     }
 

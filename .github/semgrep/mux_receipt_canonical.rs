@@ -55,7 +55,7 @@ impl ServerMuxStreamTx {
             .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
         if matches!(
             kind,
-            MuxFrameKind::Data | MuxFrameKind::Fin | MuxFrameKind::Reset
+            MuxFrameKind::Data | MuxFrameKind::Datagram | MuxFrameKind::Fin | MuxFrameKind::Reset
         ) {
             claim_mux_publication(&self.first_publication);
         }
@@ -144,7 +144,7 @@ impl ServerMuxStreamTx {
         claim_mux_publication(&self.first_publication);
         let frame = MuxFrame {
             stream_id: self.stream_id,
-            kind: MuxFrameKind::Data,
+            kind: MuxFrameKind::Datagram,
             payload: payload_pool.take_filled(datagram),
         };
         permit.send(Charged::new(frame, Some(charge)));

@@ -490,7 +490,7 @@ plx netmatrix -c parallax.client.toml --json
 src/
   cli.rs                  CLI commands and generated config templates
   config.rs               TOML schema, validation, permission checks
-  embed.rs                In-process Apple / TUN embedding API (v14)
+  embed.rs                In-process Apple / TUN embedding API (v15)
   secret_store.rs         Sidecar, env, and host-bound sealed secret resolution
   process_hardening.rs    mlock, MADV_DONTDUMP, PT_DENY_ATTACH, Linux seccomp-BPF
   client/                 SOCKS5 parser, local stream traits, mux relay runtime
@@ -500,6 +500,7 @@ src/
   fingerprint/            Safari HTTP/2 facade helpers
   protocol/               Binary control commands and encrypted data records
   transport/              TCP transport and record windows
+  bursts.rs, bursts/      Recorded Safari record lengths and the cut that follows them
   traffic.rs              Padding, timing, and cover-traffic shaping
   probe.rs / speed.rs / netmatrix.rs / bench.rs
 

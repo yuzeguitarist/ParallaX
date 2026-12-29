@@ -198,7 +198,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) {
 #[test]
 fn api_version_is_pinned() {
     assert_eq!(
-        API_VERSION, 14,
+        API_VERSION, 15,
         "bump EMBEDDING.md's changelog with this value"
     );
 }

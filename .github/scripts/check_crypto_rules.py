@@ -200,9 +200,11 @@ def check_mutations(semgrep):
             "parallax-exact-padding-batch-preflight",
         ),
         "exact_late_batch_budget.rs": (
-            replace_once(exact_variant("self.ensure_seal_budget(record_lens.len())?;", ""),
+            data[:exact_start] + replace_once(
+                replace_once(exact, "self.ensure_seal_budget(record_lens.len())?;", ""),
                 "for (&len, &pad) in record_lens.iter().zip(pad_lens) {",
-                "for (&len, &pad) in record_lens.iter().zip(pad_lens) { self.ensure_seal_budget(1)?;"),
+                "for (&len, &pad) in record_lens.iter().zip(pad_lens) { self.ensure_seal_budget(1)?;",
+            ) + data[exact_end:],
             "parallax-exact-padding-batch-preflight",
         ),
         "exact_early_seal_canonical_retained.rs": (

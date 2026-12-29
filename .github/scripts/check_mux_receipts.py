@@ -235,7 +235,7 @@ def mutations(semgrep, canonical):
         ("ordinary_early_claim", "        let permit =", "        claim_mux_publication(&self.first_publication);\n        let permit ="),
         ("ordinary_dropped_after_receipt", "        permit.send(Charged::new(frame, charge));", "        if self.first_publication.load(Ordering::Acquire) { return Ok(()); }\n        permit.send(Charged::new(frame, charge));"),
         ("ordinary_yields_after_claim", "        // Ordinary frames", "        tokio::task::yield_now().await;\n        // Ordinary frames"),
-        ("ordinary_fin_not_confirmation", "MuxFrameKind::Data | MuxFrameKind::Fin | MuxFrameKind::Reset", "MuxFrameKind::Data | MuxFrameKind::Reset"),
+        ("ordinary_fin_not_confirmation", "MuxFrameKind::Data | MuxFrameKind::Datagram | MuxFrameKind::Fin | MuxFrameKind::Reset", "MuxFrameKind::Data | MuxFrameKind::Reset"),
     ):
         edit(name, "send", old, new, "receipt-send-scope")
     for name, old, new in (
@@ -318,6 +318,9 @@ def mutations(semgrep, canonical):
     variants["test_module_non_whitespace_after_closing_token.rs"] = (
         "server", server + "// AST still ends in the tests module; preserve the exact EOF token boundary.\n",
         "receipt-test-constructor-owner")
+    # A datagram sent as Data would be joined with the next one or cut.
+    add("datagram_sent_as_stream_data", "server", "kind: MuxFrameKind::Datagram,\n            payload: payload_pool.take_filled(datagram),",
+        "kind: MuxFrameKind::Data,\n            payload: payload_pool.take_filled(datagram),", "receipt-stream-impl-scope")
     add("clone_replaces_shared_state", "server", "#[derive(Clone)]\nstruct ServerMuxStreamTx", "struct ServerMuxStreamTx", "receipt-stream-impl-count")
     role, clone_source, policy = variants["clone_replaces_shared_state.rs"]
     variants["clone_replaces_shared_state.rs"] = (role, clone_source + "\nimpl Clone for ServerMuxStreamTx { fn clone(&self) -> Self { Self { stream_id: self.stream_id, frames: self.frames.clone(), wake: self.wake.clone(), first_publication: Arc::new(AtomicBool::new(false)), receipt_deadline: self.receipt_deadline, request_sent: self.request_sent.clone() } } }\n", policy)

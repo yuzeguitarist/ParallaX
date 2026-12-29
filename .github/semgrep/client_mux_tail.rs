@@ -244,7 +244,7 @@ where
         // whole connection: it bounds each session to `max_concurrent_streams`
         // substreams WITHOUT capping the client's total concurrent connections.
         let (mux, stream_permit) = mux_pool.acquire().await?;
-        let req = match connect_request.take() {
+        let mut req = match connect_request.take() {
             Some(existing) => existing,
             None => {
                 let initial_payload_cap =
@@ -266,7 +266,14 @@ where
             register_tx,
             ..
         } = &mux.carrier;
-        let connect_payload = req.encode()?;
+        // The application's first bytes follow in a Data frame of their own, which the
+        // writer can cut into records of any size. `Open` cannot be cut.
+        let connect_payload = ConnectRequest {
+            host: req.host.clone(),
+            port: req.port,
+            initial_payload: Vec::new(),
+        }
+        .encode()?;
 
         // Wait for BOTH writer and reader queue capacity before consuming
         // `local_write` or queuing `Open`: if a pooled session died before
@@ -330,9 +337,6 @@ where
             .into());
         }
 
-        // The application's first bytes are in `connect_payload` now; do not
-        // hold a second copy for as long as the stream lives.
-        drop(req);
         let stream_id = next_mux_stream_id(&mux.next_stream_id);
         let open_frame = MuxFrame {
             stream_id,
@@ -341,6 +345,16 @@ where
         };
         let stream_permit = Arc::new(stream_permit);
         let (frame_tx, data_rx) = uplink.new_byte_stream_channel(Some(Arc::clone(&stream_permit)));
+        if !req.initial_payload.is_empty() {
+            frame_tx
+                .try_reserve()
+                .expect("a new queue has room")
+                .send(MuxFrame {
+                    stream_id,
+                    kind: MuxFrameKind::Data,
+                    payload: std::mem::take(&mut req.initial_payload),
+                });
+        }
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (upload_abort_tx, upload_abort_rx) = oneshot::channel();

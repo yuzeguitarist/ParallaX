@@ -20,10 +20,6 @@ ROOT = Path(__file__).resolve().parents[2]
 RULES = ROOT / ".github/semgrep/mux_record_planning.yml"
 OBSERVATIONS = ROOT / ".github/semgrep/mux_record_planning_observe.yml"
 ENCODER_SCOPES = {
-    "mux-data-piece": "parallax-mux-record-one-header-per-piece",
-    "mux-record-planner": "parallax-mux-record-one-control-encode",
-    "mux-record-padding": "parallax-mux-record-one-padding-per-record",
-    "mux-record-positive-data": "parallax-mux-record-one-positive-data-site",
     "mux-record-exact-sealer": "parallax-mux-record-one-exact-sealer",
     "mux-record-writer-window": "parallax-mux-record-one-write-per-plan",
     "mux-record-writer-loop": "parallax-mux-record-one-batch-helper",
@@ -108,14 +104,16 @@ def fragment(source, start):
 
 def mutations(semgrep):
     server = (ROOT / "src/handshake/server.rs").read_text()
+    records = (ROOT / "src/protocol/mux_records.rs").read_text()
     config = (ROOT / "src/config.rs").read_text()
     bench = fragment((ROOT / "src/bench.rs").read_text(), "fn block_on_current_or_fresh<")
     budget = fragment(server, "impl MuxRecordBudget {")
-    cursor = fragment(server, "impl MuxFrameCursor {")
-    piece = fragment(server, "fn mux_record_data_piece_len(")
-    data_run = fragment(server, "fn ready_mux_data_run(")
+    cursor = fragment(records, "impl MuxFrameCursor {")
+    piece = fragment(records, "fn even_piece(")
+    data_run = fragment(records, "fn ready_mux_data_run(")
     planner = fragment(server, "fn plan_ready_mux_records(")
-    encoder = fragment(server, "fn encode_mux_data_piece(")
+    fill = fragment(records, "fn fill_record(")
+    encoder = fragment(records, "fn encode_mux_data_piece(")
     writer = fragment(server, "async fn write_server_mux_frames_planned<")
     writer_loop = fragment(server, "async fn server_mux_writer_loop<")
     padding = fragment(server, "fn mux_record_padding_plan(")
@@ -158,57 +156,70 @@ def mutations(semgrep):
     add("cursor_skips_byte", cursor, "self.offset += take;", "self.offset += take + 1;", "record-cursor-progress")
     add("merge_across_streams", data_run, " || frame.stream_id != stream_id", "", "record-run-barriers")
     add("merge_across_control", data_run, "frame.kind != MuxFrameKind::Data || ", "", "record-run-barriers")
-    add("unbounded_output_records", planner, "scratch.record_lens.len() < SERVER_MUX_FRAME_BATCH_LIMIT", "scratch.record_lens.len() < usize::MAX", "record-output-window")
-    select = "let take = mux_record_data_piece_len(run_bytes, room - header_len);"
-    encode = "encode_mux_data_piece(&mut scratch.plaintext_buf, frames, cursor, take)?;"
+    add("unbounded_output_records", planner, "scratch.record_lens.len() < SERVER_MUX_FRAME_BATCH_LIMIT", "scratch.record_lens.len() < usize::MAX", "record-planner")
+    measured = "        let first = *cursor;"
     raw_append = "scratch.plaintext_buf.extend_from_slice(&frames[cursor.frame].payload);"
-    add("append_before_canonical", planner, select, raw_append + "\n" + select, "record-planner-effects")
-    add("extra_encoder_before_canonical", planner, select, encode.replace("take", "run_bytes") + "\n" + select, "record-planner-effects")
-    add("append_after_canonical", planner, "cursor.frame = run_end;", raw_append + "\ncursor.frame = run_end;", "record-planner-effects")
-    add("failed_append_after_canonical", planner, "cursor.frame = run_end;", "if let Err(_) = Err::<(), ()>(()) { " + raw_append + " }\ncursor.frame = run_end;", "record-planner-effects")
-    add("extra_control_encode", planner, "cursor.frame += 1;", "frame.encode_into(&mut scratch.plaintext_buf)?;\ncursor.frame += 1;", "record-planner-effects")
-    add("extra_record_before_canonical", planner, "let len = scratch.plaintext_buf.len() - record_start;", "scratch.record_lens.push(1);\nlet len = scratch.plaintext_buf.len() - record_start;", "record-planner-effects")
+    add("planner_append_before_canonical", planner, measured, raw_append + "\n" + measured, "record-planner")
+    add("extra_record_before_canonical", planner, measured, "scratch.record_lens.push(1);\n" + measured, "record-planner")
+    add("extra_record_vector_append", planner, measured, "scratch.record_lens.append(&mut Vec::from([1]));\n" + measured, "record-planner")
     count = "budget.records_sent = budget.records_sent.saturating_add(1);"
-    add("extra_count_after_canonical", planner, count, count + "\nif true { " + count + " }", "record-planner-effects")
-    add("compound_count_after_canonical", planner, count, count + "\nbudget.records_sent += 1;", "record-planner-effects")
-    add("extra_record_vector_append", planner, "let len = scratch.plaintext_buf.len() - record_start;", "scratch.record_lens.append(&mut Vec::from([1]));\nlet len = scratch.plaintext_buf.len() - record_start;", "record-planner-effects")
+    add("extra_count_after_canonical", planner, count, count + "\nif true { " + count + " }", "record-planner")
+    add("compound_count_after_canonical", planner, count, count + "\nbudget.records_sent += 1;", "record-planner")
+    add("cut_record_pad_lost", planner, "scratch.pad_lens.push(size.saturating_sub(len));", "scratch.pad_lens.push(0);", "record-planner")
+    add("cut_record_beyond_codec", planner, "                size,\n                codec_max,", "                size,\n                usize::MAX,", "record-planner")
+    add("empty_full_record", planner, "if len == 0 {", "if false {", "record-planner")
+
+    select = "let take = piece(run_bytes, room - header_len);"
+    encode = "encode_mux_data_piece(out, frames, cursor, take)?;"
+    raw_append = "out.extend_from_slice(&frames[cursor.frame].payload);"
+    joined = "*cursor = MuxFrameCursor {"
+    add("append_before_canonical", fill, select, raw_append + "\n" + select, "record-fill")
+    add("extra_encoder_before_canonical", fill, select, encode.replace("take", "run_bytes") + "\n" + select, "record-fill")
+    add("append_after_canonical", fill, joined, raw_append + "\n" + joined, "record-fill")
+    add("failed_append_after_canonical", fill, joined, "if let Err(_) = Err::<(), ()>(()) { " + raw_append + " }\n" + joined, "record-fill")
+    add("extra_control_encode", fill, "cursor.frame += 1;", "frame.encode_into(out)?;\ncursor.frame += 1;", "record-fill")
+    data_test = "if frame.kind == MuxFrameKind::Data {"
+    add("datagram_cut_like_data", fill, data_test, "if matches!(frame.kind, MuxFrameKind::Data | MuxFrameKind::Datagram) {", "record-fill")
+    add("piece_beyond_record", fill, "piece(run_bytes, room - header_len)", "piece(run_bytes, room)", "record-fill")
+    add("whole_frame_beyond_codec", fill, "frame_len > max || ", "", "record-fill")
+    add("whole_frame_beyond_record", fill, "frame_len > room && (used > 0 || frame_len > max || size < header_len)", "false", "record-fill")
     copy = "out.extend_from_slice(&frame.payload[cursor.offset..cursor.offset + take]);"
     available = "let available = frame.payload.len() - cursor.offset;"
     advance = "cursor.advance(frame.payload.len(), take);"
-    add("encoder_append_before", encoder, available, "out.extend_from_slice(&frame.payload);\n" + available, "record-encoder-prefix")
-    add("encoder_append_after", encoder, advance, advance + "\nout.extend_from_slice(&frame.payload);", "record-encoder-prefix")
-    add("encoder_failed_extra_copy", encoder, advance, advance + "\nif let Err(_) = Err::<(), ()>(()) { out.extend_from_slice(&frame.payload); }", "record-encoder-prefix")
-    add("encoder_nested_duplicate", encoder, advance, advance + "\nif remaining > 0 { " + copy + " }", "record-encoder-prefix")
-    add("encoder_double_advance", encoder, advance, advance + "\n" + advance, "record-encoder-prefix")
-    add("encoder_vector_append", encoder, advance, advance + "\nout.append(&mut Vec::from(frame.payload.as_slice()));", "record-encoder-prefix")
-    add("piece_allocation", encoder, "let stream_id =", "let _copy = frames[cursor.frame].payload.to_vec();\nlet stream_id =", "record-no-piece-allocation")
+    add("encoder_append_before", encoder, available, "out.extend_from_slice(&frame.payload);\n" + available, "record-encoder")
+    add("encoder_append_after", encoder, advance, advance + "\nout.extend_from_slice(&frame.payload);", "record-encoder")
+    add("encoder_failed_extra_copy", encoder, advance, advance + "\nif let Err(_) = Err::<(), ()>(()) { out.extend_from_slice(&frame.payload); }", "record-encoder")
+    add("encoder_nested_duplicate", encoder, advance, advance + "\nif remaining > 0 { " + copy + " }", "record-encoder")
+    add("encoder_double_advance", encoder, advance, advance + "\n" + advance, "record-encoder")
+    add("encoder_vector_append", encoder, advance, advance + "\nout.append(&mut Vec::from(frame.payload.as_slice()));", "record-encoder")
+    add("piece_allocation", encoder, "let stream_id =", "let _copy = frames[cursor.frame].payload.to_vec();\nlet stream_id =", "record-encoder")
     header = "MuxFrame::encode_borrowed_into(stream_id, MuxFrameKind::Data, &[], out)?;"
     payload_header = "MuxFrame::encode_borrowed_into(stream_id, MuxFrameKind::Data, &frames[cursor.frame].payload, out)?;"
     header_block = ("let payload_len = u32::try_from(remaining).map_err(|_| MuxFrameError::PayloadTooLong)?;\n"
                     "    " + header + "\n    let header_end = out.len();")
-    add("payload_header_before_canonical", encoder, header, payload_header + "\n" + header, "record-encoder-prefix")
-    add("payload_header_after_canonical", encoder, "let header_end = out.len();", "let header_end = out.len();\n" + payload_header, "record-encoder-prefix")
-    add("nested_payload_header_before", encoder, header_block, "if !frames.is_empty() { " + payload_header + " }\n" + header_block, "record-encoder-prefix")
-    add("replace_empty_header_with_payload", encoder, header, payload_header, "record-encoder-prefix")
-    add("ignored_header_error", encoder, header, "let _ = MuxFrame::encode_borrowed_into(stream_id, MuxFrameKind::Data, &[], out);", "record-encoder-prefix")
-    add("missing_header_encoder", encoder, header, "", "record-one-header-per-piece")
-    add("duplicate_complete_header_block", encoder, header_block, header_block + "\n" + header_block, "record-one-header-per-piece")
-    add("nested_complete_header_before", encoder, header_block, "if !frames.is_empty() {\n" + header_block + "\n}\n" + header_block, "record-one-header-per-piece")
-    add("failed_complete_header_after", encoder, header_block, header_block + "\nif let Err(_) = Err::<(), ()>(()) {\n" + header_block + "\n}", "record-one-header-per-piece")
-    add("loop_complete_header_before", encoder, header_block, "for _ in 0..1 {\n" + header_block + "\n}\n" + header_block, "record-one-header-per-piece")
-    add("closure_complete_header_after", encoder, header_block, header_block + "\nlet _extra = || -> Result<(), MuxFrameError> {\n" + header_block + "\nOk(())\n};", "record-one-header-per-piece")
-    control_start = planner.index("            let frame_len = MuxFrame::encoded_len(frame.payload.len())?;")
-    control_end = planner.index("            cursor.frame += 1;", control_start) + len("            cursor.frame += 1;")
-    control = planner[control_start:control_end]
-    add("missing_control_encoder", planner, "frame.encode_into(&mut scratch.plaintext_buf)?;", "", "record-one-control-encode")
-    add("duplicate_complete_control_sequence", planner, control, control + "\n" + control, "record-one-control-encode")
-    add("nested_complete_control_before", planner, control, "if !frames.is_empty() {\n" + control + "\n}\n" + control, "record-one-control-encode")
-    add("failed_complete_control_after", planner, control, control + "\nif let Err(_) = Err::<(), ()>(()) {\n" + control + "\n}", "record-one-control-encode")
-    add("loop_complete_control_before", planner, control, "for _ in 0..1 {\n" + control + "\n}\n" + control, "record-one-control-encode")
-    add("closure_complete_control_after", planner, control, control + "\nlet _extra = || -> Result<(), MuxFrameError> {\nloop {\n" + control + "\nbreak;\n}\nOk(())\n};", "record-one-control-encode")
-    add("extra_control_after_canonical", planner, control, control + "\nframe.encode_into(&mut scratch.plaintext_buf)?;", "record-planner-effects")
-    associated_control = "MuxFrame::encode_borrowed_into(frame.stream_id, frame.kind, &frame.payload, &mut scratch.plaintext_buf)?;"
-    add("associated_control_before_canonical", planner, control, associated_control + "\n" + control, "record-planner-effects")
+    add("payload_header_before_canonical", encoder, header, payload_header + "\n" + header, "record-encoder")
+    add("payload_header_after_canonical", encoder, "let header_end = out.len();", "let header_end = out.len();\n" + payload_header, "record-encoder")
+    add("nested_payload_header_before", encoder, header_block, "if !frames.is_empty() { " + payload_header + " }\n" + header_block, "record-encoder")
+    add("replace_empty_header_with_payload", encoder, header, payload_header, "record-encoder")
+    add("ignored_header_error", encoder, header, "let _ = MuxFrame::encode_borrowed_into(stream_id, MuxFrameKind::Data, &[], out);", "record-encoder")
+    add("missing_header_encoder", encoder, header, "", "record-encoder")
+    add("duplicate_complete_header_block", encoder, header_block, header_block + "\n" + header_block, "record-encoder")
+    add("nested_complete_header_before", encoder, header_block, "if !frames.is_empty() {\n" + header_block + "\n}\n" + header_block, "record-encoder")
+    add("failed_complete_header_after", encoder, header_block, header_block + "\nif let Err(_) = Err::<(), ()>(()) {\n" + header_block + "\n}", "record-encoder")
+    add("loop_complete_header_before", encoder, header_block, "for _ in 0..1 {\n" + header_block + "\n}\n" + header_block, "record-encoder")
+    add("closure_complete_header_after", encoder, header_block, header_block + "\nlet _extra = || -> Result<(), MuxFrameError> {\n" + header_block + "\nOk(())\n};", "record-encoder")
+    control_start = fill.index("        let frame_len = MuxFrame::encoded_len(frame.payload.len())?;")
+    control_end = fill.index("        cursor.frame += 1;", control_start) + len("        cursor.frame += 1;")
+    control = fill[control_start:control_end]
+    add("missing_control_encoder", fill, "frame.encode_into(out)?;", "", "record-fill")
+    add("duplicate_complete_control_sequence", fill, control, control + "\n" + control, "record-fill")
+    add("nested_complete_control_before", fill, control, "if !frames.is_empty() {\n" + control + "\n}\n" + control, "record-fill")
+    add("failed_complete_control_after", fill, control, control + "\nif let Err(_) = Err::<(), ()>(()) {\n" + control + "\n}", "record-fill")
+    add("loop_complete_control_before", fill, control, "for _ in 0..1 {\n" + control + "\n}\n" + control, "record-fill")
+    add("closure_complete_control_after", fill, control, control + "\nlet _extra = || -> Result<(), MuxFrameError> {\nloop {\n" + control + "\nbreak;\n}\nOk(())\n};", "record-fill")
+    add("extra_control_after_canonical", fill, control, control + "\nframe.encode_into(out)?;", "record-fill")
+    associated_control = "MuxFrame::encode_borrowed_into(frame.stream_id, frame.kind, &frame.payload, out)?;"
+    add("associated_control_before_canonical", fill, control, associated_control + "\n" + control, "record-fill")
     write_start = "let write_started = Instant::now();"
     write = fragment(writer, "match timeout(idle, writer.write_records")
     # fragment() stops at the match body; include its .await before the body.
@@ -255,12 +266,12 @@ def mutations(semgrep):
     add("padding_controls_enabled", padding, " && has_positive_data", "", "record-exact-padding-scope")
     add("padding_unchecked_subtraction", padding, "limit.checked_sub(plaintext_len)?", "limit - plaintext_len", "record-exact-padding-scope")
     add("padding_tls_bound_removed", padding, "tls_len > crate::protocol::data::OUTER_TLS_RECORD_LIMIT", "false", "record-exact-padding-scope")
-    add("padding_nonzero_control_metadata", planner, "budget.profile, has_positive_data, len, limit", "budget.profile, true, len, limit", "record-planner-effects")
-    add("padding_unbounded_wire_window", planner, "next_wire_bound > SERVER_MUX_FAIR_BATCH_BYTES", "false", "record-padded-wire-window")
-    add("padding_unchecked_wire_window", planner, ".checked_add(maximum_wire_len)", ".wrapping_add(maximum_wire_len)", "record-padded-wire-window")
-    add("padding_early_extra_push", planner, "let len = scratch.plaintext_buf.len() - record_start;", "scratch.exact_pad_lens.push(0);\nlet len = scratch.plaintext_buf.len() - record_start;", "record-planner-effects")
-    add("padding_late_extra_push", planner, count, count + "\nscratch.exact_pad_lens.push(0);", "record-planner-effects")
-    pad_start = planner.index("        let len = scratch.plaintext_buf.len() - record_start;")
+    add("padding_nonzero_control_metadata", planner, "budget.profile, has_positive_data, len, limit", "budget.profile, true, len, limit", "record-planner")
+    add("padding_unbounded_wire_window", planner, "next_wire_bound > SERVER_MUX_FAIR_BATCH_BYTES", "false", "record-planner")
+    add("padding_unchecked_wire_window", planner, ".checked_add(maximum_wire_len)", ".wrapping_add(maximum_wire_len)", "record-planner")
+    add("padding_early_extra_push", planner, measured, "scratch.pad_lens.push(0);\n" + measured, "record-planner")
+    add("padding_late_extra_push", planner, count, count + "\nscratch.pad_lens.push(0);", "record-planner")
+    pad_start = planner.index("        let has_positive_data =")
     pad_end = planner.index(count, pad_start) + len(count)
     pad_block = planner[pad_start:pad_end]
     for name, duplicate in (
@@ -268,11 +279,15 @@ def mutations(semgrep):
         ("padding_nested_complete", "if true {\n" + pad_block + "\n}\n" + pad_block),
         ("padding_closure_complete", pad_block + "\nlet _extra = || -> Result<(), HandshakeServerError> {\n" + pad_block + "\nOk(())\n};"),
     ):
-        add(name, planner, pad_block, duplicate, "record-one-padding-per-record")
-    add("padding_early_positive_flag", planner, "let len = scratch.plaintext_buf.len() - record_start;", "has_positive_data = true;\nlet len = scratch.plaintext_buf.len() - record_start;", "record-planner-effects")
-    add("padding_extra_positive_flag_within_run", planner, "cursor.frame = run_end;", "has_positive_data = true;\ncursor.frame = run_end;", "record-planner-effects")
-    add("padding_shadow_value", planner, "scratch.exact_pad_lens.push(pad);", "let pad = pad + 1;\nscratch.exact_pad_lens.push(pad);", "record-planner-effects")
-    add("padding_swapped_pad_vector", writer, "&scratch.exact_pad_lens,", "&scratch.record_lens,", "record-exact-sealer-branch")
+        add(name, planner, pad_block, duplicate, "record-planner")
+    add("padding_positive_flag_forced", planner, "let (pad, wire_len) =", "let has_positive_data = true;\n        let (pad, wire_len) =", "record-planner")
+    add("padding_positive_flag_counts_controls", planner,
+        "mux_records::data_before(frames, *cursor) > mux_records::data_before(frames, first)", "cursor.frame > first.frame", "record-planner")
+    add("padding_shadow_value", planner, "scratch.pad_lens.push(pad);", "let pad = pad + 1;\nscratch.pad_lens.push(pad);", "record-planner")
+    cf_seal = fragment(writer, "if planned_budget.profile == TcpMuxRecordProfile::CloudflareDynamic {")
+    add("padding_swapped_pad_vector", writer, cf_seal, cf_seal.replace("&scratch.pad_lens,", "&scratch.record_lens,"), "record-exact-sealer-branch")
+    add("cut_write_without_padding", writer, "codec.seal_records_into_extra_padded(", "codec.seal_records_into_exact_padded(", "record-exact-sealer-branch")
+    add("full_records_sealed_as_cut", writer, "} else if shaped {", "} else if true {", "record-exact-sealer-branch")
     add("padding_off_uses_exact", writer, "planned_budget.profile == TcpMuxRecordProfile::CloudflareDynamic", "planned_budget.profile == TcpMuxRecordProfile::Off", "record-exact-sealer-branch")
     seal_start = writer.index("        if planned_budget.profile == TcpMuxRecordProfile::CloudflareDynamic")
     seal_end = writer.index("        let write_started", seal_start)
@@ -312,12 +327,12 @@ def main():
     if fixtures.returncode:
         raise RuntimeError(fixtures.stdout + fixtures.stderr)
     print(fixtures.stdout.strip())
-    for source in ("src/handshake/server.rs", "src/config.rs", "src/bench.rs"):
+    for source in ("src/handshake/server.rs", "src/protocol/mux_records.rs", "src/config.rs", "src/bench.rs"):
         scan(args.semgrep, ROOT / source, require_clean=True)
     cardinality = encoder_cardinality(args.semgrep, ROOT / "src/handshake/server.rs", require_definitions=True)
     if cardinality:
         raise RuntimeError(f"Production mux encoder cardinality violations: {cardinality}")
-    print("Mux AST observations: 7 single-site policies across 4 complete functions")
+    print("Mux AST observations: 3 single-site policies across 2 complete functions")
     mutations(args.semgrep)
     print("Mux record planner guards: passed (source, fixtures, mutations)")
 

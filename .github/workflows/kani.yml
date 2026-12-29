@@ -22,6 +22,7 @@ on:
       - 'src/crypto/mldsa/fips202.rs'
       - 'src/protocol/data.rs'
       - 'src/protocol/command.rs'
+      - 'src/protocol/mux_records.rs'
       - 'src/traffic.rs'
       - 'src/client/runtime.rs'
       - 'src/tls/safari27.rs'

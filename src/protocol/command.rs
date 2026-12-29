@@ -397,7 +397,11 @@ pub struct SpeedTestAck {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MuxFrameKind {
     Open,
+    /// Bytes of a stream. The writer may cut and join them as records need.
     Data,
+    /// One message of a UDP association: the status it opens with or a datagram. It goes
+    /// out as `Data` in one piece, so a received frame never has this kind.
+    Datagram,
     Fin,
     Reset,
     Cover,
@@ -1749,7 +1753,7 @@ impl MuxFrameKind {
     fn to_wire(self) -> u8 {
         match self {
             Self::Open => 1,
-            Self::Data => 2,
+            Self::Data | Self::Datagram => 2,
             Self::Fin => 3,
             Self::Reset => 4,
             Self::Cover => 5,
@@ -1902,15 +1906,11 @@ impl MuxFrame {
 }
 
 fn validate_mux_stream(kind: MuxFrameKind, stream_id: u32) -> Result<(), MuxFrameError> {
-    match kind {
-        MuxFrameKind::Cover if stream_id == 0 => Ok(()),
-        MuxFrameKind::Open | MuxFrameKind::Data | MuxFrameKind::Fin | MuxFrameKind::Reset
-            if stream_id != 0 =>
-        {
-            Ok(())
-        }
-        _ => Err(MuxFrameError::InvalidStreamId),
+    // Cover belongs to the connection, every other kind to a stream.
+    if (kind == MuxFrameKind::Cover) != (stream_id == 0) {
+        return Err(MuxFrameError::InvalidStreamId);
     }
+    Ok(())
 }
 
 /// Default retention cap for a [`MuxPayloadPool`] freelist.
