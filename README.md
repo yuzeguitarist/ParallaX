@@ -117,6 +117,10 @@ Build both release binaries (`parallax` and its short alias `plx`):
 cargo build --locked --release
 ```
 
+Official packages use Rust 1.101.0 and sanitize source paths in the binaries.
+To reproduce that setting locally with Cargo 1.101 or newer, run
+`CARGO_PROFILE_RELEASE_TRIM_PATHS=object cargo build --locked --release`.
+
 Install both binaries from the repository root:
 
 ```bash

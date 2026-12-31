@@ -12,6 +12,9 @@ cargo-fuzz = true
 # package (which declares no [workspace]) into one.
 [workspace]
 
+[profile.dev]
+incremental = false
+
 [dependencies]
 base64 = "0.22"
 libfuzzer-sys = "0.4"

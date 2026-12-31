@@ -39,10 +39,9 @@ Please read this guide before opening an issue or a pull request.
 
 ## Development setup
 
-- **Toolchain:** a **recent stable** Rust. The `rust-version = "1.80"` in
-  `Cargo.toml` is nominal — the pinned `Cargo.lock` pulls crates that need
-  Cargo's `edition2024` feature, so you need **Cargo ≥ 1.85** (`rustup default
-  stable`). Do not pin to 1.80/1.83.
+- **Toolchain:** use recent stable Rust (`rustup default stable`). See the
+  [build instructions](README.md#build) for the minimum version and the
+  official release toolchain and settings.
 - No `openssl-sys` / system OpenSSL dependency.
 - **Always build and test with `--locked`**, exactly as CI does.
 

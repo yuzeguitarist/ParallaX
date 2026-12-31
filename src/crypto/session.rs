@@ -257,14 +257,8 @@ fn derive_keys_from_shared(
     // Wrap so the shared-secret stack copy is wiped on every return path below
     // (degenerate-reject and HKDF-error included).
     let x25519_shared_secret = Zeroizing::new(x25519_shared_secret);
-    // Defense-in-depth: reject a degenerate (all-zero) X25519 shared secret.
-    // x25519-dalek does not reject low-order/contributory base points (RFC 7748
-    // leaves the all-zero-output check to the caller), so a peer that supplies a
-    // small-order public key can force the shared secret to all-zero. This funnel
-    // is post-authentication (the peer already passed PSK/X25519 auth, which is
-    // what actually gates exploitability), so this only restores the X25519
-    // layer's contributory guarantee in the hybrid rather than fixing a break.
-    // Constant-time compare so the rejection itself is not a timing oracle.
+    // Both X25519 helpers map agreement failures to all zeroes. Reject that
+    // value in constant time before using any shared secret for key derivation.
     if bool::from(x25519_shared_secret.ct_eq(&[0u8; KEY_LEN])) {
         return Err(SessionError::DegenerateSharedSecret);
     }
@@ -1372,9 +1366,7 @@ mod tests {
 
     #[test]
     fn low_order_x25519_public_yields_degenerate_shared_secret_rejected() {
-        // The all-zero X25519 public key is a small-order point: x25519-dalek does
-        // not reject it, and DH against it yields an all-zero shared secret, which
-        // the key-derivation funnel must now reject (L-1).
+        // The all-zero public key is a small-order point.
         let kp = X25519KeyPair::generate();
         let shared = x25519_shared_secret(&kp.private, &[0_u8; KEY_LEN]);
         assert_eq!(

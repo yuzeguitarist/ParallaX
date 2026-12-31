@@ -81,7 +81,6 @@ tokio = { version = "1.37", features = ["io-util", "macros", "net", "rt-multi-th
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.7", features = ["derive"] }
 
 # SHA-2 hardware dispatch on Apple ARM64 reduces the cost of the SLH-DSA
@@ -119,6 +118,10 @@ hex = "0.4"
 # Crypto used exclusively by the GFW simulator (tests/gfw_sim/):
 # - md-5: JA3 fingerprint hash (matches the original JA3 spec)
 md-5 = "0.10"
+
+[profile.dev]
+# Tests inherit dev. Keep full debug info and skip per-crate incremental caches.
+incremental = false
 
 [profile.profiling]
 inherits = "release"

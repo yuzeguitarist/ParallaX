@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; explicit toolchain below
         with:
-          toolchain: '1.96.0'
+          toolchain: '1.101.0'
       - name: Install pinned cargo-deny
         run: cargo install --locked --version 0.19.9 cargo-deny
       - name: Check complete feature graph
